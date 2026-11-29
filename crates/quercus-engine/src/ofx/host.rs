@@ -16,7 +16,7 @@ use quercus_ofx_plugin::host::Host;
 use quercus_ofx_plugin::node_factory;
 use quercus_ofx_plugin::progress::UiProgressReporter;
 use quercus_ofx_plugin::suites::timeline::{self, ViewerTimeInfo};
-
+use quercus_ofx_plugin::suites::message::persistent_slot;
 use crate::codec::{copy_str_out, str_arg};
 
 /// `kOfxPropLabel` (the label property on plugin descriptors and
@@ -708,7 +708,7 @@ pub extern "C" fn quercus_ofx_instance_persistent_message_count(id: u64) -> i32 
 		return -1;
 	};
 	let handle = &inst.value.props as *const _ as usize;
-	quercus_ofx_plugin::suites::message::persistent_message_count(handle) as i32
+	persistent_slot().count(handle) as i32
 }
 
 /// Clears the instance's persistent messages. Unknown ids are a
@@ -719,7 +719,7 @@ pub extern "C" fn quercus_ofx_instance_clear_persistent_messages(id: u64) {
 		return;
 	};
 	let handle = &inst.value.props as *const _ as usize;
-	quercus_ofx_plugin::suites::message::clear_persistent_messages(handle);
+	persistent_slot().clear(handle);
 }
 
 #[cfg(test)]

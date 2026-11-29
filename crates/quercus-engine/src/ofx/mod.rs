@@ -27,3 +27,4 @@ pub mod host;
 pub mod interact;
 pub mod param;
 pub mod render;
+pub mod message;

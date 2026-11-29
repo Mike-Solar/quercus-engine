@@ -764,12 +764,10 @@ fn multithread_suite_spawned_callbacks() {
 
 	// Host thread identity.
 	let mut idx = 0;
-	let mut spawned = 1;
 	unsafe {
 		assert_eq!((s.index)(&mut idx), OK);
 		assert_eq!(idx, -1);
-		assert_eq!((s.is_spawned)(&mut spawned), OK);
-		assert_eq!(spawned, 0);
+		assert_eq!((s.is_spawned)(), 0);
 	}
 
 	// 8 threads, 1000 increments each: the final value is exactly 1000 (no lost writes = no contention).
