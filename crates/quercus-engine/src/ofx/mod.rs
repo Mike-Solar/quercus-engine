@@ -25,5 +25,6 @@ pub mod curve;
 pub mod gl;
 pub mod host;
 pub mod interact;
+pub mod message;
 pub mod param;
 pub mod render;

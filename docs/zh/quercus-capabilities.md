@@ -18,7 +18,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 指标 | 数值 |
 |---|---:|
 | 公开 Rust SDK 模块 | 26 |
-| C ABI 导出符号（`quercus_engine.h`） | 744 |
+| C ABI 导出符号（`quercus_engine.h`） | 748 |
 | 语义编辑命令（`EditCommand`） | 74 |
 | 内置效果节点 | 68 |
 | 转场类型 | 4（Cross Dissolve / Fade / Wipe / Slide） |
@@ -94,7 +94,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 导出 | 任务系统 | `Task::{state,progress,title,error,wait,cancel,cancellation}`、`take_{project,video,audio,thumbnail,waveform}` | 可取消、可轮询 |
 | 导出 | 交换格式导出 | `task::{save_otio,load_otio}`、`export_subtitles`（主线） | OTIO/FCPXML/SRT |
 | 导出 | 代理任务并发 | `task::proxy_max_concurrent` | 由宿主控制队列 |
-| 平台 | 稳定 C ABI | `quercus_engine.h`（1568 行，744 个 `quercus_*` 符号） | C/C++ 可直接调用 |
+| 平台 | 稳定 C ABI | `quercus_engine.h`（1593 行，748 个 `quercus_*` 符号） | C/C++ 可直接调用 |
 | 平台 | Rust SDK | 26 个模块、edition 2024、Rust 1.85+ | safe wrapper |
 | 平台 | 渲染 worker | `worker::{parse_backend,run,ofx_host_main,main}` | 进程隔离渲染 |
 | 平台 | 依赖与许可 | 由 `FFMPEG_DIR` 提供 FFmpeg 开发库（默认动态链接）、OpenColorIO 2.x；GPL-3.0-or-later | 与 Oak 一致 |

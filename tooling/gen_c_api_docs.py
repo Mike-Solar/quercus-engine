@@ -39,10 +39,10 @@ OUTPUT = ROOT / "docs" / "c-api" / "reference.md"
 # Counts asserted by the header's own provenance line and by the task that
 # introduced this reference. Any drift means either the header or this parser
 # is wrong; fail loudly instead of publishing an incomplete reference.
-EXPECTED_FUNCTIONS = 744
-EXPECTED_NAMED_STRUCTS = 60
+EXPECTED_FUNCTIONS = 748
+EXPECTED_NAMED_STRUCTS = 61
 EXPECTED_ENUMS = 15
-EXPECTED_CALLBACKS = 10
+EXPECTED_CALLBACKS = 13
 EXPECTED_ALIASES = 3
 
 # Canonical module order. `quercus_<module>_...` is the grouping key; any
@@ -631,8 +631,12 @@ def validate(header_text, functions, named_structs, inline_structs, forwards, en
             errors.append("missing required alias {}".format(required))
     if not inline_structs:
         errors.append("expected the inline QuercusMat3 struct definition")
-    if not re.search(r"\b744\s+functions\b", header_text):
-        errors.append("header provenance line no longer advertises 743 functions")
+    if not re.search(r"\b{}\s+functions\b".format(EXPECTED_FUNCTIONS), header_text):
+        errors.append(
+            "header provenance line no longer advertises {} functions".format(
+                EXPECTED_FUNCTIONS
+            )
+        )
     if errors:
         print("error: C header no longer matches the reference generator:", file=sys.stderr)
         for error in errors:
@@ -900,8 +904,8 @@ def render(facts: dict) -> str:
                 or fallback_function(symbol)
             )
             # Symbol and one-line summary share the heading line; the exact C
-            # prototype follows in its own fenced block. This keeps the full
-            # 744-function reference compact and scannable.
+            # prototype follows in its own fenced block, keeping the function
+            # reference compact and scannable.
             out.append("### `{}` — {}".format(symbol, summary))
             out.extend(fenced("c", function["prototype"]))
 

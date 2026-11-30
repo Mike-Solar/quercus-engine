@@ -18,9 +18,10 @@
 
 /*
  * C entry points for the OFX Message suite. Stable Rust cannot define
- * C-variadic functions (c_variadic is still unstable): v1's '...' and v2's
- * va_list are both vsnprintf'd into a fixed-size buffer here, then forwarded
- * to the Rust implementation quercus_ofx_message_impl.
+ * C-variadic functions (c_variadic is still unstable): both V1 and V2
+ * variadic entry points are vsnprintf'd into a fixed-size buffer here, then
+ * forwarded to the Rust implementations quercus_ofx_message_impl and
+ * quercus_ofx_persistent_message_impl.
  *
  * Build: build.rs (cc crate); the symbols reach libquercusplugin via the
  * staticlib (corrosion needs no extra link wiring at link time).
@@ -32,40 +33,50 @@
 extern int quercus_ofx_message_impl(void *handle, const char *type,
                                 const char *id, const char *message);
 
+extern int quercus_ofx_persistent_message_impl(void *handle, const char *type,
+                                const char *id, const char *message);
+
+enum MessageType { OneShot, Persistent };
+
 /* Message buffer limit (mirrors the C++ side's 1024 convention in
  * format_message, olivehost.cpp:99; overlong output is truncated without
  * error). */
 #define QUERCUS_MSG_BUF_SIZE 1024
 
 static int forward(void *handle, const char *type, const char *id,
-                   const char *format, va_list args)
+                   const char *format, va_list args, enum MessageType message_type)
 {
-    if (!format) {
-        /* C++ side: !format → kOfxStatFailed (olivehost.cpp:267); signal the
-         * Rust side with a NULL message. */
-        return quercus_ofx_message_impl(handle, type, id, NULL);
+    char *p_buf = NULL;
+    char buf[QUERCUS_MSG_BUF_SIZE] = {0};
+    if (format) {
+        int n = vsnprintf(buf, sizeof(buf), format, args);
+        if (n >= 0) {
+            p_buf = buf;
+        }
     }
-
-    char buf[QUERCUS_MSG_BUF_SIZE];
-    int n = vsnprintf(buf, sizeof(buf), format, args);
-    if (n < 0) {
-        return quercus_ofx_message_impl(handle, type, id, NULL);
+    switch (message_type) {
+        case OneShot: return quercus_ofx_message_impl(handle, type, id, p_buf);
+        case Persistent: return quercus_ofx_persistent_message_impl(handle, type, id, p_buf);
+        default: return 1;
     }
-    return quercus_ofx_message_impl(handle, type, id, buf);
 }
 
-int ofx_message_shim_v1(void *handle, const char *type, const char *id,
+int ofx_message_shim(void *handle, const char *type, const char *id,
                         const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    int r = forward(handle, type, id, format, args);
+    int r = forward(handle, type, id, format, args, OneShot);
     va_end(args);
     return r;
 }
 
-int ofx_message_shim_v2(void *handle, const char *type, const char *id,
-                        const char *format, va_list args)
+int ofx_persistent_message_shim(void *handle, const char *type, const char *id,
+                        const char *format, ...)
 {
-    return forward(handle, type, id, format, args);
+    va_list args;
+    va_start(args, format);
+    int r = forward(handle, type, id, format, args, Persistent);
+    va_end(args);
+    return r;
 }

@@ -10,9 +10,10 @@
 //! registry id; [`Instance`] releases it on drop. [`Interact`] and
 //! [`CurveSet`] manage their engine-side handles on drop too.
 
-use std::ffi::c_void;
+use std::borrow::Cow;
+use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::codec::string_out;
 
@@ -72,9 +73,19 @@ unsafe extern "C" {
 		userdata: *mut c_void,
 	);
 	fn quercus_ofx_has_progress_handler() -> bool;
+	fn quercus_ofx_set_message_handler(cb: Option<MessageFn>, userdata: *mut c_void) -> i32;
+	fn quercus_ofx_set_persistent_message_handler(
+		cb: Option<PersistentMessageFn>,
+		userdata: *mut c_void,
+	) -> i32;
+	fn quercus_ofx_set_clear_persistent_message_handler(
+		cb: Option<ClearPersistentMessageFn>,
+		userdata: *mut c_void,
+	) -> i32;
 
-	fn quercus_ofx_instance_persistent_message_count(id: u64) -> i32;
 	fn quercus_ofx_instance_clear_persistent_messages(id: u64);
+	fn quercus_ofx_get_plugin_message_count(id: u64, count: *mut i32) -> i32;
+	fn quercus_ofx_get_plugin_message(id: u64, index: i32, buf: *mut QuercusMessage) -> i32;
 
 	fn quercus_ofx_instance_param_count(id: u64) -> i32;
 	fn quercus_ofx_param_name_at(id: u64, index: i32, buf: *mut u8, buf_len: usize) -> i32;
@@ -432,6 +443,11 @@ pub fn plugins() -> Vec<PluginInfo> {
 /// Shuts the host down (destroys live instances, unloads plugins).
 pub fn shutdown() {
 	unsafe { quercus_ofx_shutdown() }
+	// Let the engine deliver its shutdown clear notifications before dropping
+	// the Rust closures that receive them.
+	clear_message_handler();
+	clear_persistent_message_handler();
+	clear_persistent_message_clear_handler();
 }
 
 /// Live instance count (leak diagnostic).
@@ -609,8 +625,235 @@ pub fn has_progress_handler() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Message handlers
+// ---------------------------------------------------------------------------
+
+type MessageFn = unsafe extern "C" fn(
+	msg_type: *const c_char,
+	message: *const c_char,
+	userdata: *mut c_void,
+) -> i32;
+type PersistentMessageFn = unsafe extern "C" fn(
+	handle: *const c_void,
+	msg_type: *const c_char,
+	message: *const c_char,
+	userdata: *mut c_void,
+) -> i32;
+type ClearPersistentMessageFn =
+	unsafe extern "C" fn(handle: *const c_void, userdata: *mut c_void) -> i32;
+
+type MessageCallback = dyn Fn(&str, &str) -> bool + Send + Sync + 'static;
+type PersistentMessageCallback = dyn Fn(usize, &str, &str) -> i32 + Send + Sync + 'static;
+type PersistentMessageClearCallback = dyn Fn(usize) -> i32 + Send + Sync + 'static;
+
+// Callbacks are cloned out of these slots before invocation. Replacing or
+// clearing a registration therefore cannot drop a closure that is still
+// running on a plug-in thread.
+static MESSAGE_CALLBACK: Mutex<Option<Arc<MessageCallback>>> = Mutex::new(None);
+static PERSISTENT_MESSAGE_CALLBACK: Mutex<Option<Arc<PersistentMessageCallback>>> =
+	Mutex::new(None);
+static PERSISTENT_MESSAGE_CLEAR_CALLBACK: Mutex<Option<Arc<PersistentMessageClearCallback>>> =
+	Mutex::new(None);
+
+/// Decodes one borrowed C string, mapping null to an empty string.
+///
+/// # Safety
+///
+/// A non-null pointer must reference a NUL-terminated string that remains
+/// valid for the returned borrow. Invalid UTF-8 is replaced lossily.
+unsafe fn message_text<'a>(value: *const c_char) -> Cow<'a, str> {
+	if value.is_null() {
+		Cow::Borrowed("")
+	} else {
+		unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy()
+	}
+}
+
+unsafe extern "C" fn message_trampoline(
+	msg_type: *const c_char,
+	message: *const c_char,
+	_userdata: *mut c_void,
+) -> i32 {
+	let Some(callback) = MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner())
+		.clone()
+	else {
+		return 0;
+	};
+	let msg_type = unsafe { message_text(msg_type) };
+	let message = unsafe { message_text(message) };
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		callback(msg_type.as_ref(), message.as_ref())
+	}))
+	.map(|answer| i32::from(answer))
+	.unwrap_or(0)
+}
+
+unsafe extern "C" fn persistent_message_trampoline(
+	handle: *const c_void,
+	msg_type: *const c_char,
+	message: *const c_char,
+	_userdata: *mut c_void,
+) -> i32 {
+	let Some(callback) = PERSISTENT_MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner())
+		.clone()
+	else {
+		return status::FAILED;
+	};
+	let msg_type = unsafe { message_text(msg_type) };
+	let message = unsafe { message_text(message) };
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		callback(handle as usize, msg_type.as_ref(), message.as_ref())
+	}))
+	.unwrap_or(status::FAILED)
+}
+
+unsafe extern "C" fn persistent_message_clear_trampoline(
+	handle: *const c_void,
+	_userdata: *mut c_void,
+) -> i32 {
+	let Some(callback) = PERSISTENT_MESSAGE_CLEAR_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner())
+		.clone()
+	else {
+		return status::FAILED;
+	};
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(handle as usize)))
+		.unwrap_or(status::FAILED)
+}
+
+/// Registers the one-shot message handler.
+///
+/// The closure receives `(message_type, message)` and returns `true` for a
+/// "yes" answer or `false` for "no". Re-registering replaces the previous
+/// closure. Returns `false` if the engine rejects the registration.
+pub fn set_message_handler(handler: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> bool {
+	*MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(handler));
+	(unsafe { quercus_ofx_set_message_handler(Some(message_trampoline), ptr::null_mut()) }) == 0
+}
+
+/// Unregisters the one-shot message handler.
+pub fn clear_message_handler() {
+	unsafe { quercus_ofx_set_message_handler(None, ptr::null_mut()) };
+	*MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+/// Registers the persistent-message handler.
+///
+/// The closure receives `(tagged_instance_handle, message_type, message)` and
+/// returns an OFX status code. Re-registering replaces the previous closure.
+pub fn set_persistent_message_handler(
+	handler: impl Fn(usize, &str, &str) -> i32 + Send + Sync + 'static,
+) -> bool {
+	*PERSISTENT_MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(handler));
+	(unsafe {
+		quercus_ofx_set_persistent_message_handler(
+			Some(persistent_message_trampoline),
+			ptr::null_mut(),
+		)
+	}) == 0
+}
+
+/// Unregisters the persistent-message handler.
+pub fn clear_persistent_message_handler() {
+	unsafe { quercus_ofx_set_persistent_message_handler(None, ptr::null_mut()) };
+	*PERSISTENT_MESSAGE_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+/// Registers the notification sent after persistent messages are cleared.
+///
+/// The closure receives the tagged instance handle and returns an OFX status
+/// code. During host shutdown it is called once for every affected instance.
+pub fn set_persistent_message_clear_handler(
+	handler: impl Fn(usize) -> i32 + Send + Sync + 'static,
+) -> bool {
+	*PERSISTENT_MESSAGE_CLEAR_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(handler));
+	(unsafe {
+		quercus_ofx_set_clear_persistent_message_handler(
+			Some(persistent_message_clear_trampoline),
+			ptr::null_mut(),
+		)
+	}) == 0
+}
+
+/// Unregisters the persistent-message clear notification.
+pub fn clear_persistent_message_clear_handler() {
+	unsafe { quercus_ofx_set_clear_persistent_message_handler(None, ptr::null_mut()) };
+	*PERSISTENT_MESSAGE_CLEAR_CALLBACK
+		.lock()
+		.unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+// ---------------------------------------------------------------------------
 // Instances
 // ---------------------------------------------------------------------------
+
+/// An immutable persistent message owned by the safe Rust caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistentMessage {
+	/// OFX message type, such as `OfxMessageError` or `OfxMessageWarning`.
+	pub msg_type: String,
+	/// Plug-in-defined message ID, or an empty string when none was supplied.
+	pub id: String,
+	/// Formatted message content.
+	pub content: String,
+}
+
+/// Caller-provided buffers for reading one persistent OFX message.
+#[repr(C)]
+struct QuercusMessage {
+	msg_type: *mut c_char,
+	type_len: i32,
+	id: *mut c_char,
+	id_len: i32,
+	content: *mut c_char,
+	content_len: i32,
+}
+
+impl QuercusMessage {
+	fn size_query() -> Self {
+		Self {
+			msg_type: ptr::null_mut(),
+			type_len: 0,
+			id: ptr::null_mut(),
+			id_len: 0,
+			content: ptr::null_mut(),
+			content_len: 0,
+		}
+	}
+}
+
+/// Allocates a NUL-terminated output buffer for a length returned by the engine.
+fn message_buffer(required_len: i32) -> Option<Vec<u8>> {
+	let len = usize::try_from(required_len).ok()?;
+	let capacity = len.checked_add(1)?;
+	i32::try_from(capacity).ok()?;
+	Some(vec![0; capacity])
+}
+
+/// Converts a filled engine buffer after validating its length and terminator.
+fn message_string(mut buffer: Vec<u8>, required_len: i32) -> Option<String> {
+	let len = usize::try_from(required_len).ok()?;
+	if len >= buffer.len() || buffer[len] != 0 {
+		return None;
+	}
+	buffer.truncate(len);
+	String::from_utf8(buffer).ok()
+}
 
 /// A live OFX effect instance (registry id). Drop unregisters it; the
 /// instance is destroyed once no references remain.
@@ -627,8 +870,43 @@ pub fn instance_count() -> usize {
 /// Reads an existing instance's persistent-message count without taking
 /// ownership of its registry handle.
 pub fn persistent_message_count(instance: u64) -> Option<usize> {
-	let count = unsafe { quercus_ofx_instance_persistent_message_count(instance) };
-	(count >= 0).then_some(count as usize)
+	let mut count = 0;
+	let status = unsafe { quercus_ofx_get_plugin_message_count(instance, &mut count) };
+	(status == 0 && count >= 0).then_some(count as usize)
+}
+
+/// Reads one persistent message without taking ownership of the instance's
+/// registry handle. Returns `None` for an unknown instance or invalid index.
+pub fn persistent_message(instance: u64, index: usize) -> Option<PersistentMessage> {
+	let index = i32::try_from(index).ok()?;
+
+	// First call: query all three required string lengths.
+	let mut raw = QuercusMessage::size_query();
+	if unsafe { quercus_ofx_get_plugin_message(instance, index, &mut raw) } != 0 {
+		return None;
+	}
+
+	let mut msg_type = message_buffer(raw.type_len)?;
+	let mut id = message_buffer(raw.id_len)?;
+	let mut content = message_buffer(raw.content_len)?;
+
+	raw.msg_type = msg_type.as_mut_ptr().cast();
+	raw.type_len = i32::try_from(msg_type.len()).ok()?;
+	raw.id = id.as_mut_ptr().cast();
+	raw.id_len = i32::try_from(id.len()).ok()?;
+	raw.content = content.as_mut_ptr().cast();
+	raw.content_len = i32::try_from(content.len()).ok()?;
+
+	// Second call: fill the buffers and return the lengths actually required.
+	if unsafe { quercus_ofx_get_plugin_message(instance, index, &mut raw) } != 0 {
+		return None;
+	}
+
+	Some(PersistentMessage {
+		msg_type: message_string(msg_type, raw.type_len)?,
+		id: message_string(id, raw.id_len)?,
+		content: message_string(content, raw.content_len)?,
+	})
 }
 
 impl Instance {
@@ -979,8 +1257,15 @@ impl Instance {
 
 	/// The persistent message count (the inspector badge data).
 	pub fn persistent_message_count(&self) -> Option<usize> {
-		let n = unsafe { quercus_ofx_instance_persistent_message_count(self.id) };
-		(n >= 0).then_some(n as usize)
+		persistent_message_count(self.id)
+	}
+
+	/// Returns one persistent message by zero-based index.
+	///
+	/// The returned strings are owned by the caller and remain valid after the
+	/// instance's messages are changed or cleared.
+	pub fn persistent_message(&self, index: usize) -> Option<PersistentMessage> {
+		persistent_message(self.id, index)
 	}
 
 	/// Clears the instance's persistent messages (the badge/message data
@@ -1801,11 +2086,10 @@ mod tests {
 			.find(|p| p.identifier == "org.quercus.test-plugin")
 			.expect("the test plugin is discovered");
 		assert_eq!(info.label, "Quercus Test Plugin");
-		assert!(
-			info.contexts
-				.iter()
-				.any(|c| c == "OfxImageEffectContextFilter")
-		);
+		assert!(info
+			.contexts
+			.iter()
+			.any(|c| c == "OfxImageEffectContextFilter"));
 
 		let inst = Instance::create("org.quercus.test-plugin", None).expect("instance");
 		assert_eq!(
@@ -1914,5 +2198,97 @@ mod tests {
 		shutdown();
 		assert!(!has_progress_handler());
 		assert_eq!(interact.idle(), status::ERR_BAD_HANDLE);
+	}
+
+	#[test]
+	fn persistent_message_buffers_are_validated() {
+		let buffer = message_buffer(3).expect("buffer");
+		assert_eq!(buffer.len(), 4);
+		assert_eq!(
+			message_string(vec![b'a', b'b', b'c', 0], 3).as_deref(),
+			Some("abc")
+		);
+		assert!(message_string(vec![b'a', b'b', b'c', 0], 4).is_none());
+		assert!(message_string(vec![b'a', b'b', b'c', 1], 3).is_none());
+		assert!(message_buffer(-1).is_none());
+	}
+
+	#[test]
+	fn message_trampolines_forward_to_safe_closures() {
+		let _guard = HOST_SERIAL
+			.lock()
+			.unwrap_or_else(|error| error.into_inner());
+		let events = Arc::new(Mutex::new(Vec::new()));
+
+		*MESSAGE_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new({
+			let events = events.clone();
+			move |msg_type, message| {
+				events
+					.lock()
+					.unwrap()
+					.push(format!("message:{msg_type}:{message}"));
+				true
+			}
+		}));
+		*PERSISTENT_MESSAGE_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new({
+			let events = events.clone();
+			move |handle, msg_type, message| {
+				events
+					.lock()
+					.unwrap()
+					.push(format!("persistent:{handle}:{msg_type}:{message}"));
+				status::OK
+			}
+		}));
+		*PERSISTENT_MESSAGE_CLEAR_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new({
+			let events = events.clone();
+			move |handle| {
+				events.lock().unwrap().push(format!("clear:{handle}"));
+				status::OK
+			}
+		}));
+
+		let error = std::ffi::CString::new("Error").unwrap();
+		let warning = std::ffi::CString::new("Warning").unwrap();
+		let boom = std::ffi::CString::new("boom").unwrap();
+		let persisted = std::ffi::CString::new("persisted").unwrap();
+		let results = unsafe {
+			[
+				message_trampoline(error.as_ptr(), boom.as_ptr(), ptr::null_mut()),
+				persistent_message_trampoline(
+					7 as *const c_void,
+					warning.as_ptr(),
+					persisted.as_ptr(),
+					ptr::null_mut(),
+				),
+				persistent_message_clear_trampoline(9 as *const c_void, ptr::null_mut()),
+			]
+		};
+
+		*MESSAGE_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = None;
+		*PERSISTENT_MESSAGE_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = None;
+		*PERSISTENT_MESSAGE_CLEAR_CALLBACK
+			.lock()
+			.unwrap_or_else(|error| error.into_inner()) = None;
+
+		assert_eq!(results, [1, status::OK, status::OK]);
+		assert_eq!(
+			events.lock().unwrap().as_slice(),
+			[
+				"message:Error:boom",
+				"persistent:7:Warning:persisted",
+				"clear:9",
+			]
+		);
 	}
 }

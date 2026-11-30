@@ -58,7 +58,7 @@ pub struct MultiThreadSuiteV1 {
 	/// multiThreadIndex: the current thread's OFX thread index (host thread is -1).
 	pub index: unsafe extern "C" fn(*mut c_int) -> c_int,
 	/// multiThreadIsSpawnedThread: whether the current thread is a plugin thread.
-	pub is_spawned: unsafe extern "C" fn(*mut c_int) -> c_int,
+	pub is_spawned: unsafe extern "C" fn() -> c_int,
 	/// mutexCreate: `count` is the initial available count (>1 means semaphore semantics).
 	pub mutex_create: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int,
 	/// mutexDestroy
@@ -171,23 +171,13 @@ unsafe extern "C" fn multi_thread_index(out: *mut c_int) -> c_int {
 	})
 }
 
-/// multiThreadIsSpawned: report whether the current thread is a worker started by `multi_thread`.
+/// multiThreadIsSpawnedThread: report whether the current thread is a worker started by `multi_thread`.
 ///
-/// Writes 1 inside a worker thread and 0 on any other thread (the host render
-/// thread, external threads); a null `out` → `status::ERR_VALUE`. Plugins use it
-/// to decide whether thread-local state can safely be assumed initialised.
-///
-/// # Safety
-///
-/// `out` must point to a writable `c_int`.
-unsafe extern "C" fn multi_thread_is_spawned(out: *mut c_int) -> c_int {
-	caught(|| {
-		if out.is_null() {
-			return status::ERR_VALUE;
-		}
-		unsafe { *out = THREAD_INDEX.with(|t| t.get().is_some()) as c_int };
-		status::OK
-	})
+/// Returns 1 inside a worker thread and 0 on any other thread (the host render
+/// thread, external threads). Plugins use it to decide whether thread-local
+/// state can safely be assumed initialised.
+unsafe extern "C" fn multi_thread_is_spawned() -> c_int {
+	panic::catch_unwind(|| THREAD_INDEX.with(|t| t.get().is_some()) as c_int).unwrap_or(0)
 }
 
 // ---- mutexes (the mutex* function group of OfxMultiThreadSuiteV1) ----------
@@ -413,11 +403,10 @@ mod tests {
 	unsafe extern "C" fn query_worker(_index: c_uint, _count: c_uint, _arg: *mut c_void) {
 		let s = suite_v1();
 		let mut i = 0;
-		let mut sp = 1;
-		unsafe {
+		let sp = unsafe {
 			let _ = (s.index)(&mut i);
-			let _ = (s.is_spawned)(&mut sp);
-		}
+			(s.is_spawned)()
+		};
 		*SPAWNED_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((i, sp));
 	}
 
@@ -425,13 +414,11 @@ mod tests {
 	fn index_and_spawned() {
 		let s = suite_v1();
 		let mut i = 0;
-		let mut spawned = 1;
 		unsafe {
 			// Host thread: index = -1, isSpawned = 0.
 			assert_eq!((s.index)(&mut i), status::OK);
 			assert_eq!(i, -1);
-			assert_eq!((s.is_spawned)(&mut spawned), status::OK);
-			assert_eq!(spawned, 0);
+			assert_eq!((s.is_spawned)(), 0);
 
 			// Inside a plugin thread: index is correct, isSpawned = 1.
 			assert_eq!(
