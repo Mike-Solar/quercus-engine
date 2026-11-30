@@ -5,14 +5,14 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `9584286b75fba23e956c4ec512a2f22de8312124011915041982374de1616678` |
-| Header lines | 1577 |
-| Functions | 744 |
+| Header SHA-256 | `6a43cb4805eb428644749e4c8cb2fbf4c7a7343044ec56574fd161f8454b20c6` |
+| Header lines | 1593 |
+| Functions | 748 |
 | Modules | 26 |
-| Named POD structs | 60 |
+| Named POD structs | 61 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 15 |
-| Callback typedefs | 10 |
+| Callback typedefs | 13 |
 | Type aliases | 3 |
 
 `cargo doc` (rustdoc) remains the reference for the **safe Rust SDK** (`quercus-engine-rs`), including wrapper types, constants, and examples. This page is a separate, generated reference for the **C ABI** declared by the checked-in C header, so C/C++ hosts and hand-written FFI bindings have one authoritative listing of every exported function and POD type. It intentionally describes the C surface, not Rust API semantics beyond what the SDK doc comments state.
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 91 |
+| [`ofx`](#module-ofx) | 95 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 32 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **744** |
+| **Total** | **748** |
 
 ## Enums (15)
 
@@ -412,7 +412,7 @@ typedef enum VideoRateControl {
 } VideoRateControl;
 ```
 
-## Structs (60 named POD structs)
+## Structs (61 named POD structs)
 
 All structs are plain data (`#[repr(C)]` in Rust). Field declarations are reproduced verbatim from the header. The header also type-checks the layout of `Rational` (16 bytes), `TimeRange` (32 bytes), `NodeValue` (56 bytes), and `StorageProjectHandle` (32 bytes) with static assertions.
 
@@ -1105,6 +1105,21 @@ struct RationalTime {
 };
 ```
 
+### `RawMessage`
+
+ABI mirror of the engine's caller-provided message buffers.
+
+```c
+struct RawMessage {
+    char* msg_type;
+    int32_t type_len;
+    char* id;
+    int32_t id_len;
+    char* content;
+    int32_t content_len;
+};
+```
+
 ### `RawMulticamState`
 
 No Rust SDK doc comment is available for this pod struct.
@@ -1378,9 +1393,17 @@ Alias for `TimeRange`; the engine-side spelling used in prose.
 typedef TimeRange QuercusTimeRange;
 ```
 
-## Callback typedefs (10)
+## Callback typedefs (13)
 
 Callbacks cross the ABI as plain C function pointers. `userdata` is passed through unchanged; it is never dereferenced by the engine.
+
+### `ClearPersistentMessageFn`
+
+No Rust SDK doc comment is available for this callback typedef.
+
+```c
+typedef int32_t (*ClearPersistentMessageFn)(const void* handle);
+```
 
 ### `CommandFn`
 
@@ -1404,6 +1427,22 @@ Raw sink-callback signature (`repr(C)`-free: plain pointers and ints).
 
 ```c
 typedef void (*LogFn)(int32_t level, const uint8_t* message, size_t len, void* userdata);
+```
+
+### `MessageFn`
+
+No Rust SDK doc comment is available for this callback typedef.
+
+```c
+typedef int32_t (*MessageFn)(const char* msg_type, const char* message, void* userdata);
+```
+
+### `PersistentMessageFn`
+
+No Rust SDK doc comment is available for this callback typedef.
+
+```c
+typedef int32_t (*PersistentMessageFn)(const void* handle, const char* msg_type, const char* message, void* userdata);
 ```
 
 ### `ProgressEndFn`
@@ -3680,7 +3719,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (91 functions)
+## Module: `ofx` (95 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -3749,6 +3788,14 @@ int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_l
 ### `quercus_ofx_curveset_upsert_point` — Inserts or overwrites the control point at `key` (key order is maintained; slopes are recomputed).
 ```c
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+```
+### `quercus_ofx_get_plugin_message` — Reads one persistent message without taking ownership of the instance's registry handle. Returns `None` for an unknown instance or invalid index.
+```c
+int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, RawMessage* buf);
+```
+### `quercus_ofx_get_plugin_message_count` — Reads an existing instance's persistent-message count without taking ownership of its registry handle.
+```c
+int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 ```
 ### `quercus_ofx_gl_acquire` — Makes the GL context current on the calling thread (globally serialized). None when GL is unavailable.
 ```c
@@ -3849,10 +3896,6 @@ bool quercus_ofx_instance_is_cancelled(uint64_t id);
 ### `quercus_ofx_instance_param_count` — Number of parameters.
 ```c
 int32_t quercus_ofx_instance_param_count(uint64_t id);
-```
-### `quercus_ofx_instance_persistent_message_count` — Reads an existing instance's persistent-message count without taking ownership of its registry handle.
-```c
-int32_t quercus_ofx_instance_persistent_message_count(uint64_t id);
 ```
 ### `quercus_ofx_instance_push_button` — Triggers a push-button parameter (the inspector's button path).
 ```c
@@ -4029,6 +4072,18 @@ int32_t quercus_ofx_scan(void);
 ### `quercus_ofx_scan_path` — Scans one extra plugin directory on top of the standard OFX search paths, loading any bundles found into the discovered set.
 ```c
 bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
+```
+### `quercus_ofx_set_clear_persistent_message_handler` — Registers the notification sent after persistent messages are cleared.
+```c
+int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb);
+```
+### `quercus_ofx_set_message_handler` — Registers the one-shot message handler.
+```c
+int32_t quercus_ofx_set_message_handler(MessageFn cb, void* userdata);
+```
+### `quercus_ofx_set_persistent_message_handler` — Registers the persistent-message handler.
+```c
+int32_t quercus_ofx_set_persistent_message_handler(PersistentMessageFn cb, void* userdata);
 ```
 ### `quercus_ofx_set_progress_handler` — Registers the progress handler: `on_progress(label, message, fraction)` fires on every plugin progressUpdate (return false to request cancellation), `on_end()` on progressEnd. Re-registering replaces the previous handler.
 ```c
@@ -4522,6 +4577,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 677 | 744 |
-| Functions (neutral fallback) | 67 | 744 |
-| Types and callbacks (Rust SDK summary) | 66 | 86 |
+| Functions (Rust SDK summary) | 681 | 748 |
+| Functions (neutral fallback) | 67 | 748 |
+| Types and callbacks (Rust SDK summary) | 67 | 90 |

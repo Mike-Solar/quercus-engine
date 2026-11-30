@@ -12,12 +12,12 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::codec::{copy_str_out, str_arg};
 use quercus_ofx_plugin::host::Host;
 use quercus_ofx_plugin::node_factory;
 use quercus_ofx_plugin::progress::UiProgressReporter;
+use quercus_ofx_plugin::suites::message::{clear_all_persistent_messages, persistent_slot};
 use quercus_ofx_plugin::suites::timeline::{self, ViewerTimeInfo};
-
-use crate::codec::{copy_str_out, str_arg};
 
 /// `kOfxPropLabel` (the label property on plugin descriptors and
 /// parameter definitions; `quercus_ofx_plugin::host::PROP_LABEL` is
@@ -295,14 +295,15 @@ pub unsafe extern "C" fn quercus_ofx_plugin_context_at(
 	copy_str_out(context, buf, buf_len)
 }
 
-/// Shuts the host down: notifies destroyInstance on every live
-/// instance, then unloads the plugins. Registered instance ids stay
-/// allocated but inert (their render entry short-circuits).
+/// Shuts the host down: clears persistent messages and notifies the GUI, sends
+/// destroyInstance to every live instance, then unloads the plugins. Registered
+/// instance ids stay allocated but inert (their render entry short-circuits).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_shutdown() {
 	ofx::interact::shutdown();
 	unsafe { quercus_ofx_set_progress_handler(None, None, ptr::null_mut()) };
 	Host::global().shutdown();
+	clear_all_persistent_messages();
 }
 
 /// Live instance count (leak diagnostic).
@@ -708,7 +709,7 @@ pub extern "C" fn quercus_ofx_instance_persistent_message_count(id: u64) -> i32 
 		return -1;
 	};
 	let handle = &inst.value.props as *const _ as usize;
-	quercus_ofx_plugin::suites::message::persistent_message_count(handle) as i32
+	persistent_slot().count(handle) as i32
 }
 
 /// Clears the instance's persistent messages. Unknown ids are a
@@ -719,7 +720,7 @@ pub extern "C" fn quercus_ofx_instance_clear_persistent_messages(id: u64) {
 		return;
 	};
 	let handle = &inst.value.props as *const _ as usize;
-	quercus_ofx_plugin::suites::message::clear_persistent_messages(handle);
+	persistent_slot().clear(handle);
 }
 
 #[cfg(test)]

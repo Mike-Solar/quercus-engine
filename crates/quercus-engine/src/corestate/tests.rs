@@ -373,7 +373,8 @@ fn displayicc_queries_never_crash() {
 		let _ = quercus_core_displayicc_windows_monitor_fingerprint(0, buf.as_mut_ptr(), buf.len());
 	}
 	#[cfg(target_os = "linux")]
-	let _ = quercus_core_displayicc_x11_monitor_fingerprint_at(0.0, 0.0, buf.as_mut_ptr(), buf.len());
+	let _ =
+		quercus_core_displayicc_x11_monitor_fingerprint_at(0.0, 0.0, buf.as_mut_ptr(), buf.len());
 	assert_eq!(
 		unsafe {
 			quercus_core_displayicc_system_display_icc_for_monitor(

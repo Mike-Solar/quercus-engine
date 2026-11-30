@@ -45,7 +45,8 @@ fn create_wires_inputs_flags_and_properties() {
 	assert_ne!(
 		core.get_input(crate::nodes::ociobase::TEXTURE_INPUT)
 			.unwrap()
-			.flags & crate::input::flags::NOT_KEYFRAMABLE,
+			.flags
+			& crate::input::flags::NOT_KEYFRAMABLE,
 		0
 	);
 	assert_eq!(

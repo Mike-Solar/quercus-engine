@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 60 POD structs, 15 enums, 744 functions. */
+/* 61 POD structs, 15 enums, 748 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -268,6 +268,7 @@ typedef struct QuercusStorageError QuercusStorageError;
 typedef struct QuercusStorageProjectInfo QuercusStorageProjectInfo;
 typedef struct QuercusStorageTransportVTable QuercusStorageTransportVTable;
 typedef struct QuercusSubtitleStyle QuercusSubtitleStyle;
+typedef struct RawMessage RawMessage;
 typedef struct RawMulticamState RawMulticamState;
 typedef struct RawProxyStatus RawProxyStatus;
 typedef struct RectD RectD;
@@ -684,6 +685,14 @@ struct QuercusSubtitleStyle {
     float margin_v;
     float line_spacing;
 };
+struct RawMessage {
+    char* msg_type;
+    int32_t type_len;
+    char* id;
+    int32_t id_len;
+    char* content;
+    int32_t content_len;
+};
 struct RawMulticamState {
     uint64_t sequence;
     uint64_t multicam;
@@ -812,6 +821,9 @@ typedef int32_t (*TaskSubmitFn)(const QuercusCodecTaskRequest* req, void* userda
 typedef void (*UndoObserverFn)(void* userdata);
 typedef bool (*ProgressFn)(const char* label, const char* message, double fraction, void* userdata);
 typedef void (*ProgressEndFn)(void* userdata);
+typedef int32_t (*MessageFn)(const char* msg_type, const char* message, void* userdata);
+typedef int32_t (*PersistentMessageFn)(const void* handle, const char* msg_type, const char* message, void* userdata);
+typedef int32_t (*ClearPersistentMessageFn)(const void* handle);
 typedef void (*CommandFn)(const char* command_id, void* userdata);
 typedef void (*LogFn)(int32_t level, const uint8_t* message, size_t len, void* userdata);
 typedef void (*LogDropFn)(void* userdata);
@@ -1247,6 +1259,8 @@ bool quercus_ofx_curveset_push_point(const void* set, int32_t curve, QuercusOfxC
 void quercus_ofx_curveset_release(const void* set);
 int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, RawMessage* buf);
+int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 bool quercus_ofx_gl_acquire(void);
 bool quercus_ofx_gl_available(void);
 void quercus_ofx_gl_bind_fbo(int32_t fbo);
@@ -1272,7 +1286,6 @@ bool quercus_ofx_instance_end_sequence(uint64_t id, double min, double max);
 bool quercus_ofx_instance_get_rod(uint64_t id, double time, QuercusOfxRectD* out);
 bool quercus_ofx_instance_is_cancelled(uint64_t id);
 int32_t quercus_ofx_instance_param_count(uint64_t id);
-int32_t quercus_ofx_instance_persistent_message_count(uint64_t id);
 bool quercus_ofx_instance_push_button(uint64_t id, const uint8_t* param, size_t param_len);
 void quercus_ofx_instance_release(uint64_t id);
 bool quercus_ofx_instance_render_frame(uint64_t id, double time, const float* src, int32_t src_w, int32_t src_h, float* dst, int32_t dst_w, int32_t dst_h);
@@ -1317,6 +1330,9 @@ bool quercus_ofx_plugin_version_at(int32_t index, uint32_t* major, uint32_t* min
 int32_t quercus_ofx_register_plugin_nodes(void);
 int32_t quercus_ofx_scan(void);
 bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
+int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb);
+int32_t quercus_ofx_set_message_handler(MessageFn cb, void* userdata);
+int32_t quercus_ofx_set_persistent_message_handler(PersistentMessageFn cb, void* userdata);
 void quercus_ofx_set_progress_handler(ProgressFn cb, ProgressEndFn end_cb, void* userdata);
 void quercus_ofx_set_project_extent(double width, double height);
 void quercus_ofx_set_viewer_time(double time, double range_min, double range_max);

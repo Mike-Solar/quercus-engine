@@ -283,7 +283,7 @@ pub fn fetch_suite(name: &str, version: i32) -> Option<*const ffi::c_void> {
 		("OfxMemorySuite", 1) => ptr(memory::suite_v1()),
 		("OfxImageEffectSuite", 1) => ptr(image_effect::suite_v1()),
 		("OfxParameterSuite", 1) => ptr(param::suite_v1()),
-		("OfxMessageSuite", 1) => ptr(message::suite_v1()),
+		("OfxMessageSuite", 1) => ptr(message::suite_v2()),
 		("OfxMessageSuite", 2) => ptr(message::suite_v2()),
 		("OfxProgressSuite", 1) => ptr(progress::suite_v1()),
 		("OfxProgressSuite", 2) => ptr(progress::suite_v2()),

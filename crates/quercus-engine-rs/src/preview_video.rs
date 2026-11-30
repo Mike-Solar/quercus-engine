@@ -252,11 +252,13 @@ mod tests {
 			assert_eq!(frame.info().origin, FrameOrigin::Cpu);
 			assert_eq!(frame.info().pixel_format, pixel_format);
 			let expected_bytes = 16
-				* 12 * 4 * if pixel_format == VideoPixelFormat::F32Rgba {
-				4
-			} else {
-				1
-			};
+				* 12
+				* 4
+				* if pixel_format == VideoPixelFormat::F32Rgba {
+					4
+				} else {
+					1
+				};
 			assert_eq!(frame.bytes().len(), expected_bytes);
 			assert!(frame.f32_samples().iter().any(|sample| *sample > 0.01));
 		}
