@@ -313,7 +313,7 @@ impl Instance {
 		}
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_GET_CLIP_PREFERENCES, inst_handle, &empty, &out)
+				.call_action(ACTION_GET_CLIP_PREFERENCES, inst_handle, None, Some(&out))
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
@@ -432,7 +432,7 @@ impl Instance {
 		);
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_GET_ROD, inst_handle, &in_args, &out)
+				.call_action(ACTION_GET_ROD, inst_handle, Some(&in_args), Some(&out))
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
@@ -509,7 +509,7 @@ impl Instance {
 		);
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_GET_ROI, inst_handle, &in_args, &out)
+				.call_action(ACTION_GET_ROI, inst_handle, Some(&in_args), Some(&out))
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
@@ -591,7 +591,7 @@ impl Instance {
 		}
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_IS_IDENTITY, inst_handle, &in_args, &out)
+				.call_action(ACTION_IS_IDENTITY, inst_handle, Some(&in_args), Some(&out))
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			// A failed isIdentity is NOT fatal: the C++ plugin renderer
@@ -738,7 +738,7 @@ impl Instance {
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_RENDER, inst_handle, &in_args, &out)
+				.call_action(ACTION_RENDER, inst_handle, Some(&in_args), Some(&out))
 		};
 
 		// Clean up TLS (the render context must disappear once the action returns).
@@ -836,8 +836,8 @@ impl Instance {
 			self.plugin.call_action(
 				crate::host::ACTION_GL_CONTEXT_ATTACHED,
 				inst_handle,
-				&empty,
-				&empty,
+				Some(&empty),
+				Some(&empty),
 			)
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
@@ -852,7 +852,7 @@ impl Instance {
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_RENDER, inst_handle, &in_args, &out)
+				.call_action(ACTION_RENDER, inst_handle, Some(&in_args), Some(&out))
 		};
 
 		// detach (must be paired with attach; ofxGPURender.h:345-346).
@@ -860,8 +860,8 @@ impl Instance {
 			self.plugin.call_action(
 				crate::host::ACTION_GL_CONTEXT_DETACHED,
 				inst_handle,
-				&empty,
-				&empty,
+				Some(&empty),
+				Some(&empty),
 			)
 		};
 
@@ -914,8 +914,12 @@ impl Instance {
 			crate::suites::tag::INSTANCE,
 		);
 		let stat = unsafe {
-			self.plugin
-				.call_action(ACTION_GET_OUTPUT_COLOURSPACE, inst_handle, &in_args, &out)
+			self.plugin.call_action(
+				ACTION_GET_OUTPUT_COLOURSPACE,
+				inst_handle,
+				Some(&in_args),
+				Some(&out),
+			)
 		};
 		if stat == crate::suites::status::OK {
 			let value = out
@@ -1053,8 +1057,12 @@ impl Instance {
 		);
 		let out = PropertySet::new();
 		let stat = unsafe {
-			self.plugin
-				.call_action(ACTION_BEGIN_SEQUENCE, inst_handle, &in_args, &out)
+			self.plugin.call_action(
+				ACTION_BEGIN_SEQUENCE,
+				inst_handle,
+				Some(&in_args),
+				Some(&out),
+			)
 		};
 		if stat != crate::suites::status::OK {
 			return Err(crate::error::Error::Failed(format!(
@@ -1145,7 +1153,7 @@ impl Instance {
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin
-				.call_action(ACTION_END_SEQUENCE, inst_handle, &in_args, &out)
+				.call_action(ACTION_END_SEQUENCE, inst_handle, Some(&in_args), Some(&out))
 		};
 		self.sequence_range
 			.lock()
@@ -1218,8 +1226,12 @@ impl Instance {
 		);
 		let out = PropertySet::new();
 		let stat = unsafe {
-			self.plugin
-				.call_action(ACTION_INSTANCE_CHANGED, inst_handle, &in_args, &out)
+			self.plugin.call_action(
+				ACTION_INSTANCE_CHANGED,
+				inst_handle,
+				Some(&in_args),
+				Some(&out),
+			)
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
@@ -1333,8 +1345,12 @@ impl Instance {
 		}
 		// A failed notification is only logged (the destroy path cannot roll back).
 		let stat = unsafe {
-			self.plugin
-				.call_action(ACTION_DESTROY_INSTANCE, inst_handle, &empty, &empty)
+			self.plugin.call_action(
+				ACTION_DESTROY_INSTANCE,
+				inst_handle,
+				Some(&empty),
+				Some(&empty),
+			)
 		};
 		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
 			eprintln!("destroyInstance notification failed: {stat}");

@@ -70,7 +70,6 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
-	let in_args = unsafe { &*(in_args as *const PropertySet) };
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
 
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
@@ -96,6 +95,7 @@ unsafe extern "C" fn test_entry(
 			}
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
+		let in_args = unsafe { &*(in_args as *const PropertySet) };
 		// GL failure injection: only for GL-mode render (in args carry OpenGLEnabled=1).
 		let gl_enabled = matches!(
 			in_args.get(crate::host::PROP_GL_ENABLED, 0),

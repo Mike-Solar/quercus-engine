@@ -317,7 +317,14 @@ fn unloaded_plugin_actions_fail_without_touching_entry() {
 		.unloaded
 		.store(true, std::sync::atomic::Ordering::Release);
 	let empty = PropertySet::new();
-	let st = unsafe { plugin.call_action(ACTION_LOAD, std::ptr::null_mut(), &empty, &empty) };
+	let st = unsafe {
+		plugin.call_action(
+			ACTION_LOAD,
+			std::ptr::null_mut(),
+			Some(&empty),
+			Some(&empty),
+		)
+	};
 	assert_eq!(st, status::ERR_FATAL);
 	let st =
 		unsafe { plugin.call_entry(entry_ok, ACTION_LOAD, std::ptr::null_mut(), &empty, &empty) };

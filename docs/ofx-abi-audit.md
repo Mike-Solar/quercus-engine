@@ -128,7 +128,7 @@ pub struct MessageSuiteV2 {
 
 Update the table-shape test (`src/suites/message.rs:336-345`) to assert three distinct non-null entries.
 
-### ABI-3 — `imageMemoryAlloc` uses `int` where the ABI says `size_t` (S2)
+### ABI-3 — `imageMemoryAlloc` uses `int` where the ABI says `size_t` (S2)(Done)
 
 **Specification.** `OfxStatus (*imageMemoryAlloc)(OfxImageEffectHandle instanceHandle, size_t nBytes, OfxImageMemoryHandle *memoryHandle)` (§1.18.2; `ofx/ofxImageEffect.h:1665-1667`).
 
@@ -140,7 +140,7 @@ Update the table-shape test (`src/suites/message.rs:336-345`) to assert three di
 
 ## 4. Bootstrap and action protocol
 
-### BOOT-1 — `OfxSetHost` is never called (S2)
+### BOOT-1 — `OfxSetHost` is never called (S2)(Done)
 
 **Specification.** The load sequence is (§1.2.2 and §1.2.5; `ofx/ofxCore.h:568-579`):
 
@@ -169,7 +169,7 @@ if let Some(set_host) =
 
 Keep the per-plugin `setHost` call; both are required.
 
-### ACT-1 — `load`/`describe` receive empty property sets instead of NULL (S3)
+### ACT-1 — `load`/`describe` receive empty property sets instead of NULL (S3)(Done)
 
 `kOfxActionLoad` specifies that `handle`, `inArgs` and `outArgs` are all NULL; `kOfxActionDescribe` specifies NULL for `inArgs`/`outArgs`, with the descriptor as the handle (§1.21; `ofxCore.h:207-208`). The host passes the descriptor handle for describe (correct) but empty `PropertySet`s for the argument sets in both actions (`src/host.rs:1141-1152`). Plug-ins that test for NULL will take the non-NULL branch; in practice most ignore both. Low risk, but easy to align.
 

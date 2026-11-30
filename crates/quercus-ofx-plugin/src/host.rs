@@ -60,6 +60,7 @@ use std::mem;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::descriptor::EffectDescriptor;
@@ -725,16 +726,30 @@ impl Plugin {
 		&self,
 		action: &str,
 		handle: *mut c_void,
-		in_args: &PropertySet,
-		out_args: &PropertySet,
+		in_args: Option<&PropertySet>,
+		out_args:  Option<&PropertySet>,
 	) -> i32 {
 		if self.unloaded.load(std::sync::atomic::Ordering::Acquire) {
 			return status::ERR_FATAL;
 		}
 		// Property sets are passed to the plugin via raw pointers (tag 0),
 		// which the property suite accepts.
-		let in_ptr = in_args as *const PropertySet as *mut c_void;
-		let out_ptr = out_args as *const PropertySet as *mut c_void;
+		let in_ptr = match in_args {
+			Some(in_args) => {
+				in_args as *const PropertySet as *mut c_void
+			}
+			None => {
+				null_mut()
+			}
+		};
+		let out_ptr = match out_args {
+			Some(out_args) => {
+				out_args as *const PropertySet as *mut c_void
+			}
+			None => {
+				null_mut()
+			}
+		};
 		let action = cs(action);
 		unsafe { (self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr) }
 	}
@@ -1029,6 +1044,15 @@ impl PluginCache {
 	/// # Safety
 	/// `handle` must be a valid dlopen handle.
 	unsafe fn collect_plugins(&self, handle: *mut c_void, bundle: &Path) -> Vec<Arc<Plugin>> {
+		unsafe{
+			if let Some(set_host) =
+				dlsym_fn::<unsafe extern "C" fn(*const OfxHost) -> c_int>(handle, "OfxSetHost")
+			{
+				if set_host(global_ofx_host()) != status::OK {
+					return Vec::new();
+				}
+			}
+		}
 		let get_no: unsafe extern "C" fn() -> c_int =
 			match unsafe { dlsym_fn(handle, "OfxGetNumberOfPlugins") } {
 				Some(f) => f,
@@ -1138,7 +1162,7 @@ impl PluginCache {
 		let empty = PropertySet::new();
 
 		// load (HS: ofxhImageEffectAPI.cpp:158-165; OK/ReplyDefault accepted).
-		let stat = unsafe { plugin.call_action(ACTION_LOAD, ptr::null_mut(), &empty, &empty) };
+		let stat = unsafe { plugin.call_action(ACTION_LOAD, ptr::null_mut(), None, None) };
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			eprintln!("[ofx] {}: load action returned {stat}", plugin.identifier);
 			return None;
@@ -1149,7 +1173,7 @@ impl PluginCache {
 			&plugin.descriptor.props as *const PropertySet,
 			crate::suites::tag::DESCRIPTOR,
 		);
-		let stat = unsafe { plugin.call_action(ACTION_DESCRIBE, desc_handle, &empty, &empty) };
+		let stat = unsafe { plugin.call_action(ACTION_DESCRIBE, desc_handle, None, None) };
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			eprintln!(
 				"[ofx] {}: describe action returned {stat}",
@@ -1477,7 +1501,7 @@ impl Host {
 			crate::suites::tag::DESCRIPTOR,
 		);
 		let stat = unsafe {
-			plugin.call_action(ACTION_DESCRIBE_IN_CONTEXT, desc_handle, &in_args, &in_args)
+			plugin.call_action(ACTION_DESCRIBE_IN_CONTEXT, desc_handle, Some(&in_args), Some(&in_args))
 		};
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(error::Error::Failed(format!(
@@ -1531,7 +1555,7 @@ impl Host {
 		let stat = unsafe {
 			arc.value
 				.plugin
-				.call_action(ACTION_CREATE_INSTANCE, inst_handle, &empty, &empty)
+				.call_action(ACTION_CREATE_INSTANCE, inst_handle, None, None)
 		};
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			// The plugin rejected createInstance — it never claimed this
