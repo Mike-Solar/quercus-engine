@@ -171,11 +171,11 @@ unsafe extern "C" fn multi_thread_index(out: *mut c_int) -> c_int {
 	})
 }
 
-/// multiThreadIsSpawned: report whether the current thread is a worker started by `multi_thread`.
+/// multiThreadIsSpawnedThread: report whether the current thread is a worker started by `multi_thread`.
 ///
-/// Writes 1 inside a worker thread and 0 on any other thread (the host render
-/// thread, external threads). Plugins use it
-/// to decide whether thread-local state can safely be assumed initialised.
+/// Returns 1 inside a worker thread and 0 on any other thread (the host render
+/// thread, external threads). Plugins use it to decide whether thread-local
+/// state can safely be assumed initialised.
 unsafe extern "C" fn multi_thread_is_spawned() -> c_int {
 	panic::catch_unwind(|| THREAD_INDEX.with(|t| t.get().is_some()) as c_int).unwrap_or(0)
 }
@@ -403,11 +403,10 @@ mod tests {
 	unsafe extern "C" fn query_worker(_index: c_uint, _count: c_uint, _arg: *mut c_void) {
 		let s = suite_v1();
 		let mut i = 0;
-		let mut sp = 1;
-		unsafe {
+		let sp = unsafe {
 			let _ = (s.index)(&mut i);
-			sp = (s.is_spawned)();
-		}
+			(s.is_spawned)()
+		};
 		*SPAWNED_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((i, sp));
 	}
 

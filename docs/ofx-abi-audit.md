@@ -28,8 +28,8 @@ Severities used below:
 
 | ID | Severity | Area | Impact | Status |
 | --- | --- | --- | --- | --- |
-| ABI-1 | S1 | `OfxMultiThreadSuiteV1::multiThreadIsSpawnedThread` | Wrong signature; host writes through garbage pointer when a plug-in calls it with no arguments | Open |
-| ABI-2 | S1 | `OfxMessageSuiteV2` | Table has 1 of 3 members; `message` modelled as `va_list`; V2 table read out of bounds, V2 messaging unusable | Open |
+| ABI-1 | S1 | `OfxMultiThreadSuiteV1::multiThreadIsSpawnedThread` | Wrong signature; host writes through garbage pointer when a plug-in calls it with no arguments | Done |
+| ABI-2 | S1 | `OfxMessageSuiteV2` | Table has 1 of 3 members; `message` modelled as `va_list`; V2 table read out of bounds, V2 messaging unusable | Done |
 | ABI-3 | S2 | `OfxImageEffectSuiteV1::imageMemoryAlloc` | `size_t` replaced by `int`; buffers ≥ 2 GiB are truncated or rejected | Open |
 | BOOT-1 | S2 | Plug-in loading | `OfxSetHost` is never called; 1.5-era plugins/bundles are misloaded or not skipped | Open |
 | SEM-1 | S2 | `kOfxImageEffectActionIsIdentity` out-args | Uses a non-existent property instead of `kOfxPropName`; identity pass-through never engages | Open |
@@ -84,13 +84,13 @@ pub is_spawned: unsafe extern "C" fn() -> c_int,
 
 unsafe extern "C" fn multi_thread_is_spawned() -> c_int {
     panic::catch_unwind(|| THREAD_INDEX.with(|t| t.get().is_some()) as c_int)
-        .unwrap_or(status::FAILED)
+        .unwrap_or(0)
 }
 ```
 
 Update the three test call sites to call it with no arguments.
 
-### ABI-2 — `OfxMessageSuiteV2` table layout and `message` signature (S1)
+### ABI-2 — `OfxMessageSuiteV2` table layout and `message` signature (S1) (Done)
 
 **Specification.** V2 has three members; both message entry points are C-variadic (§1.18.11; `ofx/ofxMessage.h:98-161`):
 

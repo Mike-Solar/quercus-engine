@@ -142,4 +142,4 @@ int32_t quercus_editor_multicam_source_at(int32_t source_count, double x, double
 | `cargo test -p quercus-timeline --lib multicam` | 10 个测试：查找、启停、切换、split、链接和独立图复制 |
 | `cargo test -p quercus-engine --lib editor_commands::tests::multicam` | 9 个测试：wizard、时基、幂等、片段音频参数和撤销 |
 | `cargo test -p quercus-engine --lib editor::multicam::tests` | 2 个测试：空值/无效输入和无效图路径 |
-| `gen_c_header.py --check` / `gen_c_api_docs.py --check` | 当前通过；61 structs / 15 enums / 748 functions |
+| `gen_c_header.py --check` / `gen_c_api_docs.py --check` | 当前通过；60 structs / 14 enums / 744 functions |

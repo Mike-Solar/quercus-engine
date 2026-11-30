@@ -259,6 +259,7 @@ typedef struct QuercusLevelStats QuercusLevelStats;
 typedef struct QuercusLoudness QuercusLoudness;
 typedef struct QuercusMediaIoError QuercusMediaIoError;
 typedef struct QuercusMediaIoVTable QuercusMediaIoVTable;
+typedef struct QuercusMessage QuercusMessage;
 typedef struct QuercusOfxCurvePoint QuercusOfxCurvePoint;
 typedef struct QuercusOfxRectD QuercusOfxRectD;
 typedef struct RationalTime RationalTime;
@@ -268,7 +269,6 @@ typedef struct QuercusStorageError QuercusStorageError;
 typedef struct QuercusStorageProjectInfo QuercusStorageProjectInfo;
 typedef struct QuercusStorageTransportVTable QuercusStorageTransportVTable;
 typedef struct QuercusSubtitleStyle QuercusSubtitleStyle;
-typedef struct RawMessage RawMessage;
 typedef struct RawMulticamState RawMulticamState;
 typedef struct RawProxyStatus RawProxyStatus;
 typedef struct RectD RectD;
@@ -620,6 +620,14 @@ struct QuercusMediaIoVTable {
     int64_t (* seek)(void*, void*, int64_t, int32_t, QuercusMediaIoError*);
     void (* close)(void*, void*);
 };
+struct QuercusMessage {
+    char* msg_type;
+    int32_t type_len;
+    char* id;
+    int32_t id_len;
+    char* content;
+    int32_t content_len;
+};
 struct QuercusOfxCurvePoint {
     double key;
     double value;
@@ -684,14 +692,6 @@ struct QuercusSubtitleStyle {
     float margin_h;
     float margin_v;
     float line_spacing;
-};
-struct RawMessage {
-    char* msg_type;
-    int32_t type_len;
-    char* id;
-    int32_t id_len;
-    char* content;
-    int32_t content_len;
 };
 struct RawMulticamState {
     uint64_t sequence;
@@ -823,7 +823,7 @@ typedef bool (*ProgressFn)(const char* label, const char* message, double fracti
 typedef void (*ProgressEndFn)(void* userdata);
 typedef int32_t (*MessageFn)(const char* msg_type, const char* message, void* userdata);
 typedef int32_t (*PersistentMessageFn)(const void* handle, const char* msg_type, const char* message, void* userdata);
-typedef int32_t (*ClearPersistentMessageFn)(const void* handle);
+typedef int32_t (*ClearPersistentMessageFn)(const void* handle, void* userdata);
 typedef void (*CommandFn)(const char* command_id, void* userdata);
 typedef void (*LogFn)(int32_t level, const uint8_t* message, size_t len, void* userdata);
 typedef void (*LogDropFn)(void* userdata);
@@ -1259,7 +1259,7 @@ bool quercus_ofx_curveset_push_point(const void* set, int32_t curve, QuercusOfxC
 void quercus_ofx_curveset_release(const void* set);
 int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
-int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, RawMessage* buf);
+int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, QuercusMessage* buf);
 int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 bool quercus_ofx_gl_acquire(void);
 bool quercus_ofx_gl_available(void);
@@ -1330,7 +1330,7 @@ bool quercus_ofx_plugin_version_at(int32_t index, uint32_t* major, uint32_t* min
 int32_t quercus_ofx_register_plugin_nodes(void);
 int32_t quercus_ofx_scan(void);
 bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
-int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb);
+int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb, void* userdata);
 int32_t quercus_ofx_set_message_handler(MessageFn cb, void* userdata);
 int32_t quercus_ofx_set_persistent_message_handler(PersistentMessageFn cb, void* userdata);
 void quercus_ofx_set_progress_handler(ProgressFn cb, ProgressEndFn end_cb, void* userdata);

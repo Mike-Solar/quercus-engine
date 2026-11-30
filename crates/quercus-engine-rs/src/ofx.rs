@@ -80,11 +80,12 @@ unsafe extern "C" {
 	) -> i32;
 	fn quercus_ofx_set_clear_persistent_message_handler(
 		cb: Option<ClearPersistentMessageFn>,
+		userdata: *mut c_void,
 	) -> i32;
 
 	fn quercus_ofx_instance_clear_persistent_messages(id: u64);
 	fn quercus_ofx_get_plugin_message_count(id: u64, count: *mut i32) -> i32;
-	fn quercus_ofx_get_plugin_message(id: u64, index: i32, buf: *mut RawMessage) -> i32;
+	fn quercus_ofx_get_plugin_message(id: u64, index: i32, buf: *mut QuercusMessage) -> i32;
 
 	fn quercus_ofx_instance_param_count(id: u64) -> i32;
 	fn quercus_ofx_param_name_at(id: u64, index: i32, buf: *mut u8, buf_len: usize) -> i32;
@@ -638,7 +639,8 @@ type PersistentMessageFn = unsafe extern "C" fn(
 	message: *const c_char,
 	userdata: *mut c_void,
 ) -> i32;
-type ClearPersistentMessageFn = unsafe extern "C" fn(handle: *const c_void) -> i32;
+type ClearPersistentMessageFn =
+	unsafe extern "C" fn(handle: *const c_void, userdata: *mut c_void) -> i32;
 
 type MessageCallback = dyn Fn(&str, &str) -> bool + Send + Sync + 'static;
 type PersistentMessageCallback = dyn Fn(usize, &str, &str) -> i32 + Send + Sync + 'static;
@@ -709,7 +711,10 @@ unsafe extern "C" fn persistent_message_trampoline(
 	.unwrap_or(status::FAILED)
 }
 
-unsafe extern "C" fn persistent_message_clear_trampoline(handle: *const c_void) -> i32 {
+unsafe extern "C" fn persistent_message_clear_trampoline(
+	handle: *const c_void,
+	_userdata: *mut c_void,
+) -> i32 {
 	let Some(callback) = PERSISTENT_MESSAGE_CLEAR_CALLBACK
 		.lock()
 		.unwrap_or_else(|error| error.into_inner())
@@ -778,13 +783,16 @@ pub fn set_persistent_message_clear_handler(
 		.lock()
 		.unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(handler));
 	(unsafe {
-		quercus_ofx_set_clear_persistent_message_handler(Some(persistent_message_clear_trampoline))
+		quercus_ofx_set_clear_persistent_message_handler(
+			Some(persistent_message_clear_trampoline),
+			ptr::null_mut(),
+		)
 	}) == 0
 }
 
 /// Unregisters the persistent-message clear notification.
 pub fn clear_persistent_message_clear_handler() {
-	unsafe { quercus_ofx_set_clear_persistent_message_handler(None) };
+	unsafe { quercus_ofx_set_clear_persistent_message_handler(None, ptr::null_mut()) };
 	*PERSISTENT_MESSAGE_CLEAR_CALLBACK
 		.lock()
 		.unwrap_or_else(|error| error.into_inner()) = None;
@@ -805,9 +813,9 @@ pub struct PersistentMessage {
 	pub content: String,
 }
 
-/// ABI mirror of the engine's caller-provided message buffers.
+/// Caller-provided buffers for reading one persistent OFX message.
 #[repr(C)]
-struct RawMessage {
+struct QuercusMessage {
 	msg_type: *mut c_char,
 	type_len: i32,
 	id: *mut c_char,
@@ -816,7 +824,7 @@ struct RawMessage {
 	content_len: i32,
 }
 
-impl RawMessage {
+impl QuercusMessage {
 	fn size_query() -> Self {
 		Self {
 			msg_type: ptr::null_mut(),
@@ -873,7 +881,7 @@ pub fn persistent_message(instance: u64, index: usize) -> Option<PersistentMessa
 	let index = i32::try_from(index).ok()?;
 
 	// First call: query all three required string lengths.
-	let mut raw = RawMessage::size_query();
+	let mut raw = QuercusMessage::size_query();
 	if unsafe { quercus_ofx_get_plugin_message(instance, index, &mut raw) } != 0 {
 		return None;
 	}
@@ -2078,11 +2086,10 @@ mod tests {
 			.find(|p| p.identifier == "org.quercus.test-plugin")
 			.expect("the test plugin is discovered");
 		assert_eq!(info.label, "Quercus Test Plugin");
-		assert!(
-			info.contexts
-				.iter()
-				.any(|c| c == "OfxImageEffectContextFilter")
-		);
+		assert!(info
+			.contexts
+			.iter()
+			.any(|c| c == "OfxImageEffectContextFilter"));
 
 		let inst = Instance::create("org.quercus.test-plugin", None).expect("instance");
 		assert_eq!(
@@ -2260,7 +2267,7 @@ mod tests {
 					persisted.as_ptr(),
 					ptr::null_mut(),
 				),
-				persistent_message_clear_trampoline(9 as *const c_void),
+				persistent_message_clear_trampoline(9 as *const c_void, ptr::null_mut()),
 			]
 		};
 

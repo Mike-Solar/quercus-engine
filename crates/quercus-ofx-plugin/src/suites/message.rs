@@ -41,15 +41,17 @@ pub type MessageHandler = unsafe extern "C" fn(*const c_char, *const c_char, *mu
 pub type PersistentMessageHandler =
 	unsafe extern "C" fn(*const c_void, *const c_char, *const c_char, *mut c_void) -> c_int;
 /// Notification invoked after an instance's persistent messages are cleared:
-/// `(plugin_handle) -> error code`.
-pub type ClearPersistentMessageHandler = unsafe extern "C" fn(*const c_void) -> c_int;
+/// `(plugin_handle, userdata) -> OfxStatus`.
+pub type ClearPersistentMessageHandler = unsafe extern "C" fn(*const c_void, *mut c_void) -> c_int;
 /// Message-sink registry (written by the facade, read by the suite; userdata is stored as a usize
 /// to avoid a raw pointer breaking the static's Send/Sync inference).
 static HANDLER: sync::Mutex<(Option<MessageHandler>, usize)> = sync::Mutex::new((None, 0));
 static PERSISTENT_MESSAGE_HANDLER: sync::Mutex<(Option<PersistentMessageHandler>, usize)> =
 	sync::Mutex::new((None, 0));
-static CLEAR_PERSISTENT_MESSAGE_HANDLER: sync::Mutex<Option<ClearPersistentMessageHandler>> =
-	sync::Mutex::new(None);
+static CLEAR_PERSISTENT_MESSAGE_HANDLER: sync::Mutex<(
+	Option<ClearPersistentMessageHandler>,
+	usize,
+)> = sync::Mutex::new((None, 0));
 
 // ---------------------------------------------------------------------------
 // Persistent message count (badge data source for the inspector effect card, phase 6b)
@@ -101,7 +103,7 @@ fn message_key(handle: usize) -> usize {
 }
 
 impl PersistentMessageSlot {
-	fn get_map(&self) -> MutexGuard<HashMap<usize, Arc<Vec<Message>>>> {
+	fn get_map(&self) -> MutexGuard<'_, HashMap<usize, Arc<Vec<Message>>>> {
 		self.messages.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
@@ -112,11 +114,10 @@ impl PersistentMessageSlot {
 	/// snapshot; call this method again to observe the current messages. Both
 	/// tagged and bare instance handles are accepted.
 	pub fn get_list(&self, handle: usize) -> Arc<Vec<Message>> {
-		(*self
-			.get_map()
+		self.get_map()
 			.get(&message_key(handle))
-			.unwrap_or(&Arc::new(Vec::new())))
-		.clone()
+			.cloned()
+			.unwrap_or_default()
 	}
 
 	/// Returns the number of persistent messages associated with `handle`.
@@ -155,9 +156,7 @@ impl PersistentMessageSlot {
 	/// and bare instance handles are accepted.
 	pub fn add(&self, handle: usize, id: String, msg_type: String, value: String) {
 		let mut map = self.get_map();
-		let list = map
-			.entry(message_key(handle))
-			.or_insert(Arc::new(Vec::new()));
+		let list = map.entry(message_key(handle)).or_default();
 		Arc::make_mut(list).push(Message {
 			msg_type,
 			id,
@@ -190,12 +189,12 @@ pub fn set_handler(f: Option<MessageHandler>, userdata: *mut c_void) {
 
 /// Registers or unregisters the plugin persistent message sink (called by the facade; tests inject a capturer directly).
 ///
-/// The sink receives the plugin's `(type, message, userdata)`.
+/// The sink receives the plugin's `(handle, type, message, userdata)`.
 /// Registration is overwriting: only the most recent one takes effect.
 ///
 /// # Arguments
 ///
-/// * `f` - the C ABI callback `(type, message, userdata) -> error code;
+/// * `f` - the C ABI callback `(handle, type, message, userdata) -> OfxStatus`;
 ///   `None` unregisters, after which messages go only to stderr.
 /// * `userdata` - an opaque pointer passed back to `f` unchanged; may be null.
 pub fn set_persistent_message_handler(f: Option<PersistentMessageHandler>, userdata: *mut c_void) {
@@ -204,20 +203,25 @@ pub fn set_persistent_message_handler(f: Option<PersistentMessageHandler>, userd
 		.unwrap_or_else(|e| e.into_inner());
 	*h = (f, userdata as usize);
 }
+
 /// Registers or unregisters the persistent-message clear notification.
 ///
-/// The handler receives the instance handle after that instance's messages
+/// The handler receives `(handle, userdata)` after that instance's messages
 /// have been removed. Registration overwrites the previous handler; `None`
 /// disables the notification without affecting message clearing.
 ///
 /// # Arguments
 ///
-/// * `f` - the C ABI callback `(handle) -> error code`, or `None`.
-pub fn set_clear_persistent_message_handler(f: Option<ClearPersistentMessageHandler>) {
+/// * `f` - the C ABI callback `(handle, userdata) -> OfxStatus`, or `None`.
+/// * `userdata` - an opaque pointer passed back to `f` unchanged; may be null.
+pub fn set_clear_persistent_message_handler(
+	f: Option<ClearPersistentMessageHandler>,
+	userdata: *mut c_void,
+) {
 	let mut h = CLEAR_PERSISTENT_MESSAGE_HANDLER
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
-	*h = f;
+	*h = (f, userdata as usize);
 }
 
 /// Reads the current sink.
@@ -234,12 +238,12 @@ fn persistent_message_handler() -> (Option<PersistentMessageHandler>, *mut c_voi
 	(h.0, h.1 as *mut c_void)
 }
 
-/// Returns the currently registered clear-notification handler, if any.
-pub fn clear_persistent_message_handler() -> Option<ClearPersistentMessageHandler> {
+/// Returns the currently registered clear-notification handler and its userdata, if any.
+pub fn clear_persistent_message_handler() -> (Option<ClearPersistentMessageHandler>, *mut c_void) {
 	let h = CLEAR_PERSISTENT_MESSAGE_HANDLER
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
-	h.clone()
+	(h.0, h.1 as *mut c_void)
 }
 
 /// Clears every instance's persistent messages and notifies the registered
@@ -249,7 +253,7 @@ pub fn clear_persistent_message_handler() -> Option<ClearPersistentMessageHandle
 /// its lock, so a GUI callback can safely query the message count or list.
 pub fn clear_all_persistent_messages() {
 	let handles = persistent_slot().clear_all();
-	let Some(handler) = clear_persistent_message_handler() else {
+	let (Some(handler), userdata) = clear_persistent_message_handler() else {
 		return;
 	};
 
@@ -260,7 +264,7 @@ pub fn clear_all_persistent_messages() {
 			key as *const crate::property::PropertySet,
 			crate::suites::tag::INSTANCE,
 		);
-		unsafe { handler(handle) };
+		unsafe { handler(handle, userdata) };
 	}
 }
 
@@ -388,10 +392,7 @@ pub unsafe extern "C" fn quercus_ofx_persistent_message_impl(
 				return result;
 			}
 		} else {
-			eprintln!(
-				"OFX message: {}",
-				unsafe { CStr::from_ptr(message) }.to_string_lossy()
-			);
+			eprintln!("OFX message: {message_rs}");
 		}
 
 		status::OK
@@ -413,8 +414,12 @@ pub unsafe extern "C" fn quercus_ofx_clear_persistent_message_impl(handle: *mut 
 		}
 
 		persistent_slot().clear(handle as usize);
-		if let Some(handler) = clear_persistent_message_handler() {
-			unsafe { handler(handle) };
+		let (handler, userdata) = clear_persistent_message_handler();
+		if let Some(handler) = handler {
+			let result = unsafe { handler(handle, userdata) };
+			if result != status::OK {
+				return result;
+			}
 		}
 		status::OK
 	}))
@@ -745,26 +750,29 @@ mod tests {
 	/// instance handle after the corresponding entry has been removed.
 	#[test]
 	fn clear_all_removes_every_instance_and_notifies() {
-		static CLEARED: sync::Mutex<Vec<(usize, usize)>> = sync::Mutex::new(Vec::new());
+		static CLEARED: sync::Mutex<Vec<(usize, usize, usize)>> = sync::Mutex::new(Vec::new());
 
-		unsafe extern "C" fn capture_clear(handle: *const c_void) -> c_int {
+		unsafe extern "C" fn capture_clear(handle: *const c_void, userdata: *mut c_void) -> c_int {
 			let key = crate::suites::tag::strip(handle as *mut c_void) as usize;
 			// Querying from the callback also verifies that no map lock is held.
 			let count = persistent_slot().count(key);
 			CLEARED
 				.lock()
 				.unwrap_or_else(|error| error.into_inner())
-				.push((handle as usize, count));
+				.push((handle as usize, count, userdata as usize));
 			status::OK
 		}
 
 		let _g = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+		let _ = persistent_slot().clear_all();
 		let first_props = crate::property::PropertySet::new();
 		let second_props = crate::property::PropertySet::new();
 		let first_handle = crate::suites::tag::make(&first_props, crate::suites::tag::INSTANCE);
 		let second_handle = crate::suites::tag::make(&second_props, crate::suites::tag::INSTANCE);
 		let first = crate::suites::tag::strip(first_handle) as usize;
 		let second = crate::suites::tag::strip(second_handle) as usize;
+		let mut sentinel: usize = 0x1234;
+		let userdata = (&mut sentinel as *mut usize).cast::<c_void>();
 
 		CLEARED
 			.lock()
@@ -772,10 +780,10 @@ mod tests {
 			.clear();
 		persistent_slot().add(first, String::new(), "type".into(), "first".into());
 		persistent_slot().add(second, String::new(), "type".into(), "second".into());
-		set_clear_persistent_message_handler(Some(capture_clear));
+		set_clear_persistent_message_handler(Some(capture_clear), userdata);
 
 		clear_all_persistent_messages();
-		set_clear_persistent_message_handler(None);
+		set_clear_persistent_message_handler(None, std::ptr::null_mut());
 
 		assert_eq!(persistent_slot().count(first), 0);
 		assert_eq!(persistent_slot().count(second), 0);
@@ -784,11 +792,11 @@ mod tests {
 			.lock()
 			.unwrap_or_else(|error| error.into_inner())
 			.clone();
-		notified.sort_unstable_by_key(|(handle, _)| *handle);
+		notified.sort_unstable_by_key(|(handle, _, _)| *handle);
 		let mut expected = [first_handle as usize, second_handle as usize];
 		expected.sort_unstable();
 		assert_eq!(notified.len(), 2);
-		assert_eq!(notified[0], (expected[0], 0));
-		assert_eq!(notified[1], (expected[1], 0));
+		assert_eq!(notified[0], (expected[0], 0, userdata as usize));
+		assert_eq!(notified[1], (expected[1], 0, userdata as usize));
 	}
 }

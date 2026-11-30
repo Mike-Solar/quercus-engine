@@ -142,8 +142,7 @@ impl FrameCache {
 					.entries
 					.values()
 					.map(|e| e.bytes.len() as u64)
-					.sum::<u64>()
-					<= self.budget_bytes
+					.sum::<u64>() <= self.budget_bytes
 			{
 				return;
 			}
