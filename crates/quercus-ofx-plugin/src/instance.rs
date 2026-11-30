@@ -270,14 +270,17 @@ impl Instance {
 		use crate::host::{
 			ACTION_GET_CLIP_PREFERENCES, CLIP_PREF_COMPONENTS, CLIP_PREF_DEPTH, CLIP_PREF_PAR,
 			PROP_CONTINUOUS_SAMPLES, PROP_FIELD_ORDER, PROP_FRAME_RATE, PROP_FRAME_VARYING,
-			PROP_PREMULT,
+			PROP_PREMULT, VALUE_PREMULTIPLIED,
 		};
 		use crate::property::Value;
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
 		out.set_one(PROP_FRAME_RATE, Value::Double(1.0));
-		out.set_one(PROP_PREMULT, Value::String(CString::new("").unwrap()));
+		out.set_one(
+			PROP_PREMULT,
+			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
+		);
 		out.set_one(PROP_FIELD_ORDER, Value::String(CString::new("").unwrap()));
 		out.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(0));
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
@@ -303,12 +306,10 @@ impl Instance {
 			&self.props as *const PropertySet,
 			crate::suites::tag::INSTANCE,
 		);
-		let empty = PropertySet::new();
-		Self::add_action_arg_compat_props(&empty);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			eprintln!(
-				"[probe-args] getClipPreferences in_args {:p} out {:p}",
-				&empty, &out
+				"[probe-args] getClipPreferences in_args NULL out {:p}",
+				&out
 			);
 		}
 		let stat = unsafe {
@@ -326,6 +327,17 @@ impl Instance {
 		let mut output_components = "OfxImageComponentRGBA".to_string();
 		let mut output_bit_depth = "OfxBitDepthFloat".to_string();
 		let mut output_par = 1.0;
+		let premult = out
+			.get(PROP_PREMULT, 0)
+			.map(|v| match v {
+				Value::String(s) => s.to_string_lossy().into_owned(),
+				_ => VALUE_PREMULTIPLIED.to_string(),
+			})
+			.unwrap_or_else(|| VALUE_PREMULTIPLIED.to_string());
+		self.props.set_one(
+			PROP_PREMULT,
+			Value::String(CString::new(premult.clone()).unwrap()),
+		);
 		for clip in &self.clips {
 			let comp_name = crate::host::clip_pref_prop(CLIP_PREF_COMPONENTS, &clip.name);
 			let depth_name = crate::host::clip_pref_prop(CLIP_PREF_DEPTH, &clip.name);
@@ -361,6 +373,10 @@ impl Instance {
 			);
 			clip.props
 				.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
+			clip.props.set_one(
+				PROP_PREMULT,
+				Value::String(CString::new(premult.clone()).unwrap()),
+			);
 			if clip.name == "Output" {
 				output_components = comps;
 				output_bit_depth = depth;
@@ -549,14 +565,14 @@ impl Instance {
 	/// needed.
 	///
 	/// Follows HS: ofxhImageEffect.cpp:1378-1450: in args = time + scale +
-	/// renderWindow + fieldToRender; out args =
-	/// kOfxImageEffectPropIsIdentity (the input clip name) + kOfxPropTime
-	/// (the pass-through time, which may be changed).
+	/// renderWindow + fieldToRender; out args = kOfxPropName (the input clip
+	/// name) + kOfxPropTime (the pass-through time, which may be changed).
 	pub fn is_identity(&self, time: f64) -> crate::error::Result<Option<(f64, String)>> {
 		use crate::host::{
-			ACTION_IS_IDENTITY, PROP_FIELD_TO_RENDER, PROP_IS_IDENTITY, PROP_RENDER_SCALE,
-			PROP_RENDER_WINDOW, PROP_TIME,
+			ACTION_IS_IDENTITY, PROP_FIELD_TO_RENDER, PROP_RENDER_SCALE, PROP_RENDER_WINDOW,
+			PROP_TIME,
 		};
+		use crate::param::PROP_NAME;
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
@@ -574,9 +590,9 @@ impl Instance {
 			Value::String(CString::new("OfxFieldNone").unwrap()),
 		);
 		in_args.set_one("NatronOfxPropNativeOverlays", Value::Int(0));
-		// Out args predefined: IsIdentity (String) + Time (Double).
+		// Out args predefined: Name (String) + Time (Double).
 		let out = PropertySet::new();
-		out.set_one(PROP_IS_IDENTITY, Value::String(CString::new("").unwrap()));
+		out.set_one(PROP_NAME, Value::String(CString::new("").unwrap()));
 		out.set_one(PROP_TIME, Value::Double(time));
 
 		let inst_handle = crate::suites::tag::make(
@@ -604,7 +620,7 @@ impl Instance {
 			}
 			return Ok(None);
 		}
-		let identity = out.get(PROP_IS_IDENTITY, 0);
+		let identity = out.get(PROP_NAME, 0);
 		match identity {
 			Some(Value::String(s)) if !s.is_empty() => {
 				let clip_name = s.to_string_lossy().into_owned();
@@ -1249,19 +1265,9 @@ impl Instance {
 	/// [`crate::suites::interact::Interact::handle`].
 	///
 	/// Flow: the plugin-declared overlay interact entry (V2 preferred, then
-	/// V1; ofxImageEffect.h:825/812) becomes the interact's entry — when it
-	/// is not declared, the plugin's main entry is used (task contract) →
-	/// create the [`Interact`] (property set + tagged handle) → send
-	/// `kOfxActionNewInteract` to the entry.
-	///
-	/// Return value:
-	/// - `Some(interact)`: creation succeeded (NewInteract returned OK, or
-	///   the plugin does not implement NewInteract but declares an overlay
-	///   interact — real overlay plugins do not know NewInteract and go
-	///   through the describe/create sequence).
-	/// - `None`: the plugin has no interact (NewInteract returned
-	///   kOfxStatReplyDefault and no overlay entry is declared) or returned
-	///   an error status.
+	/// V1; ofxImageEffect.h:825/812) becomes the interact's entry and the host
+	/// creates the [`Interact`] property set and tagged handle. A plugin without
+	/// an overlay entry has no interact and returns `None`.
 	///
 	/// After creation the caller continues with [`Interact::describe`] →
 	/// [`Interact::create_instance`] to finish instantiation; destruction
@@ -1270,9 +1276,7 @@ impl Instance {
 		use crate::host::overlay_interact_entry;
 		use crate::suites::interact::Interact;
 
-		let overlay = overlay_interact_entry(&self.plugin.descriptor.props);
-		let entry = overlay.unwrap_or(self.plugin.entry);
-		let has_overlay = overlay.is_some();
+		let entry = overlay_interact_entry(&self.plugin.descriptor.props)?;
 
 		let effect_handle = crate::suites::tag::make(
 			&self.props as *const PropertySet,
@@ -1280,18 +1284,6 @@ impl Instance {
 		);
 		let interact = Interact::new(self.plugin.clone(), entry, effect_handle);
 
-		let empty = PropertySet::new();
-		let st = interact.call(crate::host::ACTION_NEW_INTERACT, &empty, &empty);
-		let accepted = match st {
-			crate::suites::status::OK => true,
-			// The plugin does not implement NewInteract but declares an overlay
-			// interact → create anyway (via the official describe/create sequence).
-			crate::suites::status::REPLY_DEFAULT if has_overlay => true,
-			_ => false,
-		};
-		if !accepted {
-			return None;
-		}
 		*self.interact.lock().unwrap_or_else(|e| e.into_inner()) = Some(interact.clone());
 		Some(interact)
 	}

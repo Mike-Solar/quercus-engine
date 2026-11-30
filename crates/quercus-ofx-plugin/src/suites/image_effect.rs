@@ -793,6 +793,13 @@ mod tests {
 				status::ERR_BAD_HANDLE
 			);
 			assert_eq!((s.image_memory_free)(mem), 0);
+			// Invalid layout must fail without writing the output handle.
+			let mut oversized = 0xdeadbeef as *mut c_void;
+			assert_eq!(
+				(s.image_memory_alloc)(std::ptr::null_mut(), usize::MAX, &mut oversized),
+				status::ERR_MEMORY
+			);
+			assert_eq!(oversized, 0xdeadbeef as *mut c_void);
 		}
 	}
 }

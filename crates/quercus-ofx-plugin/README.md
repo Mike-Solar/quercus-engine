@@ -223,11 +223,9 @@ processes (OFX allows multiple instances of the same plugin).
 - **`suites/interact.rs`**:
   - `Instance::new_interact` (task contract): take the plugin-declared
     overlay interact entry (kOfxImageEffectPluginPropOverlayInteractV2
-    preferred, V1 next; if undeclared, the plugin main entry) → create
-    `Interact` (property table + tagged INTERACT handle) → send
-    `kOfxActionNewInteract`. Plugin returns OK → Some; returns
-    ReplyDefault with no declared overlay entry (no interact) → None;
-    error → None.
+    preferred, V1 next) → create `Interact` (property table + tagged INTERACT
+    handle). If no overlay entry is declared, there is no interact and the
+    function returns None.
   - Lifecycle: `describe` (kOfxActionDescribe == kOfxActionDescribeInteract)
     → `create_instance` (kOfxActionCreateInstance) → events → `destroy`
     (kOfxActionDestroyInstance); **same lifecycle as the effect instance** —
@@ -251,8 +249,9 @@ processes (OFX allows multiple instances of the same plugin).
   - The interact property set uses the existing property suite: PixelScale /
     ViewportSize / BackgroundImage / SuggestedColour / SlaveToParam /
     BackgroundColour / BitDepth / HasAlpha (PropertiesInteract of
-    ofxInteract.h; ViewportSize uses the OFX 1.3 name "OfxInteractPropViewport",
-    BackgroundImage and Idle are task-contract extensions).
+    ofxInteract.h; ViewportSize uses the vendor-prefixed
+    "QuercusOfxInteractPropViewportSize" extension, BackgroundImage and Idle
+    are also host extensions).
 - **`suites/draw.rs`** (`OfxDrawSuiteV1`, OFX 1.5, vendored ofxDrawSuite.h):
   getColour / setColour / setLineWidth / setLineStipple / draw / drawText.
   State (colour/lineWidth/stipple) lives in `DrawContext` (created per draw

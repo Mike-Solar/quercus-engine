@@ -157,7 +157,7 @@ jobs:
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          cargo test --workspace
+          cargo test --workspace -- --test-threads=1
           cargo build --workspace
 
       - name: C ABI header and docs checks (Linux)

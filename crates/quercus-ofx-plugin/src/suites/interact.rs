@@ -24,7 +24,7 @@
 //! ## Lifecycle
 //!
 //! ```text
-//! new_interact   → kOfxActionNewInteract (create; plugin refusal → None)
+//! new_interact   → resolve the declared overlay interact entry
 //! describe       → kOfxActionDescribe (kOfxActionDescribeInteract)
 //! create_instance→ kOfxActionCreateInstance (kOfxActionCreateInstanceInteract)
 //! draw/pen/key/idle → kOfxInteractAction* (host → plugin)
@@ -33,9 +33,8 @@
 //! ```
 //!
 //! The plugin entry receives every action through `Interact::call` (the
-//! overlay interact V2/V1 entry, or the plugin's main entry when undeclared;
-//! task contract: new_interact sends kOfxActionNewInteract to the plugin
-//! entry). The return value (OfxStatus) is passed through faithfully.
+//! declared overlay interact V2/V1 entry). The return value (OfxStatus) is
+//! passed through faithfully.
 //!
 //! ## Semantics (ofxInteract.h)
 //!
@@ -82,8 +81,8 @@ pub struct Interact {
 	pub props: PropertySet,
 	/// The owning plugin.
 	pub plugin: Arc<Plugin>,
-	/// The interact entry (the overlay interact V2/V1 entry, or the plugin's
-	/// main entry when undeclared). All interact actions are dispatched here.
+	/// The plugin-declared overlay interact V2/V1 entry. All interact actions
+	/// are dispatched here.
 	pub entry: EntryPoint,
 	/// The effect instance handle (tagged INSTANCE; the interact action's
 	/// inArgs kOfxPropEffectInstance). An opaque token, never dereferenced.
@@ -173,8 +172,9 @@ impl Interact {
 	/// The draw action (ofxInteract.h:265). Before calling, the host keeps the
 	/// GL context current for the whole action via
 	/// [`crate::gl_bridge::acquire`]; inArgs carries
-	/// kOfxInteractPropPixelScale/ViewportSize/BackgroundColour/
-	/// BackgroundImage/Time/RenderScale/DrawContext + kOfxPropEffectInstance.
+	/// kOfxInteractPropPixelScale/BackgroundColour/Time/RenderScale/DrawContext,
+	/// the Quercus viewport-size and background-image extensions, and
+	/// kOfxPropEffectInstance.
 	///
 	/// `background_image` is the background image handle held by the host (this
 	/// host has no composited background in Phase 1, so None means empty — the

@@ -148,27 +148,24 @@ fn pick_gl_pixel_depth_matrix() {
 	assert_eq!(pick_gl_pixel_depth(&props5), None);
 }
 
-/// Texture request format → expected components matrix (NULL/unknown →
-/// host's choice).
+/// Texture request formats follow the OFX bit-depth contract.
 #[test]
-fn format_components_matrix() {
-	use crate::image::Components;
+fn format_validation_matrix() {
+	assert_eq!(validate_format(None), Ok(()));
+	assert_eq!(validate_format(Some("OfxBitDepthFloat")), Ok(()));
+	for depth in [
+		"OfxBitDepthNone",
+		"OfxBitDepthByte",
+		"OfxBitDepthShort",
+		"OfxBitDepthHalf",
+	] {
+		assert_eq!(validate_format(Some(depth)), Err(status::ERR_UNSUPPORTED));
+	}
+	assert_eq!(validate_format(Some("bogus")), Err(status::ERR_VALUE));
 	assert_eq!(
-		format_components(Some(GL_FORMAT_RGBA)),
-		Some(Components::Rgba)
+		validate_format(Some("OfxImageEffectGLFormatRGBA")),
+		Err(status::ERR_VALUE)
 	);
-	assert_eq!(format_components(None), Some(Components::Rgba));
-	assert_eq!(
-		format_components(Some(GL_FORMAT_RGB)),
-		Some(Components::Rgb)
-	);
-	assert_eq!(
-		format_components(Some(GL_FORMAT_ALPHA)),
-		Some(Components::Alpha)
-	);
-	assert_eq!(format_components(Some(GL_FORMAT_LUMINANCE)), None);
-	assert_eq!(format_components(Some(GL_FORMAT_LUMINANCE_ALPHA)), None);
-	assert_eq!(format_components(Some("bogus")), None);
 }
 
 /// make_texture_props: all 12 properties prescribed by ofxGPURender.h are
@@ -180,7 +177,7 @@ fn make_texture_props_fields() {
 		2.0,
 		crate::image::Components::Rgb,
 		"OfxBitDepthFloat",
-		PREMULT_NONE,
+		crate::host::VALUE_PREMULTIPLIED,
 		1.5,
 		crate::instance::RenderScale { x: 2.0, y: 3.0 },
 		48,
@@ -198,7 +195,7 @@ fn make_texture_props_fields() {
 	);
 	assert_eq!(
 		prop_string(&props, "OfxImageEffectPropPreMultiplication", 0),
-		PREMULT_NONE
+		crate::host::VALUE_PREMULTIPLIED
 	);
 	assert_eq!(prop_double(&props, crate::host::PROP_RENDER_SCALE, 0), 2.0);
 	assert_eq!(prop_double(&props, crate::host::PROP_RENDER_SCALE, 1), 3.0);
@@ -310,7 +307,7 @@ fn clip_load_texture_entry_guards() {
 	crate::suites::set_gl_ctx(None);
 	let s = suite_v1();
 	let c = clip("Source");
-	let name = cs(GL_FORMAT_RGBA);
+	let name = cs("OfxBitDepthFloat");
 	let mut sentinel = 0u8;
 	let mut out: *mut c_void = &mut sentinel as *mut u8 as *mut c_void;
 	unsafe {
@@ -367,7 +364,7 @@ fn clip_load_texture_output_clip() {
 	let out_clip = clip("Output");
 	let tex = f32_texture(4, 2, 0.25);
 	crate::suites::set_gl_ctx(Some(gl_ctx(tex, Some(9))));
-	let rgb = cs(GL_FORMAT_RGB); // Output ignores the requested format.
+	let rgb = cs("OfxBitDepthByte"); // Output ignores the requested format.
 	let mut handle: *mut c_void = std::ptr::null_mut();
 	unsafe {
 		assert_eq!(
@@ -505,13 +502,19 @@ fn clip_load_texture_input_clip() {
 		);
 	}
 
-	// Component mismatch: request RGB but the image is RGBA (negotiated default) → Failed.
-	let rgb = cs(GL_FORMAT_RGB);
+	// The F32 pipeline cannot satisfy an 8-bit request.
+	let byte = cs("OfxBitDepthByte");
 	unsafe {
 		let mut h: *mut c_void = std::ptr::null_mut();
 		assert_eq!(
-			(s.clip_load_texture)(clip_handle(&c), 0.0, rgb.as_ptr(), std::ptr::null(), &mut h,),
-			status::FAILED
+			(s.clip_load_texture)(
+				clip_handle(&c),
+				0.0,
+				byte.as_ptr(),
+				std::ptr::null(),
+				&mut h,
+			),
+			status::ERR_UNSUPPORTED
 		);
 	}
 
@@ -557,10 +560,10 @@ fn clip_load_texture_input_clip() {
 		assert_eq!(index, 0, "index is 0 without GL");
 	}
 
-	// Requesting RGBA (explicit) and the Luminance family (None = host's choice) both succeed.
-	let rgba = cs(GL_FORMAT_RGBA);
-	let lum = cs(GL_FORMAT_LUMINANCE);
-	let lum_a = cs(GL_FORMAT_LUMINANCE_ALPHA);
+	// Explicit Float succeeds; other standardized depths and unknown names fail.
+	let float = cs("OfxBitDepthFloat");
+	let half = cs("OfxBitDepthHalf");
+	let bogus = cs("bogus");
 	let mut h2: *mut c_void = std::ptr::null_mut();
 	let mut h3: *mut c_void = std::ptr::null_mut();
 	let mut h4: *mut c_void = std::ptr::null_mut();
@@ -569,7 +572,7 @@ fn clip_load_texture_input_clip() {
 			(s.clip_load_texture)(
 				clip_handle(&c),
 				0.0,
-				rgba.as_ptr(),
+				float.as_ptr(),
 				std::ptr::null(),
 				&mut h2
 			),
@@ -579,23 +582,23 @@ fn clip_load_texture_input_clip() {
 			(s.clip_load_texture)(
 				clip_handle(&c),
 				0.0,
-				lum.as_ptr(),
+				half.as_ptr(),
 				std::ptr::null(),
 				&mut h3
 			),
-			status::OK
+			status::ERR_UNSUPPORTED
 		);
 		assert_eq!(
 			(s.clip_load_texture)(
 				clip_handle(&c),
 				0.0,
-				lum_a.as_ptr(),
+				bogus.as_ptr(),
 				std::ptr::null(),
 				&mut h4
 			),
-			status::OK
+			status::ERR_VALUE
 		);
-		// A non-UTF-8 format string is treated as None (host's choice) → OK.
+		// A non-UTF-8 format string is invalid.
 		let bad = CString::new(vec![0xFFu8]).unwrap();
 		let mut h5: *mut c_void = std::ptr::null_mut();
 		assert_eq!(
@@ -606,13 +609,10 @@ fn clip_load_texture_input_clip() {
 				std::ptr::null(),
 				&mut h5,
 			),
-			status::OK
+			status::ERR_VALUE
 		);
 		// free input texture: drops the table entry (GL mode also deletes the real GL texture).
 		assert_eq!((s.clip_free_texture)(h2), status::OK);
-		assert_eq!((s.clip_free_texture)(h3), status::OK);
-		assert_eq!((s.clip_free_texture)(h4), status::OK);
-		assert_eq!((s.clip_free_texture)(h5), status::OK);
 		assert_eq!((s.clip_free_texture)(handle), status::OK);
 	}
 	crate::suites::set_gl_ctx(None);

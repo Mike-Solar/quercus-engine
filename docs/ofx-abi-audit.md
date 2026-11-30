@@ -2,6 +2,8 @@
 
 This document records the differences between the OpenFX 1.5.1 specification and the OFX host implemented by `crates/quercus-ofx-plugin`. It covers the binary interface (suite tables and entry-point signatures), the plug-in load protocol, and the string constants that cross the host/plugin boundary. It is an audit record, not a design document; the fixes listed here are proposals.
 
+**Status (2026-11-30).** All findings are fixed. Source line numbers were captured at revision `b402df72`; the fixes shifted some of them. Functional (non-ABI) coverage is tracked separately in [ofx-host-coverage.md](ofx-host-coverage.md).
+
 | Item | Value |
 | --- | --- |
 | Audit date | 2026-11-28 |
@@ -30,20 +32,20 @@ Severities used below:
 | --- | --- | --- | --- | --- |
 | ABI-1 | S1 | `OfxMultiThreadSuiteV1::multiThreadIsSpawnedThread` | Wrong signature; host writes through garbage pointer when a plug-in calls it with no arguments | Done |
 | ABI-2 | S1 | `OfxMessageSuiteV2` | Table has 1 of 3 members; `message` modelled as `va_list`; V2 table read out of bounds, V2 messaging unusable | Done |
-| ABI-3 | S2 | `OfxImageEffectSuiteV1::imageMemoryAlloc` | `size_t` replaced by `int`; buffers ≥ 2 GiB are truncated or rejected | Open |
-| BOOT-1 | S2 | Plug-in loading | `OfxSetHost` is never called; 1.5-era plugins/bundles are misloaded or not skipped | Open |
-| SEM-1 | S2 | `kOfxImageEffectActionIsIdentity` out-args | Uses a non-existent property instead of `kOfxPropName`; identity pass-through never engages | Open |
-| ACT-1 | S3 | `load`/`describe` arguments | Empty property sets passed where the spec requires NULL | Open |
-| ACT-2 | S3 | Interact creation | Extra non-standard `OfxActionNewInteract` call before `DescribeInteract` | Open |
-| VAL-1 | S2 | `kOfxImageEffectPropPreMultiplication` on GL texture handles | Invalid enum token; `ofxs` throws when constructing a texture → GL path fails | Open |
-| VAL-2 | S3 | Host `kOfxPropType` | Reports `OfxTypeHost` instead of `OfxTypeImageEffectHost` | Open |
-| VAL-3 | S3 | Clip descriptor `kOfxImageClipPropFieldExtraction` default | Reports `OfxImageFieldDoubled` instead of `OfxFieldDoubled` | Open |
-| VAL-4 | S3 | Host render-thread-safety property | Property name does not exist in the specification; value is never read | Open |
-| VAL-5 | S3 | `kOfxImageEffectHostPropNativeOrigin` value | Value does not match the header/spec constant; `ofxs` falls back to its default | Open |
-| VAL-6 | S3 | Choice parameter properties | Defines `OfxParamPropChoiceLabelOption`, which does not exist | Open |
-| VAL-7 | S3 | GL texture `format` argument | Private `OfxImageEffectGLFormat*` names; `format` is interpreted as components, spec describes a pixel format | Open |
-| VAL-8 | S3 | `kOfxPropAPIVersion` | Host reports 1.4 while exposing 1.5-only features | Open |
-| VAL-9 | S3 | `kOfxInteractPropViewport` | Writes a property removed in OFX 1.4 (host extension, unused) | Open |
+| ABI-3 | S2 | `OfxImageEffectSuiteV1::imageMemoryAlloc` | `size_t` replaced by `int`; buffers ≥ 2 GiB are truncated or rejected | Done |
+| BOOT-1 | S2 | Plug-in loading | `OfxSetHost` is never called; 1.5-era plugins/bundles are misloaded or not skipped | Done |
+| SEM-1 | S2 | `kOfxImageEffectActionIsIdentity` out-args | Uses a non-existent property instead of `kOfxPropName`; identity pass-through never engages | Done |
+| ACT-1 | S3 | `load`/`describe` arguments | Empty property sets passed where the spec requires NULL | Done |
+| ACT-2 | S3 | Interact creation | Extra non-standard `OfxActionNewInteract` call before `DescribeInteract` | Done |
+| VAL-1 | S2 | `kOfxImageEffectPropPreMultiplication` on GL texture handles | Invalid enum token; `ofxs` throws when constructing a texture → GL path fails | Done |
+| VAL-2 | S3 | Host `kOfxPropType` | Reports `OfxTypeHost` instead of `OfxTypeImageEffectHost` | Done |
+| VAL-3 | S3 | Clip descriptor `kOfxImageClipPropFieldExtraction` default | Reports `OfxImageFieldDoubled` instead of `OfxFieldDoubled` | Done |
+| VAL-4 | S3 | Host render-thread-safety property | Property name does not exist in the specification; value is never read | Done |
+| VAL-5 | S3 | `kOfxImageEffectHostPropNativeOrigin` value | Value does not match the header/spec constant; `ofxs` falls back to its default | Done |
+| VAL-6 | S3 | Choice parameter properties | Defines `OfxParamPropChoiceLabelOption`, which does not exist | Done |
+| VAL-7 | S3 | GL texture `format` argument | Private `OfxImageEffectGLFormat*` names; `format` is interpreted as components, spec describes a pixel format | Done |
+| VAL-8 | S3 | `kOfxPropAPIVersion` | Host reports 1.4 while exposing 1.5-only features | Done |
+| VAL-9 | S3 | `kOfxInteractPropViewport` | Writes a property removed in OFX 1.4 (host extension, unused) | Done |
 
 ## 3. Binary interface
 
@@ -90,7 +92,7 @@ unsafe extern "C" fn multi_thread_is_spawned() -> c_int {
 
 Update the three test call sites to call it with no arguments.
 
-### ABI-2 — `OfxMessageSuiteV2` table layout and `message` signature (S1) (Done)
+### ABI-2 — `OfxMessageSuiteV2` table layout and `message` signature (S1)(Done)
 
 **Specification.** V2 has three members; both message entry points are C-variadic (§1.18.11; `ofx/ofxMessage.h:98-161`):
 
@@ -173,11 +175,11 @@ Keep the per-plugin `setHost` call; both are required.
 
 `kOfxActionLoad` specifies that `handle`, `inArgs` and `outArgs` are all NULL; `kOfxActionDescribe` specifies NULL for `inArgs`/`outArgs`, with the descriptor as the handle (§1.21; `ofxCore.h:207-208`). The host passes the descriptor handle for describe (correct) but empty `PropertySet`s for the argument sets in both actions (`src/host.rs:1141-1152`). Plug-ins that test for NULL will take the non-NULL branch; in practice most ignore both. Low risk, but easy to align.
 
-### ACT-2 — Non-standard `OfxActionNewInteract` (S3)
+### ACT-2 — Non-standard `OfxActionNewInteract` (S3)(Done)
 
 `Instance::new_interact` sends `"OfxActionNewInteract"` to the interact entry before the describe/create-instance sequence (`src/host.rs:380`, `src/instance.rs:1271`). The specification has no such action; the interact lifecycle is `kOfxActionDescribeInteract` → `kOfxActionCreateInstanceInteract` → `kOfxActionDestroyInstanceInteract` (the vendored `ofxInteract.h:171/198/227` aliases all three to the generic `Describe`/`CreateInstance`/`DestroyInstance` names, which is why the subsequent `describe`/`create_instance` calls are correct). A conforming interact entry returns `kOfxStatReplyDefault` for the unknown action, so behavior is tolerable, but the extra call should be removed or documented as a Quercus extension.
 
-### SEM-1 — `IsIdentity` out-args use a non-existent property (S2)
+### SEM-1 — `IsIdentity` out-args use a non-existent property (S2)(Done)
 
 **Specification.** The `kOfxImageEffectActionIsIdentity` out-args are `kOfxPropName` (the clip the host should use as the output instead; defaults to the empty string) and `kOfxPropTime` (the time to fetch from that clip; defaults to the in-args time) (§1.21, `kOfxImageEffectActionIsIdentity`). The in-args are `kOfxPropTime`, `kOfxImageEffectPropFieldToRender`, `kOfxImageEffectPropRenderWindow` and `kOfxImageEffectPropRenderScale` (plus the optional `kOfxImageEffectPropThumbnailRender`).
 
@@ -191,7 +193,7 @@ Keep the per-plugin `setHost` call; both are required.
 
 These do not change struct layout, but they are part of the host/plugin contract and a conforming plug-in will not recognize them.
 
-### VAL-1 — Invalid pre-multiplication token on GL texture handles (S2)
+### VAL-1 — Invalid pre-multiplication token on GL texture handles (S2)(Done)
 
 The valid values of `kOfxImageEffectPropPreMultiplication` are `OfxImageOpaque`, `OfxImageAlphaPremultiplied` and `OfxImageAlphaUnPremultiplied` (§1.19.3; `ofx/ofxImageEffect.h:987-990`). `src/suites/gl_render.rs:110` defines `PREMULT_NONE = "OfxImagePreMultipliedNone"`, and that value is used as the fallback for every texture handle (`src/suites/gl_render.rs:449`, `:469`, `:512`). The host never writes a `kOfxImageEffectPropPreMultiplication` value to `clip.props`: the clip-preferences action presets it in the out-args (`src/instance.rs:272-279`), but the result is not written back (the `ClipPreferences` struct carries components, depth, PAR, frame rate and field only, `src/instance.rs:1374-1385`), so in the normal path the fallback is what a texture handle reports.
 
@@ -199,35 +201,35 @@ The valid values of `kOfxImageEffectPropPreMultiplication` are `OfxImageOpaque`,
 
 **Fix.** Either use `"OfxImageAlphaPremultiplied"` (matching the host pipeline's premultiplied alpha) or `"OfxImageOpaque"`, and preferably write the negotiated value into `clip.props` during `get_clip_preferences` so the fallback is not needed.
 
-### VAL-2 — Host `kOfxPropType` (S3)
+### VAL-2 — Host `kOfxPropType` (S3)(Done)
 
 The defined value is `kOfxTypeImageEffectHost = "OfxTypeImageEffectHost"` (§1.21; `ofxImageEffect.h:77`). `src/host.rs:1623` writes `"OfxTypeHost"`, which is not defined anywhere in 1.5.1 and does not match the sibling constants used for descriptors/instances/clips/images (`OfxTypeImageEffect`, `OfxTypeImageEffectInstance`, `OfxTypeClip`, `OfxTypeImage`). `ofxs`'s host descriptor validation does not check this value, so it is diagnostic-only; plug-ins that inspect the host type themselves see a non-standard token.
 
-### VAL-3 — Clip descriptor `FieldExtraction` default (S3)
+### VAL-3 — Clip descriptor `FieldExtraction` default (S3)(Done)
 
 `kOfxImageFieldDoubled` is `"OfxFieldDoubled"` (`ofxImageEffect.h:1426`; valid values in §1.19.3). `src/descriptor.rs:51` defines `CLIP_FIELD_DOUBLED = "OfxImageFieldDoubled"` and uses it as the default at `src/descriptor.rs:84`. No OFX header defines this token; the spec default for `kOfxImageClipPropFieldExtraction` is `kOfxImageFieldDoubled` (“Fetch a single field, but doubling each line”, §1.13.4). Rename the constant to `"OfxFieldDoubled"`.
 
-### VAL-4 — Host render-thread-safety property does not exist (S3)
+### VAL-4 — Host render-thread-safety property does not exist (S3)(Done)
 
 There is no host property for render thread safety. `kOfxImageEffectPluginRenderThreadSafety` is a *plugin descriptor* property (§1.13.3; `ofxImageEffect.h:627`), and it is already set correctly on descriptors in `init_descriptor_props` (`src/host.rs:1297-1300`). The additional host-level `"OfxImageEffectPropRenderThreadSafety"` in `src/host.rs:1718` matches no macro in the headers and is never read by `ofxs`'s host description (`ofxsImageEffect.cpp:1822-1885`). Remove it; if the intent was to declare a host capability, there is no such property in OFX.
 
-### VAL-5 — Native-origin value (S3)
+### VAL-5 — Native-origin value (S3)(Done)
 
 `kOfxImageEffectHostPropNativeOrigin` takes `kOfxHostNativeOriginBottomLeft/TopLeft/Center`; the vendored header defines the first literal as `"kOfxImageEffectHostPropNativeOriginBottomLeft"` (note the leading `k`, reproduced in §1.21) at `ofxImageEffect.h:750`. `src/host.rs:1710` writes `"OfxHostNativeOriginBottomLeft"`, which matches neither the macro name nor its value. `ofxs` compares against the macro (`ofxsImageEffect.cpp:1854-1876`) and therefore ignores the property, falling back to BottomLeft. Impact is currently nil because the fallback is the same, but the property is dead. Use the header's literal (or omit the property and rely on the default).
 
-### VAL-6 — `OfxParamPropChoiceLabelOption` does not exist (S3)
+### VAL-6 — `OfxParamPropChoiceLabelOption` does not exist (S3)(Done)
 
 1.5 adds `kOfxParamPropChoiceOption`, `kOfxParamPropChoiceOrder` and `kOfxParamPropChoiceEnum` (`ofxParam.h:630-684`); 1.5.1 has no per-option label property. `src/param.rs:477-483` defines an empty `"OfxParamPropChoiceLabelOption"` in addition to the real `P_CHOICE_OPTION`. Remove it. While touching this area, the host also implements `kOfxParamTypeStrChoice` but never advertises `kOfxParamHostPropSupportsStrChoice` / `…SupportsStrChoiceAnimation` (`ofxParam.h:694-704`), so plug-ins that gate on those host properties will not use the type.
 
-### VAL-7 — GL `format` constants and semantics (S3)
+### VAL-7 — GL `format` constants and semantics (S3)(Done)
 
 1.5.1 does not define `kOfxImageEffectGLFormat*`; `clipLoadTexture`'s `format` is documented as a pixel-format name (“none, byte, word, half, float”, §1.18.12), and the same wording exists in `ofxOpenGLRender.h` from 1.3. `src/suites/gl_render.rs:94-102` defines five private `OfxImageEffectGLFormat*` strings and maps them to *components* (`RGBA`/`RGB`/`Alpha`/…) at `src/suites/gl_render.rs:351-362`. Neither the 1.3 nor the 1.5.1 header defines those strings. The current code tolerates unknown formats by skipping the check, so nothing crashes, but the format contract is not implemented: the spec says the host must provide the requested format when one is requested. Either accept `kOfxBitDepth*` names (and fail with `kOfxStatErrValue`/`kOfxStatErrUnsupported` for formats the pipeline cannot provide), or document the divergence explicitly.
 
-### VAL-8 — `kOfxPropAPIVersion` reports 1.4 (S3)
+### VAL-8 — `kOfxPropAPIVersion` reports 1.4 (S3)(Done)
 
 `src/host.rs:1624` sets `[1, 4]`, but the host fetches 1.5 suites (`OfxDrawSuite`, `OfxMessageSuite` v2) and implements 1.5 parameter types. Plug-ins that gate 1.5 behavior on the host API version will not enable it. If the 1.5 features are considered supported, report `[1, 5]`; if not, the 1.5-only code paths should not be advertised.
 
-### VAL-9 — `OfxInteractPropViewport` was removed in 1.4 (S3)
+### VAL-9 — `OfxInteractPropViewport` was removed in 1.4 (S3)(Done)
 
 `kOfxInteractPropViewportSize` was deprecated in 1.3 and removed in 1.4; 1.5.1 does not define it (see the deprecation list in §1.21). `src/host.rs:409` writes the deprecated name `"OfxInteractPropViewport"` into interact draw in-args as a Quercus extension; `ofxInteract.h` in the vendored 1.5 headers no longer declares any viewport property. Harmless, but it should be labeled as an extension (as `OfxInteractPropBackgroundImage` already is) rather than presented as an OFX property.
 
@@ -257,11 +259,11 @@ The 1.5.1 reference defines no `OfxMemorySuiteV2` struct; its only mention is an
 
 Ordered by risk, with the tests that must change:
 
-1. **ABI-1 + ABI-2** (one change): fix the multithread signature and rebuild `MessageSuiteV2`. Update `src/suites/multithread.rs:419/433`, `tests/suites_test.rs:771`, and the message table-shape test. Add a compile-time assertion that `size_of::<MessageSuiteV2>() == 3 * size_of::<usize>()`.
-2. **ABI-3 + BOOT-1**: switch `imageMemoryAlloc` to `usize` and call `OfxSetHost` before enumerating plug-ins. Add a fixture binary that exports `OfxSetHost` and deliberately returns 0 from `OfxGetNumberOfPlugins`, to prove the new load order.
-3. **VAL-1 + SEM-1**: fix the pre-multiplication fallback and write the negotiated value onto clip properties; switch the IsIdentity out-args to `kOfxPropName` (preset it, and `kOfxPropTime`) and read it back.
-4. **VAL-2…VAL-9**: rename/replace the constants, remove the dead host property, add the missing 1.5 host capability declarations, and decide between `[1,4]`/`[1,5]` for `kOfxPropAPIVersion`.
-5. **Conformance harness**: the existing Rust tests call the suite tables directly, so they cannot detect a prototype mismatch — they in fact encode ABI-1. Add a small C test plug-in compiled against `crates/quercus-ofx-plugin/ofx/*.h` that calls every entry point through the header-declared prototypes (especially `multiThreadIsSpawnedThread()` and `MessageSuiteV2::setPersistentMessage`), and run it in CI.
+1. **ABI-1 + ABI-2** (**done**): fix the multithread signature and rebuild `MessageSuiteV2`. Update `src/suites/multithread.rs:419/433`, `tests/suites_test.rs:771`, and the message table-shape test. Add a compile-time assertion that `size_of::<MessageSuiteV2>() == 3 * size_of::<usize>()`.
+2. **ABI-3 + BOOT-1** (**done**): switch `imageMemoryAlloc` to `usize` and call `OfxSetHost` before enumerating plug-ins. Add a fixture binary that exports `OfxSetHost` and deliberately returns 0 from `OfxGetNumberOfPlugins`, to prove the new load order.
+3. **VAL-1 + SEM-1** (**done**): fix the pre-multiplication fallback and write the negotiated value onto clip properties; switch the IsIdentity out-args to `kOfxPropName` (preset it, and `kOfxPropTime`) and read it back.
+4. **VAL-2…VAL-9** (**done**): rename/replace the constants, remove the dead host property, add the missing 1.5 host capability declarations, and decide between `[1,4]`/`[1,5]` for `kOfxPropAPIVersion`.
+5. **Conformance harness** (**done**): `cbits/quercus_test_plugin.c` is compiled against the vendored headers and exercises `multiThreadIsSpawnedThread()` plus all three `MessageSuiteV2` entry points through their C prototypes. Its `OfxGetNumberOfPlugins` returns zero until `OfxSetHost` has been called, so every fixture load verifies the 1.5 bootstrap order; load/describe also assert their NULL argument contracts.
 
 ## 9. References
 

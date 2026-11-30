@@ -370,15 +370,6 @@ pub(crate) const ACTION_GET_OUTPUT_COLOURSPACE: &str = "OfxImageEffectActionGetO
 pub(crate) const ACTION_INSTANCE_CHANGED: &str = "OfxActionInstanceChanged";
 // ---- Interact (OFX custom interaction; ofxInteract.h / ofxDrawSuite.h / ofxKeySyms.h) ----
 
-/// kOfxActionNewInteract: the first action the host sends to an interact entry when
-/// it creates an interact. The vendored ofxInteract.h does not define this macro
-/// (the official headers have no such action; the task contract names it after
-/// "send kOfxActionNewInteract to the plugin's main entry")—the value is
-/// "OfxActionNewInteract", consistent with the OFX action naming convention. Plugins
-/// that do not implement this action return kOfxStatReplyDefault (the host treats
-/// this as "no interact" or "not participating in the NewInteract protocol"; see
-/// [`crate::instance::Instance::new_interact`]).
-pub(crate) const ACTION_NEW_INTERACT: &str = "OfxActionNewInteract";
 /// kOfxInteractActionIdle: the host's idle pump (task contract; not included in the
 /// vendored ofxInteract.h—the official OFX spec has no Idle action, so this is a
 /// host extension, with the value "OfxInteractActionIdle"). Plugins implement it
@@ -404,10 +395,10 @@ pub(crate) const ACTION_INTERACT_LOSE_FOCUS: &str = "OfxInteractActionLoseFocus"
 /// kOfxInteractPropPixelScale (ofxInteract.h:58): canonical→screen-pixel conversion
 /// scale (Double×2).
 pub(crate) const PROP_INTERACT_PIXEL_SCALE: &str = "OfxInteractPropPixelScale";
-/// kOfxInteractPropViewportSize (named "OfxInteractPropViewport" in OFX 1.3; it was
-/// removed from the vendored 1.5 headers, and the task contract requires the draw
-/// inArgs to carry the viewport size).
-pub(crate) const PROP_INTERACT_VIEWPORT_SIZE: &str = "OfxInteractPropViewport";
+/// Quercus extension carrying the viewport size in interact draw inArgs.
+/// OFX 1.4 removed the old OfxInteractPropViewport property, so the extension
+/// uses an explicit vendor prefix instead of presenting it as an OFX property.
+pub(crate) const PROP_INTERACT_VIEWPORT_SIZE: &str = "QuercusOfxInteractPropViewportSize";
 /// kOfxInteractPropBackgroundImage: the draw inArgs background-image handle from the
 /// task contract (Pointer; null when there is no background—this host has no
 /// composite background in Phase 1, so it is always null). A non-official OFX
@@ -530,8 +521,6 @@ pub(crate) const PROP_RENDER_WINDOW: &str = "OfxImageEffectPropRenderWindow";
 pub(crate) const PROP_ROI: &str = "OfxImageEffectPropRegionOfInterest";
 /// kOfxImageEffectPropRegionOfDefinition.
 pub(crate) const PROP_ROD: &str = "OfxImageEffectPropRegionOfDefinition";
-/// kOfxImageEffectPropIsIdentity.
-pub(crate) const PROP_IS_IDENTITY: &str = "OfxImageEffectPropIsIdentity";
 /// kOfxImageEffectPropFieldToRender.
 pub(crate) const PROP_FIELD_TO_RENDER: &str = "OfxImageEffectPropFieldToRender";
 /// kOfxImageEffectPropSequentialRenderStatus.
@@ -550,6 +539,8 @@ pub(crate) const PROP_FRAME_STEP: &str = "OfxImageEffectPropFrameStep";
 pub(crate) const PROP_FRAME_RATE: &str = "OfxImageEffectPropFrameRate";
 /// kOfxImageEffectPropPreMultiplication.
 pub(crate) const PROP_PREMULT: &str = "OfxImageEffectPropPreMultiplication";
+/// kOfxImagePreMultiplied.
+pub(crate) const VALUE_PREMULTIPLIED: &str = "OfxImageAlphaPremultiplied";
 /// kOfxImageClipPropFieldOrder.
 pub(crate) const PROP_FIELD_ORDER: &str = "OfxImageClipPropFieldOrder";
 /// kOfxImageClipPropContinuousSamples.
@@ -727,7 +718,7 @@ impl Plugin {
 		action: &str,
 		handle: *mut c_void,
 		in_args: Option<&PropertySet>,
-		out_args:  Option<&PropertySet>,
+		out_args: Option<&PropertySet>,
 	) -> i32 {
 		if self.unloaded.load(std::sync::atomic::Ordering::Acquire) {
 			return status::ERR_FATAL;
@@ -735,20 +726,12 @@ impl Plugin {
 		// Property sets are passed to the plugin via raw pointers (tag 0),
 		// which the property suite accepts.
 		let in_ptr = match in_args {
-			Some(in_args) => {
-				in_args as *const PropertySet as *mut c_void
-			}
-			None => {
-				null_mut()
-			}
+			Some(in_args) => in_args as *const PropertySet as *mut c_void,
+			None => null_mut(),
 		};
 		let out_ptr = match out_args {
-			Some(out_args) => {
-				out_args as *const PropertySet as *mut c_void
-			}
-			None => {
-				null_mut()
-			}
+			Some(out_args) => out_args as *const PropertySet as *mut c_void,
+			None => null_mut(),
 		};
 		let action = cs(action);
 		unsafe { (self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr) }
@@ -1044,7 +1027,7 @@ impl PluginCache {
 	/// # Safety
 	/// `handle` must be a valid dlopen handle.
 	unsafe fn collect_plugins(&self, handle: *mut c_void, bundle: &Path) -> Vec<Arc<Plugin>> {
-		unsafe{
+		unsafe {
 			if let Some(set_host) =
 				dlsym_fn::<unsafe extern "C" fn(*const OfxHost) -> c_int>(handle, "OfxSetHost")
 			{
@@ -1158,8 +1141,6 @@ impl PluginCache {
 
 		// Root descriptor properties (HS: effectDescriptorStuff, ofxhImageEffect.cpp:133-155).
 		init_descriptor_props(&plugin.descriptor.props, bundle);
-
-		let empty = PropertySet::new();
 
 		// load (HS: ofxhImageEffectAPI.cpp:158-165; OK/ReplyDefault accepted).
 		let stat = unsafe { plugin.call_action(ACTION_LOAD, ptr::null_mut(), None, None) };
@@ -1501,7 +1482,12 @@ impl Host {
 			crate::suites::tag::DESCRIPTOR,
 		);
 		let stat = unsafe {
-			plugin.call_action(ACTION_DESCRIBE_IN_CONTEXT, desc_handle, Some(&in_args), Some(&in_args))
+			plugin.call_action(
+				ACTION_DESCRIBE_IN_CONTEXT,
+				desc_handle,
+				Some(&in_args),
+				Some(&in_args),
+			)
 		};
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(error::Error::Failed(format!(
@@ -1551,7 +1537,6 @@ impl Host {
 			&arc.value.props as *const PropertySet,
 			crate::suites::tag::INSTANCE,
 		);
-		let empty = PropertySet::new();
 		let stat = unsafe {
 			arc.value
 				.plugin
@@ -1628,24 +1613,25 @@ impl Host {
 /// olivehost.cpp:193-207).
 ///
 /// First writes the three identity entries Name/Label/Version, then all capability
-/// slots the ofxs support library reads with `throwOnFailure=true`: OfxType=OfxTypeHost,
-/// OfxPropAPIVersion 1.4, supported contexts/components/pixel depths (phase 1 only
-/// `OfxBitDepthFloat` and RGBA/RGB/Alpha), frame thread safety FullySafe, temporal
-/// clip access, tile/multi-resolution support, GL render and overlay support, and
-/// ofxColour's OCIO mode + native config.
+/// slots the ofxs support library reads with `throwOnFailure=true`:
+/// OfxType=OfxTypeImageEffectHost, OfxPropAPIVersion 1.5, supported
+/// contexts/components/pixel depths (phase 1 only
+/// `OfxBitDepthFloat` and RGBA/RGB/Alpha), temporal clip access,
+/// tile/multi-resolution support, GL render and overlay support, and ofxColour's
+/// OCIO mode + native config.
 ///
 /// A missing entry makes the first plugin's load fail outright (once
 /// gHostDescriptionHasInit is set, plugins only see a half-initialized description).
 /// `props` must be an empty property set and this must run before any plugin is
 /// loaded.
 fn init_host_props(props: &PropertySet) {
-	// Required entries of the ofxCore.h host property set: OfxType=OfxTypeHost
+	// Required entries of the ofxCore.h host property set: OfxType=OfxTypeImageEffectHost
 	// and OfxPropAPIVersion (int[2], the API version the host implements) — the
 	// ofxs support library's loadAction reads them with throwOnFailure=true;
 	// missing ones map to kOfxStatErrMissingHostFeature and fail plugin load
 	// outright.
-	props.set_one("OfxPropType", Value::String(cs("OfxTypeHost")));
-	props.define("OfxPropAPIVersion", vec![Value::Int(1), Value::Int(4)]);
+	props.set_one("OfxPropType", Value::String(cs("OfxTypeImageEffectHost")));
+	props.define("OfxPropAPIVersion", vec![Value::Int(1), Value::Int(5)]);
 	props.set_one("OfxPropName", Value::String(cs("Quercus Video Editor")));
 	props.set_one("OfxPropLabel", Value::String(cs("Quercus Video Editor")));
 	props.set_one(
@@ -1688,6 +1674,8 @@ fn init_host_props(props: &PropertySet) {
 	props.set_one("OfxImageEffectHostPropIsBackground", Value::Int(0));
 	props.set_one("OfxParamHostPropSupportsStringAnimation", Value::Int(0));
 	props.set_one("OfxParamHostPropSupportsChoiceAnimation", Value::Int(0));
+	props.set_one("OfxParamHostPropSupportsStrChoice", Value::Int(1));
+	props.set_one("OfxParamHostPropSupportsStrChoiceAnimation", Value::Int(0));
 	props.set_one("OfxParamHostPropSupportsBooleanAnimation", Value::Int(0));
 	props.set_one("OfxParamHostPropSupportsCustomAnimation", Value::Int(0));
 	// Host support for custom interacts (viewer overlays).
@@ -1731,17 +1719,10 @@ fn init_host_props(props: &PropertySet) {
 	props.set_one("OfxPropHostOSHandle", Value::Pointer(ptr::null_mut()));
 	props.set_one(
 		"OfxImageEffectHostPropNativeOrigin",
-		Value::String(cs("OfxHostNativeOriginBottomLeft")),
+		Value::String(cs("kOfxImageEffectHostPropNativeOriginBottomLeft")),
 	);
 	// Sequential render: the plugin may choose freely (0 = not forced by the host).
 	props.set_one("OfxImageEffectPropSequentialRenderStatus", Value::Int(0));
-	// Frame threading level: fully thread-safe (the strongest tier short of
-	// kOfxImageEffectRenderUnsafe — rendering is driven serially inside a
-	// separate worker process with no shared state).
-	props.set_one(
-		"OfxImageEffectPropRenderThreadSafety",
-		Value::String(cs("OfxImageEffectRenderFullySafe")),
-	);
 	// GL capability declaration (M11 §4; ofxGPURender.h "OpenGL House Keeping":
 	// the host sets "true" in the descriptor).
 	props.set_one(PROP_GL_RENDER_SUPPORTED, Value::String(cs("true")));

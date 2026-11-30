@@ -385,8 +385,8 @@ impl ParamDef {
 	///    the double family gets increment=1.0/digits=2, plain type and canonical
 	///    coordinate system, 2D/3D append x/y/z dimension labels;
 	/// 4. type-specific (HS `addStandardParamProps`) — string single-line mode and
-	///    file-exists=1, choice pre-defines three empty option tables (so plugins never read an
-	///    unknown property), custom's interpolation pointer, the page child table, group open by default,
+	///    file-exists=1, choice pre-defines its standard option tables, custom's
+	///    interpolation pointer, the page child table, group open by default,
 	///    parametric's dimension=1/empty interact background/range (0,1); non-group/page types also get
 	///    the interact properties.
 	///
@@ -474,13 +474,9 @@ impl ParamDef {
 			}
 			TYPE_CHOICE => {
 				// Dimension 0: the option count is decided by the plugin's SetN.
-				// ChoiceEnum (enum value mapping) and ChoiceLabelOption (OFX 1.5
-				// per-value labels) also predefine empty arrays—so newer support
-				// libraries do not treat them as "unknown properties" (their
-				// strong read throws PropertyUnknownToHost → MissingHostFeature).
+				// ChoiceEnum is the standardized 1.5 enumeration mapping.
 				props.define(P_CHOICE_OPTION, vec![]);
-				props.define("OfxParamPropChoiceEnum", vec![]);
-				props.define("OfxParamPropChoiceLabelOption", vec![]);
+				props.define(P_CHOICE_ENUM, vec![]);
 			}
 			TYPE_CUSTOM => {
 				props.set_one(P_CUSTOM_INTERP, Value::Pointer(std::ptr::null_mut()));
