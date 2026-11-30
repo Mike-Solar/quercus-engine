@@ -150,6 +150,7 @@ impl Drop for Instance {
 			self.notify_destroy();
 		}
 		crate::suites::param::unregister_params_of(&self.props as *const _ as usize);
+		crate::suites::message::persistent_slot().clear(&self.props as *const _ as usize);
 	}
 }
 

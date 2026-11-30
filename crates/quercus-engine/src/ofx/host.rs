@@ -6,7 +6,7 @@
 use crate::ofx;
 use quercus_ofx_plugin::property;
 use quercus_render::procpool;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CString};
 use std::path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,10 @@ use crate::codec::{copy_str_out, str_arg};
 use quercus_ofx_plugin::host::Host;
 use quercus_ofx_plugin::node_factory;
 use quercus_ofx_plugin::progress::UiProgressReporter;
-use quercus_ofx_plugin::suites::message::{clear_all_persistent_messages, persistent_slot};
+use quercus_ofx_plugin::suites::message::{
+	clear_all_persistent_messages, persistent_slot, set_clear_persistent_message_handler,
+	set_handler, set_persistent_message_handler,
+};
 use quercus_ofx_plugin::suites::timeline::{self, ViewerTimeInfo};
 
 /// `kOfxPropLabel` (the label property on plugin descriptors and
@@ -295,15 +298,19 @@ pub unsafe extern "C" fn quercus_ofx_plugin_context_at(
 	copy_str_out(context, buf, buf_len)
 }
 
-/// Shuts the host down: clears persistent messages and notifies the GUI, sends
-/// destroyInstance to every live instance, then unloads the plugins. Registered
-/// instance ids stay allocated but inert (their render entry short-circuits).
+/// Shuts the host down: sends destroyInstance to every live instance and unloads
+/// the plugins, clears persistent messages and notifies the clear handler, then
+/// unregisters all message handlers. Registered instance ids stay allocated but
+/// inert (their render entry short-circuits).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_shutdown() {
 	ofx::interact::shutdown();
 	unsafe { quercus_ofx_set_progress_handler(None, None, ptr::null_mut()) };
 	Host::global().shutdown();
 	clear_all_persistent_messages();
+	set_handler(None, ptr::null_mut());
+	set_persistent_message_handler(None, ptr::null_mut());
+	set_clear_persistent_message_handler(None, ptr::null_mut());
 }
 
 /// Live instance count (leak diagnostic).

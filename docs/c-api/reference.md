@@ -5,7 +5,7 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6a43cb4805eb428644749e4c8cb2fbf4c7a7343044ec56574fd161f8454b20c6` |
+| Header SHA-256 | `2633242a2678bcab55740610d2337678fee87340c7bc2fec123ef4806946b1bc` |
 | Header lines | 1593 |
 | Functions | 748 |
 | Modules | 26 |
@@ -955,6 +955,21 @@ struct QuercusMediaIoVTable {
 };
 ```
 
+### `QuercusMessage`
+
+Caller-provided buffers for reading one persistent OFX message.
+
+```c
+struct QuercusMessage {
+    char* msg_type;
+    int32_t type_len;
+    char* id;
+    int32_t id_len;
+    char* content;
+    int32_t content_len;
+};
+```
+
 ### `QuercusOfxCurvePoint`
 
 No Rust SDK doc comment is available for this pod struct.
@@ -1102,21 +1117,6 @@ A time value and its frame rate (OTIO `RationalTime`).
 struct RationalTime {
     double value;
     double rate;
-};
-```
-
-### `RawMessage`
-
-ABI mirror of the engine's caller-provided message buffers.
-
-```c
-struct RawMessage {
-    char* msg_type;
-    int32_t type_len;
-    char* id;
-    int32_t id_len;
-    char* content;
-    int32_t content_len;
 };
 ```
 
@@ -1402,7 +1402,7 @@ Callbacks cross the ABI as plain C function pointers. `userdata` is passed throu
 No Rust SDK doc comment is available for this callback typedef.
 
 ```c
-typedef int32_t (*ClearPersistentMessageFn)(const void* handle);
+typedef int32_t (*ClearPersistentMessageFn)(const void* handle, void* userdata);
 ```
 
 ### `CommandFn`
@@ -3791,7 +3791,7 @@ bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double ke
 ```
 ### `quercus_ofx_get_plugin_message` — Reads one persistent message without taking ownership of the instance's registry handle. Returns `None` for an unknown instance or invalid index.
 ```c
-int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, RawMessage* buf);
+int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, QuercusMessage* buf);
 ```
 ### `quercus_ofx_get_plugin_message_count` — Reads an existing instance's persistent-message count without taking ownership of its registry handle.
 ```c
@@ -4075,7 +4075,7 @@ bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
 ```
 ### `quercus_ofx_set_clear_persistent_message_handler` — Registers the notification sent after persistent messages are cleared.
 ```c
-int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb);
+int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb, void* userdata);
 ```
 ### `quercus_ofx_set_message_handler` — Registers the one-shot message handler.
 ```c
