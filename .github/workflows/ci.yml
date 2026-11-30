@@ -153,11 +153,11 @@ jobs:
         shell: bash
         run: cargo test --workspace -- --test-threads=1
 
-      - name: Compile and build (Windows)
+      - name: Test (Windows)
         if: matrix.platform == 'windows'
-        shell: bash
+        shell: pwsh
         run: |
-          cargo test --workspace --no-run
+          cargo test --workspace -- --test-threads=1
           cargo build --workspace
 
       - name: C ABI header and docs checks (Linux)

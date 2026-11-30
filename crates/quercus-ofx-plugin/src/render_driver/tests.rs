@@ -70,7 +70,6 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
-	let in_args = unsafe { &*(in_args as *const PropertySet) };
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
 
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
@@ -89,13 +88,14 @@ unsafe extern "C" fn test_entry(
 	} else if action_name == crate::host::ACTION_IS_IDENTITY {
 		if let Some(Value::String(clip)) = inst_props.get("test.identity_clip", 0) {
 			if !clip.to_string_lossy().is_empty() {
-				out_args.set_one(crate::host::PROP_IS_IDENTITY, Value::String(clip.clone()));
+				out_args.set_one(crate::param::PROP_NAME, Value::String(clip.clone()));
 				if let Some(Value::Double(t)) = inst_props.get("test.identity_time", 0) {
 					out_args.set_one(crate::host::PROP_TIME, Value::Double(t));
 				}
 			}
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
+		let in_args = unsafe { &*(in_args as *const PropertySet) };
 		// GL failure injection: only for GL-mode render (in args carry OpenGLEnabled=1).
 		let gl_enabled = matches!(
 			in_args.get(crate::host::PROP_GL_ENABLED, 0),

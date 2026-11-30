@@ -49,6 +49,53 @@ fn default_paths_skip_home_entries_when_home_unset() {
 	);
 }
 
+#[test]
+fn ofx_1_5_property_contract() {
+	let props = PropertySet::new();
+	init_host_props(&props);
+	assert!(matches!(
+		props.get("OfxPropType", 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"OfxTypeImageEffectHost"
+	));
+	assert!(matches!(
+		props.get("OfxPropAPIVersion", 0),
+		Some(Value::Int(1))
+	));
+	assert!(matches!(
+		props.get("OfxPropAPIVersion", 1),
+		Some(Value::Int(5))
+	));
+	assert!(matches!(
+		props.get("OfxImageEffectHostPropNativeOrigin", 0),
+		Some(Value::String(ref value))
+			if value.to_bytes() == b"kOfxImageEffectHostPropNativeOriginBottomLeft"
+	));
+	assert!(matches!(
+		props.get("OfxParamHostPropSupportsStrChoice", 0),
+		Some(Value::Int(1))
+	));
+	assert!(matches!(
+		props.get("OfxParamHostPropSupportsStrChoiceAnimation", 0),
+		Some(Value::Int(0))
+	));
+	assert!(props
+		.get("OfxImageEffectPropRenderThreadSafety", 0)
+		.is_none());
+
+	let clip = crate::descriptor::ClipDescriptor::new("Source");
+	assert!(matches!(
+		clip.props.get(crate::descriptor::CLIP_FIELD_EXTRACTION, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"OfxFieldDoubled"
+	));
+
+	let choice = crate::param::ParamDef::new("choice", crate::param::TYPE_CHOICE);
+	assert!(choice.props.get("OfxParamPropChoiceOption", 0).is_none());
+	assert!(choice
+		.props
+		.get("OfxParamPropChoiceLabelOption", 0)
+		.is_none());
+}
+
 /// The dedupe record rejects an already-seen path and keeps first-seen
 /// order.
 #[test]
@@ -317,7 +364,14 @@ fn unloaded_plugin_actions_fail_without_touching_entry() {
 		.unloaded
 		.store(true, std::sync::atomic::Ordering::Release);
 	let empty = PropertySet::new();
-	let st = unsafe { plugin.call_action(ACTION_LOAD, std::ptr::null_mut(), &empty, &empty) };
+	let st = unsafe {
+		plugin.call_action(
+			ACTION_LOAD,
+			std::ptr::null_mut(),
+			Some(&empty),
+			Some(&empty),
+		)
+	};
 	assert_eq!(st, status::ERR_FATAL);
 	let st =
 		unsafe { plugin.call_entry(entry_ok, ACTION_LOAD, std::ptr::null_mut(), &empty, &empty) };

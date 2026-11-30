@@ -20,8 +20,8 @@
 //! Chain: scan the minimal test plugin's interact variant
 //! (org.quercus.test-plugin.interact, which at describe time declares
 //! kOfxImageEffectPluginPropOverlayInteractV2 → points at
-//! mainEntryInteract) → `new_interact` (sends kOfxActionNewInteract) →
-//! describe → create_instance → pen/key/idle events → draw (the host
+//! mainEntryInteract) → `new_interact` → describe → create_instance →
+//! pen/key/idle events → draw (the host
 //! gl_bridge keeps GL current; the plugin uses the Draw suite setColour +
 //! native GL to draw a known colour block) → read back and assert.
 //!
@@ -85,8 +85,7 @@ fn read_marker(path: &PathBuf) -> Vec<String> {
 		.collect()
 }
 
-/// Plugin without interact: new_interact → None (the main entry returns
-/// ReplyDefault for kOfxActionNewInteract and declares no overlay entry).
+/// Plugin without interact: new_interact → None when no overlay entry is declared.
 #[test]
 fn base_plugin_has_no_interact() {
 	common::with_host(|| {
@@ -143,7 +142,7 @@ fn interact_lifecycle_and_events() {
 		let _ = fs::remove_file(&marker);
 
 		// Lifecycle sequence (in order).
-		let seq = ["new_interact", "describe", "create", "destroy"];
+		let seq = ["describe", "create", "destroy"];
 		let pos: Vec<Option<usize>> = seq
 			.iter()
 			.map(|s| lines.iter().position(|l| l == s))
@@ -155,7 +154,7 @@ fn interact_lifecycle_and_events() {
 		let pos: Vec<usize> = pos.into_iter().map(|p| p.unwrap()).collect();
 		assert!(
 			pos.windows(2).all(|w| w[0] < w[1]),
-			"lifecycle order should be new_interact->describe->create->destroy: {lines:?}"
+			"lifecycle order should be describe->create->destroy: {lines:?}"
 		);
 
 		// pen events: real parameters (viewport position/canonical/pressure; C %g has no trailing zeros).

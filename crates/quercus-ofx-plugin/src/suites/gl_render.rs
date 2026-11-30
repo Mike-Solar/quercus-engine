@@ -51,12 +51,11 @@
 //!   [`crate::gl_bridge::create_input_texture`] (CPU frame → GL texture);
 //!   in CPU mode (no GL context) the CPU texture from [`crate::render`] is
 //!   kept. Texture format: under the end-to-end F32 constraint the pixel
-//!   depth follows the clip negotiation result (always F32); if the
-//!   `format` argument (kOfxImageEffectGLFormat*) requests components that
-//!   differ from the negotiated ones, phase 2 does not convert → Failed
-//!   (the spec requires "host ensures it gives the requested
-//!   format" — an explicit failure is better than silently returning the
-//!   wrong format). ofxGPURender.h notes that the host need not remap the
+//!   depth follows the clip negotiation result (always F32). The `format`
+//!   argument uses kOfxBitDepth* names: NULL and Float are accepted; other
+//!   standardized depths return kOfxStatErrUnsupported and unknown names
+//!   return kOfxStatErrValue because this F32 pipeline cannot satisfy them.
+//!   ofxGPURender.h notes that the host need not remap the
 //!   image to the plugin's requested bit depth per Clip Preferences, so
 //!   the plugin goes by the texture handle's PixelDepth/Components.
 //! - `flushResources`: the host does not cache GPU resources between
@@ -81,33 +80,16 @@ use crate::image::Image;
 use crate::property::{PropertySet, Value};
 use crate::suites::{status, tag};
 
-// ---- GL constants (ofxGPURender.h; the GLFormat strings are the canonical
-// OpenFX 1.4 names from ofxOpenGLRender.h — the vendored header is a stub that
-// omits them, so they are defined per the spec) ----
+// ---- GL constants (ofxGPURender.h) ----
 
 /// kOfxImageEffectPropOpenGLTextureIndex (ofxGPURender.h:135).
 pub(crate) const GL_TEXTURE_INDEX: &str = "OfxImageEffectPropOpenGLTextureIndex";
 /// kOfxImageEffectPropOpenGLTextureTarget (ofxGPURender.h:152).
 pub(crate) const GL_TEXTURE_TARGET: &str = "OfxImageEffectPropOpenGLTextureTarget";
 
-/// kOfxImageEffectGLFormatRGBA (ofxOpenGLRender.h 1.4).
-pub(crate) const GL_FORMAT_RGBA: &str = "OfxImageEffectGLFormatRGBA";
-/// kOfxImageEffectGLFormatRGB.
-pub(crate) const GL_FORMAT_RGB: &str = "OfxImageEffectGLFormatRGB";
-/// kOfxImageEffectGLFormatAlpha.
-pub(crate) const GL_FORMAT_ALPHA: &str = "OfxImageEffectGLFormatAlpha";
-/// kOfxImageEffectGLFormatLuminance.
-pub(crate) const GL_FORMAT_LUMINANCE: &str = "OfxImageEffectGLFormatLuminance";
-/// kOfxImageEffectGLFormatLuminanceAlpha.
-pub(crate) const GL_FORMAT_LUMINANCE_ALPHA: &str = "OfxImageEffectGLFormatLuminanceAlpha";
-
 /// GLenum value of GL_TEXTURE_2D (0x0DE1; the OpenGLTextureTarget
 /// property of a texture handle. A GL spec value, not an OFX macro).
 pub(crate) const GL_TEXTURE_2D: i32 = 0x0DE1;
-
-/// The non-premultiplied default value of
-/// kOfxImageEffectPropPreMultiplication.
-pub(crate) const PREMULT_NONE: &str = "OfxImagePreMultipliedNone";
 
 /// GL pixel-depth negotiation (ofxGPURender.h:65-89
 /// kOfxOpenGLPropPixelDepth): the list of GL-render bit depths the plugin
@@ -337,33 +319,23 @@ fn make_texture_props(
 	props
 }
 
-/// Texture request format → expected components (NULL/unknown → None =
-/// host's choice).
-///
-/// `format` is the kOfxImageEffectGLFormat* name requested by the plugin
-/// (may be NULL). Both RGBA and NULL map to `Some(Rgba)` (phase 2 always
-/// provides RGBA), RGB / ALPHA map to the corresponding component; the
-/// Luminance family has no matching `Components`, so it returns `None` like
-/// unknown formats. The caller uses `None` to skip the format check (`None`
-/// means "host's choice", not "request failed"); when a different
-/// component count was explicitly requested [`clip_load_texture`] returns
-/// Failed.
-fn format_components(format: Option<&str>) -> Option<crate::image::Components> {
+/// Validates the requested texture sample format against the F32 pipeline.
+/// NULL lets the host choose Float; standardized but unsupported depths are
+/// distinguished from names outside the OFX bit-depth contract.
+fn validate_format(format: Option<&str>) -> Result<(), c_int> {
 	match format {
-		Some(GL_FORMAT_RGBA) | None => Some(crate::image::Components::Rgba),
-		Some(GL_FORMAT_RGB) => Some(crate::image::Components::Rgb),
-		Some(GL_FORMAT_ALPHA) => Some(crate::image::Components::Alpha),
-		// Luminance family: phase 2 does not model it (no matching Components);
-		// the host uploads as RGBA and reports it faithfully — the format check
-		// takes the None branch.
-		Some(GL_FORMAT_LUMINANCE) | Some(GL_FORMAT_LUMINANCE_ALPHA) => None,
-		Some(_) => None,
+		None | Some("OfxBitDepthFloat") => Ok(()),
+		Some("OfxBitDepthNone")
+		| Some("OfxBitDepthByte")
+		| Some("OfxBitDepthShort")
+		| Some("OfxBitDepthHalf") => Err(status::ERR_UNSUPPORTED),
+		Some(_) => Err(status::ERR_VALUE),
 	}
 }
 
 /// clipLoadTexture: loads the clip's image at `time` as a GL texture.
 ///
-/// `format` is the requested texture format (kOfxImageEffectGLFormat*;
+/// `format` is the requested texture bit depth (kOfxBitDepth*;
 /// NULL = the host decides from the plugin's kOfxOpenGLPropPixelDepth —
 /// phase 2 is end-to-end F32). `region` (spec coordinates, nullable) is
 /// clipped to the clip's RoD — phase 2 supports only full frames (NULL); a
@@ -446,7 +418,11 @@ unsafe extern "C" fn clip_load_texture(
 				h,
 				crate::image::Components::Rgba,
 				gl.gl_pixel_depth,
-				&clip_string(c, "OfxImageEffectPropPreMultiplication", PREMULT_NONE),
+				&clip_string(
+					c,
+					"OfxImageEffectPropPreMultiplication",
+					crate::host::VALUE_PREMULTIPLIED,
+				),
 				clip_par(c),
 				scale,
 				(w as i32) * 4 * 4,
@@ -457,6 +433,17 @@ unsafe extern "C" fn clip_load_texture(
 			return Ok(());
 		}
 
+		let format = if format.is_null() {
+			None
+		} else {
+			Some(
+				unsafe { CStr::from_ptr(format) }
+					.to_str()
+					.map_err(|_| status::ERR_VALUE)?,
+			)
+		};
+		validate_format(format)?;
+
 		// Linux GPU zero-copy: the render driver has already imported this
 		// clip's input from the same Vulkan GPU memory as a GL texture; return
 		// the real name directly, skipping the fetch_image download and the
@@ -466,7 +453,11 @@ unsafe extern "C" fn clip_load_texture(
 			let tex = c
 				.input_texture_value()
 				.unwrap_or_else(crate::render::Texture::dummy);
-			let premult = clip_string(c, "OfxImageEffectPropPreMultiplication", PREMULT_NONE);
+			let premult = clip_string(
+				c,
+				"OfxImageEffectPropPreMultiplication",
+				crate::host::VALUE_PREMULTIPLIED,
+			);
 			let row_bytes = gl_w.saturating_mul(16);
 			let props = make_texture_props(
 				gl_w as f64,
@@ -491,25 +482,15 @@ unsafe extern "C" fn clip_load_texture(
 		if !region.is_null() {
 			return Err(status::FAILED);
 		}
-		let format = if format.is_null() {
-			None
-		} else {
-			unsafe { CStr::from_ptr(format) }.to_str().ok()
-		};
-
 		let image = c
 			.fetch_image(time, scale, None)
 			.map_err(|_| status::FAILED)?;
 		let components = image.components();
-		// A different component count was explicitly requested → phase 2 does
-		// not convert → Failed (the spec requires satisfying the request; a
-		// silent wrong format is worse than an explicit failure).
-		if let Some(expected) = format_components(format) {
-			if expected != components {
-				return Err(status::FAILED);
-			}
-		}
-		let premult = clip_string(c, "OfxImageEffectPropPreMultiplication", PREMULT_NONE);
+		let premult = clip_string(
+			c,
+			"OfxImageEffectPropPreMultiplication",
+			crate::host::VALUE_PREMULTIPLIED,
+		);
 
 		let (w, h) = (image_width(&image), image_height(&image));
 		if w <= 0.0 || h <= 0.0 {

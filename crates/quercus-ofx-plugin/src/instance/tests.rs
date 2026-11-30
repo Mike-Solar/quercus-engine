@@ -253,6 +253,37 @@ fn clip_preferences_wrong_out_types_fall_back() {
 	assert_eq!(prefs.field, "");
 }
 
+unsafe extern "C" fn entry_prefs_unpremultiplied(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	out_args: *mut c_void,
+) -> c_int {
+	if action_is(action, crate::host::ACTION_GET_CLIP_PREFERENCES) {
+		let out = unsafe { &*(out_args as *const PropertySet) };
+		out.set_one(
+			crate::host::PROP_PREMULT,
+			PropValue::String(cs("OfxImageAlphaUnPremultiplied")),
+		);
+	}
+	status::OK
+}
+
+#[test]
+fn clip_preferences_propagates_premultiplication() {
+	let inst = make_instance(
+		entry_prefs_unpremultiplied,
+		vec![clip("Source"), clip("Output")],
+	);
+	inst.get_clip_preferences().expect("negotiation");
+	for props in [&inst.props, &inst.clips[0].props, &inst.clips[1].props] {
+		assert_eq!(
+			prop_string(props, crate::host::PROP_PREMULT).as_deref(),
+			Some("OfxImageAlphaUnPremultiplied")
+		);
+	}
+}
+
 // ---- region of definition / interest ---------------------------------
 
 unsafe extern "C" fn entry_rod_ok(
@@ -340,10 +371,7 @@ unsafe extern "C" fn entry_identity_source(
 ) -> c_int {
 	if action_is(action, crate::host::ACTION_IS_IDENTITY) {
 		let out = unsafe { &*(out_args as *const PropertySet) };
-		out.set_one(
-			crate::host::PROP_IS_IDENTITY,
-			PropValue::String(cs("Source")),
-		);
+		out.set_one(crate::param::PROP_NAME, PropValue::String(cs("Source")));
 		out.set_one(crate::host::PROP_TIME, PropValue::Double(2.5));
 	}
 	status::OK
@@ -357,10 +385,7 @@ unsafe extern "C" fn entry_identity_time_int(
 ) -> c_int {
 	if action_is(action, crate::host::ACTION_IS_IDENTITY) {
 		let out = unsafe { &*(out_args as *const PropertySet) };
-		out.set_one(
-			crate::host::PROP_IS_IDENTITY,
-			PropValue::String(cs("Source")),
-		);
+		out.set_one(crate::param::PROP_NAME, PropValue::String(cs("Source")));
 		out.set_one(crate::host::PROP_TIME, PropValue::Int(3));
 	}
 	status::OK
@@ -840,9 +865,16 @@ fn new_interact_and_describe_paths() {
 	let inst = make_instance(entry_default, vec![]);
 	assert!(inst.new_interact().is_none());
 
-	// The main entry accepts NewInteract → creates; describe goes through the
-	// main entry.
+	// The main entry alone does not declare an interact.
 	let inst = make_instance(entry_ok, vec![]);
+	assert!(inst.new_interact().is_none());
+
+	// A declared overlay entry uses the official describe/create sequence.
+	let inst = make_instance(entry_ok, vec![]);
+	inst.plugin.descriptor.props.set_one(
+		crate::host::PROP_OVERLAY_INTERACT_V2,
+		PropValue::Pointer(entry_ok as *const () as *mut c_void),
+	);
 	let interact = inst.new_interact().expect("new_interact");
 	assert_eq!(inst.describe_interact(), status::OK);
 	assert!(inst.interact().is_some());
@@ -979,7 +1011,7 @@ fn trace_probe_branches() {
 		"untouched RoIs stay at the pre-defined zeros: {rois:?}"
 	);
 
-	// entry_ok leaves kOfxImageEffectPropIsIdentity empty: an OK action
+	// entry_ok leaves kOfxPropName empty: an OK action
 	// without an identity declaration means "not an identity".
 	assert!(
 		identity.expect("isIdentity answers OK").is_none(),

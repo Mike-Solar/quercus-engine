@@ -48,7 +48,7 @@ pub(crate) const CLIP_TEMPORAL_ACCESS: &str = "OfxImageEffectPropTemporalClipAcc
 /// kOfxImageEffectPropSupportsTiles.
 pub(crate) const CLIP_SUPPORTS_TILES: &str = "OfxImageEffectPropSupportsTiles";
 /// kOfxImageFieldDoubled (the FieldExtraction default).
-pub(crate) const CLIP_FIELD_DOUBLED: &str = "OfxImageFieldDoubled";
+pub(crate) const CLIP_FIELD_DOUBLED: &str = "OfxFieldDoubled";
 /// kOfxTypeClip.
 pub(crate) const CLIP_TYPE: &str = "OfxTypeClip";
 
