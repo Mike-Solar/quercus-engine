@@ -162,6 +162,12 @@ pub fn track_muted(p: &ProjectRef, track: NodeId) -> Option<bool> {
 	track_behavior(&g.graph, track).map(|t| t.muted)
 }
 
+/// A track's solo flag (`None` when the id is stale or not a track).
+pub fn track_solo(p: &ProjectRef, track: NodeId) -> Option<bool> {
+	let g = lock(p);
+	track_behavior(&g.graph, track).map(|t| t.solo)
+}
+
 /// A track's locked flag, or `None` when the id is stale or not a track.
 ///
 /// Timeline edit commands consult this flag before mutating a track, so
@@ -188,6 +194,14 @@ pub(crate) fn set_track_flag(
 			.ok_or_else(|| "set track flag: the node is not a track".to_string())?;
 		match field {
 			TrackFlag::Muted => t.muted,
+			TrackFlag::Solo => {
+				if t.kind != TrackType::Audio {
+					return Err(
+						"set track solo: solo is only supported on audio tracks".to_string()
+					);
+				}
+				t.solo
+			}
 			TrackFlag::Locked => t.locked,
 		}
 	};
@@ -207,6 +221,7 @@ pub(crate) fn set_track_flag(
 				{
 					match field {
 						TrackFlag::Muted => t.muted = value,
+						TrackFlag::Solo => t.solo = value,
 						TrackFlag::Locked => t.locked = value,
 					}
 				}
@@ -221,6 +236,7 @@ pub(crate) fn set_track_flag(
 				{
 					match field {
 						TrackFlag::Muted => t.muted = old,
+						TrackFlag::Solo => t.solo = old,
 						TrackFlag::Locked => t.locked = old,
 					}
 				}
@@ -235,6 +251,8 @@ pub(crate) fn set_track_flag(
 pub(crate) enum TrackFlag {
 	/// Muted (audio) / hidden (video, subtitle).
 	Muted,
+	/// Soloed (audio mixing isolation).
+	Solo,
 	/// Locked against clip edits.
 	Locked,
 }
@@ -243,6 +261,11 @@ pub(crate) enum TrackFlag {
 /// subtitle tracks this is the visibility (show/hide) toggle.
 pub fn set_track_muted(p: &ProjectRef, track: NodeId, muted: bool) -> Result<(), String> {
 	set_track_flag(p, track, TrackFlag::Muted, muted, "Set Track Muted")
+}
+
+/// Set a track's solo flag (undoable "Set Track Solo").
+pub fn set_track_solo(p: &ProjectRef, track: NodeId, solo: bool) -> Result<(), String> {
+	set_track_flag(p, track, TrackFlag::Solo, solo, "Set Track Solo")
 }
 
 /// Set a track's locked flag (undoable "Set Track Locked"). Locked tracks

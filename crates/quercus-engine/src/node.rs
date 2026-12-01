@@ -3804,6 +3804,34 @@ pub unsafe extern "C" fn quercus_track_muted(project: *const ProjectHandle, id: 
 		.unwrap_or(false)
 }
 
+/// Whether the track is soloed.
+///
+/// Soloed audio tracks isolate playback and export to the unmuted soloed
+/// tracks when any audio track in the sequence is soloed. Muted still takes
+/// precedence over solo.
+///
+/// # Returns
+///
+/// `false` for a null handle, an unknown/stale token, or a non-track node —
+/// which is also the value for a non-soloed track. Pair with
+/// `quercus_track_muted` and `quercus_track_locked`.
+///
+/// # Safety
+///
+/// `project` must be null or a live handle owned by the caller for the duration
+/// of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_track_solo(project: *const ProjectHandle, id: u64) -> bool {
+	node_id(id)
+		.and_then(|id| {
+			with_project(project, |p| {
+				behavior_as::<TrackBehavior>(p, id).map(|t| t.solo)
+			})
+			.flatten()
+		})
+		.unwrap_or(false)
+}
+
 /// Whether the track is locked.
 ///
 /// The flag is the editing guard read by the timeline operations
@@ -4190,11 +4218,13 @@ mod persist_tests {
 					.expect("track behavior");
 				track_behavior.height = 77.0;
 				track_behavior.muted = true;
+				track_behavior.solo = true;
 				track_behavior.locked = true;
 			});
 			assert_eq!(quercus_sequence_interlaced(project, sequence), 1);
 			assert_eq!(quercus_track_height(project, track), 77.0);
 			assert!(quercus_track_muted(project, track));
+			assert!(quercus_track_solo(project, track));
 			assert!(quercus_track_locked(project, track));
 
 			assert!(quercus_project_set_setting(

@@ -223,11 +223,13 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// track lists.
 ///
 /// `project` supplies the graph; `sequence` must be a sequence node (any other
-/// node yields an empty vector). Only audio track lists are walked; muted
-/// tracks, clips entirely outside `range` (no time overlap) and clips whose
-/// footage cannot be resolved are skipped. Each surviving clip carries its
-/// timeline in/out, media in point, gain/pan/fades and audio effects, with the
-/// preview media chosen by [`preview_media`].
+/// node yields an empty vector). Only audio track lists are walked; when any
+/// audio track has `solo == true`, only unmuted soloed tracks contribute,
+/// otherwise all unmuted audio tracks contribute (`muted` always takes
+/// precedence over `solo`). Clips entirely outside `range` (no time overlap)
+/// and clips whose footage cannot be resolved are skipped. Each surviving clip
+/// carries its timeline in/out, media in point, gain/pan/fades and audio
+/// effects, with the preview media chosen by [`preview_media`].
 ///
 /// # Returns
 ///
@@ -242,6 +244,7 @@ fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<M
 	else {
 		return Vec::new();
 	};
+	let any_solo = quercus_node::track::any_audio_track_solo(&project.graph, &sequence.track_lists);
 	let mut clips = Vec::new();
 	for list_id in &sequence.track_lists {
 		let Some(list) = project
@@ -264,7 +267,7 @@ fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<M
 			else {
 				continue;
 			};
-			if track.muted {
+			if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
 				continue;
 			}
 			for block_id in &track.blocks {
@@ -431,4 +434,146 @@ pub(crate) fn render_sequence_audio(
 		sequence_audio_params(&guard, sequence)
 	};
 	render_audio(project, sequence, range, sample_rate, channel_layout)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use quercus_core::Rational;
+	use quercus_node::footage::StreamInfo;
+
+	fn setup_two_track_project() -> (sync::Arc<sync::Mutex<Project>>, NodeId, NodeId, NodeId) {
+		let project_ref = Project::new();
+		let (sequence, track1, track2) = {
+			let mut project = project_ref.lock().unwrap();
+			let (sc, sb) = SequenceBehavior::create();
+			let sequence = project.graph.add_node(sc, sb);
+			let (lc, lb) = TrackListBehavior::create();
+			let list = project.graph.add_node(lc, lb);
+			let (t1c, t1b) = TrackBehavior::create();
+			let track1 = project.graph.add_node(t1c, t1b);
+			let (t2c, t2b) = TrackBehavior::create();
+			let track2 = project.graph.add_node(t2c, t2b);
+
+			let add_clip = |project: &mut Project, track: NodeId, name: &str| {
+				let (fc, fb) = FootageBehavior::create();
+				let footage = project.graph.add_node(fc, fb);
+				if let Some(f) = project
+					.graph
+					.get_mut(footage)
+					.and_then(|e| e.behavior.as_any_mut())
+					.and_then(|a| a.downcast_mut::<FootageBehavior>())
+				{
+					f.filename = name.to_string();
+					f.streams.push(StreamInfo {
+						index: 1,
+						is_video: false,
+						video: None,
+						audio: None,
+						duration: Rational::new(5, 1),
+					});
+				}
+				let (cc, cb) = quercus_node::block::clip_create();
+				let clip = project.graph.add_node(cc, cb);
+				if let Some(c) = project
+					.graph
+					.get_mut(clip)
+					.and_then(|e| e.behavior.as_any_mut())
+					.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
+				{
+					c.core.range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+				}
+				let _ = project.graph.connect(
+					footage,
+					clip,
+					quercus_node::block::clip_input::TEXTURE_INPUT,
+					-1,
+				);
+				if let Some(t) = project
+					.graph
+					.get_mut(track)
+					.and_then(|e| e.behavior.as_any_mut())
+					.and_then(|a| a.downcast_mut::<TrackBehavior>())
+				{
+					t.blocks.push(clip);
+				}
+			};
+
+			for (track, name) in [(track1, "track1.wav"), (track2, "track2.wav")] {
+				if let Some(t) = project
+					.graph
+					.get_mut(track)
+					.and_then(|e| e.behavior.as_any_mut())
+					.and_then(|a| a.downcast_mut::<TrackBehavior>())
+				{
+					t.kind = TrackType::Audio;
+				}
+				add_clip(&mut project, track, name);
+			}
+			if let Some(l) = project
+				.graph
+				.get_mut(list)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<TrackListBehavior>())
+			{
+				l.kind = TrackType::Audio;
+				l.tracks = vec![track1, track2];
+			}
+			if let Some(s) = project
+				.graph
+				.get_mut(sequence)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<SequenceBehavior>())
+			{
+				s.track_lists = vec![list];
+			}
+			(sequence, track1, track2)
+		};
+		(project_ref, sequence, track1, track2)
+	}
+
+	#[test]
+	fn audio_montage_respects_solo_and_mute_precedence() {
+		let (project_ref, sequence, track1, track2) = setup_two_track_project();
+		let range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+		let names = || -> Vec<String> {
+			let p = project_ref.lock().unwrap();
+			audio_montage(&p, sequence, range)
+				.into_iter()
+				.map(|c| c.filename)
+				.collect()
+		};
+		let set_flags = |id: NodeId, muted: bool, solo: bool| {
+			let mut p = project_ref.lock().unwrap();
+			let t = p
+				.graph
+				.get_mut(id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t.muted = muted;
+			t.solo = solo;
+		};
+
+		// No solo: both unmuted tracks play; muting track1 drops only track1.
+		assert_eq!(names(), vec!["track1.wav", "track2.wav"]);
+		set_flags(track1, true, false);
+		assert_eq!(names(), vec!["track2.wav"]);
+
+		// Solo track1 while track2 is unmuted: only track1 plays if unmuted.
+		set_flags(track1, false, true);
+		assert_eq!(names(), vec!["track1.wav"]);
+
+		// Multiple solos: both unmuted soloed tracks play.
+		set_flags(track2, false, true);
+		assert_eq!(names(), vec!["track1.wav", "track2.wav"]);
+
+		// Muted overrides solo, while solo mode still silences unsoloed track2.
+		set_flags(track2, false, false);
+		set_flags(track1, true, true);
+		assert!(names().is_empty());
+	}
 }

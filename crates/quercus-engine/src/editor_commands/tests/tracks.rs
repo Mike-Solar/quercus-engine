@@ -26,10 +26,13 @@ pub(crate) fn track_flag_setters_toggle_and_undo() {
 	let (project, _seq, track) = project_with_track(TrackType::Video);
 
 	assert_eq!(track_muted(&project, track), Some(false));
+	assert_eq!(track_solo(&project, track), Some(false));
 	assert_eq!(track_locked(&project, track), Some(false));
 
 	set_track_muted(&project, track, true).expect("mute the track");
 	assert_eq!(track_muted(&project, track), Some(true));
+	assert!(set_track_solo(&project, track, true).is_err());
+	assert_eq!(track_solo(&project, track), Some(false));
 	set_track_locked(&project, track, true).expect("lock the track");
 	assert_eq!(track_locked(&project, track), Some(true));
 
@@ -39,6 +42,14 @@ pub(crate) fn track_flag_setters_toggle_and_undo() {
 	assert_eq!(track_muted(&project, track), Some(false));
 	quercus_undo::global::redo().unwrap();
 	assert_eq!(track_muted(&project, track), Some(true));
+
+	let (audio_project, _audio_seq, audio_track) = project_with_track(TrackType::Audio);
+	set_track_solo(&audio_project, audio_track, true).expect("solo the audio track");
+	assert_eq!(track_solo(&audio_project, audio_track), Some(true));
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(track_solo(&audio_project, audio_track), Some(false));
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(track_solo(&audio_project, audio_track), Some(true));
 	quercus_undo::global::clear().unwrap();
 }
 
@@ -51,6 +62,7 @@ pub(crate) fn track_flag_setter_noop_when_unchanged() {
 	let before = quercus_undo::global::count().unwrap();
 
 	set_track_muted(&project, track, false).expect("mute already false");
+	set_track_solo(&project, track, false).expect("solo already false");
 	set_track_locked(&project, track, false).expect("lock already false");
 	assert_eq!(quercus_undo::global::count().unwrap(), before);
 	quercus_undo::global::clear().unwrap();
@@ -132,6 +144,7 @@ pub(crate) fn track_flag_setters_reject_non_tracks() {
 	quercus_undo::global::clear().unwrap();
 	let (project, seq, _track) = project_with_track(TrackType::Video);
 	assert!(set_track_muted(&project, seq, true).is_err());
+	assert!(set_track_solo(&project, seq, true).is_err());
 	assert!(set_track_locked(&project, seq, true).is_err());
 	quercus_undo::global::clear().unwrap();
 }

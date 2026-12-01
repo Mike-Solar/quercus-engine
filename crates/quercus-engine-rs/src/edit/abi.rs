@@ -89,6 +89,7 @@ pub(crate) enum QuercusEditOp {
 	SwitchMulticam,
 	CreateMulticamSequence,
 	CreateNode,
+	SetTrackSolo,
 }
 
 impl QuercusEditOp {

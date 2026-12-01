@@ -96,6 +96,7 @@ pub enum QuercusEditOp {
 	SwitchMulticam,
 	CreateMulticamSequence,
 	CreateNode,
+	SetTrackSolo,
 }
 
 impl QuercusEditOp {
@@ -103,7 +104,7 @@ impl QuercusEditOp {
 	/// [`QuercusEditOp`].
 	///
 	/// The numeric values follow the enum's declaration order: 0 = `AddTrack` through
-	/// 74 = `CreateNode`, contiguous and append-only (the SDK mirror depends on the
+	/// 75 = `SetTrackSolo`, contiguous and append-only (the SDK mirror depends on the
 	/// numbering, so new operations must be appended, never inserted). Returns `None`
 	/// for any value outside that range; the FFI entry point turns that into an error
 	/// result instead of dispatching.
@@ -184,6 +185,7 @@ impl QuercusEditOp {
 			72 => Self::SwitchMulticam,
 			73 => Self::CreateMulticamSequence,
 			74 => Self::CreateNode,
+			75 => Self::SetTrackSolo,
 			_ => return None,
 		})
 	}

@@ -69,6 +69,8 @@ pub struct TrackBehavior {
 	pub blocks: Vec<NodeId>,
 	/// Muted flag.
 	pub muted: bool,
+	/// Solo flag (audio tracks).
+	pub solo: bool,
 	/// Locked flag.
 	pub locked: bool,
 	/// Height in internal units (C++ `track_height_`).
@@ -126,14 +128,15 @@ impl TrackBehavior {
 	/// New track of the given type.
 	///
 	/// `kind` sets the media type. The track starts empty: no blocks, not
-	/// muted, not locked, [`DEFAULT_HEIGHT_INTERNAL`] high, index 0 and not
-	/// attached to a track list (the owning list sets `index` and
+	/// muted, not soloed, not locked, [`DEFAULT_HEIGHT_INTERNAL`] high, index 0
+	/// and not attached to a track list (the owning list sets `index` and
 	/// `track_list` when it inserts the track).
 	pub fn new(kind: TrackType) -> Self {
 		TrackBehavior {
 			kind,
 			blocks: Vec::new(),
 			muted: false,
+			solo: false,
 			locked: false,
 			height: DEFAULT_HEIGHT_INTERNAL,
 			index: 0,
@@ -424,6 +427,7 @@ impl NodeBehavior for TrackBehavior {
 			kind: self.kind,
 			blocks: self.blocks.clone(),
 			muted: self.muted,
+			solo: self.solo,
 			locked: self.locked,
 			height: self.height,
 			index: self.index,
@@ -439,6 +443,7 @@ impl NodeBehavior for TrackBehavior {
 		writer.text_element("type", &self.kind.to_c().to_string());
 		writer.text_element("index", &self.index.to_string());
 		writer.text_element("muted", if self.muted { "1" } else { "0" });
+		writer.text_element("solo", if self.solo { "1" } else { "0" });
 		writer.text_element("locked", if self.locked { "1" } else { "0" });
 		writer.text_element("height", &format!("{}", self.height));
 		if let Some(tl) = self.track_list {
@@ -479,6 +484,7 @@ impl NodeBehavior for TrackBehavior {
 						.unwrap_or(self.index)
 				}
 				"muted" => self.muted = reader.read_element_text().trim() == "1",
+				"solo" => self.solo = reader.read_element_text().trim() == "1",
 				"locked" => self.locked = reader.read_element_text().trim() == "1",
 				"height" => {
 					self.height = reader
@@ -619,4 +625,65 @@ impl NodeBehavior for TrackListBehavior {
 pub trait TrackRange {
 	/// Total length of `track`.
 	fn length(&self, track: NodeId) -> quercus_core::Rational;
+}
+
+/// Whether any audio track in `track_lists` has `solo == true`.
+pub fn any_audio_track_solo(graph: &crate::graph::Graph, track_lists: &[NodeId]) -> bool {
+	track_lists.iter().filter(|id| id.valid()).any(|list_id| {
+		let Some(list) = graph
+			.get(*list_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<TrackListBehavior>())
+		else {
+			return false;
+		};
+		list.kind == TrackType::Audio
+			&& list.tracks.iter().any(|track_id| {
+				graph
+					.get(*track_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|behavior| behavior.downcast_ref::<TrackBehavior>())
+					.is_some_and(|track| track.solo)
+			})
+	})
+}
+
+/// Whether an audio track contributes to the mix given whether any audio
+/// track in the sequence is soloed.
+///
+/// Solo/mute precedence:
+/// - A muted track is always silent, even when also soloed (`muted` overrides `solo`).
+/// - When one or more audio tracks in the sequence have `solo == true` (`any_solo`),
+///   only unmuted soloed tracks contribute.
+/// - When no audio track is soloed (`!any_solo`), all unmuted tracks contribute.
+pub fn is_audio_track_audible(muted: bool, solo: bool, any_solo: bool) -> bool {
+	!muted && (!any_solo || solo)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::is_audio_track_audible;
+
+	#[test]
+	fn audio_track_audibility_truth_table() {
+		let cases = [
+			// (muted, solo, any_solo, expected)
+			(false, false, false, true),
+			(true, false, false, false),
+			(false, false, true, false),
+			(true, false, true, false),
+			(false, true, true, true),
+			(true, true, true, false),
+			// Degenerate inputs where solo=true is passed with any_solo=false.
+			(false, true, false, true),
+			(true, true, false, false),
+		];
+		for (muted, solo, any_solo, expected) in cases {
+			assert_eq!(
+				is_audio_track_audible(muted, solo, any_solo),
+				expected,
+				"muted={muted}, solo={solo}, any_solo={any_solo}"
+			);
+		}
+	}
 }

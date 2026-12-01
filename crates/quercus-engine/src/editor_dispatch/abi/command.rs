@@ -45,6 +45,10 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			track: p.a,
 			muted: p.enabled,
 		},
+		QuercusEditOp::SetTrackSolo => EditCommand::SetTrackSolo {
+			track: p.a,
+			solo: p.enabled,
+		},
 		QuercusEditOp::SetTrackLocked => EditCommand::SetTrackLocked {
 			track: p.a,
 			locked: p.enabled,

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 61 POD structs, 15 enums, 748 functions. */
+/* 61 POD structs, 15 enums, 749 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -167,6 +167,7 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_SWITCHMULTICAM 72U
 #define QUERCUS_EDITOP_CREATEMULTICAMSEQUENCE 73U
 #define QUERCUS_EDITOP_CREATENODE 74U
+#define QUERCUS_EDITOP_SETTRACKSOLO 75U
 typedef enum NodeCategory {
     QUERCUS_NODECATEGORY_OUTPUT = 0,
     QUERCUS_NODECATEGORY_EFFECT = 1,
@@ -1557,6 +1558,7 @@ bool quercus_track_locked(const void* project, uint64_t id);
 bool quercus_track_muted(const void* project, uint64_t id);
 bool quercus_track_replace_block(const void* project, uint64_t track, uint64_t old, uint64_t new_);
 bool quercus_track_ripple_remove_block(const void* project, uint64_t track, uint64_t block);
+bool quercus_track_solo(const void* project, uint64_t id);
 int32_t quercus_tracklist_kind(const void* project, uint64_t id);
 uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t index);
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
