@@ -1978,3 +1978,104 @@ fn h264_crf_and_cqp_quality_controls_file_size() {
 	);
 	assert!(prores_len > 0);
 }
+
+#[test]
+fn retrieve_audio_resampled_chunks_stay_contiguous_and_keep_carry_remainder() {
+	let path = std::env::temp_dir().join(format!(
+		"quercuscodec_resampled_chunks_{}.mp4",
+		std::process::id()
+	));
+	let _ = std::fs::remove_file(&path);
+	crate::testmedia::write_test_clip(&path, 64, 64, 10, 10).expect("write clip");
+
+	let stream = CodecStream::with_block(path.to_string_lossy().into_owned(), 1, None);
+	let d = FFmpegDecoder::new();
+	d.open(&stream).expect("open audio");
+
+	// Pass 1: 10 contiguous 0.1s chunks resampled 48k -> 44.1k stay on 1 seek without glitches.
+	let mut full = Vec::with_capacity(44_100 * 2);
+	for i in 0..10i64 {
+		let range = TimeRange::new(Rational::new(i, 10), Rational::new(i + 1, 10));
+		let frames = ((range.out().to_f64() * 44_100.0).round()
+			- (range.in_().to_f64() * 44_100.0).round()) as usize;
+		let mut chunk = vec![0f32; frames * 2];
+		assert_eq!(
+			d.retrieve_audio(&mut chunk, &range, 44_100, 0x3).unwrap(),
+			RetrieveAudioStatus::Success
+		);
+		full.extend_from_slice(&chunk);
+	}
+	assert_eq!(d.audio_seek_count(), 1, "10 contiguous chunks must not re-seek");
+	assert_eq!(full.len(), 44_100 * 2);
+	let start = (0.05 * 44_100.0) as usize;
+	let end = (0.95 * 44_100.0) as usize;
+	let mut max_delta = 0.0f32;
+	for f in (start + 1)..end {
+		max_delta = max_delta.max((full[f * 2] - full[(f - 1) * 2]).abs());
+	}
+	assert!(
+		max_delta < 0.15,
+		"chunked 48k->44.1k resampling discontinuity: {max_delta}"
+	);
+
+	// Pass 2: short contiguous chunk smaller than `carry` returns early without clobbering remainder,
+	// and changing channel layout triggers a fresh seek instead of leaving a silence hole.
+	let mut c1 = vec![0f32; 221 * 2];
+	d.retrieve_audio(
+		&mut c1,
+		&TimeRange::new(Rational::new(0, 1), Rational::new(221, 44_100)),
+		44_100,
+		0x3,
+	)
+	.unwrap();
+	let seeks_before_carry = d.audio_seek_count();
+	let mut c2 = vec![0f32; 221 * 2];
+	d.retrieve_audio(
+		&mut c2,
+		&TimeRange::new(Rational::new(221, 44_100), Rational::new(442, 44_100)),
+		44_100,
+		0x3,
+	)
+	.unwrap();
+	let mut c3 = vec![0f32; 1764 * 2];
+	d.retrieve_audio(
+		&mut c3,
+		&TimeRange::new(Rational::new(442, 44_100), Rational::new(2206, 44_100)),
+		44_100,
+		0x3,
+	)
+	.unwrap();
+	assert_eq!(
+		d.audio_seek_count(),
+		seeks_before_carry,
+		"short carry-satisfied chunk and follower must stay contiguous"
+	);
+	let stitched: Vec<f32> = c1.iter().chain(&c2).chain(&c3).copied().collect();
+	for f in 1..2206 {
+		let d_step = (stitched[f * 2] - stitched[(f - 1) * 2]).abs();
+		assert!(
+			d_step < 0.15,
+			"short-carry boundary jump at frame {f}: {d_step}"
+		);
+	}
+
+	let mut mono_next = vec![0f32; 4410];
+	d.retrieve_audio(
+		&mut mono_next,
+		&TimeRange::new(Rational::new(2206, 44_100), Rational::new(6616, 44_100)),
+		44_100,
+		0x4,
+	)
+	.unwrap();
+	assert!(
+		d.audio_seek_count() > seeks_before_carry,
+		"changing output format at contiguous timestamp must re-seek"
+	);
+	assert!(
+		mono_next[..64].iter().any(|s| s.abs() > 1e-3),
+		"format change after carry must not leave leading silence"
+	);
+
+	d.close().expect("close");
+	let _ = std::fs::remove_file(&path);
+}

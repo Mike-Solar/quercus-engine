@@ -491,6 +491,12 @@ impl TaskBehavior for ExportTask {
 			force.force_channel_count = 4; // RGBA
 		}
 		self.render.force_params = force;
+		if self.encoding_params.audio_enabled {
+			self.render.set_audio_params(
+				self.encoding_params.audio_sample_rate,
+				self.encoding_params.audio_channel_layout,
+			);
+		}
 		self.render.set_render_inputs(
 			0, // RenderMode::k_online
 			self.encoding_params.audio_enabled,
