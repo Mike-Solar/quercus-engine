@@ -23,9 +23,10 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::clip::ClipInstance;
-use crate::host::Plugin;
+use crate::host::{Plugin, PROP_CUDA_RENDER_ENABLED, PROP_CUDA_STREAM, PROP_GL_ENABLED};
 use crate::param::ParamSetInstance;
-use crate::property::PropertySet;
+use crate::property::{PropertySet, Value};
+use crate::suites::{status, tag};
 
 /// Edit-transaction state for paramEditBegin/End (undo grouping). Corresponds
 /// to `edit_depth_`/`edit_command_` in C++
@@ -89,6 +90,17 @@ pub struct RenderScale {
 	pub x: f64,
 	/// Render scale on the y axis.
 	pub y: f64,
+}
+
+/// Pixel representation selected for the current render action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderMode {
+	/// `OfxImagePropData` points to host CPU memory.
+	Cpu,
+	/// Images are accessed through the OpenGL render suite.
+	OpenGl,
+	/// `OfxImagePropData` points to CUDA device memory.
+	Cuda,
 }
 
 /// A plugin instance. `Arc<RefBox<Instance>>` owns the lifetime (`RefBox` is
@@ -637,15 +649,15 @@ impl Instance {
 		}
 	}
 
-	/// Assembles the in args for the render action (shared by the CPU/GL
-	/// paths).
+	/// Assembles the in args for the render action (shared by CPU/GL/CUDA).
 	///
 	/// `time` is the effect time (seconds), `scale` is the render scale
 	/// (x/y), and `window` is the render window in pixel coordinates
 	/// (rounded to `Int×4` — the support library type-checks the render
 	/// in-args, and a Double would fail validation); when `gl_enabled` is
-	/// true, `kOfxImageEffectPropOpenGLEnabled=1` is written as well
-	/// (ofxGPURender.h:117).
+	/// `mode` determines `OpenGLEnabled` and `CudaEnabled`. `cuda_stream` is
+	/// written only in CUDA mode when it is non-null; the caller has already
+	/// negotiated stream support with the current instance.
 	///
 	/// Fixed flags such as sequentialRender/interactive/draft and the Natron
 	/// compatibility property (`NatronOfxPropNativeOverlays=0`) are filled in
@@ -655,7 +667,8 @@ impl Instance {
 		time: f64,
 		scale: RenderScale,
 		window: OfxRectD,
-		gl_enabled: bool,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
 	) -> PropertySet {
 		use crate::host::{
 			PROP_FIELD_TO_RENDER, PROP_INTERACTIVE_RENDER, PROP_NO_SPATIAL_AWARENESS,
@@ -694,10 +707,33 @@ impl Instance {
 		// (0 = the host does not support native overlays — the plugin takes its
 		// own fallback path accordingly).
 		in_args.set_one("NatronOfxPropNativeOverlays", Value::Int(0));
-		if gl_enabled {
-			in_args.set_one(crate::host::PROP_GL_ENABLED, Value::Int(1));
-		}
+		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
+	}
+
+	fn set_render_mode_args(
+		in_args: &PropertySet,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) {
+		// Keep the two enable flags explicit and mutually exclusive for the
+		// three image-delivery modes used by this driver. CudaStream has no
+		// meaning outside a CUDA action and an absent stream is different
+		// from a present null pointer in the OFX contract.
+		let (gl_enabled, cuda_enabled) = match mode {
+			RenderMode::Cpu => (0, 0),
+			RenderMode::OpenGl => (1, 0),
+			RenderMode::Cuda => (0, 1),
+		};
+		in_args.set_one(PROP_GL_ENABLED, Value::Int(gl_enabled));
+		in_args.set_one(PROP_CUDA_RENDER_ENABLED, Value::Int(cuda_enabled));
+		if mode == RenderMode::Cuda {
+			if let Some(stream) = cuda_stream {
+				if !stream.is_null() {
+					in_args.set_one(PROP_CUDA_STREAM, Value::Pointer(stream));
+				}
+			}
+		}
 	}
 
 	/// render action (CPU path). `output` is the output image already
@@ -719,7 +755,7 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let in_args = Self::render_in_args(time, scale, window, false);
+		let in_args = Self::render_in_args(time, scale, window, RenderMode::Cpu, None);
 
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
@@ -807,7 +843,7 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let in_args = Self::render_in_args(time, scale, window, true);
+		let in_args = Self::render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
@@ -1027,7 +1063,7 @@ impl Instance {
 	/// GL-mode variant [`Instance::begin_sequence_render_gl`] additionally
 	/// carries kOfxImageEffectPropOpenGLEnabled (ofxGPURender.h:117).
 	pub fn begin_sequence_render(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.begin_sequence_inner(range, false)
+		self.begin_sequence_inner(range, RenderMode::Cpu, None)
 	}
 
 	/// `beginSequenceRender` in GL mode.
@@ -1042,7 +1078,26 @@ impl Instance {
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
 	pub fn begin_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.begin_sequence_inner(range, true)
+		self.begin_sequence_inner(range, RenderMode::OpenGl, None)
+	}
+
+	/// `beginSequenceRender` in CUDA mode.
+	///
+	/// Same as [`Instance::begin_sequence_render`], except that the in args
+	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`
+	/// for pairing around the CUDA render path. `range`
+	/// is the `[min, max]` frame range of this sequence render.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// status other than OK.
+	pub fn begin_sequence_render_cuda(
+		&self,
+		range: OfxRangeD,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
+		self.begin_sequence_inner(range, RenderMode::Cuda, cuda_stream)
 	}
 
 	/// Common implementation of `beginSequenceRender` (shared by CPU/GL).
@@ -1058,19 +1113,21 @@ impl Instance {
 	/// status other than OK; `sequence_range` has already been written at
 	/// that point, so the caller should still invoke the matching end to
 	/// clean up.
-	fn begin_sequence_inner(&self, range: OfxRangeD, gl_enabled: bool) -> crate::error::Result<()> {
+	fn begin_sequence_inner(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_BEGIN_SEQUENCE;
 
-		let in_args = Self::sequence_in_args(range, gl_enabled);
+		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 		self.sequence_range
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.replace(range);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin.call_action(
@@ -1080,7 +1137,7 @@ impl Instance {
 				Some(&out),
 			)
 		};
-		if stat != crate::suites::status::OK {
+		if stat != status::OK {
 			return Err(crate::error::Error::Failed(format!(
 				"beginSequenceRender failed: {stat}"
 			)));
@@ -1092,10 +1149,14 @@ impl Instance {
 	///
 	/// `range` is the `[min, max]` frame range of the sequence render
 	/// (written to `kOfxImageEffectPropFrameRange`, Double×2); when
-	/// `gl_enabled` is true, `kOfxImageEffectPropOpenGLEnabled=1` is added.
+	/// `mode` determines the OpenGL/CUDA enable flags and optional stream.
 	/// frameStep is fixed at 1.0, renderScale at 1/1 and sequentialRender at
 	/// 1 (the in args contract of HS: ofxhImageEffect.cpp:473-513).
-	fn sequence_in_args(range: OfxRangeD, gl_enabled: bool) -> PropertySet {
+	fn sequence_in_args(
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> PropertySet {
 		use crate::host::{
 			PROP_FRAME_RANGE, PROP_FRAME_STEP, PROP_RENDER_SCALE, PROP_SEQUENTIAL_RENDER,
 		};
@@ -1112,9 +1173,7 @@ impl Instance {
 			vec![Value::Double(1.0), Value::Double(1.0)],
 		);
 		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(1));
-		if gl_enabled {
-			in_args.set_one(crate::host::PROP_GL_ENABLED, Value::Int(1));
-		}
+		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
 	}
 
@@ -1130,7 +1189,7 @@ impl Instance {
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.end_sequence_inner(range, false)
+		self.end_sequence_inner(range, RenderMode::Cpu, None)
 	}
 
 	/// `endSequenceRender` in GL mode.
@@ -1144,7 +1203,25 @@ impl Instance {
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.end_sequence_inner(range, true)
+		self.end_sequence_inner(range, RenderMode::OpenGl, None)
+	}
+
+	/// `endSequenceRender` in CUDA mode.
+	///
+	/// Same as [`Instance::end_sequence_render`], except that the in args
+	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`;
+	/// `range` and `cuda_stream` should match the CUDA begin.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// status other than OK.
+	pub fn end_sequence_render_cuda(
+		&self,
+		range: OfxRangeD,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
+		self.end_sequence_inner(range, RenderMode::Cuda, cuda_stream)
 	}
 
 	/// Common implementation of `endSequenceRender` (shared by CPU/GL).
@@ -1157,10 +1234,15 @@ impl Instance {
 	///
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
-	fn end_sequence_inner(&self, range: OfxRangeD, gl_enabled: bool) -> crate::error::Result<()> {
+	fn end_sequence_inner(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_END_SEQUENCE;
 
-		let in_args = Self::sequence_in_args(range, gl_enabled);
+		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 
 		let inst_handle = crate::suites::tag::make(
 			&self.props as *const PropertySet,

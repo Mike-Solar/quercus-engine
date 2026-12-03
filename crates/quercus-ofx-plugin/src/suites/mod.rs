@@ -82,6 +82,10 @@ pub mod status {
 	pub const REPLY_NO: i32 = 13;
 	/// kOfxStatReplyDefault.
 	pub const REPLY_DEFAULT: i32 = 14;
+	/// kOfxStatGPUOutOfMemory
+	pub const GPU_OUT_OF_MEMORY: i32 = 1001;
+	/// kOfxStatGPUOutOfMemory
+	pub const GPU_RENDER_FAILED: i32 = 1002;
 }
 
 /// Handle convention: every OFX handle handed to a plugin = the address of the
