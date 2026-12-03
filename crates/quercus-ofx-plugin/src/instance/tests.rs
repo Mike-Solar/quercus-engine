@@ -483,13 +483,79 @@ fn render_paths_and_progress_reporters() {
 	assert!(inst.render(0.0, scale(), window(), out_image()).is_err());
 
 	// in-args: both GL switch states.
-	let gl = Instance::render_in_args(0.0, scale(), window(), true);
+	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
 	assert!(matches!(
 		gl.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(1))
 	));
-	let cpu = Instance::render_in_args(0.0, scale(), window(), false);
-	assert!(cpu.get(crate::host::PROP_GL_ENABLED, 0).is_none());
+	let cpu = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, None);
+	assert!(matches!(
+		cpu.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(0))
+	));
+}
+
+fn assert_render_mode_args(
+	props: &PropertySet,
+	gl: i32,
+	cuda: i32,
+	expected_stream: Option<*mut c_void>,
+) {
+	assert!(matches!(
+		props.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(value)) if value == gl
+	));
+	assert!(matches!(
+		props.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0),
+		Some(PropValue::Int(value)) if value == cuda
+	));
+	match expected_stream {
+		Some(stream) => assert!(matches!(
+			props.get(crate::host::PROP_CUDA_STREAM, 0),
+			Some(PropValue::Pointer(value)) if value == stream
+		)),
+		None => assert!(props.get(crate::host::PROP_CUDA_STREAM, 0).is_none()),
+	}
+}
+
+#[test]
+fn cuda_render_args_follow_ofx_contract() {
+	let stream = 0x1234_usize as *mut c_void;
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, Some(stream)),
+		Instance::sequence_in_args(
+			OfxRangeD { min: 1.0, max: 2.0 },
+			RenderMode::Cpu,
+			Some(stream),
+		),
+	] {
+		assert_render_mode_args(&args, 0, 0, None);
+	}
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None),
+		Instance::sequence_in_args(OfxRangeD { min: 1.0, max: 2.0 }, RenderMode::OpenGl, None),
+	] {
+		assert_render_mode_args(&args, 1, 0, None);
+	}
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, Some(stream)),
+		Instance::sequence_in_args(
+			OfxRangeD { min: 1.0, max: 2.0 },
+			RenderMode::Cuda,
+			Some(stream),
+		),
+	] {
+		assert_render_mode_args(&args, 0, 1, Some(stream));
+	}
+
+	let without_stream = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, None);
+	assert_render_mode_args(&without_stream, 0, 1, None);
+	let null_stream = Instance::sequence_in_args(
+		OfxRangeD { min: 1.0, max: 2.0 },
+		RenderMode::Cuda,
+		Some(std::ptr::null_mut()),
+	);
+	assert_render_mode_args(&null_stream, 0, 1, None);
 }
 
 unsafe extern "C" fn entry_gl_attach_fails(
@@ -774,6 +840,14 @@ fn sequence_render_paths() {
 	inst.begin_sequence_render_gl(range).expect("gl begin");
 	inst.end_sequence_render_gl(range).expect("gl end");
 
+	// CUDA variant (CudaEnabled=1 and the same stream at both brackets).
+	let stream = 0x1234_usize as *mut c_void;
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render_cuda(range, Some(stream))
+		.expect("CUDA begin");
+	inst.end_sequence_render_cuda(range, Some(stream))
+		.expect("CUDA end");
+
 	// Failure status → Err (end still clears the range).
 	let inst = make_instance(entry_begin_fails, vec![]);
 	assert!(inst.begin_sequence_render(range).is_err());
@@ -786,13 +860,16 @@ fn sequence_render_paths() {
 		.is_none());
 
 	// in-args: both GL switch states.
-	let gl = Instance::sequence_in_args(range, true);
+	let gl = Instance::sequence_in_args(range, RenderMode::OpenGl, None);
 	assert!(matches!(
 		gl.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(1))
 	));
-	let cpu = Instance::sequence_in_args(range, false);
-	assert!(cpu.get(crate::host::PROP_GL_ENABLED, 0).is_none());
+	let cpu = Instance::sequence_in_args(range, RenderMode::Cpu, None);
+	assert!(matches!(
+		cpu.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(0))
+	));
 }
 
 // ---- instanceChanged / interact --------------------------------------

@@ -71,7 +71,6 @@ unsafe extern "C" fn test_entry(
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
-
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
 		if let Some(Value::String(comps)) = inst_props.get("test.components", 0) {
 			out_args.set_one(
@@ -270,6 +269,62 @@ fn plugin_supports_opengl_matrix() {
 		.props
 		.set_one(crate::host::PROP_GL_RENDER_SUPPORTED, Value::Int(1));
 	assert!(!plugin_supports_opengl(&inst), "non-string value -> false");
+}
+
+#[test]
+fn cuda_capabilities_read_current_instance_props() {
+	let inst = make_instance(
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("false")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("false")),
+			),
+		],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&[],
+		vec![],
+	);
+	assert!(instance_supports_cuda(&inst));
+	assert!(instance_supports_cuda_stream(&inst));
+
+	inst.props.set_one(
+		crate::host::PROP_CUDA_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	inst.props.set_one(
+		crate::host::PROP_CUDA_STREAM_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cuda(&inst));
+	assert!(!instance_supports_cuda_stream(&inst));
+}
+
+#[test]
+fn cpu_capability_defaults_to_true_and_rejects_explicit_false() {
+	let inst = make_instance(vec![], vec![], &["Output"], vec![]);
+	assert!(instance_supports_cpu(&inst));
+	inst.props.set_one(
+		crate::host::PROP_CPU_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cpu(&inst));
+
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = None;
+	assert!(render_frame(&inst, &render_job).is_err());
 }
 
 /// pick_input: effect_input_id hit uses src; hit but src missing continues;

@@ -72,6 +72,7 @@ use crate::image::Image;
 use crate::instance::{Instance, OfxRangeD, OfxRectD, RenderScale};
 use crate::property::Value;
 use crate::render::{self, Renderer, Texture};
+use crate::suites::gl_render::pick_gl_pixel_depth;
 
 /// Inputs for one frame's render job (the Rust-side view of a quercusrender PluginJob).
 pub struct RenderJob {
@@ -281,9 +282,7 @@ pub fn render_frame(
 			if render::renderer_is_open_gl(r) && std::env::var_os("QUERCUS_OFX_GL").is_some() =>
 		{
 			let plugin_gl = plugin_supports_opengl(inst);
-			let depth_ok =
-				crate::suites::gl_render::pick_gl_pixel_depth(&inst.plugin.descriptor.props)
-					.is_some();
+			let depth_ok = pick_gl_pixel_depth(&inst.plugin.descriptor.props).is_some();
 			let gl_name_ok = crate::gl_bridge::gl_available();
 			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 				let raw = inst
@@ -299,7 +298,26 @@ pub fn render_frame(
 		}
 		_ => false,
 	};
+	// `Host::global()` initializes and probes CUDA only once. These operations
+	// merely read the cached host property set on subsequent frames.
+	let host_cuda = crate::host::Host::global().cuda_capabilities();
 
+	// Read the current instance values on every frame: they may differ from the
+	// descriptor after describeInContext or a later instance-level update.
+	let cuda_requested = host_cuda.render && instance_supports_cuda(inst);
+
+	// CudaStream is present only when both sides support streams. When this is
+	// false, the property must be absent from the action in-args, not null.
+	let provide_cuda_stream =
+		cuda_requested && host_cuda.stream && instance_supports_cuda_stream(inst);
+
+	// CUDA unavailability does not imply that CPU rendering is permitted.
+	let allow_cpu_render = instance_supports_cpu(inst);
+	if cuda_requested && std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+		eprintln!(
+			"[ofx] CUDA negotiated: stream={provide_cuda_stream} cpu_fallback={allow_cpu_render} opengl={use_opengl}"
+		);
+	}
 	// Destination frame and params (F32 validation; basis for output assembly). dst takes a local copy:
 	// value-type textures: assembly writes back to the copy and returns it (job.dst read-only).
 	let (dst_params, w, h) = read_dst(&job.dst)?;
@@ -417,6 +435,18 @@ pub fn render_frame(
 	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
+	if !use_opengl && !allow_cpu_render {
+		if cuda_requested && !allow_cpu_render {
+			return Err(Error::Failed(
+				"CUDA image delivery is not implemented and the instance disables CPU rendering"
+					.into(),
+			));
+		}
+		return Err(Error::Failed(
+			"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
+				.into(),
+		));
+	}
 	if !use_opengl {
 		let output = std::sync::Arc::new(Image::allocate(
 			depth,
@@ -496,6 +526,11 @@ pub fn render_frame(
 		) {
 			Ok(image) => write_output_frame(&mut dst, &image)?,
 			Err(gl_err) => {
+				if !allow_cpu_render {
+					return Err(Error::Failed(format!(
+						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
+					)));
+				}
 				eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
 				let output = std::sync::Arc::new(Image::allocate(
 					depth,
@@ -822,7 +857,40 @@ pub(crate) fn plugin_supports_opengl(inst: &Instance) -> bool {
 		})
 		.unwrap_or(false)
 }
+/// Reads a string-valued OFX enum from the current effect instance.
+///
+/// CUDA capabilities are instance properties inherited from the descriptor.
+/// The instance may have changed them after `describeInContext`, so this must
+/// not fall back to `inst.plugin.descriptor.props`.
+fn instance_enum_is(inst: &Instance, name: &str, expected: &str) -> bool {
+	matches!(
+		inst.props.get(name, 0),
+		Some(Value::String(value)) if value.to_bytes() == expected.as_bytes()
+	)
+}
 
+/// Whether the current instance accepts CUDA rendering.
+fn instance_supports_cuda(inst: &Instance) -> bool {
+	instance_enum_is(inst, crate::host::PROP_CUDA_RENDER_SUPPORTED, "true")
+}
+
+/// Whether the current instance accepts a host-provided CUDA stream.
+fn instance_supports_cuda_stream(inst: &Instance) -> bool {
+	instance_enum_is(inst, crate::host::PROP_CUDA_STREAM_SUPPORTED, "true")
+}
+
+/// Whether the current instance can render with CPU buffers.
+///
+/// Absence means true for compatibility with plug-ins created before
+/// `kOfxImageEffectPropCPURenderSupported` was introduced in OFX 1.5.1.
+/// An explicitly false or malformed property is not overridden by the host.
+fn instance_supports_cpu(inst: &Instance) -> bool {
+	match inst.props.get(crate::host::PROP_CPU_RENDER_SUPPORTED, 0) {
+		None => true,
+		Some(Value::String(value)) => value.to_bytes() == b"true",
+		Some(_) => false,
+	}
+}
 /// Whether an input texture is usable (not a placeholder; is_usable_input
 /// from pluginrenderer.cpp:1504-1513 — Phase 2 only checks that it is not a
 /// dummy; frame/Renderer are guaranteed by quercusrender).
