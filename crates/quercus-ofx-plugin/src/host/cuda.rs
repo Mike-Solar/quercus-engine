@@ -75,6 +75,48 @@ fn shared_runtime() -> Option<Arc<CudaRuntime>> {
 	RUNTIME.get_or_init(CudaRuntime::load).clone()
 }
 
+/// Keeps the shared primary context current for one OFX action on this thread.
+pub(crate) struct CudaActionContext {
+	runtime: Arc<CudaRuntime>,
+	previous: *mut c_void,
+}
+
+impl CudaActionContext {
+	/// Activates the host context for a CUDA render action.
+	pub(crate) fn new() -> Result<Self> {
+		let runtime = shared_runtime()
+			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
+		unsafe {
+			let mut previous = ptr::null_mut();
+			if (runtime.api.ctx_get_current)(&mut previous) != 0 {
+				return Err(Error::Failed(
+					"failed to query the current CUDA context".into(),
+				));
+			}
+			if (runtime.api.ctx_set_current)(runtime.context) != 0 {
+				return Err(Error::Failed("failed to activate the CUDA context".into()));
+			}
+			Ok(Self { runtime, previous })
+		}
+	}
+
+	/// Allows CPU-only tests to exercise the action path without a driver.
+	pub(crate) fn optional() -> Result<Option<Self>> {
+		if shared_runtime().is_none() {
+			return Ok(None);
+		}
+		Self::new().map(Some)
+	}
+}
+
+impl Drop for CudaActionContext {
+	fn drop(&mut self) {
+		unsafe {
+			(self.runtime.api.ctx_set_current)(self.previous);
+		}
+	}
+}
+
 pub(super) fn detect() -> CudaCapabilities {
 	shared_runtime().map_or_else(CudaCapabilities::default, |runtime| runtime.capabilities)
 }
@@ -181,17 +223,31 @@ impl CudaBuffer {
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
 		let _guard = CudaContextGuard::new(&runtime)?;
 		let mut ptr = 0_u64;
-		let status = unsafe { (runtime.api.mem_alloc)(&mut ptr, size) };
+		let allocation_size = size
+			.checked_add(3)
+			.ok_or_else(|| Error::Failed("CUDA allocation size overflow".into()))?;
+		let status = unsafe { (runtime.api.mem_alloc)(&mut ptr, allocation_size) };
 		if status != 0 {
 			return Err(Error::NoMem);
 		}
-		let cleared = unsafe { (runtime.api.mem_set_d8)(ptr, 0, size) };
-		if cleared != 0 {
+		// Use the asynchronous driver entry plus an explicit context sync. Some
+		// drivers reject the synchronous memset even with the correct context
+		// current, while this path is also compatible with OFX stream semantics.
+		let cleared = unsafe {
+			(runtime.api.mem_set_d32_async)(ptr, 0, allocation_size / 4, ptr::null_mut())
+		};
+		let synchronized = if cleared == 0 {
+			unsafe { (runtime.api.ctx_synchronize)() }
+		} else {
+			0
+		};
+		let status = if cleared != 0 { cleared } else { synchronized };
+		if status != 0 {
 			unsafe {
 				(runtime.api.mem_free)(ptr);
 			}
 			return Err(Error::Failed(format!(
-				"CUDA device-memory initialization failed: {cleared}"
+				"CUDA device-memory initialization failed: {status}"
 			)));
 		}
 		drop(_guard);

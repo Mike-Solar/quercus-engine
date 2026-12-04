@@ -239,7 +239,7 @@ mod win32 {
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 mod cuda;
-pub(crate) use cuda::{CudaBuffer, CudaMemory, CudaStream};
+pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
 
 /// Result of probing the host's CUDA Driver API capabilities.
 ///
@@ -248,9 +248,11 @@ pub(crate) use cuda::{CudaBuffer, CudaMemory, CudaStream};
 /// to `kOfxImageEffectPropCudaStreamSupported` and is probed independently,
 /// but is only meaningful when `render` is also available.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CudaCapabilities {
-	pub(crate) render: bool,
-	pub(crate) stream: bool,
+pub struct CudaCapabilities {
+	/// Whether the host can provide CUDA image buffers.
+	pub render: bool,
+	/// Whether the host can provide a CUDA stream for render actions.
+	pub stream: bool,
 }
 
 /// Owns a dynamically loaded library handle.
@@ -283,7 +285,7 @@ type CuCtxSetCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuCtxSynchronize = unsafe extern "C" fn() -> c_int;
 type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
 type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
-type CuMemsetD8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
+type CuMemsetD32Async = unsafe extern "C" fn(u64, c_uint, usize, *mut c_void) -> c_int;
 type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
 type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
@@ -307,7 +309,7 @@ struct CudaApi {
 	ctx_synchronize: CuCtxSynchronize,
 	mem_alloc: CuMemAlloc,
 	mem_free: CuMemFree,
-	mem_set_d8: CuMemsetD8,
+	mem_set_d32_async: CuMemsetD32Async,
 	memcpy_htod: CuMemcpyHtoD,
 	memcpy_dtoh: CuMemcpyDtoH,
 	stream_create: Option<CuStreamCreate>,
@@ -359,7 +361,7 @@ impl CudaApi {
 				ctx_synchronize: dlsym_fn(handle, "cuCtxSynchronize")?,
 				mem_alloc: dlsym_fn(handle, "cuMemAlloc_v2")?,
 				mem_free: dlsym_fn(handle, "cuMemFree_v2")?,
-				mem_set_d8: dlsym_fn(handle, "cuMemsetD8")?,
+				mem_set_d32_async: dlsym_fn(handle, "cuMemsetD32Async")?,
 				memcpy_htod: dlsym_fn(handle, "cuMemcpyHtoD_v2")?,
 				memcpy_dtoh: dlsym_fn(handle, "cuMemcpyDtoH_v2")?,
 				stream_create: dlsym_fn(handle, "cuStreamCreate"),
@@ -1689,7 +1691,9 @@ impl Host {
 		})
 	}
 
-	pub(crate) fn cuda_capabilities(&self) -> CudaCapabilities {
+	/// Returns the host-level CUDA buffer and stream capabilities published to
+	/// plug-ins through the OFX host property set.
+	pub fn cuda_capabilities(&self) -> CudaCapabilities {
 		CudaCapabilities {
 			render: string_prop_is(&self.props, PROP_CUDA_RENDER_SUPPORTED, "true"),
 			stream: string_prop_is(&self.props, PROP_CUDA_STREAM_SUPPORTED, "true"),

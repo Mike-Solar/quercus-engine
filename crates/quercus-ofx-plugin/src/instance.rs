@@ -822,6 +822,11 @@ impl Instance {
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let range = self
@@ -1202,6 +1207,11 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_BEGIN_SEQUENCE;
 
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
 		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 		self.sequence_range
 			.lock()
@@ -1329,6 +1339,11 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_END_SEQUENCE;
 
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
 		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
