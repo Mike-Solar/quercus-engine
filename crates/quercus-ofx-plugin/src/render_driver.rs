@@ -179,7 +179,9 @@ impl Drop for AnimationSnapshotGuard<'_> {
 /// beginSequenceRender bracket (ofxRendering: "bracketed by a pair of
 /// begin/end sequence render actions"; in ofxGPURender.h's GL mode this
 /// action's in args also carry kOfxImageEffectPropOpenGLEnabled).
-/// `gl` non-empty selects GL mode.
+/// `gl` non-empty selects GL mode. Otherwise CUDA is selected when the host
+/// and current instance both support it; its stream is retained until the
+/// matching [`end_sequence`] call.
 pub fn begin_sequence(
 	inst: &Instance,
 	range: OfxRangeD,
@@ -191,6 +193,20 @@ pub fn begin_sequence(
 		// allocate GL resources here). acquire covers the whole action; on return it clears current.
 		let _guard = crate::gl_bridge::acquire()?;
 		inst.begin_sequence_render_gl(range)
+	} else if crate::host::Host::global().cuda_capabilities().render && instance_supports_cuda(inst)
+	{
+		let provide_stream = crate::host::Host::global().cuda_capabilities().stream
+			&& instance_supports_cuda_stream(inst);
+		let stream = if provide_stream {
+			Some(crate::host::CudaStream::new()?.ok_or_else(|| {
+				crate::error::Error::Failed(
+					"CUDA stream support was negotiated but creation failed".into(),
+				)
+			})?)
+		} else {
+			None
+		};
+		inst.begin_sequence_render_cuda(range, stream)
 	} else {
 		inst.begin_sequence_render(range)
 	}
@@ -202,8 +218,9 @@ pub fn begin_sequence(
 /// When `gl` is `Some`, runs in GL mode: first acquire the GL context
 /// (`gl_bridge::acquire`, covering the whole action, since the plugin may
 /// release GL resources during it), then call the plugin's GL
-/// endSequenceRender; otherwise take the CPU path. Call once per successful
-/// `begin_sequence`, with `range` matching that call.
+/// endSequenceRender; an active CUDA sequence takes its retained-stream path;
+/// otherwise take the CPU path. Call once per successful `begin_sequence`,
+/// with `range` matching that call.
 ///
 /// # Arguments
 ///
@@ -223,6 +240,8 @@ pub fn end_sequence(
 	if gl.is_some() {
 		let _guard = crate::gl_bridge::acquire()?;
 		inst.end_sequence_render_gl(range)
+	} else if inst.cuda_sequence_active() {
+		inst.end_sequence_render_cuda(range)
 	} else {
 		inst.end_sequence_render(range)
 	}
@@ -437,6 +456,7 @@ pub fn render_frame(
 	// 11. render action.
 	if cuda_requested {
 		match prepare_cuda_output(
+			inst,
 			depth,
 			components,
 			OfxRectD {
@@ -601,6 +621,7 @@ pub fn render_frame(
 }
 
 fn prepare_cuda_output(
+	inst: &Instance,
 	depth: crate::image::BitDepth,
 	components: crate::image::Components,
 	bounds: OfxRectD,
@@ -612,7 +633,9 @@ fn prepare_cuda_output(
 	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
 		depth, components, bounds,
 	)?);
-	let stream = if provide_stream {
+	let stream = if inst.cuda_sequence_active() {
+		None
+	} else if provide_stream {
 		Some(crate::host::CudaStream::new()?.ok_or_else(|| {
 			crate::error::Error::Failed(
 				"CUDA stream support was negotiated but creation failed".into(),

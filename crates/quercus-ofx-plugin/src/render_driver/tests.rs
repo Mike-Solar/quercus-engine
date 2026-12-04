@@ -152,6 +152,7 @@ fn make_instance(
 		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
 		destroyed: std::sync::atomic::AtomicBool::new(true),
 		sequence_range: std::sync::Mutex::new(None),
+		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),

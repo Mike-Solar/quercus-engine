@@ -790,6 +790,7 @@ mod tests {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),

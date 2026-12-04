@@ -106,6 +106,15 @@ pub(crate) enum RenderMode {
 	Cuda,
 }
 
+/// CUDA state owned by one BeginSequenceRender/EndSequenceRender pair.
+///
+/// Keeping the stream here guarantees that all three render actions use the
+/// same stream and that cancellation or instance destruction cannot leave an
+/// unbalanced stream behind.
+pub struct CudaSequence {
+	stream: Option<Arc<crate::host::CudaStream>>,
+}
+
 /// A plugin instance. `Arc<RefBox<Instance>>` owns the lifetime (`RefBox` is
 /// the facade boundary type, see [`crate::handle`]); the param bridge looks
 /// instances up by props address ([`param`]), and node binding
@@ -135,6 +144,8 @@ pub struct Instance {
 	/// Time domain of beginSequenceRender (used by the timeline
 	/// getTimeBounds; cleared by endSequenceRender).
 	pub sequence_range: std::sync::Mutex<Option<OfxRangeD>>,
+	/// CUDA stream and ownership state for the current render sequence.
+	pub cuda_sequence: std::sync::Mutex<Option<CudaSequence>>,
 	/// Progress callback registered by the facade
 	/// (`quercusplugin_instance_set_progress_cb`).
 	pub progress_cb: std::sync::Mutex<Option<(crate::progress::ProgressFn, usize)>>,
@@ -152,10 +163,8 @@ pub struct Instance {
 	pub interact: std::sync::Mutex<Option<std::sync::Arc<interact::Interact>>>,
 }
 
-/// Instance destruction path: announce the destroyInstance action first, then
-/// remove the param write-back registrations. (Triggered by `Drop` when
-/// `Arc<RefBox<Instance>>` reaches zero — the action announcement must be
-/// emitted before the object is destroyed.)
+/// Instance destruction path: release CUDA sequence state and announce the
+/// destroyInstance action, then remove param write-back registrations.
 impl Drop for Instance {
 	fn drop(&mut self) {
 		if !self
@@ -170,6 +179,24 @@ impl Drop for Instance {
 }
 
 impl Instance {
+	pub(crate) fn cuda_sequence_active(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.is_some()
+	}
+
+	fn cuda_stream_for_action(
+		&self,
+		fallback: Option<*mut std::ffi::c_void>,
+	) -> Option<*mut std::ffi::c_void> {
+		let sequence = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		match sequence.as_ref() {
+			Some(sequence) => sequence.stream.as_ref().map(|stream| stream.raw()),
+			None => fallback,
+		}
+	}
+
 	/// Binds a quercusnode node (the Rust side of C++ `set_node_handle`;
 	/// called by the facade/tests during assembly). `identity` is the
 	/// quercusnode node identity returned by [`crate::node::register_node`]
@@ -755,7 +782,9 @@ impl Instance {
 	}
 
 	/// Render with CUDA device pointers in every image returned by
-	/// `clipGetImage`. No OpenGL attach/detach actions are sent.
+	/// `clipGetImage`. No OpenGL attach/detach actions are sent. An active CUDA
+	/// sequence supplies the stream; `cuda_stream` is only a fallback for an
+	/// unbracketed render.
 	pub fn render_cuda(
 		&self,
 		time: f64,
@@ -764,6 +793,7 @@ impl Instance {
 		output: std::sync::Arc<crate::image::CudaImage>,
 		cuda_stream: Option<*mut std::ffi::c_void>,
 	) -> crate::error::Result<()> {
+		let cuda_stream = self.cuda_stream_for_action(cuda_stream);
 		self.render_with_backing(
 			time,
 			scale,
@@ -1118,17 +1148,34 @@ impl Instance {
 	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`
 	/// for pairing around the CUDA render path. `range`
 	/// is the `[min, max]` frame range of this sequence render.
+	/// The sequence retains `cuda_stream` until the matching end action or
+	/// instance destruction. A failed begin releases it and clears the range.
 	///
 	/// # Errors
 	///
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
-	pub fn begin_sequence_render_cuda(
+	pub(crate) fn begin_sequence_render_cuda(
 		&self,
 		range: OfxRangeD,
-		cuda_stream: Option<*mut std::ffi::c_void>,
+		cuda_stream: Option<Arc<crate::host::CudaStream>>,
 	) -> crate::error::Result<()> {
-		self.begin_sequence_inner(range, RenderMode::Cuda, cuda_stream)
+		let raw_stream = cuda_stream.as_ref().map(|stream| stream.raw());
+		*self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner()) = Some(CudaSequence {
+			stream: cuda_stream,
+		});
+		let result = self.begin_sequence_inner(range, RenderMode::Cuda, raw_stream);
+		if result.is_err() {
+			self.cuda_sequence
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.take();
+			self.sequence_range
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.take();
+		}
+		result
 	}
 
 	/// Common implementation of `beginSequenceRender` (shared by CPU/GL).
@@ -1241,17 +1288,22 @@ impl Instance {
 	///
 	/// Same as [`Instance::end_sequence_render`], except that the in args
 	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`;
-	/// `range` and `cuda_stream` should match the CUDA begin.
+	/// `range` and the retained stream should match the CUDA begin.
 	///
 	/// # Errors
 	///
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK.
-	pub fn end_sequence_render_cuda(
-		&self,
-		range: OfxRangeD,
-		cuda_stream: Option<*mut std::ffi::c_void>,
-	) -> crate::error::Result<()> {
+	pub(crate) fn end_sequence_render_cuda(&self, range: OfxRangeD) -> crate::error::Result<()> {
+		let sequence = self
+			.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.take();
+		let cuda_stream = sequence
+			.as_ref()
+			.and_then(|sequence| sequence.stream.as_ref())
+			.map(|stream| stream.raw());
 		self.end_sequence_inner(range, RenderMode::Cuda, cuda_stream)
 	}
 
@@ -1419,9 +1471,15 @@ impl Instance {
 	/// Destruction (the destroyInstance action). Teardown is driven by
 	/// `Arc<RefBox<Instance>>` reaching zero; this only announces the
 	/// action, idempotently (the `destroyed` gate in [`Instance::drop`]
-	/// guarantees a single send).
+	/// guarantees a single send). CUDA sequence state is released while
+	/// holding the render lock, before any plugin destroy action is sent.
 	pub(crate) fn notify_destroy(&self) {
 		use crate::host::ACTION_DESTROY_INSTANCE;
+		let _render = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.take();
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let empty = PropertySet::new();
 		// The interact shares the instance lifecycle: destroy the interact before
