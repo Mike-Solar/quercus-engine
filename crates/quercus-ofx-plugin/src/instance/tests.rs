@@ -88,6 +88,7 @@ fn make_instance_with(
 		node_identity: AtomicUsize::new(0),
 		destroyed: AtomicBool::new(false),
 		sequence_range: Mutex::new(None),
+		cuda_sequence: Mutex::new(None),
 		progress_cb: Mutex::new(None),
 		cancel: AtomicBool::new(false),
 		edit: Mutex::new(EditTransaction::new()),
@@ -872,13 +873,31 @@ fn sequence_render_paths() {
 	inst.begin_sequence_render_gl(range).expect("gl begin");
 	inst.end_sequence_render_gl(range).expect("gl end");
 
-	// CUDA variant (CudaEnabled=1 and the same stream at both brackets).
-	let stream = 0x1234_usize as *mut c_void;
+	// CUDA variant owns its sequence state until the end action.
 	let inst = make_instance(entry_ok, vec![]);
-	inst.begin_sequence_render_cuda(range, Some(stream))
+	inst.begin_sequence_render_cuda(range, None)
 		.expect("CUDA begin");
-	inst.end_sequence_render_cuda(range, Some(stream))
-		.expect("CUDA end");
+	assert!(inst.cuda_sequence_active());
+	let fallback = 0x1234_usize as *mut c_void;
+	assert!(inst.cuda_stream_for_action(Some(fallback)).is_none());
+	inst.end_sequence_render_cuda(range).expect("CUDA end");
+	assert!(!inst.cuda_sequence_active());
+	assert_eq!(inst.cuda_stream_for_action(Some(fallback)), Some(fallback));
+
+	let inst = make_instance(entry_begin_fails, vec![]);
+	assert!(inst.begin_sequence_render_cuda(range, None).is_err());
+	assert!(!inst.cuda_sequence_active());
+	assert!(inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_none());
+
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin before destruction");
+	inst.notify_destroy();
+	assert!(!inst.cuda_sequence_active());
 
 	// Failure status → Err (end still clears the range).
 	let inst = make_instance(entry_begin_fails, vec![]);
