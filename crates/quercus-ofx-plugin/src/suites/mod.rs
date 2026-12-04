@@ -83,7 +83,7 @@ pub mod status {
 	pub const REPLY_DEFAULT: i32 = 14;
 	/// kOfxStatGPUOutOfMemory
 	pub const GPU_OUT_OF_MEMORY: i32 = 1001;
-	/// kOfxStatGPUOutOfMemory
+	/// kOfxStatGPURenderFailed
 	pub const GPU_RENDER_FAILED: i32 = 1002;
 }
 

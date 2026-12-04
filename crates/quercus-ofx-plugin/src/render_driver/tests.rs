@@ -524,17 +524,21 @@ fn render_frame_depth_negotiation() {
 /// render_frame: a failing render action is propagated as-is.
 #[test]
 fn render_frame_propagates_render_failure() {
-	let inst = make_instance(
-		vec![],
-		vec![(
-			"test.render_status",
-			Value::Int(crate::suites::status::FAILED),
-		)],
-		&["Source", "Output"],
-		vec![],
-	);
-	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
-	assert!(matches!(render_frame(&inst, &j), Err(Error::Failed(_))));
+	for status in [
+		crate::suites::status::FAILED,
+		crate::suites::status::GPU_OUT_OF_MEMORY,
+		crate::suites::status::GPU_RENDER_FAILED,
+	] {
+		let inst = make_instance(
+			vec![],
+			vec![("test.render_status", Value::Int(status))],
+			&["Source", "Output"],
+			vec![],
+		);
+		let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+		let err = render_frame(&inst, &j).unwrap_err();
+		assert_eq!(err.ofx_status(), Some(status));
+	}
 }
 
 /// render_frame: isIdentity hit → passthrough the referenced input clip's

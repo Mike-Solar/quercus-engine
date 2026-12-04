@@ -385,6 +385,11 @@ unsafe extern "C" fn clip_get_property_set(clip: *mut c_void, out: *mut *mut c_v
 /// with no output image -> `FAILED`; all other clips go through `fetch_image`, with the render scale taken from the current
 /// render context (1:1 by default); a fetch failure -> `FAILED`. The returned handle must be released by
 /// `clipReleaseImage`; the caller gets the property set, while the image itself is held by the live table.
+/// With `CudaEnabled=1`, input images are uploaded to CUDA and the returned
+/// `OfxImagePropData` is a device pointer. Allocation failure maps to
+/// `kOfxStatErrMemory`; an image that cannot be fetched maps to
+/// `kOfxStatFailed`, and an invalid clip or output handle maps to
+/// `kOfxStatErrBadHandle`.
 ///
 /// `// TODO(clip)`: fetch_image awaits the clip migration to
 /// the `quercus_core::texture::Texture` value model (frame access is currently a local stub).
