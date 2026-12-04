@@ -817,6 +817,72 @@ mod tests {
 		status::OK
 	}
 
+	struct CountedCudaMemory {
+		bytes: Vec<u8>,
+		drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	}
+
+	impl crate::host::CudaMemory for CountedCudaMemory {
+		fn device_ptr(&self) -> u64 {
+			0xabcd_1234
+		}
+
+		fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
+			Ok(self.bytes.clone())
+		}
+	}
+
+	impl Drop for CountedCudaMemory {
+		fn drop(&mut self) {
+			self.drops
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
+	}
+
+	fn counted_cuda_backing() -> (ImageBacking, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+		let image = Image::allocate(
+			crate::image::BitDepth::Float,
+			crate::image::Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: 1.0,
+				y2: 1.0,
+			},
+		);
+		let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let backing = ImageBacking::Cuda(std::sync::Arc::new(
+			crate::image::CudaImage::from_image_with_memory(
+				&image,
+				std::sync::Arc::new(CountedCudaMemory {
+					bytes: image.data.clone(),
+					drops: drops.clone(),
+				}),
+			),
+		));
+		(backing, drops)
+	}
+
+	#[test]
+	fn cuda_image_handles_balance_backing_on_release_and_purge() {
+		let (backing, drops) = counted_cuda_backing();
+		let first = register_image(backing.clone());
+		let second = register_image(backing.clone());
+		drop(backing);
+		unsafe {
+			assert_eq!((suite_v1().clip_release_image)(first), status::OK);
+			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+			assert_eq!((suite_v1().clip_release_image)(second), status::OK);
+			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+		}
+
+		let (backing, drops) = counted_cuda_backing();
+		let leaked = register_image(backing);
+		assert!(!leaked.is_null());
+		purge_leftovers();
+		assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+	}
+
 	#[test]
 	fn repeated_output_fetches_have_independent_handles() {
 		let clip = crate::clip::ClipInstance::from_descriptor(

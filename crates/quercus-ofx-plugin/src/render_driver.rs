@@ -195,8 +195,8 @@ pub fn begin_sequence(
 		inst.begin_sequence_render_gl(range)
 	} else if crate::host::Host::global().cuda_capabilities().render && instance_supports_cuda(inst)
 	{
-		let provide_stream = crate::host::Host::global().cuda_capabilities().stream
-			&& instance_supports_cuda_stream(inst);
+		let provide_stream =
+			should_provide_cuda_stream(crate::host::Host::global().cuda_capabilities(), inst);
 		let stream = if provide_stream {
 			Some(crate::host::CudaStream::new()?.ok_or_else(|| {
 				crate::error::Error::Failed(
@@ -327,8 +327,7 @@ pub fn render_frame(
 
 	// CudaStream is present only when both sides support streams. When this is
 	// false, the property must be absent from the action in-args, not null.
-	let provide_cuda_stream =
-		cuda_requested && host_cuda.stream && instance_supports_cuda_stream(inst);
+	let provide_cuda_stream = should_provide_cuda_stream(host_cuda, inst);
 
 	// CUDA unavailability does not imply that CPU rendering is permitted.
 	let allow_cpu_render = instance_supports_cpu(inst);
@@ -467,7 +466,7 @@ pub fn render_frame(
 			},
 			provide_cuda_stream,
 		) {
-			Ok((output, stream)) => {
+			Ok((output, stream, _action_context)) => {
 				let raw_stream = stream.as_ref().map(|stream| stream.raw());
 				inst.render_cuda(
 					job.time,
@@ -629,7 +628,9 @@ fn prepare_cuda_output(
 ) -> crate::error::Result<(
 	std::sync::Arc<crate::image::CudaImage>,
 	Option<std::sync::Arc<crate::host::CudaStream>>,
+	crate::host::CudaActionContext,
 )> {
+	let action_context = crate::host::CudaActionContext::new()?;
 	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
 		depth, components, bounds,
 	)?);
@@ -644,7 +645,7 @@ fn prepare_cuda_output(
 	} else {
 		None
 	};
-	Ok((output, stream))
+	Ok((output, stream, action_context))
 }
 
 /// Render one frame on the GL path (the body of render_frame's GL branch;
@@ -960,6 +961,13 @@ fn instance_supports_cuda(inst: &Instance) -> bool {
 /// Whether the current instance accepts a host-provided CUDA stream.
 fn instance_supports_cuda_stream(inst: &Instance) -> bool {
 	instance_enum_is(inst, crate::host::PROP_CUDA_STREAM_SUPPORTED, "true")
+}
+
+fn should_provide_cuda_stream(host: crate::host::CudaCapabilities, inst: &Instance) -> bool {
+	host.render
+		&& host.stream
+		&& instance_supports_cuda(inst)
+		&& instance_supports_cuda_stream(inst)
 }
 
 /// Whether the current instance can render with CPU buffers.

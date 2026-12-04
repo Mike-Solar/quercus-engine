@@ -458,6 +458,7 @@ fn fake_renderer() -> crate::render::Renderer {
 
 struct FakeCudaMemory {
 	bytes: Vec<u8>,
+	drops: Arc<AtomicUsize>,
 }
 
 impl crate::host::CudaMemory for FakeCudaMemory {
@@ -468,6 +469,26 @@ impl crate::host::CudaMemory for FakeCudaMemory {
 	fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
 		Ok(self.bytes.clone())
 	}
+}
+
+impl Drop for FakeCudaMemory {
+	fn drop(&mut self) {
+		self.drops
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+fn cuda_output_with_counter() -> (Arc<crate::image::CudaImage>, Arc<AtomicUsize>) {
+	let output = out_image();
+	let drops = Arc::new(AtomicUsize::new(0));
+	let cuda = Arc::new(crate::image::CudaImage::from_image_with_memory(
+		&output,
+		Arc::new(FakeCudaMemory {
+			bytes: output.data.clone(),
+			drops: drops.clone(),
+		}),
+	));
+	(cuda, drops)
 }
 
 #[test]
@@ -499,13 +520,7 @@ fn render_paths_and_progress_reporters() {
 
 	// CUDA uses the same action path without OpenGL attach/detach.
 	let inst = make_instance(entry_ok, vec![]);
-	let output = out_image();
-	let cuda = Arc::new(crate::image::CudaImage::from_image_with_memory(
-		&output,
-		Arc::new(FakeCudaMemory {
-			bytes: output.data.clone(),
-		}),
-	));
+	let (cuda, drops) = cuda_output_with_counter();
 	inst.render_cuda(
 		0.0,
 		scale(),
@@ -514,18 +529,34 @@ fn render_paths_and_progress_reporters() {
 		Some(0x1234_usize as *mut c_void),
 	)
 	.expect("CUDA render");
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 
 	let inst = make_instance(entry_err, vec![]);
+	let (cuda, drops) = cuda_output_with_counter();
 	let err = inst
 		.render_cuda(
 			0.0,
 			scale(),
 			window(),
-			cuda,
+			cuda.clone(),
 			Some(0x1234_usize as *mut c_void),
 		)
 		.unwrap_err();
 	assert_eq!(err.ofx_status(), Some(status::ERR_FATAL));
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+	let inst = make_instance(entry_ok, vec![]);
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	let (cuda, drops) = cuda_output_with_counter();
+	assert!(inst
+		.render_cuda(0.0, scale(), window(), cuda.clone(), None)
+		.is_err());
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 
 	// in-args: both GL switch states.
 	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
