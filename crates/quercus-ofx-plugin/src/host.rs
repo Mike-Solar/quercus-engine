@@ -238,6 +238,9 @@ mod win32 {
 #[cfg(target_os = "windows")]
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
+mod cuda;
+pub(crate) use cuda::{CudaBuffer, CudaMemory, CudaStream};
+
 /// Result of probing the host's CUDA Driver API capabilities.
 ///
 /// `render` maps to `kOfxImageEffectPropCudaRenderSupported`: device,
@@ -277,8 +280,10 @@ type CuCtxGetCurrent = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type CuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
 type CuDevicePrimaryCtxRelease = unsafe extern "C" fn(c_int) -> c_int;
 type CuCtxSetCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CuCtxSynchronize = unsafe extern "C" fn() -> c_int;
 type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
 type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
+type CuMemsetD8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
 type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
 type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
@@ -299,8 +304,10 @@ struct CudaApi {
 	device_primary_ctx_retain: CuDevicePrimaryCtxRetain,
 	device_primary_ctx_release: CuDevicePrimaryCtxRelease,
 	ctx_set_current: CuCtxSetCurrent,
+	ctx_synchronize: CuCtxSynchronize,
 	mem_alloc: CuMemAlloc,
 	mem_free: CuMemFree,
+	mem_set_d8: CuMemsetD8,
 	memcpy_htod: CuMemcpyHtoD,
 	memcpy_dtoh: CuMemcpyDtoH,
 	stream_create: Option<CuStreamCreate>,
@@ -349,8 +356,10 @@ impl CudaApi {
 				device_primary_ctx_retain: dlsym_fn(handle, "cuDevicePrimaryCtxRetain")?,
 				device_primary_ctx_release: dlsym_fn(handle, "cuDevicePrimaryCtxRelease")?,
 				ctx_set_current: dlsym_fn(handle, "cuCtxSetCurrent")?,
+				ctx_synchronize: dlsym_fn(handle, "cuCtxSynchronize")?,
 				mem_alloc: dlsym_fn(handle, "cuMemAlloc_v2")?,
 				mem_free: dlsym_fn(handle, "cuMemFree_v2")?,
+				mem_set_d8: dlsym_fn(handle, "cuMemsetD8")?,
 				memcpy_htod: dlsym_fn(handle, "cuMemcpyHtoD_v2")?,
 				memcpy_dtoh: dlsym_fn(handle, "cuMemcpyDtoH_v2")?,
 				stream_create: dlsym_fn(handle, "cuStreamCreate"),
@@ -474,7 +483,7 @@ impl CudaApi {
 /// cleanup failure degrades conservatively to "unsupported" rather than
 /// advertising an OFX path that the host cannot actually provide.
 fn detect_cuda_capabilities() -> CudaCapabilities {
-	CudaApi::load().map_or_else(CudaCapabilities::default, |api| api.probe())
+	cuda::detect()
 }
 
 // ---- OFX host-side structs (ofxCore.h; field order verbatim per the SDK) ----

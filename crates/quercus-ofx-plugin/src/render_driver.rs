@@ -435,19 +435,55 @@ pub fn render_frame(
 	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
-	if !use_opengl && !allow_cpu_render {
-		if cuda_requested && !allow_cpu_render {
+	if cuda_requested {
+		match prepare_cuda_output(
+			depth,
+			components,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: w,
+				y2: h,
+			},
+			provide_cuda_stream,
+		) {
+			Ok((output, stream)) => {
+				let raw_stream = stream.as_ref().map(|stream| stream.raw());
+				inst.render_cuda(
+					job.time,
+					RenderScale { x: 1.0, y: 1.0 },
+					render_window,
+					output.clone(),
+					raw_stream,
+				)?;
+				let output = output.read_image(raw_stream)?;
+				let f32_output;
+				let output_f32 = if depth == crate::image::BitDepth::Float {
+					&output
+				} else {
+					f32_output = output.convert_depth(crate::image::BitDepth::Float);
+					&f32_output
+				};
+				write_output_frame(&mut dst, output_f32)?;
+				return Ok((dst, zip_rois(inst, &rois)));
+			}
+			Err(cuda_err) if allow_cpu_render || use_opengl => {
+				eprintln!("[ofx] CUDA preparation failed, falling back: {cuda_err}");
+			}
+			Err(cuda_err) => {
+				return Err(Error::Failed(format!(
+					"CUDA preparation failed and no fallback is permitted: {cuda_err}"
+				)));
+			}
+		}
+	}
+	if !use_opengl {
+		if !allow_cpu_render {
 			return Err(Error::Failed(
-				"CUDA image delivery is not implemented and the instance disables CPU rendering"
+				"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
 					.into(),
 			));
 		}
-		return Err(Error::Failed(
-			"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
-				.into(),
-		));
-	}
-	if !use_opengl {
 		let output = std::sync::Arc::new(Image::allocate(
 			depth,
 			components,
@@ -562,6 +598,30 @@ pub fn render_frame(
 	}
 
 	Ok((dst, zip_rois(inst, &rois)))
+}
+
+fn prepare_cuda_output(
+	depth: crate::image::BitDepth,
+	components: crate::image::Components,
+	bounds: OfxRectD,
+	provide_stream: bool,
+) -> crate::error::Result<(
+	std::sync::Arc<crate::image::CudaImage>,
+	Option<std::sync::Arc<crate::host::CudaStream>>,
+)> {
+	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
+		depth, components, bounds,
+	)?);
+	let stream = if provide_stream {
+		Some(crate::host::CudaStream::new()?.ok_or_else(|| {
+			crate::error::Error::Failed(
+				"CUDA stream support was negotiated but creation failed".into(),
+			)
+		})?)
+	} else {
+		None
+	};
+	Ok((output, stream))
 }
 
 /// Render one frame on the GL path (the body of render_frame's GL branch;

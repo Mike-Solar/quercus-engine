@@ -455,6 +455,20 @@ fn fake_renderer() -> crate::render::Renderer {
 	Arc::new(FakeGpu)
 }
 
+struct FakeCudaMemory {
+	bytes: Vec<u8>,
+}
+
+impl crate::host::CudaMemory for FakeCudaMemory {
+	fn device_ptr(&self) -> u64 {
+		0x1234_5678
+	}
+
+	fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
+		Ok(self.bytes.clone())
+	}
+}
+
 #[test]
 fn render_paths_and_progress_reporters() {
 	// facade cancel flag → the entry short-circuits immediately.
@@ -481,6 +495,24 @@ fn render_paths_and_progress_reporters() {
 	// Plugin render fails → Err.
 	let inst = make_instance(entry_err, vec![]);
 	assert!(inst.render(0.0, scale(), window(), out_image()).is_err());
+
+	// CUDA uses the same action path without OpenGL attach/detach.
+	let inst = make_instance(entry_ok, vec![]);
+	let output = out_image();
+	let cuda = Arc::new(crate::image::CudaImage::from_image_with_memory(
+		&output,
+		Arc::new(FakeCudaMemory {
+			bytes: output.data.clone(),
+		}),
+	));
+	inst.render_cuda(
+		0.0,
+		scale(),
+		window(),
+		cuda,
+		Some(0x1234_usize as *mut c_void),
+	)
+	.expect("CUDA render");
 
 	// in-args: both GL switch states.
 	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
