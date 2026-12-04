@@ -862,9 +862,10 @@ impl Instance {
 		progress::set_current(None);
 
 		if stat != status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"render failed: {stat}"
-			)));
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_RENDER,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -960,9 +961,10 @@ impl Instance {
 			set_gl_ctx(None);
 			set_render_ctx(None);
 			progress::set_current(None);
-			return Err(crate::error::Error::Failed(format!(
-				"OpenGLContextAttached failed: {stat}"
-			)));
+			return Err(crate::error::Error::OfxAction {
+				action: crate::host::ACTION_GL_CONTEXT_ATTACHED,
+				status: stat,
+			});
 		}
 
 		let out = PropertySet::new();
@@ -989,9 +991,10 @@ impl Instance {
 		progress::set_current(None);
 
 		if stat != status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"GL render failed: {stat}"
-			)));
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_RENDER,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -1136,7 +1139,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn begin_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
 		self.begin_sequence_inner(range, RenderMode::OpenGl, None)
@@ -1153,7 +1156,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub(crate) fn begin_sequence_render_cuda(
 		&self,
@@ -1187,7 +1190,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK; `sequence_range` has already been written at
 	/// that point, so the caller should still invoke the matching end to
 	/// clean up.
@@ -1216,9 +1219,10 @@ impl Instance {
 			)
 		};
 		if stat != status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"beginSequenceRender failed: {stat}"
-			)));
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_BEGIN_SEQUENCE,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -1264,7 +1268,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render(&self, range: OfxRangeD) -> crate::error::Result<()> {
 		self.end_sequence_inner(range, RenderMode::Cpu, None)
@@ -1278,7 +1282,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
 		self.end_sequence_inner(range, RenderMode::OpenGl, None)
@@ -1292,7 +1296,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub(crate) fn end_sequence_render_cuda(&self, range: OfxRangeD) -> crate::error::Result<()> {
 		let sequence = self
@@ -1315,7 +1319,7 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	fn end_sequence_inner(
 		&self,
@@ -1338,9 +1342,10 @@ impl Instance {
 			.unwrap_or_else(|e| e.into_inner())
 			.take();
 		if stat != status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"endSequenceRender failed: {stat}"
-			)));
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_END_SEQUENCE,
+				status: stat,
+			});
 		}
 		Ok(())
 	}

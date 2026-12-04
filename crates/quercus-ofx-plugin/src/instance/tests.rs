@@ -510,10 +510,22 @@ fn render_paths_and_progress_reporters() {
 		0.0,
 		scale(),
 		window(),
-		cuda,
+		cuda.clone(),
 		Some(0x1234_usize as *mut c_void),
 	)
 	.expect("CUDA render");
+
+	let inst = make_instance(entry_err, vec![]);
+	let err = inst
+		.render_cuda(
+			0.0,
+			scale(),
+			window(),
+			cuda,
+			Some(0x1234_usize as *mut c_void),
+		)
+		.unwrap_err();
+	assert_eq!(err.ofx_status(), Some(status::ERR_FATAL));
 
 	// in-args: both GL switch states.
 	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
