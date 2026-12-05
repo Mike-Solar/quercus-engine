@@ -409,6 +409,7 @@ fn build_full_project() -> std::sync::Arc<std::sync::Mutex<quercus_node::project
 		let mut behavior = TrackBehavior::new(TrackType::Audio);
 		behavior.track_list = Some(alist_id);
 		behavior.index = 0;
+		behavior.solo = true;
 		behavior.locked = true;
 		p.graph.add_node(NodeCore::new(), Box::new(behavior))
 	};
@@ -701,6 +702,7 @@ fn assert_full_roundtrip_fields(
 		.unwrap();
 	assert_eq!(l_t.kind, TrackType::Video, "video track kind");
 	assert_eq!(l_t.muted, o_t.muted, "video track muted");
+	assert_eq!(l_t.solo, o_t.solo, "video track solo");
 	assert_eq!(l_t.locked, o_t.locked, "video track locked");
 	assert_eq!(l_t.height, o_t.height, "video track height");
 	assert_eq!(l_t.index, o_t.index, "video track index");
@@ -837,6 +839,7 @@ fn assert_full_roundtrip_fields(
 		.and_then(|a| a.downcast_ref::<TrackBehavior>())
 		.unwrap();
 	assert_eq!(l_at.kind, TrackType::Audio, "audio track kind");
+	assert_eq!(l_at.solo, o_at.solo, "audio track solo");
 	assert_eq!(l_at.locked, o_at.locked, "audio track locked");
 	assert_eq!(l_at.track_list, Some(l_alist), "audio track list backref");
 	assert_eq!(
@@ -1578,4 +1581,66 @@ fn link_round_trip_survives_identity_shift() {
 		l.graph.are_linked(lb, la),
 		"the link survives symmetrically"
 	);
+}
+
+#[test]
+fn track_without_solo_element_defaults_solo_to_false() {
+	use quercus_node::node::NodeCore;
+	use quercus_node::project::Project;
+	use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
+
+	let project = Project::new();
+	{
+		let mut p = project.lock().unwrap();
+		p.initialize().unwrap();
+		let (seq_core, seq_behavior) = quercus_node::sequence::SequenceBehavior::create();
+		let seq_id = p.graph.add_node(seq_core, seq_behavior);
+		let mut list_behavior = TrackListBehavior::new(TrackType::Audio);
+		list_behavior.sequence = Some(seq_id);
+		let list_id = p.graph.add_node(NodeCore::new(), Box::new(list_behavior));
+		let mut track_behavior = TrackBehavior::new(TrackType::Audio);
+		track_behavior.track_list = Some(list_id);
+		let track_id = p.graph.add_node(NodeCore::new(), Box::new(track_behavior));
+		p.graph
+			.get_mut(seq_id)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<quercus_node::sequence::SequenceBehavior>()
+			.unwrap()
+			.track_lists = vec![list_id];
+		p.graph
+			.get_mut(list_id)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackListBehavior>()
+			.unwrap()
+			.tracks = vec![track_id];
+	}
+
+	let xml = {
+		let p = project.lock().unwrap();
+		quercus_node::serializer::save(&p).unwrap()
+	};
+	let legacy_xml = xml.replace("<solo>0</solo>", "");
+	assert!(!legacy_xml.contains("<solo>"));
+
+	let loaded = quercus_node::serializer::load(&legacy_xml).unwrap();
+	let l = loaded.lock().unwrap();
+	let loaded_track = l
+		.graph
+		.node_ids()
+		.into_iter()
+		.find_map(|id| {
+			l.graph
+				.get(id)?
+				.behavior
+				.as_any()?
+				.downcast_ref::<TrackBehavior>()
+		})
+		.expect("loaded track");
+	assert!(!loaded_track.solo);
 }

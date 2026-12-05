@@ -557,8 +557,11 @@ impl RenderTask {
 	/// entries for the audio mixer.
 	///
 	/// Walks `sequence`'s track lists, keeps only `TrackType::Audio` lists,
-	/// skips muted tracks, and emits one [`MontageClip`] per block whose
-	/// half-open `[in, out)` range contains `time`. Each clip is resolved
+	/// applies solo/mute filtering (when any audio track is soloed, only
+	/// unmuted soloed tracks contribute; otherwise all unmuted tracks
+	/// contribute, so `muted` overrides `solo`), and emits one [`MontageClip`]
+	/// per block whose half-open `[in, out)` range contains `time`. Each clip
+	/// is resolved
 	/// through [`find_input_footage`] and [`RenderTask::audio_media`]: the
 	/// proxy file with stream 1 when proxy media is enabled and ready and
 	/// carries audio, otherwise the original filename with stream 0. Audio
@@ -590,8 +593,9 @@ impl RenderTask {
 	/// montage must contain every clip overlapping that range. Filtering on
 	/// the range start alone dropped every clip that begins after it: in an
 	/// export starting at 0 only the clips playing at 0 s were mixed, and
-	/// audio placed later came out silent. The preview path
-	/// (`preview_audio::audio_montage`) already filters on overlap.
+	/// audio placed later came out silent. Solo/mute filtering matches
+	/// `preview_audio::audio_montage`: when any audio track is soloed, only
+	/// unmuted soloed tracks contribute (`muted` overrides `solo`).
 	fn audio_montage_in(
 		project: &ProjectRef,
 		sequence: id::NodeId,
@@ -609,6 +613,7 @@ impl RenderTask {
 		else {
 			return Vec::new();
 		};
+		let any_solo = quercus_node::track::any_audio_track_solo(&guard.graph, &seq.track_lists);
 		let mut montage = Vec::new();
 		for list_id in seq.track_lists.iter().filter(|i| i.valid()) {
 			let Some(le) = guard.graph.get(*list_id) else {
@@ -635,7 +640,7 @@ impl RenderTask {
 				else {
 					continue;
 				};
-				if track.muted {
+				if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
 					continue;
 				}
 				for block_id in &track.blocks {
@@ -1617,6 +1622,99 @@ mod audio_export_tests {
 				.muted = true;
 		}
 		assert!(RenderTask::audio_montage(&project, sequence, Rational::new(1, 1)).is_empty());
+	}
+
+	#[test]
+	fn audio_montage_respects_solo_and_mute_precedence() {
+		let project = project();
+		let (sequence, track1) = sequence_with_track(&project, TrackType::Audio);
+		let track2 = {
+			let (core, behavior) = quercus_node::track::TrackBehavior::create();
+			let id = project.lock().unwrap().graph.add_node(core, behavior);
+			let mut guard = project.lock().unwrap();
+			guard
+				.graph
+				.get_mut(id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.kind = TrackType::Audio;
+			let list_id = guard
+				.graph
+				.get(sequence)
+				.unwrap()
+				.behavior
+				.as_any()
+				.unwrap()
+				.downcast_ref::<SequenceBehavior>()
+				.unwrap()
+				.track_lists[0];
+			guard
+				.graph
+				.get_mut(list_id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackListBehavior>()
+				.unwrap()
+				.tracks
+				.push(id);
+			id
+		};
+		let f1 = footage_with_streams(&project, "a1.mp4");
+		let f2 = footage_with_streams(&project, "a2.mp4");
+		let span = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+		clip_on(&project, f1, track1, span);
+		clip_on(&project, f2, track2, span);
+
+		let set_flags = |id: NodeId, muted: bool, solo: bool| {
+			let mut guard = project.lock().unwrap();
+			let t = guard
+				.graph
+				.get_mut(id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t.muted = muted;
+			t.solo = solo;
+		};
+		let names = || -> Vec<String> {
+			RenderTask::audio_montage_in(
+				&project,
+				sequence,
+				Rational::new(0, 1),
+				Rational::new(2, 1),
+			)
+			.into_iter()
+			.map(|clip| clip.filename)
+			.collect()
+		};
+
+		// No solo: unmuted tracks contribute, muted track skipped.
+		assert_eq!(names(), vec!["a1.mp4", "a2.mp4"]);
+		set_flags(track1, true, false);
+		assert_eq!(names(), vec!["a2.mp4"]);
+
+		// Single solo: only soloed track contributes.
+		set_flags(track1, false, true);
+		assert_eq!(names(), vec!["a1.mp4"]);
+
+		// Multiple solos: all unmuted soloed tracks contribute.
+		set_flags(track2, false, true);
+		assert_eq!(names(), vec!["a1.mp4", "a2.mp4"]);
+
+		// Solo + muted on track1 while track2 is unsoloed: mute overrides solo
+		// and solo mode keeps track2 silenced, producing an empty montage.
+		set_flags(track2, false, false);
+		set_flags(track1, true, true);
+		assert!(names().is_empty());
 	}
 
 	#[test]

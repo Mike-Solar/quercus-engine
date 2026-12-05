@@ -152,6 +152,7 @@ unsafe extern "C" {
 	fn quercus_track_kind(project: *const c_void, id: u64) -> i32;
 	fn quercus_track_height(project: *const c_void, id: u64) -> f64;
 	fn quercus_track_muted(project: *const c_void, id: u64) -> bool;
+	fn quercus_track_solo(project: *const c_void, id: u64) -> bool;
 	fn quercus_track_locked(project: *const c_void, id: u64) -> bool;
 	fn quercus_track_block_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_track_block_at(project: *const c_void, id: u64, index: i32) -> u64;
@@ -983,6 +984,14 @@ impl Project {
 	/// [`Project::track_locked`].
 	pub fn track_muted(&self, track: NodeId) -> bool {
 		unsafe { quercus_track_muted(self.ptr, track.0) }
+	}
+
+	/// Whether the track's solo flag is set on an audio track.
+	///
+	/// Returns `false` for a non-track token. Pairs with
+	/// [`Project::track_muted`] and [`Project::track_locked`].
+	pub fn track_solo(&self, track: NodeId) -> bool {
+		unsafe { quercus_track_solo(self.ptr, track.0) }
 	}
 
 	/// Whether the track's locked flag is set. Editing commands that move or

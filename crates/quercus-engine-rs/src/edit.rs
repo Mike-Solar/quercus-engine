@@ -46,6 +46,13 @@ pub enum EditCommand {
 		/// The `muted` field.
 		muted: bool,
 	},
+	/// Solos or unsolos an audio track.
+	SetTrackSolo {
+		/// The `track` field.
+		track: NodeId,
+		/// The `solo` field.
+		solo: bool,
+	},
 	/// Locks a track against clip edits.
 	SetTrackLocked {
 		/// The `track` field.

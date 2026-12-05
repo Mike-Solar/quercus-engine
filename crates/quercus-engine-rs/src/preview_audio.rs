@@ -218,4 +218,180 @@ mod tests {
 		assert!(block.levels().silence);
 		let _ = fs::remove_file(media);
 	}
+
+	#[test]
+	fn track_solo_and_mute_precedence_preview_and_export_parity() {
+		let _guard = node::UNDO_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+		if !crate::render::manager_init(crate::render::RenderBackend::Threads) {
+			assert!(crate::render::manager_is_initialized());
+		}
+
+		let session = EditorSession::new().expect("session");
+		let sequence = session.create_sequence("Solo Parity").expect("sequence");
+		let audio_count = session
+			.snapshot()
+			.sequences
+			.into_iter()
+			.find(|s| s.id == sequence)
+			.expect("sequence snapshot")
+			.tracks
+			.into_iter()
+			.filter(|t| t.kind == Some(crate::editor::TrackKind::Audio))
+			.count();
+		if audio_count < 2 {
+			session
+				.execute(edit::EditCommand::AddTrack {
+					kind: crate::editor::TrackKind::Audio,
+				})
+				.expect("second audio track");
+		}
+
+		let media = test_support::make_test_clip_with_audio("solo_parity");
+		let footage = session.project().import_footage(&media).expect("footage");
+		// Place non-overlapping clips on track 0 [0, 12) (0.00..0.48s) and
+		// track 1 [13, 25) (0.52..1.00s) so each half identifies its track.
+		session
+			.execute(edit::EditCommand::PlaceFootageClip {
+				footage,
+				kind: crate::editor::TrackKind::Audio,
+				track_index: 0,
+				in_ts: 0,
+				out_ts: 12,
+				media_in_ts: 0,
+			})
+			.expect("place track 0");
+		session
+			.execute(edit::EditCommand::PlaceFootageClip {
+				footage,
+				kind: crate::editor::TrackKind::Audio,
+				track_index: 1,
+				in_ts: 13,
+				out_ts: 25,
+				media_in_ts: 0,
+			})
+			.expect("place track 1");
+
+		let audio_tracks: Vec<_> = session
+			.snapshot()
+			.sequences
+			.into_iter()
+			.find(|s| s.id == sequence)
+			.expect("sequence snapshot")
+			.tracks
+			.into_iter()
+			.filter(|t| t.kind == Some(crate::editor::TrackKind::Audio))
+			.map(|t| t.id)
+			.collect();
+		assert!(audio_tracks.len() >= 2);
+		let track0 = audio_tracks[0];
+
+		let render_window = |start_num: i64, end_num: i64| -> super::AudioBlock {
+			let range = crate::types::TimeRange::new(
+				crate::types::Rational::new(start_num, 100),
+				crate::types::Rational::new(end_num, 100),
+			);
+			let task = crate::task::render_audio(&session.project(), sequence, range, 48_000, 0x3)
+				.expect("render_audio task");
+			assert!(task.wait(), "render_audio failed: {}", task.error());
+			task.take_audio().expect("audio buffer")
+		};
+		let export_window_is_audible = |tag: &str| -> (bool, bool) {
+			let wav_path = std::env::temp_dir()
+				.join(format!(
+					"quercus_solo_parity_{}_{tag}.wav",
+					std::process::id()
+				))
+				.to_string_lossy()
+				.into_owned();
+			let params = crate::task::EncodingParams {
+				format: crate::codec::Format::WAV as i32,
+				video_enabled: false,
+				audio_enabled: true,
+				audio_codec: crate::codec::Codec::PCM as i32,
+				audio_sample_rate: 48_000,
+				audio_channel_layout: 0x3,
+				export_length_num: 1,
+				export_length_den: 1,
+				..crate::task::EncodingParams::default()
+			};
+			let task = crate::task::export(&session.project(), sequence, &wav_path, &params)
+				.expect("export task");
+			assert!(task.wait(), "export failed: {}", task.error());
+			let exported = session
+				.project()
+				.import_footage(&wav_path)
+				.expect("import exported wav");
+			let check_half = |start_num: i64, end_num: i64| -> bool {
+				let r = crate::types::TimeRange::new(
+					crate::types::Rational::new(start_num, 100),
+					crate::types::Rational::new(end_num, 100),
+				);
+				let t = crate::task::render_audio(&session.project(), exported, r, 48_000, 0x3)
+					.expect("read exported wav");
+				assert!(t.wait());
+				!t.take_audio().expect("exported buffer").levels().silence
+			};
+			let halves = (check_half(0, 40), check_half(55, 95));
+			let _ = fs::remove_file(&wav_path);
+			halves
+		};
+
+		// 1. Baseline (no solo): both preview and export hear track 0 and track 1.
+		assert!(!render_window(0, 40).levels().silence);
+		assert!(!render_window(55, 95).levels().silence);
+		assert_eq!(export_window_is_audible("base"), (true, true));
+
+		// 2. Solo track 0: preview and export both keep track 0 and silence track 1.
+		session
+			.execute(edit::EditCommand::SetTrackSolo {
+				track: track0,
+				solo: true,
+			})
+			.expect("solo track0");
+		let prog_session = EditorSession::from_project(session.project()).expect("program session");
+		let mut program = preview::PreviewSession::program(prog_session, sequence, (16, 16))
+			.expect("program preview");
+		let first_req = program.request_audio(0.25).expect("preview first half");
+		assert!(first_req.wait());
+		assert!(!first_req.take().expect("first").block.levels().silence);
+		program
+			.seek(crate::types::Rational::new(55, 100))
+			.expect("seek second half");
+		let second_req = program.request_audio(0.25).expect("preview second half");
+		assert!(second_req.wait());
+		assert!(second_req.take().expect("second").block.levels().silence);
+		assert!(!render_window(0, 40).levels().silence);
+		assert!(render_window(55, 95).levels().silence);
+		assert_eq!(export_window_is_audible("solo0"), (true, false));
+
+		// 3. Mute + Solo track 0: mute overrides solo and track 1 stays silent.
+		session
+			.execute(edit::EditCommand::SetTrackMuted {
+				track: track0,
+				muted: true,
+			})
+			.expect("mute soloed track0");
+		assert!(render_window(0, 40).levels().silence);
+		assert!(render_window(55, 95).levels().silence);
+		assert_eq!(export_window_is_audible("solo_mute0"), (false, false));
+
+		// 4. Unsolo + unmute restores both tracks.
+		session
+			.execute(edit::EditCommand::SetTrackSolo {
+				track: track0,
+				solo: false,
+			})
+			.expect("unsolo track0");
+		session
+			.execute(edit::EditCommand::SetTrackMuted {
+				track: track0,
+				muted: false,
+			})
+			.expect("unmute track0");
+		assert!(!render_window(0, 40).levels().silence);
+		assert!(!render_window(55, 95).levels().silence);
+		assert_eq!(export_window_is_audible("restored"), (true, true));
+
+		let _ = fs::remove_file(media);
+	}
 }

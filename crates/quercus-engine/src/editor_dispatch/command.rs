@@ -29,6 +29,10 @@ pub enum EditCommand {
 		track: u64,
 		muted: bool,
 	},
+	SetTrackSolo {
+		track: u64,
+		solo: bool,
+	},
 	SetTrackLocked {
 		track: u64,
 		locked: bool,

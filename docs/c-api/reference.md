@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2633242a2678bcab55740610d2337678fee87340c7bc2fec123ef4806946b1bc` |
-| Header lines | 1593 |
-| Functions | 748 |
+| Header SHA-256 | `77a36b228938316d8a113afc94948cedd0eb25bbc593535c220f170240d7033a` |
+| Header lines | 1595 |
+| Functions | 749 |
 | Modules | 26 |
 | Named POD structs | 61 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -44,7 +44,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 10 |
-| [`track`](#module-track) | 17 |
+| [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
 | [`block`](#module-block) | 20 |
 | [`effect`](#module-effect) | 18 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **748** |
+| **Total** | **749** |
 
 ## Enums (15)
 
@@ -316,6 +316,7 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_SWITCHMULTICAM 72U
 #define QUERCUS_EDITOP_CREATEMULTICAMSEQUENCE 73U
 #define QUERCUS_EDITOP_CREATENODE 74U
+#define QUERCUS_EDITOP_SETTRACKSOLO 75U
 ```
 
 ### `RetrieveAudioStatus`
@@ -2581,7 +2582,7 @@ uint64_t quercus_sequence_track_list_at(const void* project, uint64_t id, int32_
 int32_t quercus_sequence_track_list_count(const void* project, uint64_t id);
 ```
 <a id="module-track"></a>
-## Module: `track` (17 functions)
+## Module: `track` (18 functions)
 
 ### `quercus_track_add` — Adds a track to the sequence's list of the given media kind (`TrackType` code; 0 = video, 1 = audio, 2 = subtitle). Undoable.
 ```c
@@ -2650,6 +2651,10 @@ bool quercus_track_replace_block(const void* project, uint64_t track, uint64_t o
 ### `quercus_track_ripple_remove_block` — Removes `block` from `track`, closing the gap (ripple). Undoable.
 ```c
 bool quercus_track_ripple_remove_block(const void* project, uint64_t track, uint64_t block);
+```
+### `quercus_track_solo` — Whether the track's solo flag is set on an audio track.
+```c
+bool quercus_track_solo(const void* project, uint64_t id);
 ```
 <a id="module-tracklist"></a>
 ## Module: `tracklist` (3 functions)
@@ -4577,6 +4582,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 681 | 748 |
-| Functions (neutral fallback) | 67 | 748 |
+| Functions (Rust SDK summary) | 682 | 749 |
+| Functions (neutral fallback) | 67 | 749 |
 | Types and callbacks (Rust SDK summary) | 67 | 90 |

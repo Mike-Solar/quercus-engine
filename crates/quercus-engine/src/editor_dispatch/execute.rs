@@ -101,6 +101,9 @@ pub(crate) fn execute(
 		EditCommand::SetTrackMuted { track, muted } => {
 			empty(ops::set_track_muted(project, id(track)?, muted))
 		}
+		EditCommand::SetTrackSolo { track, solo } => {
+			empty(ops::set_track_solo(project, id(track)?, solo))
+		}
 		EditCommand::SetTrackLocked { track, locked } => {
 			empty(ops::set_track_locked(project, id(track)?, locked))
 		}

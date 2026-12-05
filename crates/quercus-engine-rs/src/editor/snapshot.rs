@@ -116,6 +116,7 @@ pub(crate) fn sequence_snapshot(project: &Project, id: NodeId) -> SequenceSnapsh
 				kind: track_kind(project.track_kind(track)),
 				height: project.track_height(track),
 				muted: project.track_muted(track),
+				solo: project.track_solo(track),
 				locked: project.track_locked(track),
 				clips,
 			});
@@ -168,6 +169,8 @@ pub struct TrackSnapshot {
 	pub height: f64,
 	/// The `muted` field.
 	pub muted: bool,
+	/// The `solo` field.
+	pub solo: bool,
 	/// The `locked` field.
 	pub locked: bool,
 	/// The `clips` field.

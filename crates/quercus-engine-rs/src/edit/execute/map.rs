@@ -38,6 +38,10 @@ impl CommandArgs {
 				self.simple(QuercusEditOp::SetTrackMuted, track);
 				self.params.enabled = muted;
 			}
+			EditCommand::SetTrackSolo { track, solo } => {
+				self.simple(QuercusEditOp::SetTrackSolo, track);
+				self.params.enabled = solo;
+			}
 			EditCommand::SetTrackLocked { track, locked } => {
 				self.simple(QuercusEditOp::SetTrackLocked, track);
 				self.params.enabled = locked;

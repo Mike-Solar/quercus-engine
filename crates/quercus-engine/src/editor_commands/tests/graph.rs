@@ -99,6 +99,7 @@ pub(crate) fn track_list_creation_and_track_setter_paths() {
 	set_track_height(&project, bogus, 4.5);
 	assert_eq!(track_height(&project, bogus), None);
 	assert_eq!(track_muted(&project, bogus), None);
+	assert_eq!(track_solo(&project, bogus), None);
 	assert_eq!(track_locked(&project, bogus), None);
 
 	let before = track_ids(&lock(&project).graph, seq, TrackType::Video).len();

@@ -203,6 +203,47 @@ fn all_semantic_operations_use_native_abi() {
 		EditCommand::SetTrackMuted { track, muted: true },
 	);
 	assert!(project.track_muted(track));
+	assert!(
+		f.session
+			.execute(EditCommand::SetTrackSolo { track, solo: true })
+			.is_err(),
+		"solo is restricted to audio tracks"
+	);
+	assert!(!project.track_solo(track));
+	let audio_track = f
+		.session
+		.snapshot()
+		.sequences
+		.into_iter()
+		.find(|s| s.id == sequence)
+		.and_then(|s| {
+			s.tracks
+				.into_iter()
+				.find(|t| t.kind == Some(TrackKind::Audio))
+		})
+		.expect("audio track in sequence")
+		.id;
+	ok(
+		&f.session,
+		EditCommand::SetTrackSolo {
+			track: audio_track,
+			solo: true,
+		},
+	);
+	assert!(project.track_solo(audio_track));
+	let solo_snapshot = f.session.snapshot();
+	let current_seq = solo_snapshot.current_sequence.expect("current sequence");
+	let solo_track_snap = solo_snapshot
+		.sequences
+		.iter()
+		.find(|s| s.id == current_seq)
+		.and_then(|s| s.tracks.iter().find(|t| t.id == audio_track))
+		.expect("audio track in snapshot");
+	assert!(solo_track_snap.solo);
+	assert!(crate::node::undo());
+	assert!(!project.track_solo(audio_track));
+	assert!(crate::node::redo());
+	assert!(project.track_solo(audio_track));
 	ok(
 		&f.session,
 		EditCommand::SetTrackLocked {
@@ -216,6 +257,13 @@ fn all_semantic_operations_use_native_abi() {
 		EditCommand::SetTrackMuted {
 			track,
 			muted: false,
+		},
+	);
+	ok(
+		&f.session,
+		EditCommand::SetTrackSolo {
+			track: audio_track,
+			solo: false,
 		},
 	);
 	ok(
