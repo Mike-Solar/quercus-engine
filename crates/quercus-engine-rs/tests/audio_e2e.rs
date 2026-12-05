@@ -1,0 +1,633 @@
+#![cfg(any(feature = "engine-rlib", feature = "engine-cdylib"))]
+
+use quercus_engine_rs::audio::SampleFormat;
+use quercus_engine_rs::codec::{Codec, EncoderSession, EncodingParams as CodecParams, Format};
+use quercus_engine_rs::edit::EditCommand;
+use quercus_engine_rs::editor::{EditorSession, TrackKind};
+use quercus_engine_rs::node::{NodeId, Project};
+use quercus_engine_rs::preview::PreviewSession;
+use quercus_engine_rs::preview_audio::AudioBlock;
+use quercus_engine_rs::render::{RenderBackend, manager_init, manager_is_initialized};
+use quercus_engine_rs::task::{EncodingParams, TaskState, export, render_audio};
+use quercus_engine_rs::types::{Rational, TimeRange};
+use std::env;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::Mutex;
+
+const AUDIO_VOLUME_ID: &str = "org.olivevideoeditor.Olive.volume";
+const AUDIO_PAN_ID: &str = "org.olivevideoeditor.Olive.pan";
+const AUDIO_LIMITER_ID: &str = "org.olivevideoeditor.Olive.limiter";
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+	fn drop(&mut self) {
+		let _ = fs::remove_file(&self.0);
+	}
+}
+
+fn temp_path(tag: &str, ext: &str) -> TempFile {
+	TempFile(env::temp_dir().join(format!(
+		"quercussdk_audio_e2e_{tag}_{}.{ext}",
+		process::id()
+	)))
+}
+
+fn init_render() {
+	if !manager_init(RenderBackend::Threads) {
+		assert!(manager_is_initialized());
+	}
+}
+
+fn one_sec() -> TimeRange {
+	TimeRange::new(Rational::new(0, 1), Rational::new(1, 1))
+}
+
+fn write_wav_fixture(
+	tag: &str,
+	sample_rate: i32,
+	channel_layout: u64,
+	freq_hz: f32,
+	amp: f32,
+) -> TempFile {
+	let file = temp_path(tag, "wav");
+	let channels = channel_layout.count_ones().max(1) as usize;
+	let mut params = CodecParams::new();
+	params
+		.set_filename(file.0.to_str().expect("utf-8 temp path"))
+		.expect("set wav filename");
+	params.format = Format::WAV as i32;
+	params.audio_enabled = 1;
+	params.audio_codec = Codec::PCM as i32;
+	params.audio_sample_rate = sample_rate;
+	params.audio_channel_layout = channel_layout;
+	params.audio_sample_format = SampleFormat::F32 as i32;
+
+	let session = EncoderSession::create(&params).expect("create wav encoder");
+	session.open().expect("open wav encoder");
+	let mut samples = Vec::with_capacity(sample_rate as usize * channels);
+	for frame in 0..sample_rate as usize {
+		let v = (frame as f32 * freq_hz * TAU / sample_rate as f32).sin() * amp;
+		for _ in 0..channels {
+			samples.push(v);
+		}
+	}
+	session
+		.write_audio(&samples, sample_rate)
+		.expect("write wav samples");
+	session.flush().expect("flush wav encoder");
+	session.close().expect("close wav encoder");
+	file
+}
+
+fn setup_audio_sequence(name: &str, media_path: &Path) -> (EditorSession, NodeId, NodeId) {
+	let session = EditorSession::new().expect("editor session");
+	let sequence = session.create_sequence(name).expect("create sequence");
+	let fps = session
+		.snapshot()
+		.sequences
+		.into_iter()
+		.find(|s| s.id == sequence)
+		.map(|s| s.frame_rate)
+		.unwrap_or(Rational::new(25, 1));
+	let one_sec_ticks = (fps.num as f64 / fps.den.max(1) as f64).round().max(1.0) as i64;
+	let footage = session
+		.project()
+		.import_footage(media_path.to_str().expect("utf-8 media path"))
+		.expect("import audio footage");
+	let clip = session
+		.execute(EditCommand::PlaceFootageClip {
+			footage,
+			kind: TrackKind::Audio,
+			track_index: 0,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place audio clip")
+		.primary
+		.expect("placed clip id");
+	(session, sequence, clip)
+}
+
+fn export_audio_only(
+	project: &Project,
+	sequence: NodeId,
+	out_path: &Path,
+	format: Format,
+	codec: Codec,
+	sample_rate: i32,
+	channel_layout: u64,
+	audio_bit_rate: i64,
+) {
+	let params = EncodingParams {
+		format: format as i32,
+		video_enabled: false,
+		audio_enabled: true,
+		audio_codec: codec as i32,
+		audio_sample_rate: sample_rate,
+		audio_channel_layout: channel_layout,
+		audio_bit_rate,
+		export_length_num: 1,
+		export_length_den: 1,
+		..EncodingParams::default()
+	};
+	let task = export(
+		project,
+		sequence,
+		out_path.to_str().expect("utf-8 export path"),
+		&params,
+	)
+	.expect("start audio export task");
+	assert!(task.wait(), "audio export failed: {}", task.error());
+	assert_eq!(task.state(), TaskState::Succeeded);
+	let size = fs::metadata(out_path).expect("export file metadata").len();
+	assert!(size > 0, "exported audio file must not be empty");
+}
+
+fn render_sequence_block(
+	project: &Project,
+	sequence: NodeId,
+	rate: i32,
+	layout: u64,
+) -> AudioBlock {
+	let task = render_audio(project, sequence, one_sec(), rate, layout).expect("render_audio");
+	assert!(task.wait(), "render_audio failed: {}", task.error());
+	task.take_audio().expect("take rendered audio")
+}
+
+fn decode_audio_file(path: &Path, rate: i32, layout: u64) -> AudioBlock {
+	let project = Project::new();
+	let footage = project
+		.import_footage(path.to_str().expect("utf-8 decode path"))
+		.expect("import exported audio file");
+	let task =
+		render_audio(&project, footage, one_sec(), rate, layout).expect("decode render_audio");
+	assert!(task.wait(), "decode failed: {}", task.error());
+	task.take_audio().expect("take decoded audio")
+}
+
+fn export_and_decode_wav(
+	project: &Project,
+	sequence: NodeId,
+	tag: &str,
+	rate: i32,
+	layout: u64,
+) -> AudioBlock {
+	let wav = temp_path(tag, "wav");
+	export_audio_only(
+		project,
+		sequence,
+		&wav.0,
+		Format::WAV,
+		Codec::PCM,
+		rate,
+		layout,
+		0,
+	);
+	decode_audio_file(&wav.0, rate, layout)
+}
+
+fn frame_range(rate: i32, start_s: f64, end_s: f64) -> (usize, usize) {
+	(
+		(start_s * rate as f64).round() as usize,
+		(end_s * rate as f64).round() as usize,
+	)
+}
+
+fn channel_rms(
+	samples: &[f32],
+	channels: usize,
+	ch: usize,
+	start_frame: usize,
+	end_frame: usize,
+) -> f32 {
+	let total_frames = samples.len() / channels.max(1);
+	let start = start_frame.min(total_frames);
+	let end = end_frame.min(total_frames);
+	let count = end.saturating_sub(start).max(1) as f64;
+	let sum_sq: f64 = (start..end)
+		.map(|f| {
+			let s = samples[f * channels + ch] as f64;
+			s * s
+		})
+		.sum();
+	(sum_sq / count).sqrt() as f32
+}
+
+fn channel_peak(
+	samples: &[f32],
+	channels: usize,
+	ch: usize,
+	start_frame: usize,
+	end_frame: usize,
+) -> f32 {
+	let total_frames = samples.len() / channels.max(1);
+	let start = start_frame.min(total_frames);
+	let end = end_frame.min(total_frames);
+	(start..end).fold(0.0f32, |acc, f| acc.max(samples[f * channels + ch].abs()))
+}
+
+fn max_step_delta(
+	samples: &[f32],
+	channels: usize,
+	ch: usize,
+	start_frame: usize,
+	end_frame: usize,
+) -> f32 {
+	let total_frames = samples.len() / channels.max(1);
+	let start = start_frame.min(total_frames);
+	let end = end_frame.min(total_frames);
+	if end <= start + 1 {
+		return 0.0;
+	}
+	let mut max_delta = 0.0f32;
+	let mut prev = samples[start * channels + ch];
+	for f in (start + 1)..end {
+		let cur = samples[f * channels + ch];
+		max_delta = max_delta.max((cur - prev).abs());
+		prev = cur;
+	}
+	max_delta
+}
+
+fn db_diff(a: f32, b: f32) -> f32 {
+	20.0 * (a / b).log10()
+}
+
+#[test]
+fn volume_half_reduces_exported_peak_and_rms_by_6db() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let src = write_wav_fixture("vol_src", 48_000, 0x3, 440.0, 0.5);
+	let (session, sequence, clip) = setup_audio_sequence("Volume6dB", &src.0);
+
+	let base = export_and_decode_wav(&session.project(), sequence, "vol_base", 48_000, 0x3);
+	let base_samples = base.samples();
+
+	assert!(session.add_clip_audio_effect(clip, AUDIO_VOLUME_ID, 0));
+	assert!(session.set_clip_audio_effect_param(clip, 0, "volume_in", 0.5));
+
+	let scaled = export_and_decode_wav(&session.project(), sequence, "vol_half", 48_000, 0x3);
+	let scaled_samples = scaled.samples();
+
+	let expected_db = 20.0 * 0.5f32.log10(); // -6.0206 dB
+	for ch in 0..2 {
+		let base_peak = channel_peak(&base_samples, 2, ch, 0, 48_000);
+		let scaled_peak = channel_peak(&scaled_samples, 2, ch, 0, 48_000);
+		let base_rms = channel_rms(&base_samples, 2, ch, 0, 48_000);
+		let scaled_rms = channel_rms(&scaled_samples, 2, ch, 0, 48_000);
+		let peak_db = db_diff(scaled_peak, base_peak);
+		let rms_db = db_diff(scaled_rms, base_rms);
+		assert!(
+			(peak_db - expected_db).abs() < 0.15,
+			"ch{ch} peak drop {peak_db:.3} dB != {expected_db:.3} dB"
+		);
+		assert!(
+			(rms_db - expected_db).abs() < 0.15,
+			"ch{ch} rms drop {rms_db:.3} dB != {expected_db:.3} dB"
+		);
+	}
+}
+
+#[test]
+fn pan_hard_left_and_right_isolate_channels_in_export() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let src = write_wav_fixture("pan_src", 48_000, 0x3, 440.0, 0.5);
+	let (session, sequence, clip) = setup_audio_sequence("PanIsolation", &src.0);
+
+	assert!(session.set_clip_pan(clip, -1.0));
+	let left =
+		export_and_decode_wav(&session.project(), sequence, "pan_left", 48_000, 0x3).samples();
+	let expected_rms = 0.5 / 2.0f32.sqrt();
+	assert!((channel_rms(&left, 2, 0, 0, 48_000) - expected_rms).abs() < 0.02);
+	assert!(channel_peak(&left, 2, 1, 0, 48_000) < 1e-3);
+
+	assert!(session.set_clip_pan(clip, 1.0));
+	let right =
+		export_and_decode_wav(&session.project(), sequence, "pan_right", 48_000, 0x3).samples();
+	assert!(channel_peak(&right, 2, 0, 0, 48_000) < 1e-3);
+	assert!((channel_rms(&right, 2, 1, 0, 48_000) - expected_rms).abs() < 0.02);
+}
+
+#[test]
+fn fade_in_and_fade_out_produce_expected_boundary_ramps() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let src = write_wav_fixture("fade_src", 48_000, 0x3, 440.0, 0.5);
+	let (session, sequence, clip) = setup_audio_sequence("FadeRamp", &src.0);
+	assert!(session.set_clip_fade(clip, Rational::new(1, 4), Rational::new(1, 4)));
+
+	let samples =
+		export_and_decode_wav(&session.project(), sequence, "fade_out", 48_000, 0x3).samples();
+
+	let (s0, e0) = frame_range(48_000, 0.0, 0.005);
+	let (s1, e1) = frame_range(48_000, 0.05, 0.10);
+	let (s2, e2) = frame_range(48_000, 0.15, 0.20);
+	let (sm, em) = frame_range(48_000, 0.35, 0.65);
+	let (s3, e3) = frame_range(48_000, 0.80, 0.85);
+	let (s4, e4) = frame_range(48_000, 0.90, 0.95);
+	let (sf, ef) = frame_range(48_000, 0.995, 1.0);
+
+	assert!(channel_peak(&samples, 2, 0, s0, e0) < 0.03);
+	let r1 = channel_rms(&samples, 2, 0, s1, e1);
+	let r2 = channel_rms(&samples, 2, 0, s2, e2);
+	let rm = channel_rms(&samples, 2, 0, sm, em);
+	let r3 = channel_rms(&samples, 2, 0, s3, e3);
+	let r4 = channel_rms(&samples, 2, 0, s4, e4);
+	assert!(
+		r1 < r2 && r2 < rm,
+		"fade-in must ramp up: {r1} < {r2} < {rm}"
+	);
+	assert!(
+		db_diff(rm, 0.5 / 2.0f32.sqrt()).abs() < 0.2,
+		"steady middle RMS must match unattenuated source: {rm}"
+	);
+	assert!(
+		rm > r3 && r3 > r4,
+		"fade-out must ramp down: {rm} > {r3} > {r4}"
+	);
+	assert!(channel_peak(&samples, 2, 0, sf, ef) < 0.03);
+}
+
+#[test]
+fn effect_chain_ordering_is_respected_end_to_end() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let src = write_wav_fixture("order_src", 48_000, 0x3, 440.0, 0.5);
+
+	// Part A: Volume -> Pan vs Pan -> Volume chain persistence and output.
+	for (tag, first, first_param, first_val, second, second_param, second_val) in [
+		(
+			"vol_pan",
+			AUDIO_VOLUME_ID,
+			"volume_in",
+			0.5,
+			AUDIO_PAN_ID,
+			"panning_in",
+			0.5,
+		),
+		(
+			"pan_vol",
+			AUDIO_PAN_ID,
+			"panning_in",
+			0.5,
+			AUDIO_VOLUME_ID,
+			"volume_in",
+			0.5,
+		),
+	] {
+		let (session, sequence, clip) = setup_audio_sequence(tag, &src.0);
+		assert!(session.add_clip_audio_effect(clip, first, 0));
+		assert!(session.set_clip_audio_effect_param(clip, 0, first_param, first_val));
+		assert!(session.add_clip_audio_effect(clip, second, 1));
+		assert!(session.set_clip_audio_effect_param(clip, 1, second_param, second_val));
+		let state = session.clip_audio(clip).expect("clip audio");
+		assert_eq!(state.effects[0].type_id, first);
+		assert_eq!(state.effects[1].type_id, second);
+
+		let samples =
+			export_and_decode_wav(&session.project(), sequence, tag, 48_000, 0x3).samples();
+		let peak_l = channel_peak(&samples, 2, 0, 0, 48_000);
+		let peak_r = channel_peak(&samples, 2, 1, 0, 48_000);
+		assert!((peak_l - 0.125).abs() < 0.01, "{tag} L peak {peak_l}");
+		assert!((peak_r - 0.25).abs() < 0.01, "{tag} R peak {peak_r}");
+	}
+
+	// Part B: non-commutative ordering (Volume -> Limiter vs Limiter -> Volume).
+	let (s_lim_last, seq_a, clip_a) = setup_audio_sequence("vol_then_lim", &src.0);
+	assert!(s_lim_last.add_clip_audio_effect(clip_a, AUDIO_VOLUME_ID, 0));
+	assert!(s_lim_last.set_clip_audio_effect_param(clip_a, 0, "volume_in", 2.0));
+	assert!(s_lim_last.add_clip_audio_effect(clip_a, AUDIO_LIMITER_ID, 1));
+	assert!(s_lim_last.set_clip_audio_effect_param(clip_a, 1, "ceiling_db", -12.0));
+	let samples_a =
+		export_and_decode_wav(&s_lim_last.project(), seq_a, "vol_then_lim", 48_000, 0x3).samples();
+	let peak_a = channel_peak(&samples_a, 2, 0, 0, 48_000);
+	let ceiling = 10f32.powf(-12.0 / 20.0);
+	assert!(
+		peak_a <= ceiling + 0.01,
+		"Volume -> Limiter must stay under ceiling {ceiling:.3}, got {peak_a:.3}"
+	);
+
+	let (s_vol_last, seq_b, clip_b) = setup_audio_sequence("lim_then_vol", &src.0);
+	assert!(s_vol_last.add_clip_audio_effect(clip_b, AUDIO_LIMITER_ID, 0));
+	assert!(s_vol_last.set_clip_audio_effect_param(clip_b, 0, "ceiling_db", -12.0));
+	assert!(s_vol_last.add_clip_audio_effect(clip_b, AUDIO_VOLUME_ID, 1));
+	assert!(s_vol_last.set_clip_audio_effect_param(clip_b, 1, "volume_in", 2.0));
+	let samples_b =
+		export_and_decode_wav(&s_vol_last.project(), seq_b, "lim_then_vol", 48_000, 0x3).samples();
+	let peak_b = channel_peak(&samples_b, 2, 0, 0, 48_000);
+	assert!(
+		peak_b > 0.45,
+		"Limiter -> Volume must apply post-limiter gain above ceiling, got {peak_b:.3}"
+	);
+}
+
+#[test]
+fn sample_rate_and_channel_layout_conversions_preserve_frames_and_energy() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let sine_rms = 0.5 / 2.0f32.sqrt();
+	let cases = [
+		(
+			"48s_to_44s",
+			48_000,
+			0x3u64,
+			44_100,
+			0x3u64,
+			sine_rms,
+			false,
+		),
+		(
+			"44s_to_48s",
+			44_100,
+			0x3u64,
+			48_000,
+			0x3u64,
+			sine_rms,
+			false,
+		),
+		// FFmpeg swr downmixes correlated stereo at 1/sqrt(2) per channel (M RMS = 0.5).
+		("48s_to_48m", 48_000, 0x3u64, 48_000, 0x4u64, 0.5f32, false),
+		// FFmpeg swr upmixes mono to stereo at -3 dB per channel (L^2 + R^2 = M^2).
+		(
+			"48m_to_48s",
+			48_000,
+			0x4u64,
+			48_000,
+			0x3u64,
+			sine_rms / 2.0f32.sqrt(),
+			true,
+		),
+	];
+
+	for (tag, src_rate, src_layout, dst_rate, dst_layout, expected_rms, check_lr_equal) in cases {
+		let src = write_wav_fixture(tag, src_rate, src_layout, 440.0, 0.5);
+		let (session, sequence, _) = setup_audio_sequence(tag, &src.0);
+		let dst_channels = dst_layout.count_ones() as usize;
+
+		let rendered = render_sequence_block(&session.project(), sequence, dst_rate, dst_layout);
+		assert_eq!(rendered.info().sample_rate, dst_rate);
+		assert_eq!(rendered.info().channel_count, dst_channels as i32);
+		assert_eq!(rendered.frame_count(), dst_rate as usize);
+
+		let decoded = export_and_decode_wav(
+			&session.project(),
+			sequence,
+			&format!("{tag}_out"),
+			dst_rate,
+			dst_layout,
+		);
+		assert_eq!(decoded.info().sample_rate, dst_rate);
+		assert_eq!(decoded.info().channel_count, dst_channels as i32);
+		assert_eq!(decoded.frame_count(), dst_rate as usize);
+
+		for block_samples in [rendered.samples(), decoded.samples()] {
+			assert!(
+				block_samples
+					.iter()
+					.all(|s| s.is_finite() && s.abs() <= 1.0),
+				"{tag}: invalid or clipped sample"
+			);
+			let (ss, se) = frame_range(dst_rate, 0.1, 0.9);
+			let (gs, ge) = frame_range(dst_rate, 0.05, 0.95);
+			for ch in 0..dst_channels {
+				let rms = channel_rms(&block_samples, dst_channels, ch, ss, se);
+				assert!(
+					db_diff(rms, expected_rms).abs() < 0.5,
+					"{tag} ch{ch}: rms {rms:.4} differs from expected {expected_rms:.4}"
+				);
+				let delta = max_step_delta(&block_samples, dst_channels, ch, gs, ge);
+				assert!(delta < 0.15, "{tag} ch{ch}: discontinuity step {delta}");
+			}
+			if check_lr_equal {
+				let max_diff = (0..dst_rate as usize)
+					.map(|f| (block_samples[f * 2] - block_samples[f * 2 + 1]).abs())
+					.fold(0.0f32, f32::max);
+				assert!(max_diff < 1e-3, "{tag}: mono upmix L/R diff {max_diff}");
+			}
+		}
+	}
+}
+
+#[test]
+fn preview_render_audio_and_wav_m4a_exports_match_and_unknown_effect_bypasses() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let src = write_wav_fixture("parity_src", 48_000, 0x3, 440.0, 0.5);
+	let (session, sequence, clip) = setup_audio_sequence("Parity", &src.0);
+	assert!(session.set_clip_gain(clip, 0.8));
+	assert!(session.set_clip_pan(clip, -0.5));
+	assert!(session.add_audio_bus_effect(AUDIO_VOLUME_ID, 0));
+	assert!(session.set_audio_bus_effect_param(0, "volume_in", 0.75));
+
+	let preview_session = EditorSession::from_project(session.project()).expect("preview session");
+	let program =
+		PreviewSession::program(preview_session, sequence, (16, 16)).expect("program preview");
+	let preview_req = program.request_audio(1.0).expect("request preview audio");
+	assert!(preview_req.wait(), "preview audio wait");
+	let preview_samples = preview_req.take().expect("take preview").block.samples();
+
+	let rendered = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let render_samples = rendered.samples();
+	assert_eq!(preview_samples.len(), render_samples.len());
+	let max_preview_diff = preview_samples
+		.iter()
+		.zip(&render_samples)
+		.map(|(a, b)| (a - b).abs())
+		.fold(0.0f32, f32::max);
+	assert!(
+		max_preview_diff < 1e-6,
+		"preview_audio and task::render_audio diverged by {max_preview_diff}"
+	);
+
+	let wav_samples =
+		export_and_decode_wav(&session.project(), sequence, "parity_wav", 48_000, 0x3).samples();
+	let max_wav_diff = render_samples
+		.iter()
+		.zip(&wav_samples)
+		.map(|(a, b)| (a - b).abs())
+		.fold(0.0f32, f32::max);
+	assert!(
+		max_wav_diff < 1e-3,
+		"WAV export diverged from render_audio by {max_wav_diff}"
+	);
+	for ch in 0..2 {
+		let r_rms = channel_rms(&render_samples, 2, ch, 0, 48_000);
+		let w_rms = channel_rms(&wav_samples, 2, ch, 0, 48_000);
+		assert!(db_diff(w_rms, r_rms).abs() < 0.05);
+	}
+
+	let m4a = temp_path("parity_m4a", "m4a");
+	export_audio_only(
+		&session.project(),
+		sequence,
+		&m4a.0,
+		Format::MPEG4Audio,
+		Codec::AAC,
+		48_000,
+		0x3,
+		192_000,
+	);
+	let m4a_samples = decode_audio_file(&m4a.0, 48_000, 0x3).samples();
+	let (ms, me) = frame_range(48_000, 0.15, 0.85);
+	for ch in 0..2 {
+		let r_rms = channel_rms(&render_samples, 2, ch, ms, me);
+		let m_rms = channel_rms(&m4a_samples, 2, ch, ms, me);
+		let r_peak = channel_peak(&render_samples, 2, ch, ms, me);
+		let m_peak = channel_peak(&m4a_samples, 2, ch, ms, me);
+		assert!(
+			db_diff(m_rms, r_rms).abs() < 0.5,
+			"M4A ch{ch} steady RMS {m_rms:.4} vs {r_rms:.4}"
+		);
+		assert!(
+			(m_peak - r_peak).abs() < 0.08,
+			"M4A ch{ch} steady peak {m_peak:.4} vs {r_peak:.4}"
+		);
+	}
+
+	// Unknown effect must bypass safely without changing the output across preview/render/export.
+	assert!(session.add_clip_audio_effect(clip, "com.example.unknown-audio-e2e", 0));
+
+	let preview_req_u = program.request_audio(1.0).expect("preview with unknown");
+	assert!(preview_req_u.wait());
+	let preview_u = preview_req_u
+		.take()
+		.expect("take preview unknown")
+		.block
+		.samples();
+	let render_u = render_sequence_block(&session.project(), sequence, 48_000, 0x3).samples();
+	let wav_u = export_and_decode_wav(&session.project(), sequence, "parity_unknown", 48_000, 0x3)
+		.samples();
+
+	let diff_preview_u = preview_u
+		.iter()
+		.zip(&render_samples)
+		.map(|(a, b)| (a - b).abs())
+		.fold(0.0f32, f32::max);
+	let diff_render_u = render_u
+		.iter()
+		.zip(&render_samples)
+		.map(|(a, b)| (a - b).abs())
+		.fold(0.0f32, f32::max);
+	let diff_wav_u = wav_u
+		.iter()
+		.zip(&render_samples)
+		.map(|(a, b)| (a - b).abs())
+		.fold(0.0f32, f32::max);
+	assert!(diff_preview_u < 1e-6);
+	assert!(diff_render_u < 1e-6);
+	assert!(diff_wav_u < 1e-3);
+}

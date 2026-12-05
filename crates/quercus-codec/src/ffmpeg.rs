@@ -224,6 +224,18 @@ fn channel_layout_from_mask(mask: u64) -> ChannelLayout {
 	})
 }
 
+/// Resolve an FFmpeg stream's channel-layout bitmask, falling back to a default
+/// mask from the channel count when containers like RIFF/WAV report an
+/// unspecified layout (`bits() == 0`).
+fn channel_layout_mask(raw: sys::AVChannelLayout) -> u64 {
+	let layout = ChannelLayout::from(raw);
+	if layout.bits() == 0 && layout.channels() > 0 {
+		ChannelLayout::default(layout.channels()).bits()
+	} else {
+		layout.bits()
+	}
+}
+
 /// Convert a raw `AVSampleFormat` discriminant (as stored in
 /// `AVCodecParameters.format`) into an ffmpeg [`Sample`].
 ///
@@ -1012,7 +1024,7 @@ impl DecoderState {
 			let raw = unsafe { params.as_ptr() };
 			input_sample_format = sample_from_raw(unsafe { (*raw).format });
 			input_sample_rate = unsafe { (*raw).sample_rate }.max(0) as u32;
-			input_channel_layout_mask = unsafe { ChannelLayout::from((*raw).ch_layout) }.bits();
+			input_channel_layout_mask = channel_layout_mask(unsafe { (*raw).ch_layout });
 		}
 
 		let opened = match hw_opened {
@@ -1857,7 +1869,10 @@ impl DecoderState {
 		let contiguous = self
 			.audio
 			.as_ref()
-			.map(|a| a.contiguous_end_sample == Some(start_sample))
+			.map(|a| {
+				a.contiguous_end_sample == Some(start_sample)
+					&& a.carry_format == (sample_rate as u32, channel_layout)
+			})
 			.unwrap_or(false);
 		if !contiguous {
 			// Seek to just before the range start.
@@ -1870,15 +1885,15 @@ impl DecoderState {
 		// it belongs exactly at this chunk's start (the anchored grid
 		// makes positions exact). A stale or format-mismatched carry is
 		// discarded (a pre-seek carry was already cleared by seek()).
+		let dest_frames = (dest.len() / dst_channels) as i64;
 		let mut carried_frames: i64 = 0;
-		{
+		let valid_continuation = {
 			let a = self.audio.as_mut().expect("audio session");
 			let valid = contiguous
 				&& a.carry_format == (sample_rate as u32, channel_layout)
 				&& a.carry_start == start_sample;
 			if valid && !a.carry.is_empty() {
-				let dest_frames = dest.len() / dst_channels;
-				let n_frames = (a.carry.len() / dst_channels).min(dest_frames);
+				let n_frames = (a.carry.len() / dst_channels).min(dest_frames as usize);
 				dest[..n_frames * dst_channels]
 					.copy_from_slice(&a.carry[..n_frames * dst_channels]);
 				carried_frames = n_frames as i64;
@@ -1889,7 +1904,12 @@ impl DecoderState {
 			} else {
 				a.carry.clear();
 			}
-		}
+			if dest_frames > 0 && carried_frames >= dest_frames {
+				a.contiguous_end_sample = Some(start_sample + dest_frames);
+				return Ok(RetrieveAudioStatus::Success);
+			}
+			valid
+		};
 
 		// The fill+decode+flush body runs in a closure so the success path
 		// can record the chunk's end sample (continuity) and an error path
@@ -1916,18 +1936,18 @@ impl DecoderState {
 			};
 			let stream_time_base = self.stream_time_base;
 
-			let mut next_sample: Option<i64> = if carried_frames > 0 {
+			let mut next_sample: Option<i64> = if valid_continuation {
 				Some(start_sample + carried_frames)
 			} else {
 				None
 			};
-			let dest_frames = (dest.len() / dst_channels) as i64;
 			// Overflow past this chunk's end (see AudioDecodeState::carry):
 			// the decoder consumes whole codec frames, so the tail of the
 			// last frame crossing the chunk end would otherwise be lost
 			// and the next chunk would start with a hole.
 			let mut new_carry: Vec<f32> = Vec::new();
 			let mut new_carry_start: i64 = start_sample + dest_frames;
+			let mut hit_eof = true;
 
 			while let Some(frame) = self.next_frame()? {
 				let DecodedFrame::Audio(audio) = frame else {
@@ -1938,14 +1958,26 @@ impl DecoderState {
 					continue;
 				}
 				let chunk_samples = (converted.len() / dst_channels) as i64;
-				let frame_start = match audio.pts() {
-					Some(pts) => {
-						let secs = quercus_rational(stream_time_base)
-							.timestamp_to_time(pts)
-							.to_f64();
-						(secs * sample_rate as f64).round() as i64
+				let pts_sample = audio.pts().map(|pts| {
+					let secs = quercus_rational(stream_time_base)
+						.timestamp_to_time(pts)
+						.to_f64();
+					(secs * sample_rate as f64).round() as i64
+				});
+				let frame_start = match (next_sample, pts_sample) {
+					(Some(cursor), Some(pts)) => {
+						// Keep resampled frames contiguous across packet boundaries
+						// unless the stream PTS genuinely jumped past filter delay.
+						let max_drift = (sample_rate as i64 / 20).max(256);
+						if (pts - cursor).abs() <= max_drift {
+							cursor
+						} else {
+							pts
+						}
 					}
-					None => next_sample.unwrap_or(start_sample),
+					(Some(cursor), None) => cursor,
+					(None, Some(pts)) => pts,
+					(None, None) => start_sample,
 				};
 				let offset = frame_start - start_sample;
 				if offset < dest_frames && offset + chunk_samples > 0 {
@@ -1979,6 +2011,7 @@ impl DecoderState {
 				}
 				next_sample = Some(frame_start + chunk_samples);
 				if offset + chunk_samples >= dest_frames {
+					hit_eof = false;
 					break;
 				}
 			}
@@ -1988,46 +2021,49 @@ impl DecoderState {
 				Some((sample_rate as u32, channel_layout, resampler));
 
 			// Flush any samples still buffered in the resampler (rate conversion
-			// tail), appending after the last decoded sample.
-			let resampler = self
-				.audio
-				.as_mut()
-				.expect("audio session")
-				.resampler
-				.as_mut()
-				.map(|r| &mut r.2)
-				.unwrap();
-			if let Some(flush) = flush_resampler_interleaved_f32(resampler)? {
-				if !flush.is_empty() {
-					let chunk_samples = (flush.len() / dst_channels) as i64;
-					let frame_start = next_sample.unwrap_or(start_sample);
-					let offset = frame_start - start_sample;
-					if offset < dest_frames && offset + chunk_samples > 0 {
-						let copy_start = offset.max(0) as usize;
-						let copy_end = (offset + chunk_samples).min(dest_frames).max(0) as usize;
-						if copy_end > copy_start {
-							let src_off = (copy_start as i64 - offset) as usize * dst_channels;
-							let n = (copy_end - copy_start) * dst_channels;
-							let dst_off = copy_start * dst_channels;
-							if dst_off + n <= dest.len() {
-								dest[dst_off..dst_off + n]
-									.copy_from_slice(&flush[src_off..src_off + n]);
+			// tail) only at real EOF, appending after the last decoded sample.
+			if hit_eof {
+				let resampler = self
+					.audio
+					.as_mut()
+					.expect("audio session")
+					.resampler
+					.as_mut()
+					.map(|r| &mut r.2)
+					.unwrap();
+				if let Some(flush) = flush_resampler_interleaved_f32(resampler)? {
+					if !flush.is_empty() {
+						let chunk_samples = (flush.len() / dst_channels) as i64;
+						let frame_start = next_sample.unwrap_or(start_sample);
+						let offset = frame_start - start_sample;
+						if offset < dest_frames && offset + chunk_samples > 0 {
+							let copy_start = offset.max(0) as usize;
+							let copy_end =
+								(offset + chunk_samples).min(dest_frames).max(0) as usize;
+							if copy_end > copy_start {
+								let src_off = (copy_start as i64 - offset) as usize * dst_channels;
+								let n = (copy_end - copy_start) * dst_channels;
+								let dst_off = copy_start * dst_channels;
+								if dst_off + n <= dest.len() {
+									dest[dst_off..dst_off + n]
+										.copy_from_slice(&flush[src_off..src_off + n]);
+								}
 							}
 						}
-					}
-					if offset + chunk_samples > dest_frames {
-						let inside = (dest_frames - offset).clamp(0, chunk_samples) as usize;
-						let pos = frame_start + inside as i64;
-						if !new_carry.is_empty()
-							&& pos != new_carry_start + (new_carry.len() / dst_channels) as i64
-						{
-							new_carry.clear();
-							new_carry_start = pos;
+						if offset + chunk_samples > dest_frames {
+							let inside = (dest_frames - offset).clamp(0, chunk_samples) as usize;
+							let pos = frame_start + inside as i64;
+							if !new_carry.is_empty()
+								&& pos != new_carry_start + (new_carry.len() / dst_channels) as i64
+							{
+								new_carry.clear();
+								new_carry_start = pos;
+							}
+							if new_carry.is_empty() {
+								new_carry_start = pos;
+							}
+							new_carry.extend_from_slice(&flush[inside * dst_channels..]);
 						}
-						if new_carry.is_empty() {
-							new_carry_start = pos;
-						}
-						new_carry.extend_from_slice(&flush[inside * dst_channels..]);
 					}
 				}
 			}
@@ -2864,17 +2900,7 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 					};
 				}
 				let sample_rate = unsafe { (*raw).sample_rate };
-				let raw_layout = unsafe { ChannelLayout::from((*raw).ch_layout) };
-				// Count-only layouts (WAV and other PCM containers report
-				// AV_CHANNEL_ORDER_UNSPEC with a channel count but no mask)
-				// yield a zero mask; derive a default mask from the count so
-				// the stream stays usable (CPP-PARITY channel_layout_from_mask
-				// fallback in the audio processors).
-				let layout_mask = if raw_layout.bits() == 0 && raw_layout.channels() > 0 {
-					ChannelLayout::default(raw_layout.channels()).bits()
-				} else {
-					raw_layout.bits()
-				};
+				let layout_mask = channel_layout_mask(unsafe { (*raw).ch_layout });
 				let tb = stream.time_base();
 				desc.push_stream(StreamEntry::Audio(AudioParams {
 					sample_rate,

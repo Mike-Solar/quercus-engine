@@ -2529,8 +2529,10 @@ fn clip_audio_effects_bypass_disabled_and_unknown() {
 		assert!((*sample - 1.0).abs() < 1e-6);
 	}
 
+	let unknown_id = "com.example.unknown-audio";
+	unsupported_warned().remove(unknown_id);
 	let unknown = crate::ticket::MontageAudioEffect {
-		type_id: "com.example.unknown-audio".into(),
+		type_id: unknown_id.into(),
 		enabled: true,
 		params: Vec::new(),
 	};
@@ -2549,6 +2551,10 @@ fn clip_audio_effects_bypass_disabled_and_unknown() {
 			"unknown effect passes through, later effects still run"
 		);
 	}
+	assert!(
+		unsupported_warned().contains(unknown_id),
+		"unknown audio effect must emit a one-shot warning"
+	);
 	// Warms / reuses the one-shot warning path (must not panic).
 	run_clip_audio(&mut buf, 2, &clip, 0.0, 48000);
 }

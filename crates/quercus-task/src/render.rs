@@ -189,6 +189,8 @@ pub struct RenderTask {
 	/// Maximum render tickets kept in flight at once (the C++
 	/// `maximum_rendered_frames`; defaults to `available_parallelism`).
 	max_inflight: usize,
+	/// Optional `(sample_rate, channel_layout)` overriding sequence defaults.
+	audio_override: (Option<i32>, Option<u64>),
 }
 
 impl RenderTask {
@@ -218,6 +220,7 @@ impl RenderTask {
 				.map(|n| n.get())
 				.unwrap_or(1)
 				.max(1),
+			audio_override: (None, None),
 		}
 	}
 
@@ -248,6 +251,15 @@ impl RenderTask {
 	/// Enable/disable video tickets (a WAV/audio-only export disables them).
 	pub fn set_video_enabled(&mut self, enabled: bool) {
 		self.video_enabled = enabled;
+	}
+
+	/// Override the audio ticket's `(sample_rate, channel_layout)` when an
+	/// export targets a format different from the sequence default.
+	pub fn set_audio_params(&mut self, sample_rate: i32, channel_layout: u64) {
+		self.audio_override = (
+			(sample_rate > 0).then_some(sample_rate),
+			(channel_layout != 0).then_some(channel_layout),
+		);
 	}
 
 	/// Fill frames at/after `end` with black instead of requesting a video
@@ -789,8 +801,9 @@ impl RenderTask {
 	/// single range; the C++ submits one ticket per audio range).
 	fn build_audio_ticket(&self, range: TimeRange) -> Result<AudioTicketParams> {
 		let (project, viewer_id) = &self.viewer;
-		let (sample_rate, channel_layout) =
-			crate::nodeops::sequence_audio_params(project, *viewer_id);
+		let (seq_rate, seq_layout) = crate::nodeops::sequence_audio_params(project, *viewer_id);
+		let sample_rate = self.audio_override.0.unwrap_or(seq_rate);
+		let channel_layout = self.audio_override.1.unwrap_or(seq_layout);
 		let montage = Self::audio_montage_in(project, *viewer_id, range.in_(), range.out());
 		let bus_effects = {
 			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
