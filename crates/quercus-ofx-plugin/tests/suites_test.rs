@@ -699,6 +699,7 @@ fn timeline_suite_values() {
 
 	// Inject a context.
 	set_render_ctx(Some(RenderCtx {
+		id: 0,
 		time: 42.5,
 		scale: RenderScale { x: 1.0, y: 1.0 },
 		range: OfxRangeD {

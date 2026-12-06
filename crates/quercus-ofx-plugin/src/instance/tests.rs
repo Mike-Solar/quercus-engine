@@ -916,6 +916,12 @@ fn sequence_render_paths() {
 	inst.begin_sequence_render_gl(range).expect("gl begin");
 	inst.end_sequence_render_gl(range).expect("gl end");
 
+	let inst = make_instance(entry_default, vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("ReplyDefault begin");
+	inst.end_sequence_render_cuda(range)
+		.expect("ReplyDefault end");
+
 	// CUDA variant owns its sequence state until the end action.
 	let inst = make_instance(entry_ok, vec![]);
 	inst.begin_sequence_render_cuda(range, None)
@@ -926,6 +932,20 @@ fn sequence_render_paths() {
 	inst.end_sequence_render_cuda(range).expect("CUDA end");
 	assert!(!inst.cuda_sequence_active());
 	assert_eq!(inst.cuda_stream_for_action(Some(fallback)), Some(fallback));
+
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("first CUDA begin");
+	assert!(matches!(
+		inst.begin_sequence_render_cuda(range, None),
+		Err(crate::error::Error::State)
+	));
+	assert!(matches!(
+		inst.render(0.0, scale(), window(), out_image()),
+		Err(crate::error::Error::State)
+	));
+	inst.end_sequence_render_cuda(range)
+		.expect("end after rejected begin");
 
 	let inst = make_instance(entry_begin_fails, vec![]);
 	assert!(inst.begin_sequence_render_cuda(range, None).is_err());

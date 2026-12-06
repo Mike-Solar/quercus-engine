@@ -691,8 +691,7 @@ mod tests {
 			return;
 		}
 		if !crate::host::Host::global().cuda_capabilities().render {
-			eprintln!("SKIP: no usable CUDA runtime, device, or buffer path");
-			return;
+			panic!("QUERCUS_CUDA_TESTS=1 requires a usable CUDA runtime, device, and buffer path");
 		}
 		let cpu = f32_image(&[0.0, 0.25, 0.5, 1.0]);
 		let cuda = CudaImage::from_image(&cpu).expect("CUDA upload requires a working device");

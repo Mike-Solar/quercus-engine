@@ -169,6 +169,8 @@ pub mod tag {
 /// ofxhImageEffect.cpp's Render in_args).
 #[derive(Clone, Copy)]
 pub struct RenderCtx {
+	/// Unique owner of image handles created during this action.
+	pub id: u64,
 	/// The current render time (seconds).
 	pub time: f64,
 	/// The render scale.
@@ -177,6 +179,11 @@ pub struct RenderCtx {
 	pub range: instance::OfxRangeD,
 	/// Whether image data pointers use CUDA device memory for this action.
 	pub cuda_enabled: bool,
+}
+
+pub(crate) fn next_render_id() -> u64 {
+	static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
@@ -378,6 +385,7 @@ mod tests {
 	fn render_ctx_tls() {
 		assert!(render_ctx().is_none());
 		let ctx = RenderCtx {
+			id: 0,
 			time: 1.5,
 			scale: crate::instance::RenderScale { x: 2.0, y: 2.0 },
 			range: crate::instance::OfxRangeD {

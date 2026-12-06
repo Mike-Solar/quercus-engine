@@ -44,6 +44,8 @@ use crate::descriptor::{ClipDescriptor, EffectDescriptor};
 #[cfg(test)]
 use crate::image::Image;
 use crate::image::ImageBacking;
+#[cfg(test)]
+use crate::instance::OfxRangeD;
 use crate::instance::{Instance, OfxRectD, RenderScale};
 use crate::property::PropertySet;
 use crate::suites::{status, tag};
@@ -90,6 +92,8 @@ pub struct ImageEffectSuiteV1 {
 }
 
 struct LiveImage {
+	/// Render action that owns this handle and is allowed to purge it.
+	owner: u64,
 	/// Independent property-set storage whose stable address becomes the OFX
 	/// image handle. Repeated fetches never overwrite this handle's metadata.
 	_props: Box<PropertySet>,
@@ -109,6 +113,7 @@ static LIVE_IMAGES: std::sync::LazyLock<Mutex<HashMap<usize, LiveImage>>> =
 /// their parameters match. Cloning only the property set gives each handle a
 /// distinct address while preserving the same pixel pointer and metadata.
 fn register_image(backing: ImageBacking) -> *mut c_void {
+	let owner = crate::suites::render_ctx().map_or(0, |ctx| ctx.id);
 	let props = Box::new(backing.props().clone());
 	let addr = &*props as *const PropertySet as usize;
 	LIVE_IMAGES
@@ -117,6 +122,7 @@ fn register_image(backing: ImageBacking) -> *mut c_void {
 		.insert(
 			addr,
 			LiveImage {
+				owner,
 				_props: props,
 				_backing: backing,
 			},
@@ -127,11 +133,11 @@ fn register_image(backing: ImageBacking) -> *mut c_void {
 /// Releases handles that a plug-in failed to release before returning from
 /// its action. This is a defensive cleanup, not permission for plug-ins to
 /// retain image handles beyond the action lifetime required by OFX.
-pub(crate) fn purge_leftovers() {
+pub(crate) fn purge_leftovers_for(owner: u64) {
 	LIVE_IMAGES
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.clear();
+		.retain(|_, image| image.owner != owner);
 }
 
 /// Common entry template: wraps a possibly panicking closure into an OFX status code.
@@ -879,8 +885,76 @@ mod tests {
 		let (backing, drops) = counted_cuda_backing();
 		let leaked = register_image(backing);
 		assert!(!leaked.is_null());
-		purge_leftovers();
+		purge_leftovers_for(0);
 		assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+	}
+
+	#[test]
+	fn purge_is_scoped_to_the_render_owner() {
+		let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+		let (done_tx, done_rx) = std::sync::mpsc::channel();
+		std::thread::scope(|scope| {
+			let first = scope.spawn(move || {
+				crate::suites::set_render_ctx(Some(crate::suites::RenderCtx {
+					id: 1,
+					time: 0.0,
+					scale: RenderScale { x: 1.0, y: 1.0 },
+					range: OfxRangeD::default(),
+					cuda_enabled: true,
+				}));
+				let (backing, drops) = counted_cuda_backing();
+				let handle = register_image(backing);
+				handle_tx.send(handle as usize).unwrap();
+				done_rx.recv().unwrap();
+				unsafe {
+					assert_eq!((suite_v1().clip_release_image)(handle), status::OK);
+				}
+				crate::suites::set_render_ctx(None);
+				drops
+			});
+			let second = scope.spawn(move || {
+				let first_handle = handle_rx.recv().unwrap();
+				crate::suites::set_render_ctx(Some(crate::suites::RenderCtx {
+					id: 2,
+					time: 0.0,
+					scale: RenderScale { x: 1.0, y: 1.0 },
+					range: OfxRangeD::default(),
+					cuda_enabled: true,
+				}));
+				let (backing, drops) = counted_cuda_backing();
+				let second_handle = register_image(backing);
+				purge_leftovers_for(2);
+				assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+				unsafe {
+					assert_eq!(
+						(suite_v1().clip_release_image)(second_handle),
+						status::ERR_BAD_HANDLE
+					);
+					let first_props =
+						&*(tag::strip(first_handle as *mut c_void) as *const PropertySet);
+					assert!(first_props
+						.get(crate::image::K_IMAGE_PROP_DATA, 0)
+						.is_some());
+				}
+				done_tx.send(()).unwrap();
+				crate::suites::set_render_ctx(None);
+				drops
+			});
+			assert_eq!(
+				first
+					.join()
+					.unwrap()
+					.load(std::sync::atomic::Ordering::Relaxed),
+				1
+			);
+			assert_eq!(
+				second
+					.join()
+					.unwrap()
+					.load(std::sync::atomic::Ordering::Relaxed),
+				1
+			);
+		});
 	}
 
 	#[test]
@@ -924,7 +998,7 @@ mod tests {
 			assert_eq!((suite.clip_release_image)(first), status::ERR_BAD_HANDLE);
 		}
 		crate::suites::set_current_output(None);
-		purge_leftovers();
+		purge_leftovers_for(0);
 	}
 
 	/// imageMemoryAlloc/Free go through the memory ledger.

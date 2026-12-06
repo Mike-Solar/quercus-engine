@@ -470,6 +470,30 @@ fn begin_end_sequence_cpu_and_gl() {
 	}
 }
 
+#[test]
+fn cuda_fallback_closes_old_sequence_and_opens_cpu_sequence() {
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	let inst = make_instance(vec![], vec![], &[], vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin");
+	transition_cuda_fallback(&inst, false).expect("CPU transition");
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert!(is_recoverable_cuda_error(&crate::error::Error::OfxAction {
+		action: crate::host::ACTION_RENDER,
+		status: crate::suites::status::ERR_MEMORY,
+	}));
+	assert!(is_recoverable_cuda_error(&crate::error::Error::OfxAction {
+		action: crate::host::ACTION_RENDER,
+		status: crate::suites::status::GPU_OUT_OF_MEMORY,
+	}));
+	assert!(!is_recoverable_cuda_error(
+		&crate::error::Error::OfxAction {
+			action: crate::host::ACTION_RENDER,
+			status: crate::suites::status::GPU_RENDER_FAILED,
+		}
+	));
+}
+
 /// render_frame CPU full chain: input collection, negotiation, RoD/RoI,
 /// render and output assembly; the returned RoI list is paired with the
 /// input clips (excluding Output).
