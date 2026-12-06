@@ -1203,8 +1203,39 @@ fn execute_plugin_job(
 		clear_destination: false,
 		interactive: false,
 	};
-	let (out, _rois) = crate::render_driver::render_frame(&inst.value, &job)
-		.map_err(|e| Error::Failed(format!("plugin render failed: {e:?}")))?;
+	let range = crate::instance::OfxRangeD {
+		min: *time,
+		max: *time,
+	};
+	let sequence_started =
+		match crate::render_driver::begin_sequence(&inst.value, range, job.renderer.clone()) {
+			Ok(()) => true,
+			Err(err)
+				if err.ofx_status() == Some(crate::suites::status::ERR_MISSING_HOST_FEATURE) =>
+			{
+				false
+			}
+			Err(err) => {
+				return Err(Error::Failed(format!(
+					"beginSequenceRender failed: {err:?}"
+				)))
+			}
+		};
+	let render_result = crate::render_driver::render_frame(&inst.value, &job);
+	let end_result = if sequence_started {
+		crate::render_driver::end_sequence(&inst.value, range, job.renderer.clone())
+	} else {
+		Ok(())
+	};
+	let (out, _rois) = match (render_result, end_result) {
+		(Err(err), _) => {
+			return Err(Error::Failed(format!("plugin render failed: {err:?}")));
+		}
+		(Ok(_), Err(err)) => {
+			return Err(Error::Failed(format!("endSequenceRender failed: {err:?}")));
+		}
+		(Ok(result), Ok(())) => result,
+	};
 	Ok(out)
 }
 

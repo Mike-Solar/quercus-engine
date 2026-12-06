@@ -65,6 +65,18 @@ static const char *marker_env(const char *name)
 #endif
 }
 
+static void sequence_record(const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
 #include "ofxCore.h"
 #include "ofxColour.h"
 #include "ofxDrawSuite.h"
@@ -96,6 +108,7 @@ static const OfxImageEffectSuiteV1 *g_imageEffectSuite = NULL;
 static const OfxParameterSuiteV1 *g_paramSuite = NULL;
 static const OfxMessageSuiteV1 *g_messageSuite = NULL;
 static const OfxProgressSuiteV1 *g_progressSuite = NULL;
+static const OfxMultiThreadSuiteV1 *g_multiThreadSuite = NULL;
 static const OfxImageEffectOpenGLRenderSuiteV1 *g_glSuite = NULL;
 static const OfxDrawSuiteV1 *g_drawSuite = NULL;
 static const OfxInteractSuiteV1 *g_interactSuite = NULL;
@@ -194,6 +207,8 @@ static void setHost(OfxHost *host)
     g_paramSuite = (const OfxParameterSuiteV1 *)host->fetchSuite(host->host, kOfxParameterSuite, 1);
     g_messageSuite = (const OfxMessageSuiteV1 *)host->fetchSuite(host->host, kOfxMessageSuite, 1);
     g_progressSuite = (const OfxProgressSuiteV1 *)host->fetchSuite(host->host, kOfxProgressSuite, 1);
+    g_multiThreadSuite =
+        (const OfxMultiThreadSuiteV1 *)host->fetchSuite(host->host, kOfxMultiThreadSuite, 1);
     g_glSuite = (const OfxImageEffectOpenGLRenderSuiteV1 *)host->fetchSuite(
         host->host, kOfxOpenGLRenderSuite, 1);
     g_drawSuite = (const OfxDrawSuiteV1 *)host->fetchSuite(host->host, kOfxDrawSuite, 1);
@@ -442,6 +457,7 @@ static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle in
 
 static OfxStatus actionGetOutputColourspace(OfxPropertySetHandle inArgs,
                                             OfxPropertySetHandle outArgs);
+static void cuda_worker(unsigned int index, unsigned int count, void *arg);
 
 typedef unsigned long long QuercusCudaDevicePtr;
 typedef void *QuercusCudaStream;
@@ -500,6 +516,11 @@ static OfxStatus actionDescribeCuda(const void *handle)
     return kOfxStatOK;
 }
 
+typedef struct {
+    OfxImageEffectHandle inst;
+    int status[2];
+} QuercusCudaWorkerData;
+
 static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs)
 {
     int cuda_enabled = 0;
@@ -510,6 +531,13 @@ static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandl
     QuercusCudaContext context = NULL;
     if (g_cuCtxGetCurrent(&context) != 0 || !context)
         return kOfxStatGPURenderFailed;
+
+    if (g_multiThreadSuite) {
+        QuercusCudaWorkerData worker_data = { inst, { 0, 0 } };
+        OfxStatus mt = g_multiThreadSuite->multiThread(cuda_worker, 2, &worker_data);
+        if (mt != kOfxStatOK || worker_data.status[0] != 0 || worker_data.status[1] != 0)
+            return kOfxStatGPURenderFailed;
+    }
 
     double time = 0.0;
     propGetDouble(inArgs, kOfxPropTime, 0, &time);
@@ -554,6 +582,39 @@ static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandl
     return result == 0 ? kOfxStatOK : kOfxStatGPURenderFailed;
 }
 
+static void cuda_worker_fetch_clip(QuercusCudaWorkerData *data, int index, const char *name)
+{
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle clip_props = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetHandle(data->inst, name, &clip, &clip_props);
+    if (st != kOfxStatOK) {
+        data->status[index] = st;
+        return;
+    }
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(clip, 0.0, NULL, &image);
+    if (st != kOfxStatOK) {
+        data->status[index] = st;
+        return;
+    }
+    void *pixels = NULL;
+    int row_bytes = 0;
+    propGetPointer(image, kOfxImagePropData, 0, &pixels);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &row_bytes);
+    if (!pixels || row_bytes <= 0)
+        data->status[index] = kOfxStatFailed;
+    st = g_imageEffectSuite->clipReleaseImage(image);
+    if (st != kOfxStatOK)
+        data->status[index] = st;
+}
+
+static void cuda_worker(unsigned int index, unsigned int count, void *arg)
+{
+    (void)count;
+    QuercusCudaWorkerData *data = (QuercusCudaWorkerData *)arg;
+    cuda_worker_fetch_clip(data, (int)index, index == 0 ? "Source" : "Output");
+}
+
 static OfxStatus mainEntryCuda(const char *action, const void *handle,
                                OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
 {
@@ -584,10 +645,22 @@ static OfxStatus mainEntryCuda(const char *action, const void *handle,
     if (strcmp(action, kOfxImageEffectActionRender) == 0) {
         return actionRenderCuda((OfxImageEffectHandle)handle, inArgs);
     }
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        sequence_record("begin");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-begin", "");
+        }
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0) {
+        sequence_record("end");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-end", "");
+        }
+        return kOfxStatOK;
+    }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
         strcmp(action, kOfxActionUnload) == 0 ||
-        strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0 ||
-        strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }
@@ -834,10 +907,22 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         }
         return kOfxStatOK;
     }
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        sequence_record("begin");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-begin", "");
+        }
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0) {
+        sequence_record("end");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-end", "");
+        }
+        return kOfxStatOK;
+    }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
         strcmp(action, kOfxActionUnload) == 0 ||
-        strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0 ||
-        strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }

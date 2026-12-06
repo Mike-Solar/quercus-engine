@@ -9,7 +9,7 @@ use super::{CudaApi, CudaCapabilities};
 /// Process-wide CUDA primary context and its dynamically loaded Driver API.
 ///
 /// The primary context may move between threads, but every operation is
-/// bracketed by `CudaContextGuard`, which restores the calling thread's
+/// bracketed by `CudaActionContext`, which restores the calling thread's
 /// previous context on drop.
 struct CudaRuntime {
 	api: CudaApi,
@@ -41,8 +41,8 @@ impl CudaRuntime {
 		}))
 	}
 
-	fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()> {
-		let _guard = CudaContextGuard::new(self)?;
+	fn synchronize(self: &Arc<Self>, stream: Option<*mut c_void>) -> Result<()> {
+		let _guard = CudaActionContext::from_runtime(self)?;
 		unsafe {
 			let status = if let Some(stream) = stream {
 				let synchronize = self.api.stream_synchronize.ok_or_else(|| {
@@ -86,6 +86,10 @@ impl CudaActionContext {
 	pub(crate) fn new() -> Result<Self> {
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
+		Self::from_runtime(&runtime)
+	}
+
+	fn from_runtime(runtime: &Arc<CudaRuntime>) -> Result<Self> {
 		unsafe {
 			let mut previous = ptr::null_mut();
 			if (runtime.api.ctx_get_current)(&mut previous) != 0 {
@@ -96,7 +100,10 @@ impl CudaActionContext {
 			if (runtime.api.ctx_set_current)(runtime.context) != 0 {
 				return Err(Error::Failed("failed to activate the CUDA context".into()));
 			}
-			Ok(Self { runtime, previous })
+			Ok(Self {
+				runtime: runtime.clone(),
+				previous,
+			})
 		}
 	}
 
@@ -106,6 +113,10 @@ impl CudaActionContext {
 			return Ok(None);
 		}
 		Self::new().map(Some)
+	}
+
+	pub(crate) fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()> {
+		self.runtime.synchronize(stream)
 	}
 }
 
@@ -119,36 +130,6 @@ impl Drop for CudaActionContext {
 
 pub(super) fn detect() -> CudaCapabilities {
 	shared_runtime().map_or_else(CudaCapabilities::default, |runtime| runtime.capabilities)
-}
-
-struct CudaContextGuard<'a> {
-	runtime: &'a CudaRuntime,
-	previous: *mut c_void,
-}
-
-impl<'a> CudaContextGuard<'a> {
-	fn new(runtime: &'a CudaRuntime) -> Result<Self> {
-		unsafe {
-			let mut previous = ptr::null_mut();
-			if (runtime.api.ctx_get_current)(&mut previous) != 0 {
-				return Err(Error::Failed(
-					"failed to query the current CUDA context".into(),
-				));
-			}
-			if (runtime.api.ctx_set_current)(runtime.context) != 0 {
-				return Err(Error::Failed("failed to activate the CUDA context".into()));
-			}
-			Ok(Self { runtime, previous })
-		}
-	}
-}
-
-impl Drop for CudaContextGuard<'_> {
-	fn drop(&mut self) {
-		unsafe {
-			(self.runtime.api.ctx_set_current)(self.previous);
-		}
-	}
 }
 
 /// Host-owned CUDA stream passed to a plug-in as `kOfxImageEffectPropCudaStream`.
@@ -169,7 +150,7 @@ impl CudaStream {
 		if !runtime.capabilities.stream {
 			return Ok(None);
 		}
-		let _guard = CudaContextGuard::new(&runtime)?;
+		let _guard = CudaActionContext::from_runtime(&runtime)?;
 		let create = runtime
 			.api
 			.stream_create
@@ -190,7 +171,7 @@ impl CudaStream {
 impl Drop for CudaStream {
 	fn drop(&mut self) {
 		let _ = self.runtime.synchronize(Some(self.raw));
-		if let Ok(_guard) = CudaContextGuard::new(&self.runtime) {
+		if let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) {
 			if let Some(destroy) = self.runtime.api.stream_destroy {
 				unsafe {
 					destroy(self.raw);
@@ -221,7 +202,7 @@ impl CudaBuffer {
 	pub(crate) fn zeroed(size: usize) -> Result<Arc<dyn CudaMemory>> {
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
-		let _guard = CudaContextGuard::new(&runtime)?;
+		let _guard = CudaActionContext::from_runtime(&runtime)?;
 		let mut ptr = 0_u64;
 		let allocation_size = size
 			.checked_add(3)
@@ -259,7 +240,7 @@ impl CudaBuffer {
 	pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Arc<dyn CudaMemory>> {
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
-		let _guard = CudaContextGuard::new(&runtime)?;
+		let _guard = CudaActionContext::from_runtime(&runtime)?;
 		let mut ptr = 0_u64;
 		let status = unsafe { (runtime.api.mem_alloc)(&mut ptr, bytes.len()) };
 		if status != 0 {
@@ -291,7 +272,7 @@ impl CudaMemory for CudaBuffer {
 
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
 		self.runtime.synchronize(stream)?;
-		let _guard = CudaContextGuard::new(&self.runtime)?;
+		let _guard = CudaActionContext::from_runtime(&self.runtime)?;
 		let mut bytes = vec![0_u8; self.size];
 		let status = unsafe {
 			(self.runtime.api.memcpy_dtoh)(bytes.as_mut_ptr() as *mut c_void, self.ptr, self.size)
@@ -307,8 +288,7 @@ impl CudaMemory for CudaBuffer {
 
 impl Drop for CudaBuffer {
 	fn drop(&mut self) {
-		let _ = self.runtime.synchronize(None);
-		if let Ok(_guard) = CudaContextGuard::new(&self.runtime) {
+		if let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) {
 			unsafe {
 				(self.runtime.api.mem_free)(self.ptr);
 			}

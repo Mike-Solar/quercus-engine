@@ -187,7 +187,7 @@ pub fn begin_sequence(
 	range: OfxRangeD,
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
-	if gl.is_some() {
+	if should_use_opengl(inst, &gl) {
 		// GL mode: ofxGPURender.h "OpenGL Current Context" requires the
 		// context to be current during BeginSequenceRender (the plugin may
 		// allocate GL resources here). acquire covers the whole action; on return it clears current.
@@ -235,15 +235,15 @@ pub fn begin_sequence(
 pub fn end_sequence(
 	inst: &Instance,
 	range: OfxRangeD,
-	gl: Option<Renderer>,
+	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
-	if gl.is_some() {
-		let _guard = crate::gl_bridge::acquire()?;
-		inst.end_sequence_render_gl(range)
-	} else if inst.cuda_sequence_active() {
-		inst.end_sequence_render_cuda(range)
-	} else {
-		inst.end_sequence_render(range)
+	match inst.sequence_mode() {
+		Some(crate::instance::RenderMode::OpenGl) => {
+			let _guard = crate::gl_bridge::acquire()?;
+			inst.end_sequence_render_gl(range)
+		}
+		Some(crate::instance::RenderMode::Cuda) => inst.end_sequence_render_cuda(range),
+		Some(crate::instance::RenderMode::Cpu) | None => inst.end_sequence_render(range),
 	}
 }
 
@@ -262,9 +262,6 @@ pub fn render_frame(
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	use crate::error::Error;
 
-	// 1. Instance lock (pluginrenderer.cpp:1436-1444: OlivePluginInstance is not
-	// thread-safe; concurrent setInputTexture/renderAction corrupts internal state).
-	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
 	// Cancel check must precede any plugin call (entry points are unloaded after shutdown).
 	if inst.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 		return Err(Error::Failed("cancelled".into()));
@@ -291,39 +288,31 @@ pub fn render_frame(
 	// destination texture has a valid GL name (= bridge can create a real GL
 	// texture for the destination frame ⟺ offscreen context available, [`crate::gl_bridge`]).
 	// Any unmet condition → fall back to CPU path (GL branch does the actual render below).
-	let use_opengl = match job.renderer.as_ref() {
-		// CPU-only by default: the OpenFX GL path shares the engine's
-		// external-memory/Vulkan state and has produced device-lost crashes
-		// on NVIDIA. Plugins still render through the CPU image-effect API;
-		// opt into GL explicitly with QUERCUS_OFX_GL=1 once that path is
-		// validated.
-		Some(r)
-			if render::renderer_is_open_gl(r) && std::env::var_os("QUERCUS_OFX_GL").is_some() =>
-		{
-			let plugin_gl = plugin_supports_opengl(inst);
-			let depth_ok = pick_gl_pixel_depth(&inst.plugin.descriptor.props).is_some();
-			let gl_name_ok = crate::gl_bridge::gl_available();
-			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
-				let raw = inst
-					.plugin
-					.descriptor
-					.props
-					.get(crate::host::PROP_GL_RENDER_SUPPORTED, 0);
-				eprintln!(
-					"[ofx] use_opengl decision: plugin_gl={plugin_gl} depth_ok={depth_ok} gl_available={gl_name_ok} (raw GL prop: {raw:?})"
-				);
-			}
-			plugin_gl && depth_ok && gl_name_ok
-		}
-		_ => false,
-	};
+	let mut use_opengl = should_use_opengl(inst, &job.renderer);
+	let gl_available_for_fallback = use_opengl;
 	// `Host::global()` initializes and probes CUDA only once. These operations
 	// merely read the cached host property set on subsequent frames.
 	let host_cuda = crate::host::Host::global().cuda_capabilities();
 
 	// Read the current instance values on every frame: they may differ from the
 	// descriptor after describeInContext or a later instance-level update.
-	let cuda_requested = host_cuda.render && instance_supports_cuda(inst);
+	let mut cuda_requested = host_cuda.render && instance_supports_cuda(inst);
+	if let Some(mode) = inst.sequence_mode() {
+		match mode {
+			crate::instance::RenderMode::Cpu => {
+				use_opengl = false;
+				cuda_requested = false;
+			}
+			crate::instance::RenderMode::OpenGl => {
+				use_opengl = true;
+				cuda_requested = false;
+			}
+			crate::instance::RenderMode::Cuda => {
+				use_opengl = false;
+				cuda_requested = true;
+			}
+		}
+	}
 
 	// CudaStream is present only when both sides support streams. When this is
 	// false, the property must be absent from the action in-args, not null.
@@ -453,6 +442,7 @@ pub fn render_frame(
 	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
+	let mut cuda_error = None;
 	if cuda_requested {
 		match prepare_cuda_output(
 			inst,
@@ -466,28 +456,39 @@ pub fn render_frame(
 			},
 			provide_cuda_stream,
 		) {
-			Ok((output, stream, _action_context)) => {
+			Ok((output, stream)) => {
 				let raw_stream = stream.as_ref().map(|stream| stream.raw());
-				inst.render_cuda(
+				let render_result = inst.render_cuda(
 					job.time,
 					RenderScale { x: 1.0, y: 1.0 },
 					render_window,
 					output.clone(),
 					raw_stream,
-				)?;
-				let output = output.read_image(raw_stream)?;
-				let f32_output;
-				let output_f32 = if depth == crate::image::BitDepth::Float {
-					&output
-				} else {
-					f32_output = output.convert_depth(crate::image::BitDepth::Float);
-					&f32_output
-				};
-				write_output_frame(&mut dst, output_f32)?;
-				return Ok((dst, zip_rois(inst, &rois)));
+				);
+				match render_result {
+					Ok(()) => {
+						let output = output.read_image(raw_stream)?;
+						let f32_output;
+						let output_f32 = if depth == crate::image::BitDepth::Float {
+							&output
+						} else {
+							f32_output = output.convert_depth(crate::image::BitDepth::Float);
+							&f32_output
+						};
+						write_output_frame(&mut dst, output_f32)?;
+						return Ok((dst, zip_rois(inst, &rois)));
+					}
+					Err(err)
+						if is_recoverable_cuda_error(&err)
+							&& (allow_cpu_render || gl_available_for_fallback) =>
+					{
+						cuda_error = Some(err);
+					}
+					Err(err) => return Err(err),
+				}
 			}
-			Err(cuda_err) if allow_cpu_render || use_opengl => {
-				eprintln!("[ofx] CUDA preparation failed, falling back: {cuda_err}");
+			Err(cuda_err) if allow_cpu_render || gl_available_for_fallback => {
+				cuda_error = Some(cuda_err);
 			}
 			Err(cuda_err) => {
 				return Err(Error::Failed(format!(
@@ -495,60 +496,93 @@ pub fn render_frame(
 				)));
 			}
 		}
+		if cuda_error.is_some() {
+			if let Err(_transition_error) =
+				transition_cuda_fallback(inst, gl_available_for_fallback)
+			{
+				return Err(cuda_error.unwrap());
+			}
+			use_opengl = gl_available_for_fallback;
+		}
 	}
-	if !use_opengl {
-		if !allow_cpu_render {
-			return Err(Error::Failed(
+
+	let fallback_result = (|| -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+		if !use_opengl {
+			if !allow_cpu_render {
+				return Err(Error::Failed(
 				"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
 					.into(),
 			));
-		}
-		let output = std::sync::Arc::new(Image::allocate(
-			depth,
-			components,
-			OfxRectD {
-				x1: 0.0,
-				y1: 0.0,
-				x2: w,
-				y2: h,
-			},
-		));
-		inst.render(
-			job.time,
-			RenderScale { x: 1.0, y: 1.0 },
-			render_window,
-			output.clone(),
-		)?;
-		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() && depth == crate::image::BitDepth::Float
-		{
-			let p = output.data.as_slice();
-			let dump: Vec<f32> = p
-				.chunks_exact(4)
-				.take(4)
-				.map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-				.collect();
-			eprintln!(
-				"[ofx] render_frame: output buffer at {:p}, pixels[0..4] = {dump:?}",
-				p.as_ptr()
-			);
-		}
-		// Output assembly (CPU path of pluginrenderer.cpp:1762-1834): when the plugin
-		// negotiated a lower depth, convert back to the pipeline working format first (F32/ACEScg end-to-end).
-		let f32_output;
-		let output_f32 = if depth == crate::image::BitDepth::Float {
-			&*output
+			}
+			let output = std::sync::Arc::new(Image::allocate(
+				depth,
+				components,
+				OfxRectD {
+					x1: 0.0,
+					y1: 0.0,
+					x2: w,
+					y2: h,
+				},
+			));
+			inst.render(
+				job.time,
+				RenderScale { x: 1.0, y: 1.0 },
+				render_window,
+				output.clone(),
+			)?;
+			if std::env::var_os("QUERCUS_OFX_TRACE").is_some()
+				&& depth == crate::image::BitDepth::Float
+			{
+				let p = output.data.as_slice();
+				let dump: Vec<f32> = p
+					.chunks_exact(4)
+					.take(4)
+					.map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+					.collect();
+				eprintln!(
+					"[ofx] render_frame: output buffer at {:p}, pixels[0..4] = {dump:?}",
+					p.as_ptr()
+				);
+			}
+			// Output assembly (CPU path of pluginrenderer.cpp:1762-1834): when the plugin
+			// negotiated a lower depth, convert back to the pipeline working format first (F32/ACEScg end-to-end).
+			let f32_output;
+			let output_f32 = if depth == crate::image::BitDepth::Float {
+				&*output
+			} else {
+				f32_output = output.convert_depth(crate::image::BitDepth::Float);
+				&f32_output
+			};
+			write_output_frame(&mut dst, output_f32)?;
 		} else {
-			f32_output = output.convert_depth(crate::image::BitDepth::Float);
-			&f32_output
-		};
-		write_output_frame(&mut dst, output_f32)?;
-	} else {
-		// Linux/OpenFX true GPU zero-copy: input/output are the same Vulkan allocation,
-		// the plugin writes the output GL texture directly, no glReadPixels / CPU frame. When
-		// unavailable, fall back to the old GL read-back path below.
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		{
-			match try_render_gl_zerocopy(
+			// Linux/OpenFX true GPU zero-copy: input/output are the same Vulkan allocation,
+			// the plugin writes the output GL texture directly, no glReadPixels / CPU frame. When
+			// unavailable, fall back to the old GL read-back path below.
+			#[cfg(any(target_os = "linux", target_os = "windows"))]
+			{
+				match try_render_gl_zerocopy(
+					inst,
+					job,
+					RenderScale { x: 1.0, y: 1.0 },
+					render_window,
+					w,
+					h,
+					&dst_params,
+				) {
+					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
+					Ok(false) => {}
+					Err(err) => {
+						eprintln!("[ofx] GPU zero-copy render failed, falling back: {err}");
+					}
+				}
+			}
+			// GL path (option B, see [`crate::gl_bridge`]): host creates its own offscreen
+			// context, creates a GL texture + FBO for the output frame (plugin draws directly
+			// into the attached output texture, equivalent to C++ attach_output_texture); after
+			// render returns, glReadPixels read-back assembles the frame (GL branch of
+			// pluginrenderer.cpp:1784-1834 + this implementation's read-back assembly). GL failure
+			// falls back to CPU (matching existing failure semantics; final failure is still propagated).
+			match render_gl_frame(
 				inst,
 				job,
 				RenderScale { x: 1.0, y: 1.0 },
@@ -557,66 +591,77 @@ pub fn render_frame(
 				h,
 				&dst_params,
 			) {
-				Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
-				Ok(false) => {}
-				Err(err) => {
-					eprintln!("[ofx] GPU zero-copy render failed, falling back: {err}");
-				}
-			}
-		}
-		// GL path (option B, see [`crate::gl_bridge`]): host creates its own offscreen
-		// context, creates a GL texture + FBO for the output frame (plugin draws directly
-		// into the attached output texture, equivalent to C++ attach_output_texture); after
-		// render returns, glReadPixels read-back assembles the frame (GL branch of
-		// pluginrenderer.cpp:1784-1834 + this implementation's read-back assembly). GL failure
-		// falls back to CPU (matching existing failure semantics; final failure is still propagated).
-		match render_gl_frame(
-			inst,
-			job,
-			RenderScale { x: 1.0, y: 1.0 },
-			render_window,
-			w,
-			h,
-			&dst_params,
-		) {
-			Ok(image) => write_output_frame(&mut dst, &image)?,
-			Err(gl_err) => {
-				if !allow_cpu_render {
-					return Err(Error::Failed(format!(
+				Ok(image) => write_output_frame(&mut dst, &image)?,
+				Err(gl_err) => {
+					if !allow_cpu_render {
+						return Err(Error::Failed(format!(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
 					)));
+					}
+					eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
+					let output = std::sync::Arc::new(Image::allocate(
+						depth,
+						components,
+						OfxRectD {
+							x1: 0.0,
+							y1: 0.0,
+							x2: w,
+							y2: h,
+						},
+					));
+					inst.render(
+						job.time,
+						RenderScale { x: 1.0, y: 1.0 },
+						render_window,
+						output.clone(),
+					)?;
+					// Same as the main CPU path: lower-depth negotiated outputs are converted back to F32 before assembly.
+					let f32_output;
+					let output_f32 = if depth == crate::image::BitDepth::Float {
+						&*output
+					} else {
+						f32_output = output.convert_depth(crate::image::BitDepth::Float);
+						&f32_output
+					};
+					write_output_frame(&mut dst, output_f32)?;
 				}
-				eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
-				let output = std::sync::Arc::new(Image::allocate(
-					depth,
-					components,
-					OfxRectD {
-						x1: 0.0,
-						y1: 0.0,
-						x2: w,
-						y2: h,
-					},
-				));
-				inst.render(
-					job.time,
-					RenderScale { x: 1.0, y: 1.0 },
-					render_window,
-					output.clone(),
-				)?;
-				// Same as the main CPU path: lower-depth negotiated outputs are converted back to F32 before assembly.
-				let f32_output;
-				let output_f32 = if depth == crate::image::BitDepth::Float {
-					&*output
-				} else {
-					f32_output = output.convert_depth(crate::image::BitDepth::Float);
-					&f32_output
-				};
-				write_output_frame(&mut dst, output_f32)?;
 			}
 		}
-	}
 
-	Ok((dst, zip_rois(inst, &rois)))
+		Ok((dst, zip_rois(inst, &rois)))
+	})();
+	match (fallback_result, cuda_error) {
+		(Err(_), Some(original)) => Err(original),
+		(result, _) => result,
+	}
+}
+
+fn is_recoverable_cuda_error(err: &crate::error::Error) -> bool {
+	matches!(
+		err.ofx_status(),
+		Some(crate::suites::status::ERR_MEMORY | crate::suites::status::GPU_OUT_OF_MEMORY)
+	)
+}
+
+fn transition_cuda_fallback(
+	inst: &Instance,
+	use_opengl_fallback: bool,
+) -> crate::error::Result<()> {
+	if inst.sequence_mode() != Some(crate::instance::RenderMode::Cuda) {
+		return Ok(());
+	}
+	let range = inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.unwrap_or_default();
+	end_sequence(inst, range, None)?;
+	if use_opengl_fallback {
+		let _guard = crate::gl_bridge::acquire()?;
+		inst.begin_sequence_render_gl(range)
+	} else {
+		inst.begin_sequence_render(range)
+	}
 }
 
 fn prepare_cuda_output(
@@ -628,14 +673,12 @@ fn prepare_cuda_output(
 ) -> crate::error::Result<(
 	std::sync::Arc<crate::image::CudaImage>,
 	Option<std::sync::Arc<crate::host::CudaStream>>,
-	crate::host::CudaActionContext,
 )> {
-	let action_context = crate::host::CudaActionContext::new()?;
 	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
 		depth, components, bounds,
 	)?);
 	let stream = if inst.cuda_sequence_active() {
-		None
+		inst.cuda_sequence_stream()
 	} else if provide_stream {
 		Some(crate::host::CudaStream::new()?.ok_or_else(|| {
 			crate::error::Error::Failed(
@@ -645,7 +688,7 @@ fn prepare_cuda_output(
 	} else {
 		None
 	};
-	Ok((output, stream, action_context))
+	Ok((output, stream))
 }
 
 /// Render one frame on the GL path (the body of render_frame's GL branch;
@@ -941,6 +984,32 @@ pub(crate) fn plugin_supports_opengl(inst: &Instance) -> bool {
 		})
 		.unwrap_or(false)
 }
+
+fn should_use_opengl(inst: &Instance, renderer: &Option<Renderer>) -> bool {
+	match renderer.as_ref() {
+		Some(renderer)
+			if render::renderer_is_open_gl(renderer)
+				&& std::env::var_os("QUERCUS_OFX_GL").is_some() =>
+		{
+			let plugin_gl = plugin_supports_opengl(inst);
+			let depth_ok = pick_gl_pixel_depth(&inst.plugin.descriptor.props).is_some();
+			let gl_name_ok = crate::gl_bridge::gl_available();
+			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+				let raw = inst
+					.plugin
+					.descriptor
+					.props
+					.get(crate::host::PROP_GL_RENDER_SUPPORTED, 0);
+				eprintln!(
+					"[ofx] use_opengl decision: plugin_gl={plugin_gl} depth_ok={depth_ok} gl_available={gl_name_ok} (raw GL prop: {raw:?})"
+				);
+			}
+			plugin_gl && depth_ok && gl_name_ok
+		}
+		_ => false,
+	}
+}
+
 /// Reads a string-valued OFX enum from the current effect instance.
 ///
 /// CUDA capabilities are instance properties inherited from the descriptor.

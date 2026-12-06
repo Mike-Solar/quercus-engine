@@ -44,7 +44,6 @@ use quercus_node::node::{NodeBehavior, NodeCore};
 use quercus_node::traverser::{EvalRequest, Traverser};
 use quercus_node::value::{NodeValue, ValueType};
 use quercus_ofx_plugin::host::Host;
-
 const PLUGIN_ID: &str = "org.quercus.test-plugin";
 const IDENTITY_ID: &str = "org.quercus.test-plugin.identity";
 
@@ -262,6 +261,13 @@ fn plugin_renders_constant_frame_end_to_end() {
 
 		let mut traverser = Traverser::new();
 		let mut hooks = eval::RenderEvalHooks::new();
+		let marker = std::env::temp_dir().join(format!(
+			"quercus-sequence-{}-{}.log",
+			std::process::id(),
+			std::thread::current().name().unwrap_or("timeline")
+		));
+		let _ = std::fs::remove_file(&marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER", &marker);
 		let table = traverser
 			.evaluate(
 				&graph,
@@ -274,6 +280,11 @@ fn plugin_renders_constant_frame_end_to_end() {
 		assert_eq!(texture.size(), (4, 4));
 		// The test plugin's render ignores its inputs and fills the constant 0.5 (alpha=1).
 		assert_eq!(first_pixel(&texture), [0.5, 0.5, 0.5, 1.0]);
+		let sequence_log = std::fs::read_to_string(&marker).expect("sequence marker log");
+		assert!(sequence_log.lines().any(|line| line == "begin"));
+		assert!(sequence_log.lines().any(|line| line == "end"));
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+		let _ = std::fs::remove_file(&marker);
 
 		Host::global().shutdown();
 	});

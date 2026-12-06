@@ -31,11 +31,10 @@ fn cuda_plugin_renders_deterministic_device_buffer() {
 			return;
 		}
 		if !Host::global().cuda_capabilities().render {
-			common::skip("no usable CUDA runtime, device, or buffer path");
-			return;
+			panic!("QUERCUS_CUDA_TESTS=1 requires a usable CUDA runtime, device, and buffer path");
 		}
 		if !scan_and_register() {
-			return;
+			panic!("QUERCUS_CUDA_TESTS=1 requires the CUDA test plug-in");
 		}
 		let inst = Host::global()
 			.create_instance(CUDA_PLUGIN_ID, None)
