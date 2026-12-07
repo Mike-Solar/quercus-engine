@@ -577,7 +577,12 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	assert_eq!(cache.count(), 6, "test plugin exports 6 effects");
+	let expected = 6 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	assert_eq!(
+		cache.count(),
+		expected,
+		"test plugin exports all compatible effects"
+	);
 	assert!(cache.find("org.quercus.test-plugin").is_some());
 	assert_eq!(
 		cache

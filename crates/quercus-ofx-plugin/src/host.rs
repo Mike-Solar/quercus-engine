@@ -240,6 +240,8 @@ use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 mod cuda;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
+#[cfg(test)]
+pub(crate) use cuda::{CudaTestFactory, CudaTestFactoryGuard};
 
 /// Result of probing the host's CUDA Driver API capabilities.
 ///

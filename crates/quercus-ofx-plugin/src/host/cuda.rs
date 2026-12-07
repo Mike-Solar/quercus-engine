@@ -184,6 +184,7 @@ impl Drop for CudaStream {
 /// Device-memory operations needed by the OFX CUDA image backing.
 pub(crate) trait CudaMemory: Send + Sync {
 	fn device_ptr(&self) -> u64;
+	fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()>;
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>>;
 }
 
@@ -194,12 +195,61 @@ pub(crate) struct CudaBuffer {
 	size: usize,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct CudaTestFactory {
+	pub from_bytes: fn(&[u8]) -> Arc<dyn CudaMemory>,
+	pub zeroed: fn(usize) -> Arc<dyn CudaMemory>,
+}
+
+#[cfg(test)]
+static TEST_FACTORY: std::sync::Mutex<Option<CudaTestFactory>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_FACTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct CudaTestFactoryGuard {
+	previous: Option<CudaTestFactory>,
+	_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl CudaTestFactoryGuard {
+	pub(crate) fn new(factory: CudaTestFactory) -> Self {
+		let lock = TEST_FACTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		let previous = TEST_FACTORY
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.replace(factory);
+		Self {
+			previous,
+			_lock: Some(lock),
+		}
+	}
+}
+
+#[cfg(test)]
+impl Drop for CudaTestFactoryGuard {
+	fn drop(&mut self) {
+		*TEST_FACTORY.lock().unwrap_or_else(|e| e.into_inner()) = self.previous;
+	}
+}
+
+#[cfg(test)]
+fn test_factory() -> Option<CudaTestFactory> {
+	*TEST_FACTORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
 	/// Allocates and zeroes device memory without staging through a CPU buffer.
-	pub(crate) fn zeroed(size: usize) -> Result<Arc<dyn CudaMemory>> {
+	pub(crate) fn zeroed(size: usize, stream: Option<*mut c_void>) -> Result<Arc<dyn CudaMemory>> {
+		#[cfg(test)]
+		if let Some(factory) = test_factory() {
+			return Ok((factory.zeroed)(size));
+		}
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
 		let _guard = CudaActionContext::from_runtime(&runtime)?;
@@ -217,12 +267,19 @@ impl CudaBuffer {
 		let cleared = unsafe {
 			(runtime.api.mem_set_d32_async)(ptr, 0, allocation_size / 4, ptr::null_mut())
 		};
-		let synchronized = if cleared == 0 {
-			unsafe { (runtime.api.ctx_synchronize)() }
+		let status = if cleared != 0 {
+			cleared
 		} else {
-			0
+			match runtime.synchronize(stream) {
+				Ok(()) => 0,
+				Err(err) => {
+					unsafe {
+						(runtime.api.mem_free)(ptr);
+					}
+					return Err(err);
+				}
+			}
 		};
-		let status = if cleared != 0 { cleared } else { synchronized };
 		if status != 0 {
 			unsafe {
 				(runtime.api.mem_free)(ptr);
@@ -238,6 +295,10 @@ impl CudaBuffer {
 	/// Allocates device memory and initializes it from a complete OFX image
 	/// buffer, including any row padding.
 	pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Arc<dyn CudaMemory>> {
+		#[cfg(test)]
+		if let Some(factory) = test_factory() {
+			return Ok((factory.from_bytes)(bytes));
+		}
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
 		let _guard = CudaActionContext::from_runtime(&runtime)?;
@@ -270,8 +331,11 @@ impl CudaMemory for CudaBuffer {
 		self.ptr
 	}
 
-	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
-		self.runtime.synchronize(stream)?;
+	fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()> {
+		self.runtime.synchronize(stream)
+	}
+
+	fn download(&self, _stream: Option<*mut c_void>) -> Result<Vec<u8>> {
 		let _guard = CudaActionContext::from_runtime(&self.runtime)?;
 		let mut bytes = vec![0_u8; self.size];
 		let status = unsafe {

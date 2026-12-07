@@ -798,6 +798,23 @@ impl Instance {
 		)
 	}
 
+	pub(crate) fn render_locked(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		output: std::sync::Arc<crate::image::Image>,
+	) -> crate::error::Result<()> {
+		self.render_with_backing_locked(
+			time,
+			scale,
+			window,
+			crate::image::ImageBacking::Cpu(output),
+			RenderMode::Cpu,
+			None,
+		)
+	}
+
 	/// Render with CUDA device pointers in every image returned by
 	/// `clipGetImage`. No OpenGL attach/detach actions are sent. An active CUDA
 	/// sequence supplies the stream; `cuda_stream` is only a fallback for an
@@ -821,7 +838,39 @@ impl Instance {
 		)
 	}
 
+	pub(crate) fn render_cuda_locked(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		output: std::sync::Arc<crate::image::CudaImage>,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
+		let cuda_stream = self.cuda_stream_for_action(cuda_stream);
+		self.render_with_backing_locked(
+			time,
+			scale,
+			window,
+			crate::image::ImageBacking::Cuda(output),
+			RenderMode::Cuda,
+			cuda_stream,
+		)
+	}
+
 	fn render_with_backing(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		output: crate::image::ImageBacking,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
+		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.render_with_backing_locked(time, scale, window, output, mode, cuda_stream)
+	}
+
+	pub(crate) fn render_with_backing_locked(
 		&self,
 		time: f64,
 		scale: RenderScale,
@@ -832,7 +881,6 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
 		if self.sequence_mode().is_some_and(|active| active != mode) {
 			return Err(crate::error::Error::State);
 		}
@@ -939,9 +987,28 @@ impl Instance {
 		output_texture: crate::render::Texture,
 		output_gl_texture: Option<i32>,
 	) -> crate::error::Result<()> {
+		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.render_gl_locked(
+			time,
+			scale,
+			window,
+			renderer,
+			output_texture,
+			output_gl_texture,
+		)
+	}
+
+	pub(crate) fn render_gl_locked(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		renderer: crate::render::Renderer,
+		output_texture: crate::render::Texture,
+		output_gl_texture: Option<i32>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
 		if self
 			.sequence_mode()
 			.is_some_and(|active| active != RenderMode::OpenGl)
@@ -1200,6 +1267,7 @@ impl Instance {
 	///
 	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
+	#[cfg(test)]
 	pub(crate) fn begin_sequence_render_cuda(
 		&self,
 		range: OfxRangeD,
@@ -1227,9 +1295,18 @@ impl Instance {
 		mode: RenderMode,
 		cuda_stream: Option<Arc<crate::host::CudaStream>>,
 	) -> crate::error::Result<()> {
+		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.begin_sequence_inner_locked(range, mode, cuda_stream)
+	}
+
+	pub(crate) fn begin_sequence_inner_locked(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<Arc<crate::host::CudaStream>>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_BEGIN_SEQUENCE;
 
-		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
 		if self.cuda_sequence_active() {
 			return Err(crate::error::Error::State);
 		}
@@ -1343,6 +1420,7 @@ impl Instance {
 	///
 	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
+	#[cfg(test)]
 	pub(crate) fn end_sequence_render_cuda(&self, range: OfxRangeD) -> crate::error::Result<()> {
 		self.end_sequence_inner(range, RenderMode::Cuda)
 	}
@@ -1358,24 +1436,26 @@ impl Instance {
 	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	fn end_sequence_inner(&self, range: OfxRangeD, mode: RenderMode) -> crate::error::Result<()> {
+		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.end_sequence_inner_locked(range, mode)
+	}
+
+	pub(crate) fn end_sequence_inner_locked(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_END_SEQUENCE;
 
-		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		if self.sequence_mode() != Some(mode) {
+			return Err(crate::error::Error::State);
+		}
 		let sequence = self
 			.cuda_sequence
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
-			.take();
-		let Some(sequence) = sequence else {
-			return Err(crate::error::Error::State);
-		};
-		if sequence.mode != mode {
-			self.sequence_range
-				.lock()
-				.unwrap_or_else(|e| e.into_inner())
-				.take();
-			return Err(crate::error::Error::State);
-		}
+			.take()
+			.expect("active sequence mode was checked");
 		let cuda_stream = sequence.stream.as_ref().map(|stream| stream.raw());
 		let _cuda_action = if mode == RenderMode::Cuda {
 			crate::host::CudaActionContext::optional()?
@@ -1532,8 +1612,12 @@ impl Instance {
 	/// guarantees a single send). CUDA sequence state is released while
 	/// holding the render lock, before any plugin destroy action is sent.
 	pub(crate) fn notify_destroy(&self) {
-		use crate::host::ACTION_DESTROY_INSTANCE;
 		let _render = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.notify_destroy_locked();
+	}
+
+	fn notify_destroy_locked(&self) {
+		use crate::host::ACTION_DESTROY_INSTANCE;
 		self.cuda_sequence
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())

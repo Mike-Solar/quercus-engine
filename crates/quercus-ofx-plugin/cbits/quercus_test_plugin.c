@@ -389,6 +389,9 @@ static OfxStatus actionGetRoI(OfxImageEffectHandle inst, OfxPropertySetHandle in
 
 static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs)
 {
+    const char *render_status = marker_env("QUERCUS_TEST_PLUGIN_RENDER_STATUS");
+    if (render_status)
+        return (OfxStatus)atoi(render_status);
     double time = 0.0;
     propGetDouble(inArgs, kOfxPropTime, 0, &time);
 

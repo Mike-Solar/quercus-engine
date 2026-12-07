@@ -1207,8 +1207,14 @@ fn execute_plugin_job(
 		min: *time,
 		max: *time,
 	};
+	let _sequence_lock = inst
+		.value
+		.render_lock
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
 	let sequence_started =
-		match crate::render_driver::begin_sequence(&inst.value, range, job.renderer.clone()) {
+		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
+		{
 			Ok(()) => true,
 			Err(err)
 				if err.ofx_status() == Some(crate::suites::status::ERR_MISSING_HOST_FEATURE) =>
@@ -1221,9 +1227,9 @@ fn execute_plugin_job(
 				)))
 			}
 		};
-	let render_result = crate::render_driver::render_frame(&inst.value, &job);
+	let render_result = crate::render_driver::render_frame_locked(&inst.value, &job);
 	let end_result = if sequence_started {
-		crate::render_driver::end_sequence(&inst.value, range, job.renderer.clone())
+		crate::render_driver::end_sequence_locked(&inst.value, range)
 	} else {
 		Ok(())
 	};
