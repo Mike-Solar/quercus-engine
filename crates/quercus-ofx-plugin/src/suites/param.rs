@@ -31,10 +31,9 @@
 //!   through [`crate::param::notify_instance_changed`];
 //! - phase 2 animation: ordinary animatable parameters (`Double*`, `Integer*`,
 //!   `RGB`, `RGBA`) bridge to `NodeCore::KeyframeTrack` (when bound to a node)
-//!   or `ParamInstance`'s render-time/local track snapshot; derivative/integral
-//!   queries continue to return `kOfxStatErrMissingHostFeature` (deferred to
-//!   follow-up interpolation work); `paramEditBegin`/`paramEditEnd` group
-//!   write-backs into one global undo entry.
+//!   or `ParamInstance`'s render-time/local track snapshot; Double and colour
+//!   derivative/integral queries reuse the same track and Bezier solver;
+//!   `paramEditBegin`/`paramEditEnd` group write-backs into one global undo entry.
 
 use crate::property;
 use std::collections::HashMap;
@@ -805,25 +804,142 @@ pub unsafe extern "C" fn ofx_param_set_string_impl(
 	})
 }
 
-/// derivative/integral: phase 1 has no animation -> MissingHostFeature (the C
-/// shim forwards without consuming va_args).
+fn math_dimensions(kind: ParamKind) -> Option<usize> {
+	match kind {
+		ParamKind::Double => Some(1),
+		ParamKind::Rgb => Some(3),
+		ParamKind::Rgba => Some(4),
+		_ => None,
+	}
+}
+
+fn math_components(value: &ParamValue, kind: ParamKind) -> Result<[f64; 4], c_int> {
+	let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+	let mut components = [0.0; 4];
+	match (value, kind) {
+		(ParamValue::Double(values, 1), ParamKind::Double) => components[0] = values[0],
+		(ParamValue::Color(values, color_dimensions), ParamKind::Rgb | ParamKind::Rgba)
+			if *color_dimensions == dimensions =>
+		{
+			components[..dimensions].copy_from_slice(&values[..dimensions]);
+		}
+		_ => return Err(status::FAILED),
+	}
+	if components[..dimensions]
+		.iter()
+		.all(|value| value.is_finite())
+	{
+		Ok(components)
+	} else {
+		Err(status::ERR_VALUE)
+	}
+}
+
+fn math_status(error: quercus_node::keyframe::KeyframeMathError) -> c_int {
+	use quercus_node::keyframe::KeyframeMathError;
+	match error {
+		KeyframeMathError::NonFiniteValue | KeyframeMathError::SingularDerivative => {
+			status::ERR_VALUE
+		}
+		KeyframeMathError::InvalidComponent | KeyframeMathError::IncompatibleValues => {
+			status::FAILED
+		}
+	}
+}
+
+unsafe fn write_math_components(components: &[f64; 4], dimensions: usize, out: *mut c_void) {
+	let output = unsafe { slice::from_raw_parts_mut(out as *mut f64, dimensions) };
+	output.copy_from_slice(&components[..dimensions]);
+}
+
 #[no_mangle]
-/// Shared implementation of derivative/integral: phase 1 has no keyframe
-/// animation, so it always returns `kOfxStatErrMissingHostFeature` (the C shim
-/// forwards without consuming va_args).
-///
-/// The handle is still validated first: an empty/bad handle takes precedence and
-/// returns `kOfxStatErrBadHandle` (matching HS's parameter validation order).
+/// Typed implementation behind the C `paramGetDerivative` variadic shim.
 ///
 /// # Safety
 ///
-/// `param` must be a valid param handle or a null pointer, and the handle must
-/// stay valid for the duration of the call.
-pub unsafe extern "C" fn ofx_param_missing_feature_impl(param: *mut c_void) -> c_int {
+/// `param` must be a live parameter handle. For Double/RGB/RGBA, `out` must
+/// point to writable storage for 1/3/4 contiguous `f64` components.
+pub unsafe extern "C" fn ofx_param_get_derivative_impl(
+	param: *mut c_void,
+	time: c_double,
+	kind: c_int,
+	out: *mut c_void,
+) -> c_int {
 	caught(|| {
-		// Handle validity is still checked (null/bad handle → BadHandle).
-		let _ = resolve_param(param)?;
-		Err(status::ERR_MISSING_HOST_FEATURE)
+		if out.is_null() || !time.is_finite() {
+			return Err(status::ERR_VALUE);
+		}
+		let kind = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
+		let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+		let param = match resolve_value_param(param)? {
+			ParamRef::Instance(param) => param,
+			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
+		};
+		math_components(&param.get(), kind)?;
+		let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
+		let mut components = [0.0; 4];
+		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
+			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
+				*component = track
+					.derivative_at(rational, index)
+					.map_err(math_status)?
+					.ok_or(status::FAILED)?;
+			}
+		}
+		unsafe { write_math_components(&components, dimensions, out) };
+		Ok(())
+	})
+}
+
+#[no_mangle]
+/// Typed implementation behind the C `paramGetIntegral` variadic shim.
+///
+/// # Safety
+///
+/// `param` must be a live parameter handle. For Double/RGB/RGBA, `out` must
+/// point to writable storage for 1/3/4 contiguous `f64` components.
+pub unsafe extern "C" fn ofx_param_get_integral_impl(
+	param: *mut c_void,
+	time1: c_double,
+	time2: c_double,
+	kind: c_int,
+	out: *mut c_void,
+) -> c_int {
+	caught(|| {
+		if out.is_null() || !time1.is_finite() || !time2.is_finite() {
+			return Err(status::ERR_VALUE);
+		}
+		let kind = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
+		let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+		let param = match resolve_value_param(param)? {
+			ParamRef::Instance(param) => param,
+			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
+		};
+		let static_components = math_components(&param.get(), kind)?;
+		let rational1 = crate::node::ofx_time_to_rational(time1).ok_or(status::ERR_VALUE)?;
+		let rational2 = crate::node::ofx_time_to_rational(time2).ok_or(status::ERR_VALUE)?;
+		let mut components = [0.0; 4];
+		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
+			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
+				*component = track
+					.integral(rational1, rational2, index)
+					.map_err(math_status)?
+					.ok_or(status::FAILED)?;
+			}
+		} else {
+			let duration = rational2.to_f64() - rational1.to_f64();
+			for index in 0..dimensions {
+				components[index] = static_components[index] * duration;
+			}
+		}
+		if !components[..dimensions]
+			.iter()
+			.all(|value| value.is_finite())
+		{
+			return Err(status::ERR_VALUE);
+		}
+		unsafe { write_math_components(&components, dimensions, out) };
+		Ok(())
 	})
 }
 

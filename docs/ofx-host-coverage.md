@@ -125,8 +125,8 @@ Host capability flags declare string, choice, boolean and custom animation as un
 | --- | --- | --- |
 | `paramGetValue` / `paramSetValue` / `...AtTime` | Full | Variadic C shim per parameter kind |
 | Keyframe queries (`paramGetNumKeys`, `paramGetKeyTime`, `paramGetKeyIndex`, `paramDeleteKey`, `paramDeleteAllKeys`) | Full | |
-| `paramGetDerivative` | Missing | Returns `kOfxStatErrMissingHostFeature` (`src/suites/param.rs:826`) |
-| `paramGetIntegral` | Missing | Same |
+| `paramGetDerivative` | Full | Double/RGB/RGBA, component-wise Hold/Linear/Bezier; other types return `kOfxStatErrUnsupported` |
+| `paramGetIntegral` | Full | Double/RGB/RGBA, analytic Bezier integration, reverse intervals and constant pre/post-key regions |
 | `paramCopy` | Full | |
 | `paramEditBegin` / `paramEditEnd` | Full | Maps to the undo transaction brackets |
 | `OfxParametricParameterSuite` | Full | Control-point get/set/add/delete (`src/suites/parametric.rs`) |
@@ -266,11 +266,10 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P2 — feature breadth**
 
 11. Byte/Short/Half pixel-depth support.
-12. `paramGetDerivative` / `paramGetIntegral`.
-13. `KeyRepeat`.
-14. `drawText`.
-15. Dialog and OpenCL program suites; Metal/CUDA/OpenCL rendering.
-16. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+12. `KeyRepeat`.
+13. `drawText`.
+14. Dialog and OpenCL program suites; Metal/CUDA/OpenCL rendering.
+15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
 
@@ -292,7 +291,7 @@ The functional gaps above are tracked in the upstream repository:
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
-| Animation, derivative/integral, `paramCopy` | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
+| Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
 | Tracker and paint contexts | [#10](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/10) |
 | Optional mask lifecycle and tests | [#5](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/5), [#14](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/14), [#15](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/15) |
 | Third-party compatibility validation | [#11](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/11) |
