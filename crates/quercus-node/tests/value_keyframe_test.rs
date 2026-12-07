@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use quercus_core::Rational;
 use quercus_node::handle::{self, CHandle, RefBox};
-use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeMathError, KeyframeTrack};
 use quercus_node::value::{NodeValue, NodeValueTable, ValueType};
 
 /// NodeValueTable: last-push-wins per type, tag preserved, `get` of an
@@ -301,6 +301,220 @@ fn keyframe_edge_cases() {
 	assert_eq!(
 		two.value_at(Rational::new(10, 1)),
 		Some(NodeValue::Float(2.0))
+	);
+}
+
+#[test]
+fn derivative_and_integral_empty_single_and_reverse() {
+	let empty = KeyframeTrack::default();
+	assert_eq!(empty.derivative_at(Rational::new(0, 1), 0), Ok(None));
+	assert_eq!(
+		empty.integral(Rational::new(-1, 1), Rational::new(1, 1), 0),
+		Ok(None)
+	);
+
+	let mut single = KeyframeTrack::default();
+	single.set_key(key(2, 3.0));
+	for time in [-1, 2, 9] {
+		assert_eq!(
+			single.derivative_at(Rational::new(time, 1), 0),
+			Ok(Some(0.0))
+		);
+	}
+	assert_eq!(
+		single.integral(Rational::new(-1, 1), Rational::new(1, 2), 0),
+		Ok(Some(4.5))
+	);
+	assert_eq!(
+		single.integral(Rational::new(1, 2), Rational::new(-1, 1), 0),
+		Ok(Some(-4.5))
+	);
+	assert_eq!(
+		single.integral(Rational::new(0, 1), Rational::new(0, 1), 0),
+		Ok(Some(0.0))
+	);
+	assert_eq!(
+		single.derivative_at(Rational::new(0, 1), 1),
+		Err(KeyframeMathError::InvalidComponent)
+	);
+}
+
+#[test]
+fn derivative_and_integral_hold_linear_boundaries() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		interpolation: Interpolation::Hold,
+		..key(-1, 2.0)
+	});
+	track.set_key(key(1, 4.0));
+	track.set_key(key(3, 8.0));
+
+	assert_eq!(track.derivative_at(Rational::new(-2, 1), 0), Ok(Some(0.0)));
+	assert_eq!(track.derivative_at(Rational::new(0, 1), 0), Ok(Some(0.0)));
+	assert_eq!(track.derivative_at(Rational::new(1, 1), 0), Ok(Some(2.0)));
+	assert_eq!(track.derivative_at(Rational::new(3, 1), 0), Ok(Some(2.0)));
+	assert_eq!(track.derivative_at(Rational::new(4, 1), 0), Ok(Some(0.0)));
+
+	let integral = track
+		.integral(Rational::new(-2, 1), Rational::new(4, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((integral - 26.0).abs() < 1e-9);
+	let reverse = track
+		.integral(Rational::new(4, 1), Rational::new(-2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((reverse + 26.0).abs() < 1e-9);
+}
+
+#[test]
+fn derivative_and_integral_bezier_analytic_smoothstep() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0 / 3.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0 / 3.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let derivative = track
+		.derivative_at(Rational::new(1, 2), 0)
+		.unwrap()
+		.unwrap();
+	assert!((derivative - 1.5).abs() < 1e-6);
+	let half_integral = track
+		.integral(Rational::new(0, 1), Rational::new(1, 2), 0)
+		.unwrap()
+		.unwrap();
+	assert!((half_integral - 3.0 / 32.0).abs() < 1e-6);
+	let full_integral = track
+		.integral(Rational::new(0, 1), Rational::new(1, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((full_integral - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn derivative_and_integral_single_sided_bezier() {
+	for before_control in [true, false] {
+		let mut track = KeyframeTrack::default();
+		track.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: if before_control {
+				Interpolation::Bezier
+			} else {
+				Interpolation::Linear
+			},
+			bezier_in: (0.0, 0.0),
+			bezier_out: if before_control {
+				(0.5, 0.0)
+			} else {
+				(0.0, 0.0)
+			},
+		});
+		track.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(1.0),
+			interpolation: if before_control {
+				Interpolation::Linear
+			} else {
+				Interpolation::Bezier
+			},
+			bezier_in: if before_control {
+				(0.0, 0.0)
+			} else {
+				(-0.5, 0.0)
+			},
+			bezier_out: (0.0, 0.0),
+		});
+
+		let derivative = track
+			.derivative_at(Rational::new(1, 2), 0)
+			.unwrap()
+			.unwrap();
+		assert!((derivative - 1.0).abs() < 1e-6);
+		let integral = track
+			.integral(Rational::new(0, 1), Rational::new(1, 1), 0)
+			.unwrap()
+			.unwrap();
+		let expected = if before_control { 1.0 / 3.0 } else { 2.0 / 3.0 };
+		assert!((integral - expected).abs() < 1e-6);
+	}
+}
+
+#[test]
+fn derivative_and_integral_color_components() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Color([0.0, 2.0, 4.0, 1.0]),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(2, 1),
+		value: NodeValue::Color([2.0, 4.0, 8.0, 3.0]),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(track.derivative_at(Rational::new(1, 1), 1), Ok(Some(1.0)));
+	assert_eq!(
+		track.integral(Rational::new(0, 1), Rational::new(2, 1), 3),
+		Ok(Some(4.0))
+	);
+}
+
+#[test]
+fn derivative_rejects_singular_and_non_finite_curves() {
+	let mut singular = KeyframeTrack::default();
+	singular.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0, 1.0),
+	});
+	singular.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(
+		singular.derivative_at(Rational::new(1, 2), 0),
+		Err(KeyframeMathError::SingularDerivative)
+	);
+
+	let mut non_finite = KeyframeTrack::default();
+	non_finite.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0 / 3.0, f64::NAN),
+	});
+	non_finite.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0 / 3.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(
+		non_finite.derivative_at(Rational::new(1, 2), 0),
+		Err(KeyframeMathError::NonFiniteValue)
 	);
 }
 

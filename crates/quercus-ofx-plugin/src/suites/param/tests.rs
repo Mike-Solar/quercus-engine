@@ -48,6 +48,14 @@ fn instance_handle(i: &Instance) -> *mut c_void {
 	)
 }
 
+fn param_handle(i: &Instance, name: &str) -> *mut c_void {
+	let param = i.params.find(name).unwrap();
+	tag::make(
+		&param.props as *const crate::property::PropertySet,
+		tag::PARAM_INSTANCE,
+	)
+}
+
 /// Build an instance through paramDefine (describe output -> createInstance).
 fn make_instance() -> (Arc<Instance>, *mut c_void) {
 	let desc = EffectDescriptor::new();
@@ -56,11 +64,18 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 	unsafe {
 		for (t, n) in [
 			("OfxParamTypeInteger", "gain"),
+			("OfxParamTypeInteger2D", "gain2"),
+			("OfxParamTypeInteger3D", "gain3"),
 			("OfxParamTypeDouble", "opacity"),
 			("OfxParamTypeDouble2D", "pos"),
+			("OfxParamTypeDouble3D", "pos3"),
 			("OfxParamTypeRGB", "color"),
+			("OfxParamTypeRGBA", "rgba"),
 			("OfxParamTypeBoolean", "enabled"),
+			("OfxParamTypeChoice", "choice"),
 			("OfxParamTypeString", "label"),
+			("OfxParamTypeParametric", "curve"),
+			("OfxParamTypeDouble", "staticDouble"),
 		] {
 			let t = cs(t);
 			let n = cs(n);
@@ -94,7 +109,417 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});
+	inst.params
+		.find("staticDouble")
+		.unwrap()
+		.props
+		.set_one(crate::param::P_ANIMATES, crate::property::Value::Int(0));
 	(inst.clone(), instance_handle(&inst))
+}
+
+#[test]
+fn ordinary_animation_capability_matrix() {
+	let (inst, _) = make_instance();
+	let cases = [
+		("gain", ParamKind::Int, 1, true),
+		("gain2", ParamKind::Int2, 2, true),
+		("gain3", ParamKind::Int3, 3, true),
+		("opacity", ParamKind::Double, 1, true),
+		("pos", ParamKind::Double2, 2, true),
+		("pos3", ParamKind::Double3, 3, true),
+		("color", ParamKind::Rgb, 3, true),
+		("rgba", ParamKind::Rgba, 4, true),
+		("enabled", ParamKind::Bool, 1, false),
+		("choice", ParamKind::Choice, 1, false),
+		("label", ParamKind::Str, 1, false),
+		("staticDouble", ParamKind::Double, 1, false),
+	];
+	for (name, kind, dimensions, animates) in cases {
+		let param = inst.params.find(name).unwrap();
+		assert_eq!(
+			crate::param::kind_of_type(&param.def.ofx_type),
+			Some((kind, dimensions)),
+			"{name}"
+		);
+		assert_eq!(param.can_animate(), animates, "{name}");
+	}
+	let curve = inst.params.find("curve").unwrap();
+	assert_eq!(curve.def.kind(), None);
+	assert!(!curve.can_animate());
+}
+
+#[test]
+fn vector_and_color_keyframe_baseline() {
+	let (inst, _) = make_instance();
+	let suite = suite_v1();
+	let pos3 = param_handle(&inst, "pos3");
+	let gain2 = param_handle(&inst, "gain2");
+	let gain3 = param_handle(&inst, "gain3");
+	let rgba = param_handle(&inst, "rgba");
+
+	unsafe {
+		assert_eq!(
+			(suite.param_set_value_at_time)(pos3, -0.5, 0.0_f64, 0.0_f64, 0.0_f64),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(pos3, 0.75, 2.0_f64, 4.0_f64, 6.0_f64),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(gain2, -0.5, 0_i32, 0_i32),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(gain2, 0.75, 10_i32, 20_i32),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(gain3, -0.5, 0_i32, 0_i32, 0_i32),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(gain3, 0.75, 10_i32, 20_i32, 30_i32),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(rgba, -0.5, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(rgba, 0.75, 1.0_f64, 2.0_f64, 3.0_f64, 4.0_f64),
+			status::OK
+		);
+
+		for param in [pos3, gain2, gain3, rgba] {
+			let mut count = 0;
+			assert_eq!((suite.param_get_num_keys)(param, &mut count), status::OK);
+			assert_eq!(count, 2);
+			let mut time = 0.0;
+			assert_eq!((suite.param_get_key_time)(param, 0, &mut time), status::OK);
+			assert_eq!(time, -0.5);
+			assert_eq!((suite.param_get_key_time)(param, 1, &mut time), status::OK);
+			assert_eq!(time, 0.75);
+		}
+
+		let (mut x, mut y, mut z) = (0.0_f64, 0.0_f64, 0.0_f64);
+		assert_eq!(
+			(suite.param_get_value_at_time)(pos3, 0.125, &mut x, &mut y, &mut z),
+			status::OK
+		);
+		assert_eq!([x, y, z], [1.0, 2.0, 3.0]);
+
+		let (mut ix, mut iy) = (0_i32, 0_i32);
+		assert_eq!(
+			(suite.param_get_value_at_time)(gain2, 0.125, &mut ix, &mut iy),
+			status::OK
+		);
+		assert_eq!([ix, iy], [5, 10]);
+
+		let (mut ix, mut iy, mut iz) = (0_i32, 0_i32, 0_i32);
+		assert_eq!(
+			(suite.param_get_value_at_time)(gain3, 0.125, &mut ix, &mut iy, &mut iz),
+			status::OK
+		);
+		assert_eq!([ix, iy, iz], [5, 10, 15]);
+
+		let (mut r, mut g, mut b, mut a) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+		assert_eq!(
+			(suite.param_get_value_at_time)(rgba, 0.125, &mut r, &mut g, &mut b, &mut a),
+			status::OK
+		);
+		assert_eq!([r, g, b, a], [0.5, 1.0, 1.5, 2.0]);
+	}
+}
+
+#[test]
+fn non_animatable_parameter_baseline() {
+	let (inst, _) = make_instance();
+	let suite = suite_v1();
+	let enabled = param_handle(&inst, "enabled");
+	let choice = param_handle(&inst, "choice");
+	let label = param_handle(&inst, "label");
+	let curve = param_handle(&inst, "curve");
+	let static_double = param_handle(&inst, "staticDouble");
+
+	unsafe {
+		assert_eq!((suite.param_set_value)(enabled, 1_i32), status::OK);
+		assert_eq!((suite.param_set_value)(choice, 1_i32), status::OK);
+		let text = cs("static");
+		assert_eq!((suite.param_set_value)(label, text.as_ptr()), status::OK);
+		assert_eq!((suite.param_set_value)(static_double, 3.0_f64), status::OK);
+
+		for param in [enabled, choice, label, static_double] {
+			let mut count = u32::MAX;
+			assert_eq!((suite.param_get_num_keys)(param, &mut count), status::OK);
+			assert_eq!(count, 0);
+		}
+		let mut count = u32::MAX;
+		assert_eq!(
+			(suite.param_get_num_keys)(curve, &mut count),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!(count, u32::MAX);
+
+		let mut boolean = 0;
+		assert_eq!(
+			(suite.param_get_value_at_time)(enabled, -2.5, &mut boolean),
+			status::OK
+		);
+		assert_eq!(boolean, 1);
+		let mut selected = 0;
+		assert_eq!(
+			(suite.param_get_value_at_time)(choice, 0.125, &mut selected),
+			status::OK
+		);
+		assert_eq!(selected, 1);
+		let mut string = std::ptr::null_mut();
+		assert_eq!(
+			(suite.param_get_value_at_time)(label, 100.0, &mut string),
+			status::OK
+		);
+		assert_eq!(CStr::from_ptr(string).to_bytes(), b"static");
+		let mut value = 0.0;
+		assert_eq!(
+			(suite.param_get_value_at_time)(static_double, -1.0, &mut value),
+			status::OK
+		);
+		assert_eq!(value, 3.0);
+
+		assert_eq!(
+			(suite.param_set_value_at_time)(enabled, 0.0, 0_i32),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(choice, 0.0, 0_i32),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(label, 0.0, text.as_ptr()),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(curve, 0.0, 0_i32),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(static_double, 0.0, 1.0_f64),
+			status::ERR_UNSUPPORTED
+		);
+
+		// Static parameters have zero derivative and value-times-duration integral.
+		let opacity = param_handle(&inst, "opacity");
+		let color = param_handle(&inst, "color");
+		let mut derivative = -9.0_f64;
+		assert_eq!(
+			(suite.param_get_derivative)(opacity, 0.0, &mut derivative),
+			status::OK
+		);
+		assert_eq!(derivative, 0.0);
+		let mut integral = -9.0_f64;
+		assert_eq!(
+			(suite.param_get_integral)(opacity, -1.0, 1.0, &mut integral),
+			status::OK
+		);
+		assert_eq!(integral, 0.0);
+		assert_eq!(
+			(suite.param_get_integral)(static_double, -1.0, 1.0, &mut integral),
+			status::OK
+		);
+		assert_eq!(integral, 6.0);
+		let (mut dr, mut dg, mut db) = (-9.0_f64, -9.0_f64, -9.0_f64);
+		assert_eq!(
+			(suite.param_get_derivative)(color, 0.0, &mut dr, &mut dg, &mut db),
+			status::OK
+		);
+		assert_eq!([dr, dg, db], [0.0, 0.0, 0.0]);
+	}
+}
+
+#[test]
+fn linear_derivative_integral_and_reverse_suite() {
+	let (inst, _) = make_instance();
+	let suite = suite_v1();
+	let opacity = param_handle(&inst, "opacity");
+	unsafe {
+		assert_eq!(
+			(suite.param_set_value_at_time)(opacity, -1.0, 0.0_f64),
+			status::OK
+		);
+		assert_eq!(
+			(suite.param_set_value_at_time)(opacity, 1.0, 2.0_f64),
+			status::OK
+		);
+		let mut value = -9.0_f64;
+		assert_eq!(
+			(suite.param_get_derivative)(opacity, 0.0, &mut value),
+			status::OK
+		);
+		assert_eq!(value, 1.0);
+		assert_eq!(
+			(suite.param_get_integral)(opacity, -1.0, 1.0, &mut value),
+			status::OK
+		);
+		assert_eq!(value, 2.0);
+		assert_eq!(
+			(suite.param_get_integral)(opacity, 1.0, -1.0, &mut value),
+			status::OK
+		);
+		assert_eq!(value, -2.0);
+		assert_eq!(
+			(suite.param_get_integral)(opacity, -2.0, 2.0, &mut value),
+			status::OK
+		);
+		assert_eq!(value, 4.0);
+
+		value = -9.0;
+		assert_eq!(
+			(suite.param_get_derivative)(opacity, f64::NAN, &mut value),
+			status::ERR_VALUE
+		);
+		assert_eq!(value, -9.0);
+		assert_eq!(
+			(suite.param_get_integral)(opacity, 0.0, f64::INFINITY, &mut value),
+			status::ERR_VALUE
+		);
+		assert_eq!(value, -9.0);
+
+		let position = param_handle(&inst, "pos");
+		let (mut x, mut y) = (-9.0_f64, -9.0_f64);
+		assert_eq!(
+			(suite.param_get_derivative)(position, 0.0, &mut x, &mut y),
+			status::ERR_UNSUPPORTED
+		);
+		assert_eq!([x, y], [-9.0, -9.0]);
+	}
+
+	let mut singular = quercus_node::keyframe::KeyframeTrack::default();
+	singular.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(0.0),
+		interpolation: quercus_node::keyframe::Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0, 1.0),
+	});
+	singular.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(1, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: quercus_node::keyframe::Interpolation::Bezier,
+		bezier_in: (-1.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	inst.params
+		.find("opacity")
+		.unwrap()
+		.set_animation_track(Some(singular));
+	unsafe {
+		let mut value = -9.0_f64;
+		assert_eq!(
+			(suite.param_get_derivative)(opacity, 0.5, &mut value),
+			status::ERR_VALUE
+		);
+		assert_eq!(value, -9.0);
+	}
+}
+
+#[test]
+fn hold_and_bezier_color_math_suite() {
+	let (inst, _) = make_instance();
+	let suite = suite_v1();
+	let color = inst.params.find("color").unwrap();
+	let mut hold = quercus_node::keyframe::KeyframeTrack::default();
+	hold.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Color([1.0, 2.0, 3.0, 1.0]),
+		interpolation: quercus_node::keyframe::Interpolation::Hold,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	hold.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(1, 1),
+		value: quercus_node::value::NodeValue::Color([5.0, 6.0, 7.0, 1.0]),
+		interpolation: quercus_node::keyframe::Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	color.set_animation_track(Some(hold));
+
+	let rgba = inst.params.find("rgba").unwrap();
+	let mut bezier = quercus_node::keyframe::KeyframeTrack::default();
+	bezier.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Color([0.0, 0.0, 0.0, 0.0]),
+		interpolation: quercus_node::keyframe::Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0 / 3.0, 0.0),
+	});
+	bezier.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(1, 1),
+		value: quercus_node::value::NodeValue::Color([1.0, 2.0, 3.0, 4.0]),
+		interpolation: quercus_node::keyframe::Interpolation::Bezier,
+		bezier_in: (-1.0 / 3.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	rgba.set_animation_track(Some(bezier));
+
+	let color_handle = param_handle(&inst, "color");
+	let rgba_handle = param_handle(&inst, "rgba");
+	unsafe {
+		let (mut red, mut green, mut blue) = (-9.0_f64, -9.0_f64, -9.0_f64);
+		assert_eq!(
+			(suite.param_get_derivative)(color_handle, 0.5, &mut red, &mut green, &mut blue),
+			status::OK
+		);
+		assert_eq!([red, green, blue], [0.0, 0.0, 0.0]);
+		assert_eq!(
+			(suite.param_get_integral)(color_handle, 0.25, 0.75, &mut red, &mut green, &mut blue),
+			status::OK
+		);
+		assert_eq!([red, green, blue], [0.5, 1.0, 1.5]);
+
+		let (mut red, mut green, mut blue, mut alpha) = (-9.0_f64, -9.0_f64, -9.0_f64, -9.0_f64);
+		assert_eq!(
+			(suite.param_get_derivative)(
+				rgba_handle,
+				0.5,
+				&mut red,
+				&mut green,
+				&mut blue,
+				&mut alpha
+			),
+			status::OK
+		);
+		for (actual, expected) in [red, green, blue, alpha]
+			.into_iter()
+			.zip([1.5, 3.0, 4.5, 6.0])
+		{
+			assert!(
+				(actual - expected).abs() < 1e-6,
+				"actual={actual}, expected={expected}"
+			);
+		}
+		assert_eq!(
+			(suite.param_get_integral)(
+				rgba_handle,
+				0.0,
+				1.0,
+				&mut red,
+				&mut green,
+				&mut blue,
+				&mut alpha
+			),
+			status::OK
+		);
+		for (actual, expected) in [red, green, blue, alpha]
+			.into_iter()
+			.zip([0.5, 1.0, 1.5, 2.0])
+		{
+			assert!(
+				(actual - expected).abs() < 1e-6,
+				"actual={actual}, expected={expected}"
+			);
+		}
+	}
 }
 
 #[test]
@@ -284,13 +709,16 @@ fn instance_get_set_variadic_roundtrip() {
 	}
 	assert_eq!(v3, 0.75);
 
-	// derivative/integral → MissingHostFeature.
+	// A single-key track is constant: zero derivative and constant integral.
 	let mut dv = 0.0;
 	unsafe {
+		assert_eq!((s.param_get_derivative)(opacity, 1.0, &mut dv), status::OK);
+		assert_eq!(dv, 0.0);
 		assert_eq!(
-			(s.param_get_derivative)(opacity, 1.0, &mut dv),
-			status::ERR_MISSING_HOST_FEATURE
+			(s.param_get_integral)(opacity, 0.0, 1.0, &mut dv),
+			status::OK
 		);
+		assert_eq!(dv, 0.75);
 	}
 
 	// editBegin/End, deleteKey(s), copy.
@@ -706,10 +1134,12 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 			(s.param_get_derivative)(std::ptr::null_mut(), 0.0, &mut 0.0_f64),
 			status::ERR_BAD_HANDLE
 		);
+		let mut integral = -1.0_f64;
 		assert_eq!(
-			(s.param_get_integral)(opacity, 0.0, 1.0, &mut 0.0_f64),
-			status::ERR_MISSING_HOST_FEATURE
+			(s.param_get_integral)(opacity, 0.0, 1.0, &mut integral),
+			status::OK
 		);
+		assert!(integral.is_finite());
 	}
 
 	unregister_params_of(inst_props);
