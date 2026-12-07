@@ -459,7 +459,12 @@ impl CudaImage {
 	///
 	/// This output path does not create a temporary CPU image or perform a
 	/// host-to-device copy. Metadata is built with the same helper as CPU images.
-	pub fn allocate(depth: BitDepth, components: Components, bounds: OfxRectD) -> Result<Self> {
+	pub fn allocate(
+		depth: BitDepth,
+		components: Components,
+		bounds: OfxRectD,
+		stream: Option<*mut c_void>,
+	) -> Result<Self> {
 		let (row_bytes, height) = Image::layout(depth, components, bounds);
 		let size = row_bytes
 			.checked_mul(height)
@@ -467,7 +472,7 @@ impl CudaImage {
 		if size == 0 {
 			return Err(Error::Failed("cannot allocate an empty CUDA image".into()));
 		}
-		let memory = CudaBuffer::zeroed(size)?;
+		let memory = CudaBuffer::zeroed(size, stream)?;
 		let props = Image::make_props(
 			depth,
 			components,
@@ -508,6 +513,13 @@ impl CudaImage {
 	/// Downloads the CUDA allocation after synchronizing the supplied stream.
 	/// A missing stream defensively synchronizes the whole primary context.
 	pub fn read_image(&self, stream: Option<*mut c_void>) -> Result<Image> {
+		self.memory.synchronize(stream)?;
+		self.read_image_after_sync(stream)
+	}
+
+	/// Downloads without another stream sync. The caller must have completed
+	/// synchronization for `stream` before invoking this method.
+	pub fn read_image_after_sync(&self, stream: Option<*mut c_void>) -> Result<Image> {
 		let bytes = self.memory.download(stream)?;
 		let mut image = Image::allocate(self.depth, self.components, self.bounds);
 		if bytes.len() != image.data.len() {
@@ -563,6 +575,10 @@ mod tests {
 	impl CudaMemory for FakeCudaMemory {
 		fn device_ptr(&self) -> u64 {
 			self.ptr
+		}
+
+		fn synchronize(&self, _: Option<*mut c_void>) -> Result<()> {
+			Ok(())
 		}
 
 		fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
@@ -709,6 +725,7 @@ mod tests {
 				x2: 2.0,
 				y2: 2.0,
 			},
+			None,
 		)
 		.expect("direct CUDA output allocation");
 		let cleared = output.read_image(None).expect("cleared CUDA readback");

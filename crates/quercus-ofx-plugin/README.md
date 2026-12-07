@@ -492,7 +492,8 @@ cargo tarpaulin --out stdout --features test-stubs   # coverage gate
   are covered with mocks and do not require CUDA on CI. The C fixture's CUDA
   variant uses the Driver API directly (no toolkit or NVCC), and its
   deterministic device-buffer render is gated by `QUERCUS_CUDA_TESTS=1`;
-  machines without a usable driver/device print `SKIP`.
+  machines without a usable driver/device fail explicitly when that variable
+  is set, so an opt-in run cannot silently pass without rendering.
 - **golden cases** (`golden_test.rs`) are `#[ignore]` because M11 phase 0
   infrastructure (the snapshot and frame library under tests/ofx/) has not
   been generated yet (reason written in each case's doc); the CImg full

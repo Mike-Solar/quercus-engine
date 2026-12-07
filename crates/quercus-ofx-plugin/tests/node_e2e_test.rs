@@ -290,6 +290,50 @@ fn plugin_renders_constant_frame_end_to_end() {
 	});
 }
 
+#[test]
+fn timeline_end_sequence_runs_after_render_failure() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		let (core, behavior) = Factory::global().create_any(PLUGIN_ID).expect("create_any");
+		let mut graph = Graph::new();
+		let src_id = graph.add_node(
+			NodeCore::new(),
+			Box::new(ConstSource {
+				rgba: [0.2, 0.4, 0.6, 1.0],
+				size: (4, 4),
+			}),
+		);
+		let plug_id = graph.add_node(core, behavior);
+		graph
+			.connect(src_id, plug_id, "Source", -1)
+			.expect("Source connection");
+		let marker = std::env::temp_dir().join(format!(
+			"quercus-sequence-failure-{}.log",
+			std::process::id()
+		));
+		let _ = std::fs::remove_file(&marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER", &marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_RENDER_STATUS", "1");
+		let mut traverser = Traverser::new();
+		let mut hooks = eval::RenderEvalHooks::new();
+		let result = traverser.evaluate(
+			&graph,
+			&EvalRequest::new(plug_id, Rational::new(0, 1)),
+			&mut hooks,
+		);
+		let _fallback_frame = result.expect("timeline should return its fallback frame");
+		let sequence_log = std::fs::read_to_string(&marker).expect("sequence failure log");
+		assert!(sequence_log.lines().any(|line| line == "begin"));
+		assert!(sequence_log.lines().any(|line| line == "end"));
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_RENDER_STATUS");
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+		let _ = std::fs::remove_file(&marker);
+		Host::global().shutdown();
+	});
+}
+
 /// Renders a 2x2 frame on `inst` at `time` with the given `animatedGain`
 /// override (None = no override) and returns the first pixel.
 fn render_animated_gain(

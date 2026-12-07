@@ -187,12 +187,21 @@ pub fn begin_sequence(
 	range: OfxRangeD,
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
+	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	begin_sequence_locked(inst, range, gl)
+}
+
+pub(crate) fn begin_sequence_locked(
+	inst: &Instance,
+	range: OfxRangeD,
+	gl: Option<Renderer>,
+) -> crate::error::Result<()> {
 	if should_use_opengl(inst, &gl) {
 		// GL mode: ofxGPURender.h "OpenGL Current Context" requires the
 		// context to be current during BeginSequenceRender (the plugin may
 		// allocate GL resources here). acquire covers the whole action; on return it clears current.
 		let _guard = crate::gl_bridge::acquire()?;
-		inst.begin_sequence_render_gl(range)
+		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
 	} else if crate::host::Host::global().cuda_capabilities().render && instance_supports_cuda(inst)
 	{
 		let provide_stream =
@@ -206,9 +215,9 @@ pub fn begin_sequence(
 		} else {
 			None
 		};
-		inst.begin_sequence_render_cuda(range, stream)
+		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cuda, stream)
 	} else {
-		inst.begin_sequence_render(range)
+		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
 	}
 }
 
@@ -237,13 +246,22 @@ pub fn end_sequence(
 	range: OfxRangeD,
 	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
+	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	end_sequence_locked(inst, range)
+}
+
+pub(crate) fn end_sequence_locked(inst: &Instance, range: OfxRangeD) -> crate::error::Result<()> {
 	match inst.sequence_mode() {
 		Some(crate::instance::RenderMode::OpenGl) => {
 			let _guard = crate::gl_bridge::acquire()?;
-			inst.end_sequence_render_gl(range)
+			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl)
 		}
-		Some(crate::instance::RenderMode::Cuda) => inst.end_sequence_render_cuda(range),
-		Some(crate::instance::RenderMode::Cpu) | None => inst.end_sequence_render(range),
+		Some(crate::instance::RenderMode::Cuda) => {
+			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::Cuda)
+		}
+		Some(crate::instance::RenderMode::Cpu) | None => {
+			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::Cpu)
+		}
 	}
 }
 
@@ -257,6 +275,14 @@ pub fn end_sequence(
 /// `job.dst`). The host does not crop inputs by RoI — inputs are provided
 /// full-frame by quercusrender, matching the C++ renderer's behavior.
 pub fn render_frame(
+	inst: &Instance,
+	job: &RenderJob,
+) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	render_frame_locked(inst, job)
+}
+
+pub(crate) fn render_frame_locked(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
@@ -458,7 +484,7 @@ pub fn render_frame(
 		) {
 			Ok((output, stream)) => {
 				let raw_stream = stream.as_ref().map(|stream| stream.raw());
-				let render_result = inst.render_cuda(
+				let render_result = inst.render_cuda_locked(
 					job.time,
 					RenderScale { x: 1.0, y: 1.0 },
 					render_window,
@@ -467,7 +493,7 @@ pub fn render_frame(
 				);
 				match render_result {
 					Ok(()) => {
-						let output = output.read_image(raw_stream)?;
+						let output = output.read_image_after_sync(raw_stream)?;
 						let f32_output;
 						let output_f32 = if depth == crate::image::BitDepth::Float {
 							&output
@@ -503,6 +529,11 @@ pub fn render_frame(
 				return Err(cuda_error.unwrap());
 			}
 			use_opengl = gl_available_for_fallback;
+			if use_opengl {
+				for clip in &inst.clips {
+					clip.set_video_params(4, components.channel_count() as i32);
+				}
+			}
 		}
 	}
 
@@ -524,7 +555,7 @@ pub fn render_frame(
 					y2: h,
 				},
 			));
-			inst.render(
+			inst.render_locked(
 				job.time,
 				RenderScale { x: 1.0, y: 1.0 },
 				render_window,
@@ -598,6 +629,7 @@ pub fn render_frame(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
 					)));
 					}
+					transition_gl_to_cpu(inst)?;
 					eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
 					let output = std::sync::Arc::new(Image::allocate(
 						depth,
@@ -609,7 +641,7 @@ pub fn render_frame(
 							y2: h,
 						},
 					));
-					inst.render(
+					inst.render_locked(
 						job.time,
 						RenderScale { x: 1.0, y: 1.0 },
 						render_window,
@@ -655,13 +687,26 @@ fn transition_cuda_fallback(
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.unwrap_or_default();
-	end_sequence(inst, range, None)?;
+	end_sequence_locked(inst, range)?;
 	if use_opengl_fallback {
 		let _guard = crate::gl_bridge::acquire()?;
-		inst.begin_sequence_render_gl(range)
+		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
 	} else {
-		inst.begin_sequence_render(range)
+		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
 	}
+}
+
+fn transition_gl_to_cpu(inst: &Instance) -> crate::error::Result<()> {
+	if inst.sequence_mode() != Some(crate::instance::RenderMode::OpenGl) {
+		return Ok(());
+	}
+	let range = inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.unwrap_or_default();
+	end_sequence_locked(inst, range)?;
+	inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
 }
 
 fn prepare_cuda_output(
@@ -674,9 +719,6 @@ fn prepare_cuda_output(
 	std::sync::Arc<crate::image::CudaImage>,
 	Option<std::sync::Arc<crate::host::CudaStream>>,
 )> {
-	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
-		depth, components, bounds,
-	)?);
 	let stream = if inst.cuda_sequence_active() {
 		inst.cuda_sequence_stream()
 	} else if provide_stream {
@@ -688,6 +730,10 @@ fn prepare_cuda_output(
 	} else {
 		None
 	};
+	let raw_stream = stream.as_ref().map(|stream| stream.raw());
+	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
+		depth, components, bounds, raw_stream,
+	)?);
 	Ok((output, stream))
 }
 
@@ -723,7 +769,7 @@ fn render_gl_frame(
 	crate::gl_bridge::set_viewport(wpx, hpx);
 
 	// render action (OpenGLEnabled=1; real output texture name injected via GlCtx).
-	let render_res = inst.render_gl(
+	let render_res = inst.render_gl_locked(
 		job.time,
 		scale,
 		window,
@@ -875,7 +921,7 @@ fn try_render_gl_zerocopy(
 		return Ok(false);
 	}
 
-	let render_res = inst.render_gl(
+	let render_res = inst.render_gl_locked(
 		job.time,
 		scale,
 		window,

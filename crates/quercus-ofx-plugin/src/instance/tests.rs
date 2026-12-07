@@ -466,6 +466,10 @@ impl crate::host::CudaMemory for FakeCudaMemory {
 		0x1234_5678
 	}
 
+	fn synchronize(&self, _: Option<*mut c_void>) -> crate::error::Result<()> {
+		Ok(())
+	}
+
 	fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
 		Ok(self.bytes.clone())
 	}

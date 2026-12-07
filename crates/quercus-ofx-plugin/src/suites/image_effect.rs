@@ -106,6 +106,8 @@ struct LiveImage {
 /// the backing is reference-counted and may be shared by repeated fetches.
 static LIVE_IMAGES: std::sync::LazyLock<Mutex<HashMap<usize, LiveImage>>> =
 	std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static RETIRED_IMAGES: std::sync::LazyLock<Mutex<Vec<(u64, ImageBacking)>>> =
+	std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Creates one independent OFX image handle for a CPU or CUDA backing.
 ///
@@ -138,6 +140,10 @@ pub(crate) fn purge_leftovers_for(owner: u64) {
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.retain(|_, image| image.owner != owner);
+	RETIRED_IMAGES
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.retain(|(image_owner, _)| *image_owner != owner);
 }
 
 /// Common entry template: wraps a possibly panicking closure into an OFX status code.
@@ -487,7 +493,13 @@ unsafe extern "C" fn clip_release_image(image: *mut c_void) -> c_int {
 		let addr = tag::strip(image) as usize;
 		let mut live = LIVE_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
 		match live.remove(&addr) {
-			Some(_) => Ok(()),
+			Some(image) => {
+				RETIRED_IMAGES
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.push((image.owner, image._backing));
+				Ok(())
+			}
 			None => Err(status::ERR_BAD_HANDLE),
 		}
 	})
@@ -833,6 +845,10 @@ mod tests {
 			0xabcd_1234
 		}
 
+		fn synchronize(&self, _: Option<*mut c_void>) -> crate::error::Result<()> {
+			Ok(())
+		}
+
 		fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
 			Ok(self.bytes.clone())
 		}
@@ -869,6 +885,120 @@ mod tests {
 		(backing, drops)
 	}
 
+	fn fake_from_bytes(bytes: &[u8]) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+		std::sync::Arc::new(CountedCudaMemory {
+			bytes: bytes.to_vec(),
+			drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+		})
+	}
+
+	fn fake_zeroed(size: usize) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+		std::sync::Arc::new(CountedCudaMemory {
+			bytes: vec![0; size],
+			drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+		})
+	}
+
+	struct WorkerFetchArgs {
+		clips: Vec<usize>,
+		expected_ptr: usize,
+		failures: std::sync::Mutex<Vec<String>>,
+	}
+
+	unsafe extern "C" fn worker_fetch_image(index: u32, _: u32, arg: *mut c_void) {
+		let args = unsafe { &*(arg as *const WorkerFetchArgs) };
+		let suite = suite_v1();
+		let mut image = ptr::null_mut();
+		let status = unsafe {
+			(suite.clip_get_image)(
+				args.clips[index as usize] as *mut c_void,
+				0.0,
+				ptr::null(),
+				&mut image,
+			)
+		};
+		if status != status::OK {
+			args.failures
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(format!("clipGetImage returned {status}"));
+			return;
+		}
+		let props = unsafe { &*(tag::strip(image) as *const PropertySet) };
+		match props.get(crate::image::K_IMAGE_PROP_DATA, 0) {
+			Some(Value::Pointer(ptr)) if ptr as usize == args.expected_ptr => {}
+			other => args
+				.failures
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(format!("unexpected data pointer: {other:?}")),
+		}
+		let release = unsafe { (suite.clip_release_image)(image) };
+		if release != status::OK {
+			args.failures
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(format!("clipReleaseImage returned {release}"));
+		}
+	}
+
+	#[test]
+	fn worker_threads_fetch_cpu_and_cuda_backed_images() {
+		let _factory = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
+			from_bytes: fake_from_bytes,
+			zeroed: fake_zeroed,
+		});
+		let source = crate::clip::ClipInstance::from_descriptor(
+			&crate::descriptor::ClipDescriptor::new("Source"),
+		);
+		let output = crate::clip::ClipInstance::from_descriptor(
+			&crate::descriptor::ClipDescriptor::new("Output"),
+		);
+		let params = crate::render::VideoParams {
+			width: 1,
+			height: 1,
+			format: crate::render::PIXEL_FORMAT_F32,
+			..Default::default()
+		};
+		let pixels = vec![0_u8; 16 * 4];
+		let texture = crate::render::texture_create(&params, &pixels, 0).expect("source texture");
+		source.set_input_texture(Some(texture), 0.0);
+		let clips = [&source, &output]
+			.into_iter()
+			.map(|clip| tag::make(&clip.props as *const PropertySet, tag::CLIP) as usize)
+			.collect::<Vec<_>>();
+		let (backing, _) = counted_cuda_backing();
+		crate::suites::set_current_output(Some(backing));
+		crate::suites::set_render_ctx(Some(crate::suites::RenderCtx {
+			id: 42,
+			time: 0.0,
+			scale: RenderScale { x: 1.0, y: 1.0 },
+			range: OfxRangeD::default(),
+			cuda_enabled: true,
+		}));
+		let args = WorkerFetchArgs {
+			clips,
+			expected_ptr: 0xabcd_1234,
+			failures: std::sync::Mutex::new(Vec::new()),
+		};
+		let status = unsafe {
+			(crate::suites::multithread::suite_v1().multi_thread)(
+				worker_fetch_image,
+				2,
+				&args as *const _ as *mut c_void,
+			)
+		};
+		assert_eq!(status, status::OK);
+		assert!(args
+			.failures
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.is_empty());
+		crate::suites::set_current_output(None);
+		crate::suites::set_render_ctx(None);
+		purge_leftovers_for(42);
+	}
+
 	#[test]
 	fn cuda_image_handles_balance_backing_on_release_and_purge() {
 		let (backing, drops) = counted_cuda_backing();
@@ -879,6 +1009,8 @@ mod tests {
 			assert_eq!((suite_v1().clip_release_image)(first), status::OK);
 			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
 			assert_eq!((suite_v1().clip_release_image)(second), status::OK);
+			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+			purge_leftovers_for(0);
 			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 		}
 
@@ -940,13 +1072,9 @@ mod tests {
 				crate::suites::set_render_ctx(None);
 				drops
 			});
-			assert_eq!(
-				first
-					.join()
-					.unwrap()
-					.load(std::sync::atomic::Ordering::Relaxed),
-				1
-			);
+			let first_drops = first.join().unwrap();
+			purge_leftovers_for(1);
+			assert_eq!(first_drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 			assert_eq!(
 				second
 					.join()
