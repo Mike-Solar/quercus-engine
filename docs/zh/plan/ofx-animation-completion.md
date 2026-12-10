@@ -2,7 +2,7 @@
 
 > 关联 Issue：#9（依赖 #6）
 > 更新日期：2026-12-08
-> 状态：第 1–4 步已完成，其余步骤待实施。
+> 状态：第 1–5 步已完成，其余步骤待实施。
 
 ## 1. 目标与现状
 
@@ -423,7 +423,7 @@ pending_changes: VecDeque<ChangeEvent>
 完成标准：每次逻辑编辑只沿着“校验 → 数据提交 → OFX 通知 → 嵌套修改 drain → 编辑器
 发布”前进一次；节点、插件、Undo、渲染和 Inspector 不依赖调用时序猜测彼此状态。
 
-### 3.5 第 5 步：增量同步动态参数属性
+### 3.5 第 5 步：增量同步动态参数属性（已完成）
 
 在 Property Suite 写入完成后产生结构化属性变更事件；describe 阶段不触发节点同步。
 提取初始节点创建和增量更新共用的“OFX 属性到 Input 元数据”映射：
@@ -444,6 +444,17 @@ pending_changes: VecDeque<ChangeEvent>
 
 编辑器继续通过带 revision 的不可变参数快照获取变化，UI 按 `input_id` 合并，而不是
 重置整个参数面板。
+
+实现记录：
+
+- Property Suite 的单值和批量写入在成功后触发 `dynamic_property_changed`，describe
+  阶段不触发节点同步。
+- Secret、Enabled、Label、Hint、Min/Max、DisplayMin/DisplayMax 和 Choice 选项增量映射到
+  目标 `Input`，不重建节点。
+- `update_input_metadata_undoable` 只保存并替换输入描述；标准值、关键帧轨道、图连接和
+  节点身份不属于该命令，元数据未变化时不产生 Undo。
+- `paramEditBegin/End` 可将一组属性修改合并为一条 Undo，Undo/Redo 后同步恢复元数据。
+- 端到端测试覆盖全部上述属性，以及一条 Undo、值/轨道/连接保持和节点身份保持。
 
 ### 3.6 第 6 步：可序列化的高级轨道行为
 

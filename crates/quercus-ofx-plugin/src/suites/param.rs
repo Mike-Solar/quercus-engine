@@ -502,6 +502,153 @@ fn dispatch_plugin_changed(instance: &Instance, name: &str) -> Result<(), c_int>
 		.map_err(|_| status::FAILED)
 }
 
+fn set_input_property(
+	input: &mut quercus_node::input::Input,
+	key: &str,
+	value: Option<quercus_node::value::NodeValue>,
+) {
+	input.properties.retain(|(name, _)| name != key);
+	if let Some(value) = value {
+		input.properties.push((key.to_string(), value));
+	}
+}
+
+fn metadata_input(
+	param: &ParamInstance,
+	node_ref: &crate::node::NodeRef,
+	property_name: &str,
+) -> Result<Option<quercus_node::input::Input>, c_int> {
+	let mut input = {
+		let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
+		let entry = guard.graph.get(node_ref.id).ok_or(status::ERR_BAD_HANDLE)?;
+		entry.core.get_input(&param.def.name).cloned()
+	};
+	let Some(input) = input.as_mut() else {
+		return Err(status::ERR_UNKNOWN);
+	};
+
+	match property_name {
+		crate::param::P_SECRET => {
+			let secret = matches!(param.props.get(crate::param::P_SECRET, 0), Some(property::Value::Int(value)) if value != 0);
+			if secret {
+				input.flags |= quercus_node::input::flags::HIDDEN;
+			} else {
+				input.flags &= !quercus_node::input::flags::HIDDEN;
+			}
+		}
+		crate::param::P_ENABLED => {
+			let enabled = !matches!(
+				param.props.get(crate::param::P_ENABLED, 0),
+				Some(property::Value::Int(0))
+			);
+			set_input_property(
+				input,
+				"enabled",
+				Some(quercus_node::value::NodeValue::Boolean(enabled)),
+			);
+		}
+		crate::param::PROP_LABEL => {
+			let label = match param.props.get(crate::param::PROP_LABEL, 0) {
+				Some(property::Value::String(value)) => value.to_string_lossy().into_owned(),
+				_ => String::new(),
+			};
+			input.display_name = if label.is_empty() {
+				input.id.clone()
+			} else {
+				label
+			};
+		}
+		crate::param::P_HINT => {
+			let hint = match param.props.get(crate::param::P_HINT, 0) {
+				Some(property::Value::String(value)) => value.to_string_lossy().into_owned(),
+				_ => String::new(),
+			};
+			set_input_property(
+				input,
+				"tooltip",
+				(!hint.is_empty()).then_some(quercus_node::value::NodeValue::Text(hint)),
+			);
+		}
+		crate::param::P_MIN | crate::param::P_MAX => {
+			let key = if property_name == crate::param::P_MIN {
+				"min"
+			} else {
+				"max"
+			};
+			let value = crate::node_factory::numeric_input_property(
+				&param.props,
+				property_name,
+				input.value_type,
+			);
+			set_input_property(input, key, value);
+		}
+		crate::param::P_DISPLAY_MIN | crate::param::P_DISPLAY_MAX => {
+			let key = if property_name == crate::param::P_DISPLAY_MIN {
+				"display_min"
+			} else {
+				"display_max"
+			};
+			let value = crate::node_factory::numeric_input_property(
+				&param.props,
+				property_name,
+				input.value_type,
+			);
+			set_input_property(input, key, value);
+		}
+		crate::param::P_CHOICE_OPTION
+		| crate::param::P_CHOICE_ENUM
+		| crate::param::P_CHOICE_ORDER => {
+			input
+				.properties
+				.retain(|(name, _)| name != "combo_option" && name != "combo_value");
+			input
+				.properties
+				.extend(crate::node_factory::choice_input_properties(
+					&param.props,
+					input.value_type,
+				));
+		}
+		_ => return Ok(None),
+	}
+	Ok(Some(input.clone()))
+}
+
+/// Synchronize one changed instance property into the bound node metadata.
+///
+/// Describe-time definitions and unbound instances have no node to update.
+pub(crate) fn dynamic_property_changed(
+	handle: *mut c_void,
+	property_name: &str,
+) -> Result<(), c_int> {
+	if tag::kind(handle) != tag::PARAM_INSTANCE {
+		return Ok(());
+	}
+	let param = match resolve_param(handle)? {
+		ParamRef::Instance(param) => param,
+		ParamRef::Def(_) => return Ok(()),
+	};
+	let props_addr = &param.props as *const _ as usize;
+	let Some((instance, node_ref)) = bound_node_for_edit(props_addr)? else {
+		return Ok(());
+	};
+	let Some(input) = metadata_input(param, &node_ref, property_name)? else {
+		return Ok(());
+	};
+	let Some(command) =
+		crate::node::update_input_metadata_undoable(&node_ref, &param.def.name, input).map_err(
+			|error| match error {
+				crate::node::NodeBridgeError::StaleNode => status::ERR_BAD_HANDLE,
+				crate::node::NodeBridgeError::UnknownInput(_) => status::ERR_UNKNOWN,
+				_ => status::FAILED,
+			},
+		)?
+	else {
+		return Ok(());
+	};
+	instance.submit_undo_command(command, &format!("Change {} metadata", param.def.name));
+	dispatch_plugin_changed(instance, &param.def.name)
+}
+
 /// Fallback invoked by the C shim when `ofx_param_kind_of` returns `0`
 /// (invalid handle -> `kOfxStatErrBadHandle`, non-value/unsupported parameter
 /// type -> `kOfxStatErrUnsupported`).
