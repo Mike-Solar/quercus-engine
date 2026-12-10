@@ -5,7 +5,7 @@ use crate::param::{ChangeReason, ParamDef, ParamInstance};
 use crate::property::Value as PropValue;
 use crate::suites::status;
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn cs(s: &str) -> CString {
@@ -843,6 +843,82 @@ fn instance_changed_reasons_and_failure() {
 	assert!(inst
 		.instance_changed("gain", ChangeReason::UserEdited, 0.0, scale())
 		.is_err());
+}
+
+static REENTRANT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_reentrant_edit(
+	action: *const c_char,
+	handle: *const c_void,
+	_in_args: *mut c_void,
+	_out_args: *mut c_void,
+) -> c_int {
+	if !action_is(action, crate::host::ACTION_INSTANCE_CHANGED) {
+		return status::OK;
+	}
+	let call = REENTRANT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+	if call != 1 {
+		return status::OK;
+	}
+	let suite = crate::suites::param::suite_v1();
+	let name = CString::new("gain").unwrap();
+	let mut param = std::ptr::null_mut();
+	let status = unsafe {
+		(suite.param_get_handle)(
+			handle as *mut c_void,
+			name.as_ptr(),
+			&mut param,
+			std::ptr::null_mut(),
+		)
+	};
+	if status != 0 {
+		return status;
+	}
+	unsafe { (suite.param_set_value)(param, 1.0_f64) }
+}
+
+#[test]
+fn instance_changed_reentrant_edit_is_queued() {
+	REENTRANT_CALLS.store(0, Ordering::SeqCst);
+	let inst = make_instance_with(
+		entry_reentrant_edit,
+		param_set(vec![ParamDef::new("gain", crate::param::TYPE_DOUBLE)]),
+		vec![],
+	);
+	let param = inst.params.find("gain").unwrap();
+	crate::suites::param::register_param_owner(
+		&param.props as *const _ as usize,
+		&inst.props as *const _ as usize,
+	);
+	inst.instance_changed("gain", ChangeReason::PluginEdited, 0.0, scale())
+		.unwrap();
+	assert_eq!(REENTRANT_CALLS.load(Ordering::SeqCst), 2);
+	assert_eq!(
+		inst.params.find("gain").unwrap().get(),
+		crate::param::ParamValue::Double([1.0, 0.0, 0.0], 1)
+	);
+	crate::suites::param::unregister_params_of(&inst.props as *const _ as usize);
+}
+
+#[test]
+fn time_changed_is_deduplicated_per_instance() {
+	CHANGED_REASONS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let inst = make_instance(entry_record_reason, vec![]);
+	inst.time_changed(0.5, scale()).unwrap();
+	inst.time_changed(0.5, scale()).unwrap();
+	inst.time_changed(1.0, scale()).unwrap();
+	assert_eq!(
+		CHANGED_REASONS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.filter(|reason| reason.as_str() == "OfxChangeTime")
+			.count(),
+		2
+	);
 }
 
 unsafe extern "C" fn overlay_default(

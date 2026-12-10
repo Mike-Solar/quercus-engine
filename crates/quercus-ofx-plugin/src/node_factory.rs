@@ -50,9 +50,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use quercus_node::factory::{DynNodeConstructor, DynamicNodeMeta};
+use quercus_node::id::NodeId;
 use quercus_node::input::{flags as input_flags, Input};
 use quercus_node::node::{Category, NodeBehavior, NodeCore};
 use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode, SOURCE_CLIP, TEXTURE_INPUT};
+use quercus_node::project::Project;
 use quercus_node::value::{NodeValue, ValueType};
 
 use crate::handle::RefBox;
@@ -124,15 +126,53 @@ pub fn unregister_instance(id: u64) {
 		.remove(&id);
 }
 
+/// Synchronize one bound instance from its node after a history or project edit.
+///
+/// This only refreshes the local parameter mirror; it never creates an undo
+/// command or calls back into the plugin.
+pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	let handle = {
+		let Ok(guard) = project.lock() else {
+			return false;
+		};
+		guard
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+	};
+	let Some(handle) = handle else {
+		return false;
+	};
+	let Some(instance) = instance_from_id(handle.0) else {
+		return false;
+	};
+	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(entry) = guard.graph.get(node_id) else {
+		return false;
+	};
+	for param in &instance.value.params.params {
+		let node_value = entry.core.standard_value(&param.def.name, -1);
+		if let Some(value) = param.value_from_node_value(&node_value) {
+			param.set_ofx(value);
+		} else if param.def.ofx_type == ofx::TYPE_PARAMETRIC {
+			if let NodeValue::Text(ref text) = node_value {
+				set_text_param(&instance.value, &param.def.name, &text);
+			}
+		}
+		let track = entry.core.keyframe_track(&param.def.name, -1).cloned();
+		param.set_animation_track(track);
+	}
+	true
+}
+
 /// Current registration count (tests/diagnostics).
 pub fn registered_instance_count() -> usize {
 	instances().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Triggers a push-button parameter (the Rust counterpart of the C++
-/// `quercusengine_plugin_node_push_button_clicked`; called by the
-/// inspector's button widget).
-///
+/// Triggers a push-button parameter; called by the inspector's button widget.
 /// OFX push buttons carry no value: the host's press signal is a single
 /// set on the parameter, then the press is routed to the plugin as
 /// `kOfxActionInstanceChanged` (UserEdited) so the plugin reacts in its

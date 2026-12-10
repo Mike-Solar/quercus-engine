@@ -106,7 +106,8 @@ fn animation_probe_records_capability_matrix_and_action_order() {
 			assert!(log.contains(expected), "missing `{expected}` in:\n{log}");
 		}
 
-		assert_eq!(log.matches("instanceChanged begin").count(), 2);
+		assert_eq!(log.matches("instanceChanged begin").count(), 10);
+		assert_eq!(log.matches("instanceChanged begin name=probe").count(), 8);
 		let animation_begin = log
 			.find("instanceChanged begin name=animationProbe")
 			.unwrap();

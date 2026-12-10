@@ -31,7 +31,9 @@
 
 use std::ffi::CString;
 
+use crate::node;
 use crate::property::{PropertySet, Value};
+use crate::suites::status;
 
 // ---- OFX parameter type strings (ofxParam.h) ----
 
@@ -882,58 +884,85 @@ pub(crate) fn notify_instance_changed(
 	instance: &crate::instance::Instance,
 	param_name: &str,
 	reason: ChangeReason,
-) {
+) -> Result<(), i32> {
 	use crate::node;
 	use std::sync::atomic::Ordering;
 
 	if !matches!(reason, ChangeReason::PluginEdited) {
-		return;
+		return Ok(());
 	}
+	ensure_node_write_allowed(instance)?;
 	// Unbound node → no-op (C++: with !node_.ctx, set only writes the local value).
 	let node_id = instance.node_identity.load(Ordering::Relaxed);
-	if node_id == 0 {
-		return;
-	}
-	// Identity not found (unregistered / project released) → no-op.
-	let Some(node_ref) = node::node_from_identity(node_id) else {
-		return;
+	let node_ref = if node_id == 0 {
+		None
+	} else {
+		// A nonzero identity that no longer resolves is stale, not an unbound instance.
+		Some(node::node_from_identity(node_id).ok_or(status::ERR_BAD_HANDLE)?)
 	};
 	let Some(param) = instance.params.find(param_name) else {
-		return;
+		return Err(status::ERR_UNKNOWN);
 	};
 	let value = param.get();
 	let label = format!("Change {param_name}");
-	match to_node_value(&value) {
-		Some(nv) => {
-			if let Ok(cmd) = node::set_input_undoable(&node_ref, param_name, &nv) {
+	if let Some(node_ref) = node_ref {
+		match to_node_value(&value) {
+			Some(nv) => {
+				let cmd = node::set_input_undoable(&node_ref, param_name, &nv)
+					.map_err(node_bridge_status)?;
 				instance.submit_undo_command(cmd, &label);
 			}
+			None => match &value {
+				ParamValue::String(s) | ParamValue::StrChoice(s) => {
+					let text = s.to_str().map_err(|_| status::ERR_VALUE)?;
+					let cmd = node::set_input_string_undoable(&node_ref, param_name, text)
+						.map_err(node_bridge_status)?;
+					instance.submit_undo_command(cmd, &label);
+				}
+				// parametric: serialize the curves as JSON text and write back to the
+				// input (the node input is a Text value of declared type Parametric;
+				// stored via the string setter).
+				ParamValue::Parametric(curves) => {
+					let json = crate::param_curve::curves_to_json(curves);
+					let cmd = node::set_input_string_undoable(&node_ref, param_name, &json)
+						.map_err(node_bridge_status)?;
+					instance.submit_undo_command(cmd, &label);
+				}
+				_ => {} // Value-less / Bytes: no node counterpart
+			},
 		}
-		None => match &value {
-			ParamValue::String(s) | ParamValue::StrChoice(s) => {
-				let Ok(s) = s.to_str() else {
-					return;
-				};
-				if let Ok(cmd) = node::set_input_string_undoable(&node_ref, param_name, s) {
-					instance.submit_undo_command(cmd, &label);
-				}
-			}
-			// parametric: serialize the curves as JSON text and write back to the
-			// input (the node input is a Text value of declared type Parametric;
-			// stored via the string setter).
-			ParamValue::Parametric(curves) => {
-				let json = crate::param_curve::curves_to_json(curves);
-				if let Ok(cmd) = node::set_input_string_undoable(&node_ref, param_name, &json) {
-					instance.submit_undo_command(cmd, &label);
-				}
-			}
-			_ => {} // Value-less / Bytes: no node counterpart
-		},
+	}
+	let (time, scale) = crate::suites::render_ctx()
+		.map(|context| (context.time, context.scale))
+		.unwrap_or((0.0, crate::instance::RenderScale { x: 1.0, y: 1.0 }));
+	instance
+		.instance_changed(param_name, reason, time, scale)
+		.map_err(|_| status::FAILED)?;
+	Ok(())
+}
+
+fn node_bridge_status(error: node::NodeBridgeError) -> i32 {
+	match error {
+		node::NodeBridgeError::StaleNode => status::ERR_BAD_HANDLE,
+		node::NodeBridgeError::UnknownInput(_) => status::ERR_UNKNOWN,
+		node::NodeBridgeError::InvalidValue(_) | node::NodeBridgeError::InvalidTime(_) => {
+			status::ERR_VALUE
+		}
+		node::NodeBridgeError::NotStringInput(_) => status::ERR_UNSUPPORTED,
+	}
+}
+
+/// Reject node mutations while the instance is executing a render job.
+pub(crate) fn ensure_node_write_allowed(instance: &crate::instance::Instance) -> Result<(), i32> {
+	if instance.render_lock.try_lock().is_err() {
+		Err(status::ERR_UNSUPPORTED)
+	} else {
+		Ok(())
 	}
 }
 
 /// The instanceChanged reason (OFX kOfxChange*).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeReason {
 	/// User edit.
 	UserEdited,

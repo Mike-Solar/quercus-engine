@@ -58,7 +58,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use quercus_node::id::NodeId;
+use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
+use quercus_node::project::Project;
 use quercus_undo::undocommand::UndoCommand;
+
+use crate::node_factory::instance_from_id;
 
 /// A quercusnode node reference (single-lib): a value-type replica of the old
 /// C ABI handle box `(Arc<Mutex<Project>>, NodeId)`.
@@ -297,6 +302,25 @@ fn registry() -> &'static Mutex<HashMap<u64, RegistryEntry>> {
 	NODE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn sync_registered_ofx_nodes() {
+	let entries = registry()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.values()
+		.filter_map(|entry| entry.project.upgrade().map(|project| (project, entry.id)))
+		.collect::<Vec<_>>();
+	for (project, node_id) in entries {
+		crate::node_factory::sync_ofx_node_instance(project, node_id);
+	}
+}
+
+fn install_undo_sync_observer() {
+	static INSTALLED: OnceLock<()> = OnceLock::new();
+	INSTALLED.get_or_init(|| {
+		quercus_undo::global::add_observer(sync_registered_ofx_nodes);
+	});
+}
+
 /// Register a quercusnode node (called during facade assembly; the registration
 /// side of the M9 C++ `quercusnode_node_identity()` registry). The returned
 /// registry key is the packed identity + 1
@@ -339,12 +363,141 @@ pub fn unregister_node(identity: u64) {
 		.remove(&identity);
 }
 
+fn plugin_instance_at(project: &Project, node_id: NodeId) -> Option<PluginInstanceHandle> {
+	project
+		.graph
+		.get(node_id)
+		.and_then(|entry| entry.behavior.as_any())
+		.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
+		.map(|plugin| plugin.instance_handle())
+}
+
+/// Bind an OFX instance already owned by a graph node to that node.
+pub fn bind_ofx_node(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	let instance_handle = {
+		let Ok(guard) = project.lock() else {
+			return false;
+		};
+		plugin_instance_at(&guard, node_id)
+	};
+
+	let Some(handle) = instance_handle else {
+		return false;
+	};
+
+	bind_ofx_instance(project, node_id, handle)
+}
+
+/// Bind a specific OFX instance handle to a graph node.
+///
+/// The caller must not hold the project lock while calling this function.
+pub fn bind_ofx_instance(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+	handle: PluginInstanceHandle,
+) -> bool {
+	let Some(instance) = instance_from_id(handle.0) else {
+		return false;
+	};
+
+	install_undo_sync_observer();
+	let bridge_key = register_node(project.clone(), node_id);
+
+	instance.value.bind_node(bridge_key as usize);
+
+	true
+}
+
+/// Detach an OFX instance handle from a graph node without destroying the instance.
+///
+/// This is also valid after the node entry has been taken out of the graph.
+/// The bridge registry entry is removed even when the instance has already gone.
+pub fn detach_ofx_instance(node_id: NodeId, handle: PluginInstanceHandle) -> bool {
+	unregister_node(node_id.identity() + 1);
+	let Some(instance) = instance_from_id(handle.0) else {
+		return false;
+	};
+	instance.value.bind_node(0);
+	true
+}
+
+/// Detach the OFX instance owned by a graph node, if it has one.
+pub fn detach_ofx_node(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	let instance_handle = {
+		let Ok(guard) = project.lock() else {
+			return false;
+		};
+		plugin_instance_at(&guard, node_id)
+	};
+	let Some(handle) = instance_handle else {
+		return false;
+	};
+
+	detach_ofx_instance(node_id, handle)
+}
+
+/// Rebind every OFX node in a newly assembled or copied graph.
+///
+/// Returns the number of rebound plugin nodes. Graph and registry locks are
+/// never held while an individual instance is being bound.
+pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> usize {
+	let nodes = {
+		let Ok(guard) = project.lock() else {
+			return 0;
+		};
+		guard
+			.graph
+			.node_ids()
+			.into_iter()
+			.filter_map(|node_id| {
+				plugin_instance_at(&guard, node_id).map(|handle| (node_id, handle))
+			})
+			.collect::<Vec<_>>()
+	};
+	nodes
+		.into_iter()
+		.filter(|(node_id, handle)| bind_ofx_instance(project.clone(), *node_id, *handle))
+		.count()
+}
+
+/// Send a host-originated parameter edit to an OFX instance, if the node is a plugin.
+///
+/// The caller has already committed the node edit. This function never writes
+/// the node or creates an undo command.
+pub fn notify_ofx_user_edit(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+	input: &str,
+	time: f64,
+) -> Result<bool, String> {
+	let handle = {
+		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		plugin_instance_at(&guard, node_id)
+	};
+	let Some(handle) = handle else {
+		return Ok(false);
+	};
+	let Some(instance) = instance_from_id(handle.0) else {
+		return Err("OFX instance is not registered".into());
+	};
+	instance
+		.value
+		.instance_changed(
+			input,
+			crate::param::ChangeReason::UserEdited,
+			time,
+			crate::instance::RenderScale { x: 1.0, y: 1.0 },
+		)
+		.map_err(|error| error.to_string())?;
+	Ok(true)
+}
+
 /// Identity → node reference (the param write-back entry point).
 ///
 /// `None`: the identity is not registered, or the project has been released
 /// (the weak upgrade fails — the explainable failure path the old C ABI had for
-/// dangling handles). The caller ([`crate::param::notify_instance_changed`])
-/// treats it as "unbound node → no-op".
+/// dangling handles). Callers distinguish this from `node_identity == 0`,
+/// which is the intentional unbound-instance case.
 pub fn node_from_identity(identity: usize) -> Option<NodeRef> {
 	let (project, id) = {
 		let reg = registry().lock().unwrap_or_else(|e| e.into_inner());

@@ -129,6 +129,24 @@ static void record_button_instance_changed(void)
     fclose(f);
 }
 
+static void record_parameter_instance_changed(const char *name, OfxPropertySetHandle inArgs)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_CHANGE_MARKER");
+    if (!marker)
+        return;
+    char *reason = NULL;
+    double time = 0.0;
+    g_propSuite->propGetString(inArgs, kOfxPropChangeReason, 0, &reason);
+    g_propSuite->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "instanceChanged begin name=%s reason=%s time=%g\n", name ? name : "",
+            reason ? reason : "", time);
+    fprintf(f, "instanceChanged end name=%s\n", name ? name : "");
+    fclose(f);
+}
+
 static OfxStatus propSetString(OfxPropertySetHandle h, const char *name, int index, const char *v)
 {
     return g_propSuite->propSetString(h, name, index, v);
@@ -702,6 +720,7 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
          * (other parameter changes stay silent). */
         char *name = NULL;
         g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
+        record_parameter_instance_changed(name, inArgs);
         if (name && strcmp(name, "button") == 0) {
             record_button_instance_changed();
         }
