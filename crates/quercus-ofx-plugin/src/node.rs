@@ -698,6 +698,65 @@ pub fn set_input_string_undoable(
 	))
 }
 
+fn input_metadata_equal(
+	left: &quercus_node::input::Input,
+	right: &quercus_node::input::Input,
+) -> bool {
+	left.id == right.id
+		&& left.value_type == right.value_type
+		&& left.default == right.default
+		&& left.flags == right.flags
+		&& left.display_name == right.display_name
+		&& left.properties == right.properties
+		&& left.array_size == right.array_size
+}
+
+/// Replace only an input descriptor's metadata as one undoable operation.
+///
+/// Standard values, keyframe tracks, graph connections, and node identity are
+/// not part of this command. Returns `Ok(None)` when metadata is unchanged.
+pub fn update_input_metadata_undoable(
+	node: &NodeRef,
+	input: &str,
+	new_input: quercus_node::input::Input,
+) -> Result<Option<UndoCommand>, NodeBridgeError> {
+	let (index, old_input) = {
+		let guard = lock_any(&node.project);
+		let entry = guard.graph.get(node.id).ok_or(NodeBridgeError::StaleNode)?;
+		let index = entry
+			.core
+			.input_index(input)
+			.ok_or_else(|| NodeBridgeError::UnknownInput(input.to_string()))?;
+		let old_input = entry.core.inputs[index].clone();
+		if input_metadata_equal(&old_input, &new_input) {
+			return Ok(None);
+		}
+		(index, old_input)
+	};
+
+	let project_redo = node.project.clone();
+	let project_undo = node.project.clone();
+	let id = node.id;
+	Ok(Some(command_from_closures(
+		move || {
+			let mut guard = lock_any(&project_redo);
+			if let Some(entry) = guard.graph.get_mut(id) {
+				if let Some(input) = entry.core.inputs.get_mut(index) {
+					*input = new_input.clone();
+				}
+			}
+		},
+		move || {
+			let mut guard = lock_any(&project_undo);
+			if let Some(entry) = guard.graph.get_mut(id) {
+				if let Some(input) = entry.core.inputs.get_mut(index) {
+					*input = old_input.clone();
+				}
+			}
+		},
+	)))
+}
+
 /// Reads the keyframe track of `input` (element `-1`) from the bound node.
 pub fn read_keyframe_track(
 	node: &NodeRef,

@@ -133,6 +133,9 @@ Host capability flags declare string, choice, boolean and custom animation as un
 
 ### 4.3 Parameter UI
 
+- Dynamic Secret, Enabled, Label, Hint, Min/Max, DisplayMin/DisplayMax and Choice options
+  synchronize incrementally into `NodeCore::Input` without rebuilding the node; edits are
+  undoable and preserve values, tracks, connections and identity.
 - **Overlay interacts** are implemented (`Instance::new_interact`, `src/instance.rs:1244-1290`).
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.

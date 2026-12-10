@@ -443,6 +443,72 @@ fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 	}
 }
 
+pub(crate) fn numeric_input_property(
+	props: &PropertySet,
+	name: &str,
+	value_type: ValueType,
+) -> Option<NodeValue> {
+	let double = |index| prop_double(props, name, index);
+	match value_type {
+		ValueType::Int => Some(NodeValue::Int(prop_int(props, name, 0) as i64)),
+		ValueType::Float => Some(NodeValue::Float(double(0))),
+		ValueType::Vec2 => Some(NodeValue::Vec2([double(0), double(1)])),
+		ValueType::Vec3 => Some(NodeValue::Vec3([double(0), double(1), double(2)])),
+		ValueType::Color => Some(NodeValue::Color([
+			double(0),
+			double(1),
+			double(2),
+			double(3),
+		])),
+		_ => None,
+	}
+}
+
+pub(crate) fn choice_input_properties(
+	props: &PropertySet,
+	value_type: ValueType,
+) -> Vec<(String, NodeValue)> {
+	let mut option_labels = Vec::new();
+	let mut option_values = Vec::new();
+	for index in 0..props.dimension(ofx::P_CHOICE_OPTION) {
+		option_labels.push(prop_str(props, ofx::P_CHOICE_OPTION, index));
+	}
+	for index in 0..props.dimension(ofx::P_CHOICE_ENUM) {
+		option_values.push(prop_str(props, ofx::P_CHOICE_ENUM, index));
+	}
+	if option_labels.is_empty() && !option_values.is_empty() {
+		option_labels = option_values.clone();
+	}
+	if option_values.is_empty() && !option_labels.is_empty() {
+		option_values = option_labels.clone();
+	}
+
+	let order_count = props.dimension(ofx::P_CHOICE_ORDER);
+	if order_count == option_labels.len() && option_labels.len() == option_values.len() {
+		let mut indices: Vec<usize> = (0..option_labels.len()).collect();
+		indices.sort_by_key(|index| prop_int(props, ofx::P_CHOICE_ORDER, *index));
+		option_labels = indices
+			.iter()
+			.map(|index| option_labels[*index].clone())
+			.collect();
+		option_values = indices
+			.iter()
+			.map(|index| option_values[*index].clone())
+			.collect();
+	}
+
+	let mut properties = Vec::new();
+	for label in option_labels {
+		properties.push(("combo_option".to_string(), NodeValue::Text(label)));
+	}
+	if value_type == ValueType::StrCombo {
+		for value in option_values {
+			properties.push(("combo_value".to_string(), NodeValue::Text(value)));
+		}
+	}
+	properties
+}
+
 /// Per-plugin default-value cache (C++ g_plugin_param_defaults, plugin.cpp:37).
 static DEFAULTS: OnceLock<Mutex<HashMap<String, HashMap<String, NodeValue>>>> = OnceLock::new();
 
@@ -830,49 +896,9 @@ fn build_core(inst: &Instance) -> NodeCore {
 		}
 
 		if matches!(value_type, ValueType::Combo | ValueType::StrCombo) {
-			let mut option_labels = Vec::new();
-			let mut option_values = Vec::new();
-			let label_count = def.props.dimension(ofx::P_CHOICE_OPTION);
-			let value_count = def.props.dimension(ofx::P_CHOICE_ENUM);
-			for i in 0..label_count {
-				option_labels.push(prop_str(&def.props, ofx::P_CHOICE_OPTION, i));
-			}
-			for i in 0..value_count {
-				option_values.push(prop_str(&def.props, ofx::P_CHOICE_ENUM, i));
-			}
-			if option_labels.is_empty() && !option_values.is_empty() {
-				option_labels = option_values.clone();
-			}
-			if option_values.is_empty() && !option_labels.is_empty() {
-				option_values = option_labels.clone();
-			}
-
-			// Stable sort by ChoiceOrder (plugin.cpp:449-472).
-			let order_count = def.props.dimension(ofx::P_CHOICE_ORDER);
-			if order_count == option_labels.len() && option_labels.len() == option_values.len() {
-				let mut indices: Vec<usize> = (0..option_labels.len()).collect();
-				indices.sort_by_key(|&i| prop_int(&def.props, ofx::P_CHOICE_ORDER, i));
-				option_labels = indices.iter().map(|&i| option_labels[i].clone()).collect();
-				option_values = indices.iter().map(|&i| option_values[i].clone()).collect();
-			}
-
-			// combo options are carried via repeated-key properties (NodeValue
-			// has no string-table variant; consumers collect all
-			// ("combo_option", _), and str_combo's value table is
-			// ("combo_value", _)—the equivalent of C++ set_combo_box_strings /
-			// "combo_value_str").
-			for label in &option_labels {
-				input
-					.properties
-					.push(("combo_option".to_string(), NodeValue::Text(label.clone())));
-			}
-			if matches!(value_type, ValueType::StrCombo) {
-				for value in &option_values {
-					input
-						.properties
-						.push(("combo_value".to_string(), NodeValue::Text(value.clone())));
-				}
-			}
+			input
+				.properties
+				.extend(choice_input_properties(&def.props, value_type));
 		}
 
 		core.add_input(input);
