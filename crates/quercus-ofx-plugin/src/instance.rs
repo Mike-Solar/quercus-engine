@@ -19,8 +19,9 @@
 //! Corresponds to C++ `OlivePluginInstance`. Semantics follow:
 //! HS: ofxhImageEffect.cpp `Instance` (action call sequencing and argument-set assembly).
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::clip::ClipInstance;
 use crate::host::Plugin;
@@ -55,6 +56,40 @@ impl EditTransaction {
 		}
 	}
 }
+
+#[derive(Clone)]
+struct PendingChange {
+	param_name: String,
+	reason: crate::param::ChangeReason,
+	time: f64,
+	scale: RenderScale,
+}
+
+struct ChangeState {
+	dispatching: bool,
+	dispatched: usize,
+	pending: VecDeque<PendingChange>,
+	last_time: Option<f64>,
+}
+
+impl ChangeState {
+	fn new() -> Self {
+		Self {
+			dispatching: false,
+			dispatched: 0,
+			pending: VecDeque::new(),
+			last_time: None,
+		}
+	}
+}
+
+static CHANGES: OnceLock<Mutex<HashMap<usize, ChangeState>>> = OnceLock::new();
+
+fn changes() -> &'static Mutex<HashMap<usize, ChangeState>> {
+	CHANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MAX_CHANGE_DISPATCHES: usize = 64;
 
 /// A time range (OFX canonical double seconds).
 #[repr(C)]
@@ -151,6 +186,10 @@ impl Drop for Instance {
 		}
 		crate::suites::param::unregister_params_of(&self.props as *const _ as usize);
 		crate::suites::message::persistent_slot().clear(&self.props as *const _ as usize);
+		changes()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&(&self.props as *const _ as usize));
 	}
 }
 
@@ -1199,7 +1238,7 @@ impl Instance {
 	///
 	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
 	/// status other than OK/ReplyDefault.
-	pub fn instance_changed(
+	fn dispatch_instance_changed(
 		&self,
 		param_name: &str,
 		reason: crate::param::ChangeReason,
@@ -1254,6 +1293,98 @@ impl Instance {
 				"instanceChanged failed: {stat}"
 			)));
 		}
+		Ok(())
+	}
+
+	/// Queue an instanceChanged action and drain nested edits without recursion.
+	pub fn instance_changed(
+		&self,
+		param_name: &str,
+		reason: crate::param::ChangeReason,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
+		let key = &self.props as *const _ as usize;
+		let event = PendingChange {
+			param_name: param_name.to_string(),
+			reason,
+			time,
+			scale,
+		};
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.dispatching {
+				if state.dispatched >= MAX_CHANGE_DISPATCHES {
+					return Err(crate::error::Error::Failed(
+						"instanceChanged reentrancy limit reached".into(),
+					));
+				}
+				if let Some(pending) = state.pending.iter_mut().find(|pending| {
+					pending.param_name == event.param_name && pending.reason == event.reason
+				}) {
+					*pending = event;
+				} else {
+					state.pending.push_back(event);
+				}
+				return Ok(());
+			}
+			state.dispatching = true;
+			state.dispatched = 1;
+			state.pending.push_back(event);
+		}
+
+		let result = self.drain_changes(key);
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.entry(key).or_insert_with(ChangeState::new);
+		state.dispatching = false;
+		state.dispatched = 0;
+		if result.is_err() {
+			state.pending.clear();
+		}
+		result
+	}
+
+	fn drain_changes(&self, key: usize) -> crate::error::Result<()> {
+		loop {
+			let event = {
+				let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+				let state = guard.entry(key).or_insert_with(ChangeState::new);
+				state.pending.pop_front()
+			};
+			let Some(event) = event else {
+				return Ok(());
+			};
+			self.dispatch_instance_changed(
+				&event.param_name,
+				event.reason,
+				event.time,
+				event.scale,
+			)?;
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			state.dispatched += 1;
+			if state.dispatched > MAX_CHANGE_DISPATCHES {
+				return Err(crate::error::Error::Failed(
+					"instanceChanged reentrancy limit reached".into(),
+				));
+			}
+		}
+	}
+
+	/// Notify a time change once for each distinct node time.
+	pub fn time_changed(&self, time: f64, scale: RenderScale) -> crate::error::Result<()> {
+		let key = &self.props as *const _ as usize;
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_time == Some(time) {
+				return Ok(());
+			}
+		}
+		self.instance_changed("", crate::param::ChangeReason::TimeChanged, time, scale)?;
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		guard.entry(key).or_insert_with(ChangeState::new).last_time = Some(time);
 		Ok(())
 	}
 

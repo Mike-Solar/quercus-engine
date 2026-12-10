@@ -328,6 +328,7 @@ pub fn render_frame(
 	// Install render-time keyframe snapshots before any plugin actions
 	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+	inst.time_changed(job.time, RenderScale { x: 1.0, y: 1.0 })?;
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;

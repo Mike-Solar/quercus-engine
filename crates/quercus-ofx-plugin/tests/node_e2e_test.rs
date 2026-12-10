@@ -41,6 +41,7 @@ use quercus_core::{PixelFormat, Rational};
 use quercus_node::factory::Factory;
 use quercus_node::graph::Graph;
 use quercus_node::node::{NodeBehavior, NodeCore};
+use quercus_node::project::Project;
 use quercus_node::traverser::{EvalRequest, Traverser};
 use quercus_node::value::{NodeValue, ValueType};
 use quercus_ofx_plugin::host::Host;
@@ -312,6 +313,204 @@ fn render_animated_gain(
 /// animatedGain is read through the param suite at the action time:
 /// 0.5 + animatedGain; the host has no keyframes yet, so the value is the
 /// static one for every time.
+#[test]
+fn bound_plugin_suite_writes_node_and_detach_rebinds() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		quercus_undo::global::clear().unwrap();
+		let (core, behavior) = Factory::global().create_any(PLUGIN_ID).expect("create_any");
+		let project = Project::new();
+		let node_id = project.lock().unwrap().graph.add_node(core, behavior);
+		let handle = project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+			.expect("plugin instance handle");
+
+		assert!(quercus_ofx_plugin::node::bind_ofx_node(
+			project.clone(),
+			node_id
+		));
+		let bridge_key = node_id.identity() + 1;
+		let instance = node_factory::instance_from_id(handle.0).expect("registered instance");
+		let instance_handle = quercus_ofx_plugin::suites::tag::make(
+			&instance.value.props as *const quercus_ofx_plugin::property::PropertySet,
+			quercus_ofx_plugin::suites::tag::INSTANCE,
+		);
+		let suite = quercus_ofx_plugin::suites::param::suite_v1();
+		let name = std::ffi::CString::new("animatedGain").unwrap();
+		let mut param = std::ptr::null_mut();
+		unsafe {
+			assert_eq!(
+				(suite.param_get_handle)(
+					instance_handle,
+					name.as_ptr(),
+					&mut param,
+					std::ptr::null_mut()
+				),
+				0
+			);
+			assert_eq!((suite.param_set_value_at_time)(param, -0.5, 0.25_f64), 0);
+		}
+		{
+			let guard = project.lock().unwrap();
+			let track = guard
+				.graph
+				.get(node_id)
+				.and_then(|entry| entry.core.keyframe_track("animatedGain", -1))
+				.expect("real node track");
+			assert_eq!(track.keys().len(), 1);
+			assert_eq!(track.keys()[0].time, Rational::new(-1, 2));
+		}
+
+		quercus_undo::global::undo().unwrap();
+		let mut value_after_undo = -1.0_f64;
+		unsafe {
+			assert_eq!(
+				(suite.param_get_value_at_time)(param, -0.5, &mut value_after_undo),
+				0
+			);
+		}
+		assert_eq!(value_after_undo, 0.0);
+		assert!(project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.core.keyframe_track("animatedGain", -1))
+			.is_none_or(|track| track.keys().is_empty()));
+		quercus_undo::global::redo().unwrap();
+		assert_eq!(
+			project
+				.lock()
+				.unwrap()
+				.graph
+				.get(node_id)
+				.and_then(|entry| entry.core.keyframe_track("animatedGain", -1))
+				.map(|track| track.keys().len()),
+			Some(1)
+		);
+		let mut value_after_redo = -1.0_f64;
+		unsafe {
+			assert_eq!(
+				(suite.param_get_value_at_time)(param, -0.5, &mut value_after_redo),
+				0
+			);
+		}
+		assert_eq!(value_after_redo, 0.25);
+
+		unsafe {
+			assert_eq!((suite.param_set_value)(param, 0.5_f64), 0);
+		}
+		assert_eq!(
+			project
+				.lock()
+				.unwrap()
+				.graph
+				.get(node_id)
+				.map(|entry| entry.core.standard_value("animatedGain", -1)),
+			Some(NodeValue::Float(0.5))
+		);
+		let render_guard = instance.value.render_lock.lock().unwrap();
+		unsafe {
+			assert_eq!(
+				(suite.param_set_value_at_time)(param, 0.0, 0.75_f64),
+				quercus_ofx_plugin::suites::status::ERR_UNSUPPORTED
+			);
+			assert_eq!(
+				(suite.param_set_value)(param, 0.75_f64),
+				quercus_ofx_plugin::suites::status::ERR_UNSUPPORTED
+			);
+		}
+		drop(render_guard);
+		let mut current_value = -1.0_f64;
+		unsafe {
+			assert_eq!((suite.param_get_value)(param, &mut current_value), 0);
+		}
+		assert_eq!(current_value, 0.5);
+
+		assert!(quercus_ofx_plugin::node::detach_ofx_instance(
+			node_id, handle
+		));
+		assert!(quercus_ofx_plugin::node::node_from_identity(bridge_key as usize).is_none());
+		assert_eq!(
+			instance
+				.value
+				.node_identity
+				.load(std::sync::atomic::Ordering::Relaxed),
+			0
+		);
+		assert_eq!(
+			quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone()),
+			1
+		);
+		assert!(quercus_ofx_plugin::node::node_from_identity(bridge_key as usize).is_some());
+		assert!(quercus_ofx_plugin::node::detach_ofx_node(
+			project.clone(),
+			node_id
+		));
+		node_factory::unregister_instance(handle.0);
+		quercus_undo::global::clear().unwrap();
+		Host::global().shutdown();
+	});
+}
+
+#[test]
+fn user_and_time_change_notifications_reach_plugin() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		let (core, behavior) = Factory::global().create_any(PLUGIN_ID).expect("create_any");
+		let project = Project::new();
+		let node_id = project.lock().unwrap().graph.add_node(core, behavior);
+		assert!(quercus_ofx_plugin::node::bind_ofx_node(
+			project.clone(),
+			node_id
+		));
+		let handle = project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+			.expect("plugin instance handle");
+		let marker =
+			std::env::temp_dir().join(format!("quercus-ofx-changes-{}.log", std::process::id()));
+		let _ = std::fs::remove_file(&marker);
+		unsafe { std::env::set_var("QUERCUS_TEST_PLUGIN_CHANGE_MARKER", &marker) };
+
+		quercus_ofx_plugin::node::notify_ofx_user_edit(project.clone(), node_id, "gain", 1.25)
+			.expect("user edit notification");
+		let instance = node_factory::instance_from_id(handle.0).expect("registered instance");
+		let _ = render_animated_gain(&instance.value, 1.25, None);
+		let log = std::fs::read_to_string(&marker).expect("change trace");
+		assert!(
+			log.contains("instanceChanged begin name=gain reason=OfxChangeUserEdited time=1.25")
+		);
+		assert!(log.contains("instanceChanged begin name= reason=OfxChangeTime time=1.25"));
+		assert_eq!(log.matches("reason=OfxChangeUserEdited").count(), 1);
+		assert_eq!(log.matches("reason=OfxChangeTime").count(), 1);
+
+		unsafe { std::env::remove_var("QUERCUS_TEST_PLUGIN_CHANGE_MARKER") };
+		let _ = std::fs::remove_file(marker);
+		assert!(quercus_ofx_plugin::node::detach_ofx_node(
+			project.clone(),
+			node_id
+		));
+		node_factory::unregister_instance(handle.0);
+		Host::global().shutdown();
+	});
+}
+
 #[test]
 fn animated_gain_offsets_constant_output() {
 	common::with_host(|| {

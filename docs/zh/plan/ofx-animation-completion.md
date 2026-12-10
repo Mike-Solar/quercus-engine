@@ -2,7 +2,7 @@
 
 > 关联 Issue：#9（依赖 #6）
 > 更新日期：2026-12-08
-> 状态：第 1、2 步已完成，其余步骤待实施。
+> 状态：第 1–4 步已完成，其余步骤待实施。
 
 ## 1. 目标与现状
 
@@ -17,8 +17,8 @@ OFX Parametric 曲线。
 - worker 动画快照与 IPC。
 - 项目 XML 的关键帧持久化。
 
-主要后续缺口为 `paramCopy` 边界收紧、通知与重入、动态元数据同步，以及
-loop、ping-pong、relative 和独立前后外推。
+主要后续缺口为通知与重入、动态元数据同步，以及 loop、ping-pong、relative 和独立
+前后外推。
 
 ## 2. 参数能力矩阵
 
@@ -92,34 +92,336 @@ OFX 边界：
 - `crates/quercus-ofx-plugin/cbits/ofx_param_shim.c`
 - `crates/quercus-ofx-plugin/src/suites/param.rs`
 
-### 3.3 第 3 步：收紧 `paramCopy` 和普通动画写入
+### 3.3 第 3 步：`paramCopy` 和普通动画写入（#6 已完成）
 
-- 在修改任何状态前完成句柄、类型、维度、时间和 range 校验。
-- range 按源关键帧时间过滤，之后再应用 `dstOffset`；`[0,0]` 表示全部。
-- 完整替换目标标准值和轨道，包括过滤结果为空时清空目标轨道，不能与旧轨道合并。
-- 保留关键帧插值、Bezier 手柄和后续外推配置。
-- 标准值与轨道通过一个命令提交，Undo/Redo 后同时恢复。
-- 自复制、跨参数、跨实例和空源轨道使用相同语义。
-- 成功提交后更新 `IsAnimating` 并发送通知，失败不能留下半更新状态。
+复核现有代码后，Issue #9 对 `paramCopy` 的核心验收已经由 #6 完成：类型检查、时间
+偏移、范围过滤、目标标准值与轨道整体替换，以及一次操作对应一次 Undo/Redo。因此
+不需要再安排一轮重复开发。本节保留为语义说明、验收核对和后续可选加固参考。
 
-主要复用 `crates/quercus-ofx-plugin/src/node.rs` 的原子替换命令。
+当前 Suite 实现位于 `crates/quercus-ofx-plugin/src/suites/param.rs`，底层原子替换命令
+位于 `crates/quercus-ofx-plugin/src/node.rs`。后续加固时可重点核对：
 
-### 3.4 第 4 步：统一 change 通知和重入保护
+- 源参数有动画、目标不可动画时，动画被静默丢弃。
+- 节点写入失败后又写实例缓存，造成“返回成功但节点没更新”。
+- Undo/Redo 只恢复节点，插件缓存或 `IsAnimating` 没有同步。
+- 自复制、空范围、空轨道等边界行为不一致。
+- 一次复制意外产生多条撤销记录。
 
-将参数修改后的处理集中为一条事务路径：
+#### 3.3.1 复制语义
 
-1. 修改节点并提交 Undo。
-2. 更新参数属性和修订号。
-3. 使相关缓存失效。
-4. 发送 `instanceChanged` 和编辑器参数快照通知。
+一次 `paramCopy(dst, src, offset, range)` 复制两部分：
 
-按来源区分 `UserEdited`、`PluginEdited`、`TimeChanged`。为每个实例增加重入守卫和
-待处理变更队列：
+1. 源标准值，即没有关键帧时使用的值，而不是某个随机时间点的插值结果。
+2. 源动画轨道，即经过范围过滤和时间偏移后的完整轨道。
 
-- 插件写回触发的通知不得递归调用自身。
-- 嵌套修改按确定顺序合并或排队。
-- `paramEditBegin/End` 内的值、轨道和元数据修改合并为一条 Undo。
-- 渲染 worker 不提供可写节点事务。
+例如源参数为：
+
+```text
+标准值 = 0.25
+关键帧 = [0s, 2s, 4s]
+range = [1s, 3s]
+offset = 10s
+```
+
+复制后目标必须变为：
+
+```text
+标准值 = 0.25
+关键帧 = [12s]
+```
+
+处理顺序是先按源时间过滤得到 `2s`，再应用偏移得到 `12s`。目标原来的标准值和
+所有关键帧全部被替换。标准值不参与 range 过滤，因此仍然复制 `0.25`。
+
+统一边界规则：
+
+- `range == null` 或 `[0,0]`：复制全部关键帧。
+- `offset` 只影响关键帧时间，不影响标准值。
+- 即使范围内没有关键帧，也复制源标准值并把目标轨道替换为空轨道，不能保留旧轨道。
+- 自复制同样遵循替换语义。`paramCopy(p, p, 10, null)` 后只保留偏移后的轨道，
+  不是把新键合并进旧轨道。
+
+#### 3.3.2 语义参考实现顺序
+
+现有实现可以按以下六个阶段理解和验收，不要求按此顺序重写。
+
+**第一阶段：完整预校验**
+
+在读取或修改目标前检查：
+
+- `dst`、`src` 都是有效实例参数，不能是 describe 句柄。
+- 两边 OFX 类型完全一致，节点输入类型兼容。
+- `dstOffset` 有限，range 两端有限且 `min <= max`。
+- 数值中没有非法 NaN/Inf。
+- 当前上下文允许写入；worker 快照上下文应拒绝修改。
+
+如果源轨道非空而目标 `Animates=0`，返回 `ErrUnsupported`，不能复制静态值后悄悄
+扔掉动画。
+
+**第二阶段：获取源快照**
+
+在任何修改发生前一次性取得源标准值、源完整轨道和源值类型。自复制也必须先快照，
+否则偏移后的写入可能污染后续读取。
+
+绑定节点时以 `NodeCore` 为事实源；未绑定实例才使用本地轨道。渲染 worker 读取不可变
+动画快照。
+
+**第三阶段：构造目标新轨道**
+
+以纯函数方式处理，不修改任何现有状态：
+
+```text
+for key in source.keys:
+    如果 range 存在且 key.time 不在范围内：
+        跳过
+
+    new_key = 完整克隆 key
+    new_key.time = key.time + offset
+    插入 new_track
+```
+
+克隆内容包括值、Hold/Linear/Bezier 插值、Bezier 入出手柄，以及第 6 步加入的
+pre/post 外推配置。时间继续集中走 OFX `f64` 秒到节点 `Rational` 的转换，避免
+GetKeyTime、Copy、Delete 之间出现时间查找不一致。
+
+**第四阶段：一次性替换目标**
+
+底层命令保存旧标准值、旧完整轨道、新标准值和新完整轨道：
+
+```text
+Redo: standard = new_standard, track = new_track
+Undo: standard = old_standard, track = old_track
+```
+
+不能只保存被复制范围内的旧关键帧，因为目标轨道是整体替换。如果目标不存在或节点
+类型不兼容，直接返回错误，不能退化为只更新 `ParamInstance` 本地缓存。
+
+**第五阶段：提交 Undo**
+
+一次 `paramCopy` 自身只产生一条 Undo 命令：
+
+- 不在 `paramEditBegin/End` 中：直接作为一条历史上入栈。
+- 已在 edit group 中：作为子命令加入外层事务，不额外产生历史记录。
+
+Undo/Redo 后同时保证节点标准值、节点轨道、插件读取到的当前值、`IsAnimating` 和后续
+渲染快照一致。
+
+**第六阶段：提交后刷新与通知**
+
+只有命令成功执行后才能更新目标实例缓存、根据新轨道更新 `IsAnimating`、触发参数修订
+和缓存失效，并发送一次 change 通知。失败路径不得刷新缓存或发送“修改成功”的通知。
+完整的 reason 和重入队列属于第 4 步，第 3 步先保证通知时机和次数正确。
+
+#### 3.3.3 普通动画写入的边界
+
+`paramSetValueAtTime` 与 `paramCopy` 不能混用标准值语义：
+
+- `paramSetValueAtTime` 新增或替换指定时间的关键帧。
+- 替换同时间关键帧时保留已有插值和 Bezier 手柄，只修改值。
+- 新关键帧使用既定的默认或继承插值规则。
+- `paramCopy` 复制源标准值，并整体替换目标轨道。
+- `paramDeleteAllKeys` 只删除轨道，之后的求值回退到标准值。
+
+所有写入都遵守同一规则：先校验，后修改；失败不留下局部状态。
+
+#### 3.3.4 测试清单与完成状态
+
+现有测试已经覆盖 range 加 offset、自复制、类型不匹配以及关键帧删除的 Undo/Redo。
+后续补强时可额外核对：
+
+- 类型不匹配时目标完全不变。
+- range 过滤后再加 offset，以及 `[0,0]` 复制全部。
+- 空过滤结果和空源轨道都会清空目标轨道，但仍复制标准值。
+- 自复制 offset 为 0 和非 0。
+- 目标已有轨道时被替换而非合并。
+- 插值和 Bezier 手柄完整保留。
+- 源有动画、目标 `Animates=0` 时明确失败。
+- 非有限 offset、range、时间和值返回 `ErrValue`。
+- Undo/Redo 同时恢复标准值、轨道、实例读取结果和 `IsAnimating`。
+- 两个同类插件实例复制时不串轨道。
+- String/StrChoice 只复制静态值；Parametric 不进入普通轨道。
+- 外层 `paramEditBegin/End` 中仍只有一条撤销记录。
+
+完成状态：#6 已满足 Issue #9 的 `paramCopy` 核心验收，即复制操作在 Suite、节点和
+撤销视角下是同一次原子替换。本节额外边界属于可选加固；通知时机、重入和缓存统一由
+第 4 步处理，不阻塞进入第 4 步。
+
+### 3.4 第 4 步：统一 change 通知和重入保护（已完成）
+
+这一步的目标不是“多调用几次 `instanceChanged`”，而是建立一条统一、可预测的修改
+提交流程，使节点值、插件状态、Undo、渲染缓存和 Inspector 对同一次编辑形成一致视图，
+同时避免插件在通知回调中再次修改参数造成递归或死锁。
+
+实现记录：
+
+- 节点创建、加载和复制时建立 `NodeId ↔ OFX Instance` 绑定，Undo Add Node 解绑，
+  Redo 重新绑定。
+- 每实例通知队列按 FIFO drain，嵌套修改只排队 action，不递归进入插件；单参数事件可
+  合并，数据命令仍逐条保留，分派上限为 64。
+- 静态值、关键帧、delete、copy 和 Parametric 提交后发送 `PluginEdited`；编辑器命令提交
+  后发送 `UserEdited`。
+- 渲染任务发送与节点时间一致的 `TimeChanged`，同一实例的重复时间去重。
+- Undo observer 只做 NodeCore → ParamInstance 回读，不产生新通知；渲染上下文拒绝节点
+  写入并回滚失败的本地修改。
+- 重入、UI/时间通知、真实写回、解绑和 workflow 回归均已覆盖。
+
+#### 3.4.1 先区分四种不同行为
+
+此前 `notify_instance_changed` 只负责把插件修改写回节点；真正的 OFX action 入口是
+`Instance::instance_changed`。本步已将写回和通知协调起来，实现前仍需区分以下行为：
+
+| 行为 | 作用 | 是否修改节点 | 是否产生 Undo |
+| --- | --- | --- | --- |
+| 节点写回 | 把 Suite 中的新值、轨道或元数据提交到 `NodeCore` | 是 | 数据编辑通常需要 |
+| OFX change action | 调用插件的 `kOfxActionInstanceChanged` | 回调可能继续修改 | 回调修改单独提交 |
+| 编辑器通知 | 刷新参数快照、Inspector、缓存和持久化观察者 | 否 | 复用已有历史修订 |
+| Undo/Redo 同步 | 重放旧状态并刷新实例视图 | 由命令重放 | 不新增历史记录 |
+
+不能把“写回节点”当成“已发送 OFX action”，也不能在 Undo/Redo 时再次发送一次新的
+插件编辑通知，否则会把历史重放误判为新编辑并制造循环。
+
+相关现有入口：
+
+- `crates/quercus-ofx-plugin/src/suites/param.rs`：Suite 写入入口。
+- `crates/quercus-ofx-plugin/src/param.rs`：插件值到节点的写回。
+- `crates/quercus-ofx-plugin/src/instance.rs`：Undo 事务和真正的 OFX action。
+- `crates/quercus-ofx-plugin/src/node_factory.rs`：按钮等宿主侧编辑入口。
+- `crates/quercus-undo/src/global.rs`：已经在栈锁外调用编辑器/持久化观察者。
+
+#### 3.4.2 统一 change reason 语义
+
+| 来源 | OFX reason | 节点处理 | 通知要求 |
+| --- | --- | --- | --- |
+| Inspector、按钮和宿主 UI | `UserEdited` | 宿主已经写入节点，不重复写回 | 值提交后发送 action |
+| 插件调用 Parameter/Parametric Suite | `PluginEdited` | 通过 Undo 命令写回节点 | 节点提交成功后发送 action |
+| 节点求值时间变化 | `TimeChanged` | 不写值、不创建 Undo | 使用相同节点时间发送 action |
+
+具体约束：
+
+- `paramGetValueAtTime`、导数、积分和关键帧查询是纯查询，不产生任何 change。
+- `paramSetValueAtTime` 的关键帧时间不自动等于 action 的 `OfxPropTime`。action 使用当前
+  节点求值时间或 render action 时间；UI 写入使用同一时间映射。
+- Undo/Redo 只重放数据并刷新快照，不新增 `PluginEdited`，也不新增 Undo 记录。
+- 相同值的 no-op 写入不增加数据 revision，不发送重复通知，也不产生空 Undo。
+
+#### 3.4.3 建立统一的提交事件
+
+为每次逻辑修改构造拥有型事件，至少包含：
+
+```text
+instance_identity
+parameter_name
+reason
+node_time
+render_scale
+data_revision
+origin（UI、Suite、Undo/Redo、Render）
+```
+
+所有普通参数、Parametric 和后续动态元数据修改都经过同一个提交入口。推荐流程：
+
+1. 校验句柄、参数类型、时间、值和当前上下文是否可写。
+2. 通过现有 Undo 命令修改节点；子命令立即 redo，使插件回调能读到新值。
+3. 更新实例值、`IsAnimating` 和受影响的参数元数据。
+4. 记录一个 after-commit change 事件。
+5. 在最外层提交边界释放项目锁和事务锁后，分发 OFX action。
+6. action 及嵌套修改全部处理完后，统一失效缓存并发布新的编辑器参数快照。
+
+失败规则：
+
+- 校验或节点提交失败：不发送成功通知，不更新 revision，不留下局部缓存状态。
+- 插件 action 返回错误：记录并传播错误，但不自动回滚已经成功提交的数据；仍需发布
+  一致的新快照，避免节点和 Inspector 永久不一致。
+- 通知失败与数据修改失败分开处理，不能为了“看起来原子”而擅自撤销用户数据。
+
+#### 3.4.4 Undo 事务与通知事务的关系
+
+`paramEditBegin/End` 的主要职责是把多个数据命令合并成一条 Undo，并不意味着所有
+OFX action 都必须压缩成一次。
+
+- 一次交互只产生一条 Undo 历史。
+- 不同参数的必要 `instanceChanged` 仍可分别发送。
+- 同一参数在同一逻辑批次中的重复通知可以合并为最新事件，但每个数据修改命令都必须
+  保留，不能因合并通知而丢失中间修改对后续回调的影响。
+- 一个最外层逻辑批次只发布一次数据 revision 和一次编辑器快照，避免 Inspector 反复
+  重建。
+
+现有 `EditTransaction` 已支持子命令立即 redo、最外层 `edit_end` 再记录组合命令。
+可以复用这一边界延迟编辑器发布，避免全局 Undo observer 在插件回调尚未结束时看到
+中间状态。不要手工重复调用全局 observer。
+
+#### 3.4.5 重入保护模型
+
+在每个 `Instance` 上增加独立的通知状态，而不是使用进程级全局布尔值：
+
+```text
+dispatch_depth
+is_dispatching
+pending_changes: VecDeque<ChangeEvent>
+```
+
+工作方式：
+
+1. 最外层提交将事件放入队列并开始 drain。
+2. 分发 action 时设置 `is_dispatching`。
+3. 插件在 action 中再次修改参数时，数据仍按正常命令提交，但新的 action 不递归调用，
+   只追加到 `pending_changes`。
+4. 当前 action 返回后按 FIFO 顺序继续处理，直到队列为空。
+5. 最外层 drain 结束后统一发布 revision、缓存失效和编辑器快照。
+
+防止无限循环还需要两条规则：
+
+- 相同值的重复写入在数据层直接视为 no-op，切断 A→B→A 的无意义回写。
+- 对队列长度或同一逻辑批次的分派次数设置明确上限；插件持续制造不同值时返回或记录
+  确定错误，不能无限循环或栈溢出。
+
+通知合并只合并事件，不覆盖数据命令。两个不同插件实例拥有各自队列和守卫，不能相互
+抑制通知。
+
+#### 3.4.6 锁与调用边界
+
+调用插件 action 前不得持有以下宿主侧锁：
+
+- 项目或图写锁。
+- `EditTransaction` 锁。
+- `PARAM_OWNER` 注册表锁。
+- 参数值、动画轨道或属性集的锁。
+
+节点命令可以先在锁内完成，但 action 必须在锁外调用。回调需要读取数据时重新获取快照，
+不能把 `MutexGuard` 带过插件 FFI。销毁实例前清空待处理事件，回调返回后还要确认实例
+身份仍有效，避免销毁过程中的悬垂访问。
+
+#### 3.4.7 worker 和渲染上下文
+
+使用不可变动画快照的 worker 上下文不提供节点写事务：
+
+- `paramSetValue`、`paramSetValueAtTime`、delete、copy 和 Parametric 修改返回明确错误。
+- 不创建 Undo，不发送 change，不修改主进程节点。
+- 查询继续读取同一个自包含快照，预览、导出、随机 seek 和重试保持一致。
+
+不能只通过 `node_identity == 0` 判断只读，因为主进程渲染也可能安装快照覆盖。应由渲染
+上下文显式携带可写性或快照来源。
+
+#### 3.4.8 测试清单与完成标准
+
+至少覆盖：
+
+- UI 修改发送一次 `UserEdited`，不重复写节点或增加 Undo。
+- 插件静态值、关键帧、delete、copy 和 Parametric 修改在节点提交后发送一次
+  `PluginEdited`。
+- `TimeChanged` 不写值、不增加 Undo，action 时间与节点求值时间一致。
+- action 中再次修改另一参数时不递归；A→B→A 不会栈溢出，最终值和事件顺序确定。
+- no-op 写入被抑制；持续制造不同值的插件触发明确的循环保护。
+- `paramEditBegin/End` 中多个命令只有一条 Undo，必要参数通知不丢失，编辑器只发布一次
+  最终快照。
+- action 返回错误时数据仍一致，错误可观测且没有重复通知。
+- Undo/Redo 不新增历史或 `PluginEdited`，实例缓存、节点和 Inspector 同步恢复。
+- 两个同类插件实例的通知、队列和 revision 互不影响。
+- worker 写入返回错误且没有副作用；主进程/worker、预览/导出的查询结果一致。
+- 插件在回调中读取项目、参数和属性时不会死锁。
+
+完成标准：每次逻辑编辑只沿着“校验 → 数据提交 → OFX 通知 → 嵌套修改 drain → 编辑器
+发布”前进一次；节点、插件、Undo、渲染和 Inspector 不依赖调用时序猜测彼此状态。
 
 ### 3.5 第 5 步：增量同步动态参数属性
 
@@ -206,5 +508,5 @@ cargo test -p quercus-engine-rs
 
 ## 4. 推荐提交顺序
 
-按“能力测试 → 数学查询 → copy/通知 → 动态属性 → 高级轨道 → 跨进程验收”拆分，
+按“能力测试 → 数学查询 → 通知 → 动态属性 → 高级轨道 → 跨进程验收”拆分，
 避免同时修改 Suite、节点求值、序列化和 UI 快照而难以定位回归。

@@ -199,14 +199,22 @@ fn curves_of(r: &ParamRef) -> Result<Vec<Curve>, c_int> {
 ///   notify the host `instanceChanged` — the curves are serialized to JSON
 ///   text by [`crate::param::notify_instance_changed`] and written back to the
 ///   node input.
-fn write_curves(r: &mut ParamRef, curves: Vec<Curve>) {
+fn write_curves(r: &mut ParamRef, curves: Vec<Curve>) -> Result<(), c_int> {
 	match r {
-		ParamRef::Def(d) => d.default = ParamValue::Parametric(curves),
+		ParamRef::Def(d) => {
+			d.default = ParamValue::Parametric(curves);
+			Ok(())
+		}
 		ParamRef::Instance(p) => {
 			let name = p.def.name.clone();
 			let addr = &p.props as *const _ as usize;
+			let previous = p.get();
 			p.set_ofx(ParamValue::Parametric(curves));
-			crate::suites::param::notify_changed(addr, &name);
+			if let Err(error) = crate::suites::param::notify_changed(addr, &name) {
+				p.set_ofx(previous);
+				return Err(error);
+			}
+			Ok(())
 		}
 	}
 }
@@ -452,7 +460,7 @@ unsafe extern "C" fn parametric_param_set_nth_control_point(
 		ensure_curve(&mut curves, ci, range_of(param))
 			.set_nth(nth, key, value)
 			.map_err(|()| status::ERR_BAD_INDEX)?;
-		write_curves(&mut r, curves);
+		write_curves(&mut r, curves)?;
 		Ok(())
 	})
 }
@@ -488,7 +496,7 @@ unsafe extern "C" fn parametric_param_add_control_point(
 		let mut curves = curves_of(&r)?;
 		let ci = check_curve_index(param, curve_index)?;
 		ensure_curve(&mut curves, ci, range_of(param)).upsert(key, value);
-		write_curves(&mut r, curves);
+		write_curves(&mut r, curves)?;
 		Ok(())
 	})
 }
@@ -522,7 +530,7 @@ unsafe extern "C" fn parametric_param_delete_control_point(
 		ensure_curve(&mut curves, ci, range_of(param))
 			.delete_nth(nth)
 			.map_err(|()| status::ERR_BAD_INDEX)?;
-		write_curves(&mut r, curves);
+		write_curves(&mut r, curves)?;
 		Ok(())
 	})
 }
@@ -553,7 +561,7 @@ unsafe extern "C" fn parametric_param_delete_all_control_points(
 		let mut curves = curves_of(&r)?;
 		let ci = check_curve_index(param, curve_index)?;
 		ensure_curve(&mut curves, ci, range_of(param)).clear();
-		write_curves(&mut r, curves);
+		write_curves(&mut r, curves)?;
 		Ok(())
 	})
 }
