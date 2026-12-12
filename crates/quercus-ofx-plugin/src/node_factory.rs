@@ -1122,7 +1122,7 @@ fn execute_plugin_job(
 	let mut pod_values = Vec::new();
 	for (key, nv) in values {
 		match nv {
-			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
+			NodeValue::Text(_) | NodeValue::StrCombo(_) => {}
 			NodeValue::PushButton | NodeValue::None => {}
 			other => {
 				if let Some(v) = crate::node::Value::from_node_value(other) {
@@ -1212,6 +1212,15 @@ fn execute_plugin_job(
 		.render_lock
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
+	// String and curve storage is read through raw OFX pointers during the
+	// action. Replace it only after excluding every other render on this
+	// instance, and keep the lock through begin/render/end.
+	for (key, nv) in values {
+		match nv {
+			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
+			_ => {}
+		}
+	}
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

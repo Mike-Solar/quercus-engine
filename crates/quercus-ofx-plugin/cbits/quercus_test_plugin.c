@@ -472,14 +472,18 @@ typedef QuercusCudaResult (*QuercusCudaMemsetD32)(QuercusCudaDevicePtr ptr, unsi
                                                   size_t count);
 typedef QuercusCudaResult (*QuercusCudaMemsetD32Async)(QuercusCudaDevicePtr ptr, unsigned int value,
                                                        size_t count, QuercusCudaStream stream);
+typedef QuercusCudaResult (*QuercusCudaMemcpyDtoHAsync)(void *dst, QuercusCudaDevicePtr src,
+                                                        size_t size, QuercusCudaStream stream);
 
 static QuercusCudaCtxGetCurrent g_cuCtxGetCurrent = NULL;
 static QuercusCudaMemsetD32 g_cuMemsetD32 = NULL;
 static QuercusCudaMemsetD32Async g_cuMemsetD32Async = NULL;
+static QuercusCudaMemcpyDtoHAsync g_cuMemcpyDtoHAsync = NULL;
+static float g_cudaWorkerObserved[2][4];
 
 static int load_cuda_driver(void)
 {
-    if (g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async)
+    if (g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async && g_cuMemcpyDtoHAsync)
         return 1;
 #ifdef _WIN32
     HMODULE lib = LoadLibraryA("nvcuda.dll");
@@ -488,6 +492,7 @@ static int load_cuda_driver(void)
     g_cuCtxGetCurrent = (QuercusCudaCtxGetCurrent)GetProcAddress(lib, "cuCtxGetCurrent");
     g_cuMemsetD32 = (QuercusCudaMemsetD32)GetProcAddress(lib, "cuMemsetD32");
     g_cuMemsetD32Async = (QuercusCudaMemsetD32Async)GetProcAddress(lib, "cuMemsetD32Async");
+    g_cuMemcpyDtoHAsync = (QuercusCudaMemcpyDtoHAsync)GetProcAddress(lib, "cuMemcpyDtoHAsync");
 #elif defined(__linux__)
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib)
@@ -497,10 +502,11 @@ static int load_cuda_driver(void)
     *(void **)(&g_cuCtxGetCurrent) = dlsym(lib, "cuCtxGetCurrent");
     *(void **)(&g_cuMemsetD32) = dlsym(lib, "cuMemsetD32");
     *(void **)(&g_cuMemsetD32Async) = dlsym(lib, "cuMemsetD32Async");
+    *(void **)(&g_cuMemcpyDtoHAsync) = dlsym(lib, "cuMemcpyDtoHAsync");
 #else
     return 0;
 #endif
-    return g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async;
+    return g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async && g_cuMemcpyDtoHAsync;
 }
 
 static OfxStatus actionDescribeCuda(const void *handle)
@@ -521,6 +527,7 @@ static OfxStatus actionDescribeCuda(const void *handle)
 
 typedef struct {
     OfxImageEffectHandle inst;
+    void *stream;
     int status[2];
 } QuercusCudaWorkerData;
 
@@ -536,7 +543,8 @@ static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandl
         return kOfxStatGPURenderFailed;
 
     if (g_multiThreadSuite) {
-        QuercusCudaWorkerData worker_data = { inst, { 0, 0 } };
+        QuercusCudaWorkerData worker_data = { inst, NULL, { 0, 0 } };
+        g_propSuite->propGetPointer(inArgs, kOfxImageEffectPropCudaStream, 0, &worker_data.stream);
         OfxStatus mt = g_multiThreadSuite->multiThread(cuda_worker, 2, &worker_data);
         if (mt != kOfxStatOK || worker_data.status[0] != 0 || worker_data.status[1] != 0)
             return kOfxStatGPURenderFailed;
@@ -587,6 +595,11 @@ static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandl
 
 static void cuda_worker_fetch_clip(QuercusCudaWorkerData *data, int index, const char *name)
 {
+    QuercusCudaContext context = NULL;
+    if (g_cuCtxGetCurrent(&context) != 0 || !context) {
+        data->status[index] = kOfxStatGPURenderFailed;
+        return;
+    }
     OfxImageClipHandle clip = NULL;
     OfxPropertySetHandle clip_props = NULL;
     OfxStatus st = g_imageEffectSuite->clipGetHandle(data->inst, name, &clip, &clip_props);
@@ -607,8 +620,19 @@ static void cuda_worker_fetch_clip(QuercusCudaWorkerData *data, int index, const
     if (!pixels || row_bytes <= 0)
         data->status[index] = kOfxStatFailed;
     st = g_imageEffectSuite->clipReleaseImage(image);
-    if (st != kOfxStatOK)
+    if (st != kOfxStatOK) {
         data->status[index] = st;
+        return;
+    }
+    /* The handle is gone, but the host must keep its CUDA backing alive until
+     * the render stream has completed this queued read. */
+    if (pixels && row_bytes >= (int)(4 * sizeof(float)) && data->stream) {
+        QuercusCudaResult result = g_cuMemcpyDtoHAsync(
+            g_cudaWorkerObserved[index], (QuercusCudaDevicePtr)(uintptr_t)pixels,
+            4 * sizeof(float), data->stream);
+        if (result != 0)
+            data->status[index] = kOfxStatGPURenderFailed;
+    }
 }
 
 static void cuda_worker(unsigned int index, unsigned int count, void *arg)

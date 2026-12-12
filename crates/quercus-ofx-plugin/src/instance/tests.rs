@@ -101,6 +101,26 @@ fn make_instance(entry: crate::host::EntryPoint, clips: Vec<ClipInstance>) -> Ar
 	make_instance_with(entry, param_set(vec![]), clips)
 }
 
+static UNSAFE_RENDER_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static UNSAFE_RENDER_OVERLAPPED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn entry_track_unsafe_render(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, crate::host::ACTION_RENDER) {
+		let previous = UNSAFE_RENDER_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		if previous != 0 {
+			UNSAFE_RENDER_OVERLAPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+		}
+		std::thread::sleep(std::time::Duration::from_millis(30));
+		UNSAFE_RENDER_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+	}
+	status::OK
+}
+
 fn scale() -> RenderScale {
 	RenderScale { x: 1.0, y: 1.0 }
 }
@@ -495,6 +515,35 @@ fn cuda_output_with_counter() -> (Arc<crate::image::CudaImage>, Arc<AtomicUsize>
 	(cuda, drops)
 }
 
+fn fake_cuda_allocation(bytes: &[u8]) -> Arc<dyn crate::host::CudaMemory> {
+	Arc::new(FakeCudaMemory {
+		bytes: bytes.to_vec(),
+		drops: Arc::new(AtomicUsize::new(0)),
+	})
+}
+
+fn fake_cuda_zeroed(size: usize, _stream: Option<*mut c_void>) -> Arc<dyn crate::host::CudaMemory> {
+	fake_cuda_allocation(&vec![0; size])
+}
+
+fn fake_cuda_factory(activate: fn() -> crate::error::Result<()>) -> crate::host::CudaTestFactory {
+	crate::host::CudaTestFactory {
+		capabilities: crate::host::CudaCapabilities {
+			render: true,
+			stream: false,
+		},
+		activate,
+		from_bytes: fake_cuda_allocation,
+		zeroed: fake_cuda_zeroed,
+		synchronize: |_| Ok(()),
+		stream_create: || Ok(None),
+	}
+}
+
+fn install_fake_cuda_action() -> crate::host::CudaTestFactoryGuard {
+	crate::host::CudaTestFactoryGuard::new(fake_cuda_factory(|| Ok(())))
+}
+
 #[test]
 fn render_paths_and_progress_reporters() {
 	// facade cancel flag → the entry short-circuits immediately.
@@ -523,6 +572,7 @@ fn render_paths_and_progress_reporters() {
 	assert!(inst.render(0.0, scale(), window(), out_image()).is_err());
 
 	// CUDA uses the same action path without OpenGL attach/detach.
+	let _cuda_factory = install_fake_cuda_action();
 	let inst = make_instance(entry_ok, vec![]);
 	let (cuda, drops) = cuda_output_with_counter();
 	inst.render_cuda(
@@ -573,6 +623,29 @@ fn render_paths_and_progress_reporters() {
 		cpu.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(0))
 	));
+}
+
+#[test]
+fn render_unsafe_is_serialized_across_instances_of_the_same_effect() {
+	UNSAFE_RENDER_ACTIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+	UNSAFE_RENDER_OVERLAPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+	let first = make_instance(entry_track_unsafe_render, vec![]);
+	let second = make_instance(entry_track_unsafe_render, vec![]);
+	for inst in [&first, &second] {
+		inst.plugin.descriptor.props.set_one(
+			crate::host::PROP_RENDER_THREAD_SAFETY,
+			PropValue::String(cs(crate::host::RENDER_UNSAFE)),
+		);
+	}
+	std::thread::scope(|scope| {
+		for inst in [&first, &second] {
+			scope.spawn(move || {
+				inst.render(0.0, scale(), window(), out_image())
+					.expect("unsafe render");
+			});
+		}
+	});
+	assert!(!UNSAFE_RENDER_OVERLAPPED.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 fn assert_render_mode_args(
@@ -966,16 +1039,34 @@ fn sequence_render_paths() {
 	inst.notify_destroy();
 	assert!(!inst.cuda_sequence_active());
 
-	// Failure status → Err (end still clears the range).
+	// Failure status → Err (end still clears the range after dispatch).
 	let inst = make_instance(entry_begin_fails, vec![]);
 	assert!(inst.begin_sequence_render(range).is_err());
 	let inst = make_instance(entry_end_fails, vec![]);
+	inst.begin_sequence_render(range)
+		.expect("begin before failed end");
 	assert!(inst.end_sequence_render(range).is_err());
 	assert!(inst
 		.sequence_range
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.is_none());
+
+	// A wrong-mode end is rejected before taking the active sequence.
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render(range).expect("CPU begin");
+	assert!(matches!(
+		inst.end_sequence_render_cuda(range),
+		Err(crate::error::Error::State)
+	));
+	assert_eq!(inst.sequence_mode(), Some(RenderMode::Cpu));
+	assert!(inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_some());
+	inst.end_sequence_render(range)
+		.expect("matching end after wrong-mode rejection");
 
 	// in-args: both GL switch states.
 	let gl = Instance::sequence_in_args(range, RenderMode::OpenGl, None);
@@ -988,6 +1079,39 @@ fn sequence_render_paths() {
 		cpu.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(0))
 	));
+}
+
+#[test]
+fn cuda_end_context_failure_preserves_sequence_for_retry() {
+	fn fail_activation() -> crate::error::Result<()> {
+		Err(crate::error::Error::Failed(
+			"injected CUDA activation failure".into(),
+		))
+	}
+
+	let _cuda = install_fake_cuda_action();
+	let inst = make_instance(entry_ok, vec![]);
+	let range = OfxRangeD { min: 1.0, max: 2.0 };
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin");
+	{
+		let _failure = crate::host::CudaTestFactoryGuard::new(fake_cuda_factory(fail_activation));
+		assert!(inst.end_sequence_render_cuda(range).is_err());
+		assert_eq!(inst.sequence_mode(), Some(RenderMode::Cuda));
+		assert!(inst
+			.sequence_range
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.is_some());
+	}
+	inst.end_sequence_render_cuda(range)
+		.expect("CUDA end after context recovery");
+	assert_eq!(inst.sequence_mode(), None);
+	assert!(inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_none());
 }
 
 // ---- instanceChanged / interact --------------------------------------

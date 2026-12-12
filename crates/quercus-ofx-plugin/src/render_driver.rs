@@ -191,6 +191,45 @@ pub fn begin_sequence(
 	begin_sequence_locked(inst, range, gl)
 }
 
+fn acquire_gl() -> crate::error::Result<Option<crate::gl_bridge::GlGuard>> {
+	#[cfg(test)]
+	if let Some(fail) = TEST_GL_ACQUIRE.with(|result| result.get()) {
+		if fail {
+			return Err(crate::error::Error::Failed(
+				"injected GL acquisition failure".into(),
+			));
+		}
+		return Ok(None);
+	}
+	crate::gl_bridge::acquire().map(Some)
+}
+
+#[cfg(test)]
+thread_local! {
+	static TEST_GL_ACQUIRE: std::cell::Cell<Option<bool>> =
+		const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct GlAcquireTestGuard {
+	previous: Option<bool>,
+}
+
+#[cfg(test)]
+impl GlAcquireTestGuard {
+	fn new(fail: bool) -> Self {
+		let previous = TEST_GL_ACQUIRE.with(|result| result.replace(Some(fail)));
+		Self { previous }
+	}
+}
+
+#[cfg(test)]
+impl Drop for GlAcquireTestGuard {
+	fn drop(&mut self) {
+		TEST_GL_ACQUIRE.with(|result| result.set(self.previous));
+	}
+}
+
 pub(crate) fn begin_sequence_locked(
 	inst: &Instance,
 	range: OfxRangeD,
@@ -200,22 +239,34 @@ pub(crate) fn begin_sequence_locked(
 		// GL mode: ofxGPURender.h "OpenGL Current Context" requires the
 		// context to be current during BeginSequenceRender (the plugin may
 		// allocate GL resources here). acquire covers the whole action; on return it clears current.
-		let _guard = crate::gl_bridge::acquire()?;
+		let _guard = acquire_gl()?;
 		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
 	} else if crate::host::Host::global().cuda_capabilities().render && instance_supports_cuda(inst)
 	{
-		let provide_stream =
-			should_provide_cuda_stream(crate::host::Host::global().cuda_capabilities(), inst);
-		let stream = if provide_stream {
-			Some(crate::host::CudaStream::new()?.ok_or_else(|| {
-				crate::error::Error::Failed(
-					"CUDA stream support was negotiated but creation failed".into(),
-				)
-			})?)
-		} else {
-			None
-		};
-		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cuda, stream)
+		let cuda_result = (|| {
+			let provide_stream =
+				should_provide_cuda_stream(crate::host::Host::global().cuda_capabilities(), inst);
+			let stream = if provide_stream {
+				Some(crate::host::CudaStream::new()?.ok_or_else(|| {
+					crate::error::Error::Failed(
+						"CUDA stream support was negotiated but creation failed".into(),
+					)
+				})?)
+			} else {
+				None
+			};
+			inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cuda, stream)
+		})();
+		match cuda_result {
+			Err(err)
+				if instance_supports_cpu(inst)
+					&& !matches!(err, crate::error::Error::OfxAction { .. }) =>
+			{
+				eprintln!("[ofx] CUDA sequence setup failed, using CPU: {err}");
+				inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
+			}
+			result => result,
+		}
 	} else {
 		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
 	}
@@ -253,7 +304,7 @@ pub fn end_sequence(
 pub(crate) fn end_sequence_locked(inst: &Instance, range: OfxRangeD) -> crate::error::Result<()> {
 	match inst.sequence_mode() {
 		Some(crate::instance::RenderMode::OpenGl) => {
-			let _guard = crate::gl_bridge::acquire()?;
+			let _guard = acquire_gl()?;
 			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl)
 		}
 		Some(crate::instance::RenderMode::Cuda) => {
@@ -400,22 +451,10 @@ pub(crate) fn render_frame_locked(
 	// F32: GL textures are created in the pipeline format, depth is negotiated separately via
 	// kOfxOpenGLPropPixelDepth, and clip props must match the images the plugin actually sees.
 	// Olive pixel format numbers: 0=u8, 2=u16, 3=f16, 4=f32.
-	let (depth, depth_format) = if use_opengl {
+	let (mut depth, mut depth_format) = if use_opengl {
 		(crate::image::BitDepth::Float, 4)
 	} else {
-		let d = crate::image::BitDepth::from_ofx(&prefs.output_bit_depth).ok_or_else(|| {
-			Error::Failed(format!(
-				"unknown negotiated bit depth: {}",
-				prefs.output_bit_depth
-			))
-		})?;
-		let f = match d {
-			crate::image::BitDepth::Byte => 0,
-			crate::image::BitDepth::Short => 2,
-			crate::image::BitDepth::Half => 3,
-			crate::image::BitDepth::Float => 4,
-		};
-		(d, f)
+		cpu_depth_format(&prefs.output_bit_depth)?
 	};
 
 	// 5. Output clip: RoD + output texture attachment (pluginrenderer.cpp:1603-1606).
@@ -530,9 +569,9 @@ pub(crate) fn render_frame_locked(
 			}
 			use_opengl = gl_available_for_fallback;
 			if use_opengl {
-				for clip in &inst.clips {
-					clip.set_video_params(4, components.channel_count() as i32);
-				}
+				depth = crate::image::BitDepth::Float;
+				depth_format = 4;
+				set_backend_formats(inst, depth_format, components);
 			}
 		}
 	}
@@ -630,6 +669,8 @@ pub(crate) fn render_frame_locked(
 					)));
 					}
 					transition_gl_to_cpu(inst)?;
+					(depth, depth_format) = cpu_depth_format(&prefs.output_bit_depth)?;
+					set_backend_formats(inst, depth_format, components);
 					eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
 					let output = std::sync::Arc::new(Image::allocate(
 						depth,
@@ -689,7 +730,7 @@ fn transition_cuda_fallback(
 		.unwrap_or_default();
 	end_sequence_locked(inst, range)?;
 	if use_opengl_fallback {
-		let _guard = crate::gl_bridge::acquire()?;
+		let _guard = acquire_gl()?;
 		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
 	} else {
 		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
@@ -707,6 +748,34 @@ fn transition_gl_to_cpu(inst: &Instance) -> crate::error::Result<()> {
 		.unwrap_or_default();
 	end_sequence_locked(inst, range)?;
 	inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
+}
+
+fn cpu_depth_format(output_bit_depth: &str) -> crate::error::Result<(crate::image::BitDepth, i32)> {
+	let depth = crate::image::BitDepth::from_ofx(output_bit_depth).ok_or_else(|| {
+		crate::error::Error::Failed(format!("unknown negotiated bit depth: {output_bit_depth}"))
+	})?;
+	let format = match depth {
+		crate::image::BitDepth::Byte => 0,
+		crate::image::BitDepth::Short => 2,
+		crate::image::BitDepth::Half => 3,
+		crate::image::BitDepth::Float => 4,
+	};
+	Ok((depth, format))
+}
+
+fn set_backend_formats(
+	inst: &Instance,
+	depth_format: i32,
+	output_components: crate::image::Components,
+) {
+	for clip in &inst.clips {
+		let components = if clip.name == "Output" {
+			output_components.channel_count() as i32
+		} else {
+			4
+		};
+		clip.set_video_params(depth_format, components);
+	}
 }
 
 fn prepare_cuda_output(
@@ -759,8 +828,25 @@ fn render_gl_frame(
 ) -> crate::error::Result<std::sync::Arc<Image>> {
 	use crate::error::Error;
 
+	#[cfg(test)]
+	if matches!(inst.props.get("test.gl_fail", 0), Some(Value::Int(1))) {
+		return Err(Error::Failed("injected GL render failure".into()));
+	}
+	#[cfg(test)]
+	if matches!(inst.props.get("test.gl_succeed", 0), Some(Value::Int(1))) {
+		return Ok(std::sync::Arc::new(Image::allocate(
+			crate::image::BitDepth::Float,
+			crate::image::Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: w,
+				y2: h,
+			},
+		)));
+	}
 	// Offscreen context (process-wide shared; current on this thread until guard drop).
-	let _guard = crate::gl_bridge::acquire()?;
+	let _guard = acquire_gl()?;
 	let (wpx, hpx) = (w as i32, h as i32);
 	// Output GL texture + FBO attachment (GL_RGBA32F/GL_RGBA8 per destination frame format).
 	let gl_tex = crate::gl_bridge::create_output_texture(wpx, hpx, dst_params)?;
@@ -852,7 +938,7 @@ fn try_render_gl_zerocopy(
 		return Ok(false);
 	}
 
-	let _guard = crate::gl_bridge::acquire()?;
+	let _guard = acquire_gl()?;
 	let (wpx, hpx) = (w as i32, h as i32);
 	let dst_gl = crate::gl_bridge::import_memory_texture(&dst_export, wpx, hpx, dst_params)?;
 	let fbo = crate::gl_bridge::create_fbo(dst_gl.name, wpx, hpx)?;
@@ -1032,6 +1118,12 @@ pub(crate) fn plugin_supports_opengl(inst: &Instance) -> bool {
 }
 
 fn should_use_opengl(inst: &Instance, renderer: &Option<Renderer>) -> bool {
+	#[cfg(test)]
+	if matches!(inst.props.get("test.gl_succeed", 0), Some(Value::Int(1)))
+		&& renderer.as_ref().is_some_and(render::renderer_is_open_gl)
+	{
+		return plugin_supports_opengl(inst);
+	}
 	match renderer.as_ref() {
 		Some(renderer)
 			if render::renderer_is_open_gl(renderer)
