@@ -197,7 +197,7 @@ fn curves_of(r: &ParamRef) -> Result<Vec<Curve>, c_int> {
 ///   [`ParamInstance::set_ofx`] (undoable, the same path as scalar
 ///   parameters), then calls [`crate::suites::param::notify_changed`] to
 ///   notify the host `instanceChanged` — the curves are serialized to JSON
-///   text by [`crate::param::notify_instance_changed`] and written back to the
+///   text by [`crate::param::write_plugin_value_to_node`] and written back to the
 ///   node input.
 fn write_curves(r: &mut ParamRef, curves: Vec<Curve>) -> Result<(), c_int> {
 	match r {
@@ -206,15 +206,7 @@ fn write_curves(r: &mut ParamRef, curves: Vec<Curve>) -> Result<(), c_int> {
 			Ok(())
 		}
 		ParamRef::Instance(p) => {
-			let name = p.def.name.clone();
-			let addr = &p.props as *const _ as usize;
-			let previous = p.get();
-			p.set_ofx(ParamValue::Parametric(curves));
-			if let Err(error) = crate::suites::param::notify_changed(addr, &name) {
-				p.set_ofx(previous);
-				return Err(error);
-			}
-			Ok(())
+			crate::suites::param::set_and_notify(p, ParamValue::Parametric(curves))
 		}
 	}
 }

@@ -28,7 +28,7 @@
 //!   `ofx_param_*_impl`;
 //! - a successful paramSetValue fires instanceChanged (kOfxChangePluginEdited,
 //!   `paramChangedByPlugin` at HS:1982-1994), writing back to the bound node
-//!   through [`crate::param::notify_instance_changed`];
+//!   through [`crate::param::write_plugin_value_to_node`];
 //! - phase 2 animation: ordinary animatable parameters (`Double*`, `Integer*`,
 //!   `RGB`, `RGBA`) bridge to `NodeCore::KeyframeTrack` (when bound to a node)
 //!   or `ParamInstance`'s render-time/local track snapshot; Double and colour
@@ -431,7 +431,10 @@ fn bound_node(param_props: usize) -> Option<(&'static Instance, crate::node::Nod
 	if node_id == 0 {
 		return None;
 	}
-	let node_ref = crate::node::node_from_identity(node_id)?;
+	let node_ref = crate::node::node_from_identity_for_instance(
+		node_id,
+		&inst.props as *const _ as usize,
+	)?;
 	Some((inst, node_ref))
 }
 
@@ -477,20 +480,31 @@ fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
 /// ofxhParam.cpp:1991-1994 `paramChangedByPlugin`). A no-op when the instance
 /// is not registered (the unbound-node case is already a no-op). The parametric
 /// suite's Set/Add/Delete reuse this path (pub(crate): suites/parametric.rs).
-pub(crate) fn notify_changed(param_props: usize, name: &str) -> Result<(), c_int> {
-	let Some(inst) = owner_instance(param_props) else {
+pub(crate) fn set_and_notify(param: &ParamInstance, value: ParamValue) -> Result<(), c_int> {
+	if param.get() == value {
 		return Ok(());
-	};
-	crate::param::notify_instance_changed(inst, name, ChangeReason::PluginEdited)
+	}
+	let props_addr = &param.props as *const _ as usize;
+	let guard = owner_instance(props_addr)
+		.map(crate::param::node_write_guard)
+		.transpose()?;
+	param.set_ofx(value);
+	if let Some(inst) = owner_instance(props_addr) {
+		crate::param::write_plugin_value_to_node(inst, &param.def.name, ChangeReason::PluginEdited)?;
+	}
+	drop(guard);
+	if let Some(inst) = owner_instance(props_addr) {
+		dispatch_plugin_changed(inst, &param.def.name)?;
+	}
+	Ok(())
 }
 
-fn bound_node_for_edit(
+fn edit_write_guard(
 	param_props: usize,
-) -> Result<Option<(&'static Instance, crate::node::NodeRef)>, c_int> {
-	if let Some(inst) = owner_instance(param_props) {
-		crate::param::ensure_node_write_allowed(inst)?;
-	}
-	Ok(bound_node(param_props))
+) -> Result<Option<crate::param::NodeWriteGuard<'static>>, c_int> {
+	owner_instance(param_props)
+		.map(crate::param::node_write_guard)
+		.transpose()
 }
 
 fn dispatch_plugin_changed(instance: &Instance, name: &str) -> Result<(), c_int> {
@@ -628,7 +642,8 @@ pub(crate) fn dynamic_property_changed(
 		ParamRef::Def(_) => return Ok(()),
 	};
 	let props_addr = &param.props as *const _ as usize;
-	let Some((instance, node_ref)) = bound_node_for_edit(props_addr)? else {
+	let write_guard = edit_write_guard(props_addr)?;
+	let Some((instance, node_ref)) = bound_node(props_addr) else {
 		return Ok(());
 	};
 	let Some(input) = metadata_input(param, &node_ref, property_name)? else {
@@ -646,6 +661,7 @@ pub(crate) fn dynamic_property_changed(
 		return Ok(());
 	};
 	instance.submit_undo_command(command, &format!("Change {} metadata", param.def.name));
+	drop(write_guard);
 	dispatch_plugin_changed(instance, &param.def.name)
 }
 
@@ -756,14 +772,15 @@ pub unsafe extern "C" fn ofx_param_get_string_at_time_impl(
 }
 
 /// String get (resident pointer: points into the instance storage / the
-/// definition default; valid until the next set — same contract as the property
+/// definition default; instance strings remain valid for the instance lifetime —
+/// same contract as the property
 /// suite's string pointer).
 #[no_mangle]
 /// String parameter read: writes the internally resident `char*` into `*out`
 /// (the C shim's string-get forward target).
 ///
 /// The pointer refers to the instance's own string storage (at describe time, to
-/// the definition default) and is valid until the next set on that parameter;
+/// the definition default) and remains valid for the instance lifetime;
 /// the plugin must not free or modify it and must use it before the next set —
 /// the same contract as the property suite's string pointer.
 ///
@@ -831,21 +848,11 @@ pub unsafe extern "C" fn ofx_param_set_impl(
 		}
 		let k = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
 		let value = read_value(k, input).ok_or(status::FAILED)?;
-		let (name, props_addr, previous) = match resolve_param(param)? {
-			ParamRef::Instance(p) => {
-				let previous = p.get();
-				p.set_ofx(value);
-				(p.def.name.clone(), &p.props as *const _ as usize, previous)
-			}
+		let param = match resolve_param(param)? {
+			ParamRef::Instance(p) => p,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		if let Err(error) = notify_changed(props_addr, &name) {
-			if let ParamRef::Instance(p) = resolve_param(param)? {
-				p.set_ofx(previous);
-			}
-			return Err(error);
-		}
-		Ok(())
+		set_and_notify(param, value)
 	})
 }
 
@@ -876,7 +883,8 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 		let nv = crate::param::to_node_value(&value).ok_or(status::ERR_UNSUPPORTED)?;
 		let props_addr = &p.props as *const _ as usize;
 		let mut updated_node = false;
-		if let Some((inst, node_ref)) = bound_node_for_edit(props_addr)? {
+		let write_guard = edit_write_guard(props_addr)?;
+		if let Some((inst, node_ref)) = bound_node(props_addr) {
 			match crate::node::upsert_keyframe_undoable(&node_ref, &p.def.name, time, &nv) {
 				Ok(cmd) => {
 					inst.submit_undo_command(cmd, &format!("Set {} keyframe", p.def.name));
@@ -914,6 +922,7 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 			p.set_is_animating(true);
 		}
 		p.set_ofx(value);
+		drop(write_guard);
 		if let Some(inst) = owner_instance(props_addr) {
 			dispatch_plugin_changed(inst, &p.def.name)?;
 		}
@@ -967,21 +976,11 @@ pub unsafe extern "C" fn ofx_param_set_string_impl(
 			return Err(status::ERR_VALUE);
 		}
 		let s = CString::new(unsafe { CStr::from_ptr(input) }.to_bytes()).unwrap();
-		let (name, props_addr, previous) = match resolve_param(param)? {
-			ParamRef::Instance(p) => {
-				let previous = p.get();
-				p.set_ofx(ParamValue::String(s));
-				(p.def.name.clone(), &p.props as *const _ as usize, previous)
-			}
+		let param = match resolve_param(param)? {
+			ParamRef::Instance(p) => p,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		if let Err(error) = notify_changed(props_addr, &name) {
-			if let ParamRef::Instance(p) = resolve_param(param)? {
-				p.set_ofx(previous);
-			}
-			return Err(error);
-		}
-		Ok(())
+		set_and_notify(param, ParamValue::String(s))
 	})
 }
 
@@ -1019,9 +1018,9 @@ fn math_components(value: &ParamValue, kind: ParamKind) -> Result<[f64; 4], c_in
 fn math_status(error: quercus_node::keyframe::KeyframeMathError) -> c_int {
 	use quercus_node::keyframe::KeyframeMathError;
 	match error {
-		KeyframeMathError::NonFiniteValue | KeyframeMathError::SingularDerivative => {
-			status::ERR_VALUE
-		}
+		KeyframeMathError::NonFiniteValue
+		| KeyframeMathError::SingularDerivative
+		| KeyframeMathError::NonMonotonicTime => status::ERR_VALUE,
 		KeyframeMathError::InvalidComponent | KeyframeMathError::IncompatibleValues => {
 			status::FAILED
 		}
@@ -1056,16 +1055,20 @@ pub unsafe extern "C" fn ofx_param_get_derivative_impl(
 			ParamRef::Instance(param) => param,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		math_components(&param.get(), kind)?;
 		let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
 		let mut components = [0.0; 4];
 		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
+			let value = track.value_at(rational).ok_or(status::FAILED)?;
+			let value = param.value_from_node_value(&value).ok_or(status::FAILED)?;
+			math_components(&value, kind)?;
 			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
 				*component = track
 					.derivative_at(rational, index)
 					.map_err(math_status)?
 					.ok_or(status::FAILED)?;
 			}
+		} else {
+			math_components(&param.get(), kind)?;
 		}
 		unsafe { write_math_components(&components, dimensions, out) };
 		Ok(())
@@ -1096,7 +1099,6 @@ pub unsafe extern "C" fn ofx_param_get_integral_impl(
 			ParamRef::Instance(param) => param,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		let static_components = math_components(&param.get(), kind)?;
 		let rational1 = crate::node::ofx_time_to_rational(time1).ok_or(status::ERR_VALUE)?;
 		let rational2 = crate::node::ofx_time_to_rational(time2).ok_or(status::ERR_VALUE)?;
 		let mut components = [0.0; 4];
@@ -1108,6 +1110,7 @@ pub unsafe extern "C" fn ofx_param_get_integral_impl(
 					.ok_or(status::FAILED)?;
 			}
 		} else {
+			let static_components = math_components(&param.get(), kind)?;
 			let duration = rational2.to_f64() - rational1.to_f64();
 			for index in 0..dimensions {
 				components[index] = static_components[index] * duration;
@@ -1444,12 +1447,14 @@ unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_i
 			return Err(status::ERR_BAD_INDEX);
 		}
 		let props_addr = &p.props as *const _ as usize;
-		if let Some((inst, node_ref)) = bound_node_for_edit(props_addr)? {
+		let write_guard = edit_write_guard(props_addr)?;
+		if let Some((inst, node_ref)) = bound_node(props_addr) {
 			match crate::node::delete_keyframe_undoable(&node_ref, &p.def.name, time) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Delete {} keyframe", p.def.name));
 					let still_animating = resolve_track(p).is_some_and(|t| !t.keys().is_empty());
 					p.set_is_animating(still_animating);
+					drop(write_guard);
 					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
@@ -1467,6 +1472,7 @@ unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_i
 			return Err(status::ERR_BAD_INDEX);
 		}
 		p.set_animation_track(Some(track));
+		drop(write_guard);
 		if let Some(inst) = owner_instance(props_addr) {
 			dispatch_plugin_changed(inst, &p.def.name)?;
 		}
@@ -1485,16 +1491,19 @@ unsafe extern "C" fn param_delete_all_keys(param: *mut c_void) -> c_int {
 			return Ok(());
 		}
 		let props_addr = &p.props as *const _ as usize;
-		if let Some((inst, node_ref)) = bound_node_for_edit(props_addr)? {
+		let write_guard = edit_write_guard(props_addr)?;
+		if let Some((inst, node_ref)) = bound_node(props_addr) {
 			match crate::node::delete_all_keyframes_undoable(&node_ref, &p.def.name) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Clear {} keyframes", p.def.name));
 					p.set_is_animating(false);
+					drop(write_guard);
 					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
 				Ok(None) => {
 					p.set_is_animating(false);
+					drop(write_guard);
 					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
@@ -1503,6 +1512,7 @@ unsafe extern "C" fn param_delete_all_keys(param: *mut c_void) -> c_int {
 			}
 		}
 		p.set_animation_track(None);
+		drop(write_guard);
 		if let Some(inst) = owner_instance(props_addr) {
 			dispatch_plugin_changed(inst, &p.def.name)?;
 		}
@@ -1582,7 +1592,8 @@ unsafe extern "C" fn param_copy(
 
 		let dst_addr = &dst_p.props as *const _ as usize;
 		let mut updated_node = false;
-		if let Some((inst, node_ref)) = bound_node_for_edit(dst_addr)? {
+		let write_guard = edit_write_guard(dst_addr)?;
+		if let Some((inst, node_ref)) = bound_node(dst_addr) {
 			if let Some(pod) = crate::param::to_node_value(&src_val) {
 				if let Some(nv) = pod.to_node_value() {
 					match crate::node::copy_param_undoable(
@@ -1619,6 +1630,7 @@ unsafe extern "C" fn param_copy(
 		} else {
 			dst_p.set_animation_track((!new_track.keys().is_empty()).then_some(new_track));
 		}
+		drop(write_guard);
 		if let Some(inst) = owner_instance(dst_addr) {
 			dispatch_plugin_changed(inst, &dst_p.def.name)?;
 		}
