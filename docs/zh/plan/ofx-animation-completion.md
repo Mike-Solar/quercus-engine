@@ -2,7 +2,7 @@
 
 > 关联 Issue：#9（依赖 #6）
 > 更新日期：2026-12-08
-> 状态：第 1–6 步已完成，其余步骤待实施。
+> 状态：第 1–7 步已完成。
 
 ## 1. 目标与现状
 
@@ -505,7 +505,7 @@ struct TrackBehavior {
 - 测试覆盖子帧、负时间、独立 pre/post、整周期积分、Bezier、颜色分量、空/单键轨道、XML
   和 IPC 往返。
 
-### 3.7 第 7 步：跨路径验收和文档收尾
+### 3.7 第 7 步：跨路径验收和文档收尾（已完成）
 
 测试分组：
 
@@ -526,9 +526,21 @@ cargo test -p quercus-ofx-plugin -- --test-threads=1
 cargo test -p quercus-render
 cargo test -p quercus-engine
 cargo test -p quercus-engine-rs
+cargo test -p quercus-engine --lib worker::process_tests -- --test-threads=1
 ```
 
 最后同步 `docs/ofx-host-coverage.md`，记录能力矩阵、外推语义和仍不支持的操作。
+
+实现记录：
+
+- worker 使用 `(type_id, instance_key)` 隔离同类插件实例，`OfxJobMsg` 携带稳定实例键，
+  重发任务保持相同键。
+- 新增最小 `quercus-worker` 启动器，直接复用 `worker_main` 和 `ofx_host_main`，真实进程
+  测试不再因缺少二进制而跳过。
+- 主进程与 worker 对同一 Relative/PingPong 轨道在负时间、子帧和随机 seek 下得到相同
+  像素结果，崩溃重发结果一致。
+- 真实进程回归覆盖渲染、进度、取消、并发、崩溃重发、预算耗尽和 backend 参数。
+- 仓库验收测试全部通过；第三方 OFX 实机兼容性验证不在本次自动化范围内。
 
 ## 4. 推荐提交顺序
 

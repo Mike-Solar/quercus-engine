@@ -75,6 +75,7 @@ fn ofx_job_wire_roundtrip() {
 	let job = OfxJobMsg {
 		job: 7,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 42,
 		time: 0.5,
 		effect_input_id: "Source".into(),
 		inputs: vec![
@@ -1173,6 +1174,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 	let msg = OfxJobMsg {
 		job: 9,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 7,
 		time: 0.75,
 		effect_input_id: "Source".into(),
 		inputs: Vec::new(),
@@ -1193,4 +1195,5 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 	assert_eq!(restored.keys()[1].value, NodeValue::Float(1.0));
 	assert_eq!(restored.behavior.pre, ExtrapolationMode::Relative);
 	assert_eq!(restored.behavior.post, ExtrapolationMode::PingPong);
+	assert_eq!(round.instance_key, 7);
 }
