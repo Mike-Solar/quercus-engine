@@ -2,7 +2,7 @@
 
 > 关联 Issue：#9（依赖 #6）
 > 更新日期：2026-12-08
-> 状态：第 1–5 步已完成，其余步骤待实施。
+> 状态：第 1–6 步已完成，其余步骤待实施。
 
 ## 1. 目标与现状
 
@@ -456,7 +456,7 @@ pending_changes: VecDeque<ChangeEvent>
 - `paramEditBegin/End` 可将一组属性修改合并为一条 Undo，Undo/Redo 后同步恢复元数据。
 - 端到端测试覆盖全部上述属性，以及一条 Undo、值/轨道/连接保持和节点身份保持。
 
-### 3.6 第 6 步：可序列化的高级轨道行为
+### 3.6 第 6 步：可序列化的高级轨道行为（已完成）
 
 在 `KeyframeTrack` 上增加独立配置，而不是扩展 `Interpolation`：
 
@@ -491,6 +491,19 @@ struct TrackBehavior {
 - Ease 仅作为 Bezier 手柄预设，不新增插值类型。
 
 同步扩展项目 XML、worker IPC 和编辑器参数快照，新增字段均提供向后兼容默认值。
+
+实现记录：
+
+- `KeyframeTrack::behavior` 提供独立 pre/post `ExtrapolationMode`，默认 `Hold/Hold`。
+- Loop 使用周期取模，PingPong 正反向交替，Relative 每周期累加端点差值；空轨道和单键
+  轨道回退为常量。
+- `value_at`、`derivative_at` 和 `integral` 共用时间映射；PingPong 反向导数取负，积分按周期
+  和关键帧边界拆段，relative 偏移只影响值与积分。
+- XML 使用 `pre_extrapolation` / `post_extrapolation` 属性，worker IPC 使用同名字段，编辑器
+  快照通过同名参数属性暴露；未知或缺失值回退为 Hold。
+- Ease 仍只是 Bezier 手柄预设，没有新增插值类型。
+- 测试覆盖子帧、负时间、独立 pre/post、整周期积分、Bezier、颜色分量、空/单键轨道、XML
+  和 IPC 往返。
 
 ### 3.7 第 7 步：跨路径验收和文档收尾
 

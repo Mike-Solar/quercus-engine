@@ -399,6 +399,10 @@ pub struct WireKeyframe {
 pub struct WireEffectAnimation {
 	/// Node input / OFX parameter id.
 	pub input: String,
+	/// Pre-first-key extrapolation (`0 = Hold`, `1 = Loop`, `2 = PingPong`, `3 = Relative`).
+	pub pre_extrapolation: u8,
+	/// Post-last-key extrapolation (`0 = Hold`, `1 = Loop`, `2 = PingPong`, `3 = Relative`).
+	pub post_extrapolation: u8,
 	/// Sorted keyframes on the primary track (`element = -1`).
 	pub keys: Vec<WireKeyframe>,
 }
@@ -429,6 +433,8 @@ impl WireEffectAnimation {
 			.collect();
 		Self {
 			input: input.to_string(),
+			pre_extrapolation: track.behavior.pre.to_u8(),
+			post_extrapolation: track.behavior.post.to_u8(),
 			keys,
 		}
 	}
@@ -437,6 +443,10 @@ impl WireEffectAnimation {
 	pub fn to_track(&self) -> (String, quercus_node::keyframe::KeyframeTrack) {
 		use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
 		let mut track = KeyframeTrack::default();
+		track.behavior = quercus_node::keyframe::TrackBehavior {
+			pre: quercus_node::keyframe::ExtrapolationMode::from_u8(self.pre_extrapolation),
+			post: quercus_node::keyframe::ExtrapolationMode::from_u8(self.post_extrapolation),
+		};
 		for k in &self.keys {
 			if k.time_den == 0 {
 				continue;
