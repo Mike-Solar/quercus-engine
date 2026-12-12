@@ -854,17 +854,27 @@ unsafe extern "C" fn entry_record_change_protocol(
 	_: *mut c_void,
 	out_args: *mut c_void,
 ) -> c_int {
-	CHANGE_OUT_ARGS_NULL.store(CHANGE_OUT_ARGS_NULL.load(Ordering::SeqCst) && out_args.is_null(), Ordering::SeqCst);
+	CHANGE_OUT_ARGS_NULL.store(
+		CHANGE_OUT_ARGS_NULL.load(Ordering::SeqCst) && out_args.is_null(),
+		Ordering::SeqCst,
+	);
 	CHANGE_ACTIONS
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.push(unsafe { std::ffi::CStr::from_ptr(action) }.to_string_lossy().into_owned());
+		.push(
+			unsafe { std::ffi::CStr::from_ptr(action) }
+				.to_string_lossy()
+				.into_owned(),
+		);
 	status::OK
 }
 
 #[test]
 fn instance_changed_uses_begin_end_brackets_and_null_out_args() {
-	CHANGE_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+	CHANGE_ACTIONS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
 	CHANGE_OUT_ARGS_NULL.store(true, Ordering::SeqCst);
 	let inst = make_instance(entry_record_change_protocol, vec![]);
 	inst.instance_changed("gain", ChangeReason::UserEdited, 0.0, scale())

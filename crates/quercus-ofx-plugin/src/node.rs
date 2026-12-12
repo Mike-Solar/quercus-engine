@@ -323,10 +323,9 @@ fn registered_nodes() -> Vec<(Arc<Mutex<quercus_node::project::Project>>, NodeId
 
 fn sync_registered_ofx_history_changes() {
 	for (project, node_id) in registered_nodes() {
-		let Some(changed) = crate::node_factory::sync_ofx_node_instance_changes(
-			project.clone(),
-			node_id,
-		) else {
+		let Some(changed) =
+			crate::node_factory::sync_ofx_node_instance_changes(project.clone(), node_id)
+		else {
 			continue;
 		};
 		for name in changed {
@@ -459,11 +458,7 @@ pub fn bind_ofx_instance(
 	if previous != 0 {
 		unregister_node_for_instance(previous, instance_props);
 	}
-	let bridge_key = register_node_with_instance(
-		project.clone(),
-		node_id,
-		instance_props,
-	);
+	let bridge_key = register_node_with_instance(project.clone(), node_id, instance_props);
 
 	instance.value.bind_node(bridge_key as usize);
 
@@ -529,11 +524,9 @@ pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> usize {
 	let mut rebound = 0;
 	for (node_id, handle) in nodes {
 		if bind_ofx_instance(project.clone(), node_id, handle) {
-			let changed = crate::node_factory::sync_ofx_node_instance_changes(
-				project.clone(),
-				node_id,
-			)
-			.unwrap_or_default();
+			let changed =
+				crate::node_factory::sync_ofx_node_instance_changes(project.clone(), node_id)
+					.unwrap_or_default();
 			for name in changed {
 				if let Err(error) = notify_ofx_user_edit(project.clone(), node_id, &name, 0.0) {
 					eprintln!("[ofx] load change notification failed for {name}: {error}");
@@ -593,7 +586,10 @@ pub fn node_from_identity(identity: usize) -> Option<NodeRef> {
 	Some(NodeRef { project, id })
 }
 
-pub(crate) fn node_from_identity_for_instance(identity: usize, instance_props: usize) -> Option<NodeRef> {
+pub(crate) fn node_from_identity_for_instance(
+	identity: usize,
+	instance_props: usize,
+) -> Option<NodeRef> {
 	let registry = registry().lock().unwrap_or_else(|e| e.into_inner());
 	let entry = registry.get(&(identity as u64))?;
 	if entry.instance_props != 0 && entry.instance_props != instance_props {
@@ -1211,8 +1207,7 @@ mod tests {
 		let (project2, id2) = test_project();
 		let identity2 = register_node(project2.clone(), id2);
 		assert_ne!(identity, identity2);
-		let node =
-			node_from_identity(identity2 as usize).expect("new registration should resolve");
+		let node = node_from_identity(identity2 as usize).expect("new registration should resolve");
 		assert!(node_from_identity(identity as usize).is_none());
 		assert_eq!(node.id, id2);
 		let alive = node.project.lock().unwrap().graph.get(id2).is_some();

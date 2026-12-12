@@ -48,14 +48,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+use quercus_core::PixelFormat;
 use quercus_core::frame::VideoParamsPod;
 use quercus_core::texture::{Frame, Texture};
-use quercus_core::PixelFormat;
 use quercus_render::eval::{self, JobSpec, PluginJobRequest};
 use quercus_render::ipc::{
-	error_message, write_message, FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg,
-	PluginProgressMsg, SharedMemoryRegion, ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB,
-	TYPE_PLUGIN_CANCEL, TYPE_SHUTDOWN,
+	FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg, PluginProgressMsg, SharedMemoryRegion,
+	ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB, TYPE_PLUGIN_CANCEL, TYPE_SHUTDOWN, error_message,
+	write_message,
 };
 
 /// Sticky plugin cancel (protocol parity with `worker.rs`): set by

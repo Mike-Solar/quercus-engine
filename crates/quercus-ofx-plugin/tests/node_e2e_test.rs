@@ -341,8 +341,7 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 		let bridge_key = instance
 			.value
 			.node_identity
-			.load(std::sync::atomic::Ordering::Relaxed)
-			as u64;
+			.load(std::sync::atomic::Ordering::Relaxed) as u64;
 		let instance_handle = quercus_ofx_plugin::suites::tag::make(
 			&instance.value.props as *const quercus_ofx_plugin::property::PropertySet,
 			quercus_ofx_plugin::suites::tag::INSTANCE,
@@ -484,7 +483,11 @@ fn identical_node_ids_in_two_projects_keep_bindings_isolated() {
 		let second = Project::new();
 		let (first_core, first_behavior) = Factory::global().create_any(PLUGIN_ID).unwrap();
 		let (second_core, second_behavior) = Factory::global().create_any(PLUGIN_ID).unwrap();
-		let first_id = first.lock().unwrap().graph.add_node(first_core, first_behavior);
+		let first_id = first
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(first_core, first_behavior);
 		let second_id = second
 			.lock()
 			.unwrap()
@@ -498,9 +501,7 @@ fn identical_node_ids_in_two_projects_keep_bindings_isolated() {
 			.graph
 			.get(first_id)
 			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| {
-				behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
-			})
+			.and_then(|behavior| behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>())
 			.map(|plugin| plugin.instance_handle())
 			.unwrap();
 		let second_handle = second
@@ -509,9 +510,7 @@ fn identical_node_ids_in_two_projects_keep_bindings_isolated() {
 			.graph
 			.get(second_id)
 			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| {
-				behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
-			})
+			.and_then(|behavior| behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>())
 			.map(|plugin| plugin.instance_handle())
 			.unwrap();
 		let first_instance = node_factory::instance_from_id(first_handle.0).unwrap();

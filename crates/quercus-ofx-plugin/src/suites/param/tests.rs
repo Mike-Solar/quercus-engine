@@ -819,10 +819,8 @@ fn callback_failure_is_a_post_commit_error_without_local_rollback() {
 
 	quercus_undo::global::clear().unwrap();
 	let (mut inst, ih) = make_instance();
-	Arc::get_mut(&mut inst).unwrap().plugin = plugin_with_entry(
-		EffectDescriptor::new(),
-		fail_changed,
-	);
+	Arc::get_mut(&mut inst).unwrap().plugin =
+		plugin_with_entry(EffectDescriptor::new(), fail_changed);
 	let s = suite_v1();
 	let mut gain: *mut c_void = std::ptr::null_mut();
 	unsafe {
@@ -852,13 +850,19 @@ fn callback_failure_is_a_post_commit_error_without_local_rollback() {
 	};
 	let identity = crate::node::register_node(project.clone(), node_id);
 	inst.bind_node(identity as usize);
-	register_param_owner(tag::strip(gain) as usize, &inst.props as *const PropertySet as usize);
+	register_param_owner(
+		tag::strip(gain) as usize,
+		&inst.props as *const PropertySet as usize,
+	);
 
 	let history = quercus_undo::global::count().unwrap();
 	unsafe {
 		assert_eq!((s.param_set_value)(gain, 5), status::FAILED);
 	}
-	assert_eq!(inst.params.find("gain").unwrap().get(), ParamValue::Int([5, 0, 0], 1));
+	assert_eq!(
+		inst.params.find("gain").unwrap().get(),
+		ParamValue::Int([5, 0, 0], 1)
+	);
 	assert_eq!(
 		project
 			.lock()

@@ -23,9 +23,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::id::NodeId;
+use crate::node::{NodeBehavior, NodeCore};
 use crate::nodes::plugin::PluginInstanceHandle;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use crate::node::{NodeBehavior, NodeCore};
 
 /// One arena slot.
 pub struct NodeEntry {
@@ -83,7 +83,8 @@ pub struct NodeLifecycleEvent {
 	pub instance: Option<PluginInstanceHandle>,
 }
 
-type LifecycleCallback = dyn Fn(Arc<Mutex<crate::project::Project>>, NodeLifecycleEvent) + Send + Sync;
+type LifecycleCallback =
+	dyn Fn(Arc<Mutex<crate::project::Project>>, NodeLifecycleEvent) + Send + Sync;
 static LIFECYCLE_CALLBACKS: OnceLock<Mutex<Vec<Arc<LifecycleCallback>>>> = OnceLock::new();
 
 /// Subscribe to graph ownership changes without introducing an OFX dependency.
@@ -121,7 +122,12 @@ impl Graph {
 		self.input_names.clear();
 	}
 
-	fn notify_lifecycle(&self, kind: NodeLifecycleKind, node_id: NodeId, instance: Option<PluginInstanceHandle>) {
+	fn notify_lifecycle(
+		&self,
+		kind: NodeLifecycleKind,
+		node_id: NodeId,
+		instance: Option<PluginInstanceHandle>,
+	) {
 		let Some(project) = self.owner.as_ref().and_then(Weak::upgrade) else {
 			return;
 		};
@@ -228,7 +234,9 @@ impl Graph {
 				let instance = self
 					.get(new_id)
 					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
+					.and_then(|behavior| {
+						behavior.downcast_ref::<crate::nodes::plugin::PluginNode>()
+					})
 					.map(|plugin| plugin.instance_handle());
 				self.notify_lifecycle(NodeLifecycleKind::Added, new_id, instance);
 				new_id
@@ -245,7 +253,9 @@ impl Graph {
 				let instance = self
 					.get(node_id)
 					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
+					.and_then(|behavior| {
+						behavior.downcast_ref::<crate::nodes::plugin::PluginNode>()
+					})
 					.map(|plugin| plugin.instance_handle());
 				self.notify_lifecycle(NodeLifecycleKind::Added, node_id, instance);
 				node_id

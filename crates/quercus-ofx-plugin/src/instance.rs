@@ -1246,9 +1246,9 @@ impl Instance {
 		scale: RenderScale,
 	) -> crate::error::Result<()> {
 		use crate::host::{
-			ACTION_BEGIN_INSTANCE_CHANGED, ACTION_END_INSTANCE_CHANGED,
-			ACTION_INSTANCE_CHANGED, CHANGE_PLUGIN_EDITED, CHANGE_TIME, CHANGE_USER_EDITED,
-			PROP_CHANGE_REASON, PROP_RENDER_SCALE, PROP_TIME,
+			ACTION_BEGIN_INSTANCE_CHANGED, ACTION_END_INSTANCE_CHANGED, ACTION_INSTANCE_CHANGED,
+			CHANGE_PLUGIN_EDITED, CHANGE_TIME, CHANGE_USER_EDITED, PROP_CHANGE_REASON,
+			PROP_RENDER_SCALE, PROP_TIME,
 		};
 		use crate::property::Value;
 
@@ -1393,7 +1393,12 @@ impl Instance {
 	}
 
 	/// Notify a time change once for each distinct parameter and node time.
-	pub fn time_changed(&self, param_name: &str, time: f64, scale: RenderScale) -> crate::error::Result<()> {
+	pub fn time_changed(
+		&self,
+		param_name: &str,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
 		let key = &self.props as *const _ as usize;
 		{
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
@@ -1402,7 +1407,12 @@ impl Instance {
 				return Ok(());
 			}
 		}
-		self.instance_changed(param_name, crate::param::ChangeReason::TimeChanged, time, scale)?;
+		self.instance_changed(
+			param_name,
+			crate::param::ChangeReason::TimeChanged,
+			time,
+			scale,
+		)?;
 		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 		guard
 			.entry(key)

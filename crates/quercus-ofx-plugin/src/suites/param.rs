@@ -431,10 +431,8 @@ fn bound_node(param_props: usize) -> Option<(&'static Instance, crate::node::Nod
 	if node_id == 0 {
 		return None;
 	}
-	let node_ref = crate::node::node_from_identity_for_instance(
-		node_id,
-		&inst.props as *const _ as usize,
-	)?;
+	let node_ref =
+		crate::node::node_from_identity_for_instance(node_id, &inst.props as *const _ as usize)?;
 	Some((inst, node_ref))
 }
 
@@ -490,7 +488,11 @@ pub(crate) fn set_and_notify(param: &ParamInstance, value: ParamValue) -> Result
 		.transpose()?;
 	param.set_ofx(value);
 	if let Some(inst) = owner_instance(props_addr) {
-		crate::param::write_plugin_value_to_node(inst, &param.def.name, ChangeReason::PluginEdited)?;
+		crate::param::write_plugin_value_to_node(
+			inst,
+			&param.def.name,
+			ChangeReason::PluginEdited,
+		)?;
 	}
 	drop(guard);
 	if let Some(inst) = owner_instance(props_addr) {
