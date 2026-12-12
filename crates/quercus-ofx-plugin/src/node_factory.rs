@@ -1307,12 +1307,14 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
-		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
+		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
+			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),
+		)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {
 				return false;
 			}
-			let Some(id) = shared_plugin_instance(identifier) else {
+			let Some(id) = shared_plugin_instance(identifier, 0) else {
 				return false;
 			};
 			instance_from_id(id)
@@ -1328,20 +1330,18 @@ pub fn install_render_executor() {
 // creates per plugin identifier + process-level cache)
 // ---------------------------------------------------------------------------
 
-/// A montage effect stack carries a plugin identifier rather than an instance
-/// id (the montage is resolved from the timeline in the main process, while
-/// instances live in the render process). The render process creates instances
-/// on demand through this factory and caches them: parameters are injected by
-/// the montage before every render (the values overrides of
-/// [`execute_plugin_job`]), and the worker renders sequentially on a single
-/// thread, so shared instances have no cross-frame state conflicts.
-fn shared_plugin_instance(identifier: &str) -> Option<u64> {
+/// A montage effect stack carries a plugin identifier and a stable instance key
+/// (zero when the caller has no node-specific key). The render process creates
+/// instances on demand and caches them by `(type_id, instance_key)`, so two OFX
+/// nodes using the same plugin never share private state.
+fn shared_plugin_instance(identifier: &str, instance_key: u64) -> Option<u64> {
 	static SHARED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 	let cache = SHARED.get_or_init(|| Mutex::new(HashMap::new()));
+	let cache_key = format!("{identifier}#{instance_key}");
 	if let Some(&id) = cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.get(identifier)
+		.get(&cache_key)
 	{
 		return Some(id);
 	}
@@ -1355,7 +1355,7 @@ fn shared_plugin_instance(identifier: &str) -> Option<u64> {
 	cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(identifier.to_string(), id);
+		.insert(cache_key, id);
 	Some(id)
 }
 

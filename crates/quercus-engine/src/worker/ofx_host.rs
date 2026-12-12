@@ -48,14 +48,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use quercus_core::PixelFormat;
 use quercus_core::frame::VideoParamsPod;
 use quercus_core::texture::{Frame, Texture};
+use quercus_core::PixelFormat;
 use quercus_render::eval::{self, JobSpec, PluginJobRequest};
 use quercus_render::ipc::{
-	FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg, PluginProgressMsg, SharedMemoryRegion,
-	ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB, TYPE_PLUGIN_CANCEL, TYPE_SHUTDOWN, error_message,
-	write_message,
+	error_message, write_message, FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg,
+	PluginProgressMsg, SharedMemoryRegion, ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB,
+	TYPE_PLUGIN_CANCEL, TYPE_SHUTDOWN,
 };
 
 /// Sticky plugin cancel (protocol parity with `worker.rs`): set by
@@ -413,7 +413,7 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	let Some(factory) = eval::plugin_instance_factory() else {
 		return fail("no plugin instance factory installed in the OFX host".to_string());
 	};
-	let Some(instance) = factory(&job.type_id) else {
+	let Some(instance) = factory(&job.type_id, job.instance_key) else {
 		return fail(format!(
 			"unknown or unavailable OFX plugin: {}",
 			job.type_id

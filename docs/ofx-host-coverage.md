@@ -139,6 +139,9 @@ Host capability flags declare string, choice, boolean and custom animation as un
 - Loop, ping-pong, relative and independent pre/post-key extrapolation are serializable and
   deterministic across value, derivative, integral, XML and worker snapshots; ease remains a
   Bezier preset rather than a new interpolation type.
+- Worker instances are isolated by `(type_id, instance_key)`; main-process and worker renders
+  agree for animated values across random seek and crash/retry, and `quercus-worker` provides
+  the executable used by process-level regression tests.
 - **Overlay interacts** are implemented (`Instance::new_interact`, `src/instance.rs:1244-1290`).
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
