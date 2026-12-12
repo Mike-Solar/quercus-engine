@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use quercus_core::texture::Texture;
 use quercus_core::{PixelFormat, Rational};
-use quercus_render::eval::{generate_frame, JobSpec};
+use quercus_render::eval::{JobSpec, generate_frame};
 use quercus_render::ofxhost::{OfxHost, OfxHostConfig};
 
 /// The plugin runtime and the progress callback are process-wide.

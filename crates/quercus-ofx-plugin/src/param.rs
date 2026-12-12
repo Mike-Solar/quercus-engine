@@ -725,7 +725,10 @@ impl ParamInstance {
 			ParamValue::String(s) | ParamValue::StrChoice(s) => s.clone(),
 			_ => return None,
 		};
-		let mut history = self.string_history.lock().unwrap_or_else(|e| e.into_inner());
+		let mut history = self
+			.string_history
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
 		history.push(text);
 		history.last().map(|text| text.as_ptr())
 	}
@@ -966,7 +969,9 @@ pub(crate) struct NodeWriteGuard<'a> {
 }
 
 /// Acquire write permission before changing any parameter or node state.
-pub(crate) fn node_write_guard(instance: &crate::instance::Instance) -> Result<NodeWriteGuard<'_>, i32> {
+pub(crate) fn node_write_guard(
+	instance: &crate::instance::Instance,
+) -> Result<NodeWriteGuard<'_>, i32> {
 	let guard = instance
 		.render_lock
 		.try_lock()

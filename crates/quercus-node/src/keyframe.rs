@@ -923,12 +923,7 @@ fn bezier_timing(
 		} else if time == after.time {
 			1.0
 		} else {
-			quadratic_xto_t(
-				progress,
-				0.0,
-				normalized_control,
-				1.0,
-			)
+			quadratic_xto_t(progress, 0.0, normalized_control, 1.0)
 		};
 		Ok(Some(BezierTiming::Quadratic {
 			parameter,
@@ -958,8 +953,7 @@ fn integrate_segment(
 		let start_value = before_value + slope * (start.to_f64() - before.time.to_f64());
 		return finite_result(start_value * duration + 0.5 * slope * duration * duration);
 	};
-	let end_timing =
-		bezier_timing(before, after, end)?.expect("same segment remains Bezier");
+	let end_timing = bezier_timing(before, after, end)?.expect("same segment remains Bezier");
 	start_timing.integral_to(end_timing, before_value, after_value)
 }
 

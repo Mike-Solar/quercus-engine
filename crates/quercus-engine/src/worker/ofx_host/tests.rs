@@ -1,7 +1,7 @@
 use super::*;
 use quercus_core::backend::{BackendKind, GpuContextLike};
 use quercus_core::error::{Error as CoreError, Result as CoreResult};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::atomic::AtomicU32;
 
 /// The process-global plugin/progress factories are shared with the
