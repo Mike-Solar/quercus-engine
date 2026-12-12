@@ -17,17 +17,16 @@ fn descriptor_handle(d: &EffectDescriptor) -> *mut c_void {
 	)
 }
 
-/// Fake plugin (host::Plugin is only constructed to obtain an Arc to feed the
-/// Instance; fields other than the descriptor are not touched by this test).
-fn dummy_plugin(descriptor: EffectDescriptor) -> Arc<Plugin> {
-	unsafe extern "C" fn dummy_entry(
-		_: *const c_char,
-		_: *const c_void,
-		_: *mut c_void,
-		_: *mut c_void,
-	) -> c_int {
-		status::OK
-	}
+unsafe extern "C" fn dummy_entry(
+	_: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	status::OK
+}
+
+fn plugin_with_entry(descriptor: EffectDescriptor, entry: crate::host::EntryPoint) -> Arc<Plugin> {
 	Arc::new(Plugin {
 		identifier: "test.plugin".into(),
 		version: (1, 0),
@@ -35,10 +34,16 @@ fn dummy_plugin(descriptor: EffectDescriptor) -> Arc<Plugin> {
 		contexts: vec![],
 		descriptor,
 		lib: std::ptr::null_mut(),
-		entry: dummy_entry,
+		entry,
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	})
+}
+
+/// Fake plugin (host::Plugin is only constructed to obtain an Arc to feed the
+/// Instance; fields other than the descriptor are not touched by this test).
+fn dummy_plugin(descriptor: EffectDescriptor) -> Arc<Plugin> {
+	plugin_with_entry(descriptor, dummy_entry)
 }
 
 fn instance_handle(i: &Instance) -> *mut c_void {
@@ -792,6 +797,84 @@ fn set_value_writes_back_to_bound_node() {
 	);
 	unregister_params_of(&inst.props as *const PropertySet as usize);
 	crate::node::unregister_node(identity);
+}
+
+#[test]
+fn callback_failure_is_a_post_commit_error_without_local_rollback() {
+	unsafe extern "C" fn fail_changed(
+		action: *const c_char,
+		_: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> c_int {
+		if !action.is_null()
+			&& unsafe { std::ffi::CStr::from_ptr(action) }.to_bytes()
+				== crate::host::ACTION_INSTANCE_CHANGED.as_bytes()
+		{
+			status::FAILED
+		} else {
+			status::OK
+		}
+	}
+
+	quercus_undo::global::clear().unwrap();
+	let (mut inst, ih) = make_instance();
+	Arc::get_mut(&mut inst).unwrap().plugin = plugin_with_entry(
+		EffectDescriptor::new(),
+		fail_changed,
+	);
+	let s = suite_v1();
+	let mut gain: *mut c_void = std::ptr::null_mut();
+	unsafe {
+		assert_eq!(
+			(s.param_get_handle)(ih, cs("gain").as_ptr(), &mut gain, std::ptr::null_mut()),
+			0
+		);
+	}
+	let project = quercus_node::project::Project::new();
+	let node_id = {
+		let mut guard = project.lock().unwrap();
+		let id = guard.graph.add_node(
+			quercus_node::node::NodeCore::empty(),
+			Box::new(quercus_node::nodes::EmptyBehavior),
+		);
+		guard
+			.graph
+			.get_mut(id)
+			.unwrap()
+			.core
+			.add_input(quercus_node::input::Input::new(
+				"gain",
+				quercus_node::value::ValueType::Int,
+				quercus_node::value::NodeValue::Int(0),
+			));
+		id
+	};
+	let identity = crate::node::register_node(project.clone(), node_id);
+	inst.bind_node(identity as usize);
+	register_param_owner(tag::strip(gain) as usize, &inst.props as *const PropertySet as usize);
+
+	let history = quercus_undo::global::count().unwrap();
+	unsafe {
+		assert_eq!((s.param_set_value)(gain, 5), status::FAILED);
+	}
+	assert_eq!(inst.params.find("gain").unwrap().get(), ParamValue::Int([5, 0, 0], 1));
+	assert_eq!(
+		project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.unwrap()
+			.core
+			.standard_value("gain", -1),
+		quercus_node::value::NodeValue::Int(5)
+	);
+	assert_eq!(quercus_undo::global::count().unwrap(), history + 1);
+
+	unregister_params_of(&inst.props as *const PropertySet as usize);
+	crate::node::unregister_node(identity);
+	quercus_undo::global::clear().unwrap();
 }
 
 #[test]

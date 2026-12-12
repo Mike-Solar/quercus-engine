@@ -55,7 +55,7 @@ Legend:
 | `kOfxActionDescribeInContext` | Full | |
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
-| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons |
+| `kOfxActionInstanceChanged` | Full | Begin/End brackets, null `outArgs`, user/plugin/time reasons; Undo/Redo/Load notify changed parameters |
 | `kOfxActionBeginInstanceChanged` | Missing | Plug-ins cannot bracket a batch of changes |
 | `kOfxActionEndInstanceChanged` | Missing | |
 | `kOfxActionBeginInstanceEdit` | Missing | No edit brackets for undo grouping |
@@ -127,7 +127,7 @@ Host capability flags declare string, choice, boolean and custom animation as un
 | Keyframe queries (`paramGetNumKeys`, `paramGetKeyTime`, `paramGetKeyIndex`, `paramDeleteKey`, `paramDeleteAllKeys`) | Full | |
 | `paramGetDerivative` | Full | Double/RGB/RGBA, component-wise Hold/Linear/Bezier; other types return `kOfxStatErrUnsupported` |
 | `paramGetIntegral` | Full | Double/RGB/RGBA, analytic Bezier integration, reverse intervals and constant pre/post-key regions |
-| `paramCopy` | Full | |
+| `paramCopy` | Partial | Core value/track replacement is implemented; uncommon filtered and self-copy edge cases remain hardening work |
 | `paramEditBegin` / `paramEditEnd` | Full | Maps to the undo transaction brackets |
 | `OfxParametricParameterSuite` | Full | Control-point get/set/add/delete (`src/suites/parametric.rs`) |
 

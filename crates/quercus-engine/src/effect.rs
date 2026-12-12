@@ -34,8 +34,6 @@ use quercus_node::node::ENABLED_INPUT;
 use quercus_node::nodes;
 use quercus_node::project;
 use quercus_node::value::NodeValue;
-use quercus_ofx_plugin::node::bind_ofx_node;
-use quercus_ofx_plugin::node::detach_ofx_instance;
 use quercus_undo::global;
 use quercus_undo::undocommand::UndoCommand;
 use std::sync;
@@ -332,42 +330,24 @@ fn add_node_command(
 	(
 		UndoCommand::from_closures(
 			move || {
-				let node_id = {
-					let mut st = s1.lock().unwrap_or_else(|e| e.into_inner());
-					let Some(entry) = st.0.take() else {
-						return;
-					};
-					let mut g = lock(&p1);
-					let node_id = match st.1 {
-						Some(id) => g.graph.add_entry(entry, id),
-						None => g.graph.add_node(entry.core, entry.behavior),
-					};
-					st.1 = Some(node_id);
-					node_id
+				let mut st = s1.lock().unwrap_or_else(|e| e.into_inner());
+				let Some(entry) = st.0.take() else {
+					return;
 				};
-				bind_ofx_node(p1.clone(), node_id);
+				let mut g = lock(&p1);
+				let node_id = match st.1 {
+					Some(id) => g.graph.add_entry(entry, id),
+					None => g.graph.add_node(entry.core, entry.behavior),
+				};
+				st.1 = Some(node_id);
 			},
 			move || {
-				let (node_id, instance_handle) = {
-					let mut st = s2.lock().unwrap_or_else(|e| e.into_inner());
-					let Some(id) = st.1 else {
-						return;
-					};
-					let mut g = lock(&p2);
-					let instance_handle = g
-						.graph
-						.get(id)
-						.and_then(|entry| entry.behavior.as_any())
-						.and_then(|behavior| {
-							behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
-						})
-						.map(|plugin| plugin.instance_handle());
-					st.0 = g.graph.take_node(id);
-					(id, instance_handle)
+				let mut st = s2.lock().unwrap_or_else(|e| e.into_inner());
+				let Some(id) = st.1 else {
+					return;
 				};
-				if let Some(handle) = instance_handle {
-					detach_ofx_instance(node_id, handle);
-				}
+				let mut g = lock(&p2);
+				st.0 = g.graph.take_node(id);
 			},
 		),
 		state,

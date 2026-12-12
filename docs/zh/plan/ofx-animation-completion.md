@@ -1,8 +1,8 @@
 # Quercus OFX 动画套件补全计划
 
 > 关联 Issue：#9（依赖 #6）
-> 更新日期：2026-12-08
-> 状态：第 1–7 步已完成。
+> 更新日期：2026-12-12
+> 状态：第 1–7 步已完成；PR #55 评审加固已完成。
 
 ## 1. 目标与现状
 
@@ -72,11 +72,13 @@ OFX Parametric 曲线。
 - 静态值积分为 `value * (time2-time1)`。
 - Hold 导数为 0，积分按常量段累计。
 - Linear 导数为斜率，积分使用梯形面积。
-- Bezier 复用现有 `x(u) -> u` 求解器，导数使用 `(dy/du)/(dx/du)`。
+- Bezier 在归一化区间中求解 `x(u) -> u`，二分迭代有固定上限；时间控制点必须单调。
+  导数使用 `(dy/du)/(dx/du)`。
 - Bezier 积分对 `y(u)x'(u)` 进行解析多项式积分，不使用依赖调用历史的数值采样。
 - 反向积分交换区间并取负。
 - 精确内部关键帧采用出段导数，末键采用入段导数。
-- 切线退化、NaN/Inf 和非有限结果返回错误，不伪造数值。
+- 可去的 `0/0` 切线使用有限极限；真正奇异、非单调时间映射、NaN/Inf 和非有限结果
+  返回错误，普通取值对非法曲线确定性回退为线性。
 
 OFX 边界：
 
@@ -260,9 +262,16 @@ Undo/Redo 后同时保证节点标准值、节点轨道、插件读取到的当�
   合并，数据命令仍逐条保留，分派上限为 64。
 - 静态值、关键帧、delete、copy 和 Parametric 提交后发送 `PluginEdited`；编辑器命令提交
   后发送 `UserEdited`。
-- 渲染任务发送与节点时间一致的 `TimeChanged`，同一实例的重复时间去重。
-- Undo observer 只做 NodeCore → ParamInstance 回读，不产生新通知；渲染上下文拒绝节点
-  写入并回滚失败的本地修改。
+- 渲染任务先安装当前值和轨道，再按受影响参数发送与节点时间一致的 `TimeChanged`；
+  同一实例、同一参数的重复时间去重。
+- 普通 Undo observer 只做 NodeCore → ParamInstance 回读；Undo/Redo/Load 对实际变化的
+  参数补发 `UserEdited`，不产生 `PluginEdited` 或新历史。
+- 渲染上下文在修改任何镜像或节点数据前取得写锁，并持有到提交结束；插件 action 失败
+  按 post-commit error 返回，节点、镜像和历史保留同一份已提交结果，不做局部回滚。
+- `InstanceChanged` 由 Begin/End action 包裹且 `outArgs=null`；并发 drain 的队列检查和
+  `dispatching` 收尾在同一把锁内完成，失败时保留尚未处理的事件。
+- 图生命周期统一处理绑定和解绑；进程唯一 token 同时校验项目、节点和实例，字符串
+  指针在实例生命周期内保持有效。
 - 重入、UI/时间通知、真实写回、解绑和 workflow 回归均已覆盖。
 
 #### 3.4.1 先区分四种不同行为
@@ -277,8 +286,9 @@ Undo/Redo 后同时保证节点标准值、节点轨道、插件读取到的当�
 | 编辑器通知 | 刷新参数快照、Inspector、缓存和持久化观察者 | 否 | 复用已有历史修订 |
 | Undo/Redo 同步 | 重放旧状态并刷新实例视图 | 由命令重放 | 不新增历史记录 |
 
-不能把“写回节点”当成“已发送 OFX action”，也不能在 Undo/Redo 时再次发送一次新的
-插件编辑通知，否则会把历史重放误判为新编辑并制造循环。
+不能把“写回节点”当成“已发送 OFX action”，也不能在 Undo/Redo 时发送 `PluginEdited`，
+否则会把历史重放误判为新编辑并制造循环。历史恢复和加载使用 `UserEdited`，且只通知
+实际变化的参数。
 
 相关现有入口：
 
@@ -295,13 +305,15 @@ Undo/Redo 后同时保证节点标准值、节点轨道、插件读取到的当�
 | Inspector、按钮和宿主 UI | `UserEdited` | 宿主已经写入节点，不重复写回 | 值提交后发送 action |
 | 插件调用 Parameter/Parametric Suite | `PluginEdited` | 通过 Undo 命令写回节点 | 节点提交成功后发送 action |
 | 节点求值时间变化 | `TimeChanged` | 不写值、不创建 Undo | 使用相同节点时间发送 action |
+| Undo、Redo、Load | `UserEdited` | 历史或文档已经写入节点，不重复写回 | 同步后通知实际变化的参数 |
 
 具体约束：
 
 - `paramGetValueAtTime`、导数、积分和关键帧查询是纯查询，不产生任何 change。
 - `paramSetValueAtTime` 的关键帧时间不自动等于 action 的 `OfxPropTime`。action 使用当前
   节点求值时间或 render action 时间；UI 写入使用同一时间映射。
-- Undo/Redo 只重放数据并刷新快照，不新增 `PluginEdited`，也不新增 Undo 记录。
+- Undo/Redo 重放数据并刷新快照，对实际变化参数发送 `UserEdited`，不新增
+  `PluginEdited` 或 Undo 记录。
 - 相同值的 no-op 写入不增加数据 revision，不发送重复通知，也不产生空 Undo。
 
 #### 3.4.3 建立统一的提交事件
@@ -415,7 +427,8 @@ pending_changes: VecDeque<ChangeEvent>
 - `paramEditBegin/End` 中多个命令只有一条 Undo，必要参数通知不丢失，编辑器只发布一次
   最终快照。
 - action 返回错误时数据仍一致，错误可观测且没有重复通知。
-- Undo/Redo 不新增历史或 `PluginEdited`，实例缓存、节点和 Inspector 同步恢复。
+- Undo/Redo 不新增历史或 `PluginEdited`，对实际变化参数发送 `UserEdited`，实例缓存、
+  节点和 Inspector 同步恢复。
 - 两个同类插件实例的通知、队列和 revision 互不影响。
 - worker 写入返回错误且没有副作用；主进程/worker、预览/导出的查询结果一致。
 - 插件在回调中读取项目、参数和属性时不会死锁。

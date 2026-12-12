@@ -1274,10 +1274,6 @@ pub unsafe extern "C" fn quercus_generator_create(
 		g.graph.add_node(core, behavior).identity()
 	})
 	.unwrap_or(QUERCUS_NODE_ID_INVALID);
-	if let Some(node_id) = NodeId::from_identity(identity) {
-		let project = unsafe { &*project }.project().clone();
-		quercus_ofx_plugin::node::bind_ofx_node(project, node_id);
-	}
 	identity
 }
 

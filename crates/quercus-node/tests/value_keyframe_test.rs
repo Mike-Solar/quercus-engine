@@ -189,13 +189,13 @@ fn interpolation_matches_cpp() {
 		value: NodeValue::Float(0.0),
 		interpolation: Interpolation::Bezier,
 		bezier_in: (0.0, 0.0),
-		bezier_out: (1.0, 1.0),
+		bezier_out: (10.0 / 3.0, 1.0),
 	});
 	cubic.set_key(Keyframe {
 		time: Rational::new(10, 1),
 		value: NodeValue::Float(10.0),
 		interpolation: Interpolation::Bezier,
-		bezier_in: (-1.0, -1.0),
+		bezier_in: (-10.0 / 3.0, -1.0),
 		bezier_out: (0.0, 0.0),
 	});
 	let v = cubic.value_at(Rational::new(5, 1)).unwrap();
@@ -470,11 +470,99 @@ fn derivative_and_integral_color_components() {
 		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
-	assert_eq!(track.derivative_at(Rational::new(1, 1), 1), Ok(Some(1.0)));
+	for (component, (slope, area)) in [(1.0, 2.0), (1.0, 6.0), (2.0, 12.0), (1.0, 4.0)]
+		.into_iter()
+		.enumerate()
+	{
+		assert_eq!(
+			track.derivative_at(Rational::new(1, 1), component),
+			Ok(Some(slope))
+		);
+		assert_eq!(
+			track.integral(Rational::new(0, 1), Rational::new(2, 1), component),
+			Ok(Some(area))
+		);
+	}
+}
+
+#[test]
+fn bezier_short_interval_uses_normalized_time_inversion() {
+	let duration = 1_000_000_000;
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0 / (3.0 * duration as f64), 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, duration),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0 / (3.0 * duration as f64), 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
 	assert_eq!(
-		track.integral(Rational::new(0, 1), Rational::new(2, 1), 3),
-		Ok(Some(4.0))
+		track.value_at(Rational::new(1, duration)),
+		Some(NodeValue::Float(1.0))
 	);
+	let half_integral = track
+		.integral(Rational::new(0, 1), Rational::new(1, 2 * duration), 0)
+		.unwrap()
+		.unwrap();
+	assert!((half_integral - 3.0 / (32.0 * duration as f64)).abs() < 1e-15);
+}
+
+#[test]
+fn bezier_rejects_non_monotonic_time_and_value_falls_back_to_linear() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (-0.5, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0 / 3.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	assert_eq!(
+		track.derivative_at(Rational::new(1, 2), 0),
+		Err(KeyframeMathError::NonMonotonicTime)
+	);
+	assert_eq!(
+		track.value_at(Rational::new(1, 2)),
+		Some(NodeValue::Float(0.5))
+	);
+}
+
+#[test]
+fn bezier_derivative_uses_removable_zero_over_zero_limit() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	assert_eq!(track.derivative_at(Rational::new(0, 1), 0), Ok(Some(1.0)));
+	assert_eq!(track.derivative_at(Rational::new(1, 1), 0), Ok(Some(1.0)));
 }
 
 #[test]
@@ -485,17 +573,17 @@ fn derivative_rejects_singular_and_non_finite_curves() {
 		value: NodeValue::Float(0.0),
 		interpolation: Interpolation::Bezier,
 		bezier_in: (0.0, 0.0),
-		bezier_out: (1.0, 1.0),
+		bezier_out: (0.0, 1.0),
 	});
 	singular.set_key(Keyframe {
 		time: Rational::new(1, 1),
 		value: NodeValue::Float(1.0),
 		interpolation: Interpolation::Bezier,
-		bezier_in: (-1.0, 0.0),
+		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
 	assert_eq!(
-		singular.derivative_at(Rational::new(1, 2), 0),
+		singular.derivative_at(Rational::new(0, 1), 0),
 		Err(KeyframeMathError::SingularDerivative)
 	);
 

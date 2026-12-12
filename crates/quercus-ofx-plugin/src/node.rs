@@ -52,10 +52,11 @@
 //! `graph.get_mut(id)` and `NodeCore::set_standard_value` to write the standard
 //! value; the undo closure replays the old value snapshotted at creation time.
 //! The command is submitted by the caller
-//! ([`crate::param::notify_instance_changed`] →
+//! ([`crate::param::write_plugin_value_to_node`] →
 //! [`crate::instance::Instance::submit_undo_command`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use quercus_node::id::NodeId;
@@ -293,24 +294,46 @@ struct RegistryEntry {
 	project: Weak<Mutex<quercus_node::project::Project>>,
 	/// The node id.
 	id: quercus_node::id::NodeId,
+	/// Owning instance's property-set address.
+	instance_props: usize,
 }
 
 /// Process-wide identity registry (lazily initialised OnceLock; registration may repeat within a test process).
 static NODE_REGISTRY: OnceLock<Mutex<HashMap<u64, RegistryEntry>>> = OnceLock::new();
+static NEXT_NODE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 fn registry() -> &'static Mutex<HashMap<u64, RegistryEntry>> {
 	NODE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn sync_registered_ofx_nodes() {
-	let entries = registry()
+	for (project, node_id) in registered_nodes() {
+		crate::node_factory::sync_ofx_node_instance(project, node_id);
+	}
+}
+
+fn registered_nodes() -> Vec<(Arc<Mutex<quercus_node::project::Project>>, NodeId)> {
+	registry()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.values()
 		.filter_map(|entry| entry.project.upgrade().map(|project| (project, entry.id)))
-		.collect::<Vec<_>>();
-	for (project, node_id) in entries {
-		crate::node_factory::sync_ofx_node_instance(project, node_id);
+		.collect()
+}
+
+fn sync_registered_ofx_history_changes() {
+	for (project, node_id) in registered_nodes() {
+		let Some(changed) = crate::node_factory::sync_ofx_node_instance_changes(
+			project.clone(),
+			node_id,
+		) else {
+			continue;
+		};
+		for name in changed {
+			if let Err(error) = notify_ofx_user_edit(project.clone(), node_id, &name, 0.0) {
+				eprintln!("[ofx] history change notification failed for {name}: {error}");
+			}
+		}
 	}
 }
 
@@ -318,29 +341,49 @@ fn install_undo_sync_observer() {
 	static INSTALLED: OnceLock<()> = OnceLock::new();
 	INSTALLED.get_or_init(|| {
 		quercus_undo::global::add_observer(sync_registered_ofx_nodes);
+		quercus_undo::global::add_jump_observer(sync_registered_ofx_history_changes);
 	});
 }
 
-/// Register a quercusnode node (called during facade assembly; the registration
-/// side of the M9 C++ `quercusnode_node_identity()` registry). The returned
-/// registry key is the packed identity + 1
-/// ([`quercus_node::id::NodeId::identity`]): identity 0 is a valid first node
-/// while `Instance::node_identity` uses 0 as the unbound sentinel, so the
-/// shifted values never collide. The key is written into
-/// [`crate::instance::Instance::bind_node`], and removal and lookup
-/// ([`node_from_identity`]) use the same key. Registering the same identity
-/// again overwrites the old entry (re-binding).
+pub(crate) fn install_graph_lifecycle_observer() {
+	static INSTALLED: OnceLock<()> = OnceLock::new();
+	INSTALLED.get_or_init(|| {
+		quercus_node::graph::register_node_lifecycle(Arc::new(|project, event| {
+			let Some(handle) = event.instance else {
+				return;
+			};
+			match event.kind {
+				quercus_node::graph::NodeLifecycleKind::Added => {
+					bind_ofx_instance(project, event.node_id, handle);
+				}
+				quercus_node::graph::NodeLifecycleKind::Detached => {
+					detach_ofx_instance(event.node_id, handle);
+				}
+			}
+		}));
+	});
+}
+
+/// Register a quercusnode node and return a process-unique binding token.
+/// Graph-local `NodeId`s are not used as tokens, so copied projects cannot
+/// redirect each other's plugin edits.
 pub fn register_node(
 	project: Arc<Mutex<quercus_node::project::Project>>,
 	id: quercus_node::id::NodeId,
 ) -> u64 {
-	let identity = id
-		.identity()
-		.checked_add(1)
-		.expect("register_node: the invalid node id has no registry key");
+	register_node_with_instance(project, id, 0)
+}
+
+fn register_node_with_instance(
+	project: Arc<Mutex<quercus_node::project::Project>>,
+	id: quercus_node::id::NodeId,
+	instance_props: usize,
+) -> u64 {
+	let identity = NEXT_NODE_TOKEN.fetch_add(1, Ordering::Relaxed);
 	let entry = RegistryEntry {
 		project: Arc::downgrade(&project),
 		id,
+		instance_props,
 	};
 	registry()
 		.lock()
@@ -352,8 +395,7 @@ pub fn register_node(
 /// Remove the entry for `identity` from the process-wide identity registry.
 ///
 /// Called from the node destruction path; an unregistered identity is ignored
-/// (a no-op, not an error). Uses the same key as [`register_node`]
-/// (`NodeId::identity() + 1`). Only the weak-reference entry is removed; the
+/// (a no-op, not an error). Only the weak-reference entry is removed; the
 /// project and the node itself are untouched, and a [`NodeRef`] already obtained
 /// stays usable.
 pub fn unregister_node(identity: u64) {
@@ -361,6 +403,16 @@ pub fn unregister_node(identity: u64) {
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.remove(&identity);
+}
+
+fn unregister_node_for_instance(identity: usize, instance_props: usize) {
+	let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+	if registry
+		.get(&(identity as u64))
+		.is_some_and(|entry| entry.instance_props == instance_props)
+	{
+		registry.remove(&(identity as u64));
+	}
 }
 
 fn plugin_instance_at(project: &Project, node_id: NodeId) -> Option<PluginInstanceHandle> {
@@ -401,7 +453,17 @@ pub fn bind_ofx_instance(
 	};
 
 	install_undo_sync_observer();
-	let bridge_key = register_node(project.clone(), node_id);
+	install_graph_lifecycle_observer();
+	let instance_props = &instance.value.props as *const _ as usize;
+	let previous = instance.value.node_identity.load(Ordering::Relaxed);
+	if previous != 0 {
+		unregister_node_for_instance(previous, instance_props);
+	}
+	let bridge_key = register_node_with_instance(
+		project.clone(),
+		node_id,
+		instance_props,
+	);
 
 	instance.value.bind_node(bridge_key as usize);
 
@@ -413,10 +475,20 @@ pub fn bind_ofx_instance(
 /// This is also valid after the node entry has been taken out of the graph.
 /// The bridge registry entry is removed even when the instance has already gone.
 pub fn detach_ofx_instance(node_id: NodeId, handle: PluginInstanceHandle) -> bool {
-	unregister_node(node_id.identity() + 1);
 	let Some(instance) = instance_from_id(handle.0) else {
 		return false;
 	};
+	let bridge_key = instance.value.node_identity.load(Ordering::Relaxed);
+	if bridge_key == 0 {
+		return false;
+	}
+	let instance_props = &instance.value.props as *const _ as usize;
+	if node_from_identity_for_instance(bridge_key, instance_props)
+		.is_none_or(|node| node.id != node_id)
+	{
+		return false;
+	}
+	unregister_node_for_instance(bridge_key, instance_props);
 	instance.value.bind_node(0);
 	true
 }
@@ -454,10 +526,23 @@ pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> usize {
 			})
 			.collect::<Vec<_>>()
 	};
-	nodes
-		.into_iter()
-		.filter(|(node_id, handle)| bind_ofx_instance(project.clone(), *node_id, *handle))
-		.count()
+	let mut rebound = 0;
+	for (node_id, handle) in nodes {
+		if bind_ofx_instance(project.clone(), node_id, handle) {
+			let changed = crate::node_factory::sync_ofx_node_instance_changes(
+				project.clone(),
+				node_id,
+			)
+			.unwrap_or_default();
+			for name in changed {
+				if let Err(error) = notify_ofx_user_edit(project.clone(), node_id, &name, 0.0) {
+					eprintln!("[ofx] load change notification failed for {name}: {error}");
+				}
+			}
+			rebound += 1;
+		}
+	}
+	rebound
 }
 
 /// Send a host-originated parameter edit to an OFX instance, if the node is a plugin.
@@ -506,6 +591,19 @@ pub fn node_from_identity(identity: usize) -> Option<NodeRef> {
 	};
 	let project = project.upgrade()?;
 	Some(NodeRef { project, id })
+}
+
+pub(crate) fn node_from_identity_for_instance(identity: usize, instance_props: usize) -> Option<NodeRef> {
+	let registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+	let entry = registry.get(&(identity as u64))?;
+	if entry.instance_props != 0 && entry.instance_props != instance_props {
+		return None;
+	}
+	let project = entry.project.upgrade()?;
+	Some(NodeRef {
+		project,
+		id: entry.id,
+	})
 }
 
 // ---- Bridge call surface (undoable write-back) -----------------------------
@@ -1102,8 +1200,7 @@ mod tests {
 	}
 
 	/// Once the project is released the weak entry fails to upgrade → None
-	/// (dangling semantics); re-registering the same slot overwrites the dead entry
-	/// and resolves to the new project.
+	/// (dangling semantics); registering the new project allocates a fresh token.
 	#[test]
 	fn identity_project_dropped() {
 		let _guard = identity_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1111,11 +1208,12 @@ mod tests {
 		let identity = register_node(project.clone(), id);
 		drop(project);
 		assert!(node_from_identity(identity as usize).is_none());
-		// Re-register the same-slot identity under a new project (overwrites the dead entry).
 		let (project2, id2) = test_project();
-		register_node(project2.clone(), id2);
+		let identity2 = register_node(project2.clone(), id2);
+		assert_ne!(identity, identity2);
 		let node =
-			node_from_identity(identity as usize).expect("should resolve after re-registration");
+			node_from_identity(identity2 as usize).expect("new registration should resolve");
+		assert!(node_from_identity(identity as usize).is_none());
 		assert_eq!(node.id, id2);
 		let alive = node.project.lock().unwrap().graph.get(id2).is_some();
 		assert!(alive);

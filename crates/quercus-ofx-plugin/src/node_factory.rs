@@ -131,10 +131,15 @@ pub fn unregister_instance(id: u64) {
 /// This only refreshes the local parameter mirror; it never creates an undo
 /// command or calls back into the plugin.
 pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	sync_ofx_node_instance_changes(project, node_id).is_some()
+}
+
+pub(crate) fn sync_ofx_node_instance_changes(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Option<Vec<String>> {
 	let handle = {
-		let Ok(guard) = project.lock() else {
-			return false;
-		};
+		let guard = project.lock().ok()?;
 		guard
 			.graph
 			.get(node_id)
@@ -142,29 +147,33 @@ pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: Node
 			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
 			.map(|plugin| plugin.instance_handle())
 	};
-	let Some(handle) = handle else {
-		return false;
-	};
-	let Some(instance) = instance_from_id(handle.0) else {
-		return false;
-	};
+	let instance = instance_from_id(handle?.0)?;
 	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-	let Some(entry) = guard.graph.get(node_id) else {
-		return false;
-	};
+	let entry = guard.graph.get(node_id)?;
+	let mut changed = Vec::new();
 	for param in &instance.value.params.params {
 		let node_value = entry.core.standard_value(&param.def.name, -1);
 		if let Some(value) = param.value_from_node_value(&node_value) {
-			param.set_ofx(value);
+			if param.get() != value {
+				param.set_ofx(value);
+				changed.push(param.def.name.clone());
+			}
 		} else if param.def.ofx_type == ofx::TYPE_PARAMETRIC {
 			if let NodeValue::Text(ref text) = node_value {
+				let previous = param.get();
 				set_text_param(&instance.value, &param.def.name, &text);
+				if param.get() != previous {
+					changed.push(param.def.name.clone());
+				}
 			}
 		}
 		let track = entry.core.keyframe_track(&param.def.name, -1).cloned();
+		if param.animation_track() != track && !changed.contains(&param.def.name) {
+			changed.push(param.def.name.clone());
+		}
 		param.set_animation_track(track);
 	}
-	true
+	Some(changed)
 }
 
 /// Current registration count (tests/diagnostics).
@@ -1306,6 +1315,7 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 /// render pipeline on its own.
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
+		crate::node::install_graph_lifecycle_observer();
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
 		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
 			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),

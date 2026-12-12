@@ -102,10 +102,12 @@ pub enum KeyframeMathError {
 	NonFiniteValue,
 	/// The Bezier time derivative is zero, so the value derivative is undefined.
 	SingularDerivative,
+	/// Bezier time controls do not form a monotonically increasing mapping.
+	NonMonotonicTime,
 }
 
 /// A single keyframe.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Keyframe {
 	/// Time.
 	pub time: Rational,
@@ -120,7 +122,7 @@ pub struct Keyframe {
 }
 
 /// Sorted keyframe track for one (input, element).
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct KeyframeTrack {
 	keys: Vec<Keyframe>,
 	/// Independent pre/post extrapolation; defaults to endpoint hold.
@@ -259,7 +261,7 @@ impl KeyframeTrack {
 		if !before.value.can_interpolate() || before.interpolation == Interpolation::Hold {
 			return Ok(Some(0.0));
 		}
-		let Some(timing) = bezier_timing(before, after, time) else {
+		let Some(timing) = bezier_timing(before, after, time)? else {
 			let duration = after.time.to_f64() - before.time.to_f64();
 			return finite_result((after_value - before_value) / duration).map(Some);
 		};
@@ -742,24 +744,21 @@ impl BezierTiming {
 		finite_result(before_value)?;
 		finite_result(after_value)?;
 		let parameter = self.parameter();
-		let (time_derivative, value_derivative) = match self {
+		let (time_controls, value_controls): (Vec<f64>, Vec<f64>) = match self {
 			Self::Cubic {
 				time_controls,
 				before_y_offset,
 				after_y_offset,
 				..
-			} => {
-				let value_controls = [
+			} => (
+				time_controls.to_vec(),
+				vec![
 					before_value,
 					before_value + before_y_offset,
 					after_value + after_y_offset,
 					after_value,
-				];
-				(
-					cubic_derivative(&time_controls, parameter),
-					cubic_derivative(&value_controls, parameter),
-				)
-			}
+				],
+			),
 			Self::Quadratic {
 				time_controls,
 				y_offset,
@@ -771,17 +770,23 @@ impl BezierTiming {
 				} else {
 					after_value + y_offset
 				};
-				let value_controls = [before_value, control, after_value];
 				(
-					quadratic_derivative(&time_controls, parameter),
-					quadratic_derivative(&value_controls, parameter),
+					time_controls.to_vec(),
+					vec![before_value, control, after_value],
 				)
 			}
 		};
-		if time_derivative == 0.0 {
-			return Err(KeyframeMathError::SingularDerivative);
+		for order in 1..time_controls.len() {
+			let time_derivative = bezier_derivative_at(&time_controls, parameter, order);
+			let value_derivative = bezier_derivative_at(&value_controls, parameter, order);
+			if time_derivative != 0.0 {
+				return finite_result(value_derivative / time_derivative);
+			}
+			if value_derivative != 0.0 {
+				return Err(KeyframeMathError::SingularDerivative);
+			}
 		}
-		finite_result(value_derivative / time_derivative)
+		Ok(0.0)
 	}
 
 	fn integral_to(
@@ -833,21 +838,44 @@ impl BezierTiming {
 	}
 }
 
-fn bezier_timing(before: &Keyframe, after: &Keyframe, time: Rational) -> Option<BezierTiming> {
+fn bezier_timing(
+	before: &Keyframe,
+	after: &Keyframe,
+	time: Rational,
+) -> Result<Option<BezierTiming>, KeyframeMathError> {
 	let both_bezier = before.interpolation == Interpolation::Bezier
 		&& after.interpolation == Interpolation::Bezier;
 	let one_bezier = before.interpolation == Interpolation::Bezier
 		|| after.interpolation == Interpolation::Bezier;
 	if !one_bezier {
-		return None;
+		return Ok(None);
 	}
+
+	let start_time = before.time.to_f64();
+	let duration = after.time.to_f64() - start_time;
+	finite_result(start_time)?;
+	finite_result(duration)?;
+	if duration <= 0.0 {
+		return Err(KeyframeMathError::NonMonotonicTime);
+	}
+	let progress = (time.to_f64() - start_time) / duration;
 
 	if both_bezier {
 		let (out_x, out_y) = valid_bezier_out(before, after.time);
 		let (in_x, in_y) = valid_bezier_in(after, before.time);
+		let normalized_controls = [0.0, out_x / duration, 1.0 + in_x / duration, 1.0];
+		for value in normalized_controls
+			.into_iter()
+			.chain([out_y, in_y, progress])
+		{
+			finite_result(value)?;
+		}
+		if normalized_controls.windows(2).any(|pair| pair[0] > pair[1]) {
+			return Err(KeyframeMathError::NonMonotonicTime);
+		}
 		let time_controls = [
-			before.time.to_f64(),
-			before.time.to_f64() + out_x,
+			start_time,
+			start_time + out_x,
 			after.time.to_f64() + in_x,
 			after.time.to_f64(),
 		];
@@ -857,19 +885,19 @@ fn bezier_timing(before: &Keyframe, after: &Keyframe, time: Rational) -> Option<
 			1.0
 		} else {
 			cubic_xto_t(
-				time.to_f64(),
-				time_controls[0],
-				time_controls[1],
-				time_controls[2],
-				time_controls[3],
+				progress,
+				normalized_controls[0],
+				normalized_controls[1],
+				normalized_controls[2],
+				normalized_controls[3],
 			)
 		};
-		Some(BezierTiming::Cubic {
+		Ok(Some(BezierTiming::Cubic {
 			parameter,
 			time_controls,
 			before_y_offset: out_y,
 			after_y_offset: in_y,
-		})
+		}))
 	} else {
 		let before_control = before.interpolation == Interpolation::Bezier;
 		let (x_offset, y_offset) = if before_control {
@@ -883,24 +911,31 @@ fn bezier_timing(before: &Keyframe, after: &Keyframe, time: Rational) -> Option<
 			after.time.to_f64() + x_offset
 		};
 		let time_controls = [before.time.to_f64(), control_time, after.time.to_f64()];
+		let normalized_control = (control_time - start_time) / duration;
+		for value in [normalized_control, y_offset, progress] {
+			finite_result(value)?;
+		}
+		if !(0.0..=1.0).contains(&normalized_control) {
+			return Err(KeyframeMathError::NonMonotonicTime);
+		}
 		let parameter = if time == before.time {
 			0.0
 		} else if time == after.time {
 			1.0
 		} else {
 			quadratic_xto_t(
-				time.to_f64(),
-				time_controls[0],
-				time_controls[1],
-				time_controls[2],
+				progress,
+				0.0,
+				normalized_control,
+				1.0,
 			)
 		};
-		Some(BezierTiming::Quadratic {
+		Ok(Some(BezierTiming::Quadratic {
 			parameter,
 			time_controls,
 			y_offset,
 			before_control,
-		})
+		}))
 	}
 }
 
@@ -917,26 +952,33 @@ fn integrate_segment(
 		return finite_result(before_value * duration);
 	}
 
-	let Some(start_timing) = bezier_timing(before, after, start) else {
+	let Some(start_timing) = bezier_timing(before, after, start)? else {
 		let segment_duration = after.time.to_f64() - before.time.to_f64();
 		let slope = (after_value - before_value) / segment_duration;
 		let start_value = before_value + slope * (start.to_f64() - before.time.to_f64());
 		return finite_result(start_value * duration + 0.5 * slope * duration * duration);
 	};
-	let end_timing = bezier_timing(before, after, end).expect("same segment remains Bezier");
+	let end_timing =
+		bezier_timing(before, after, end)?.expect("same segment remains Bezier");
 	start_timing.integral_to(end_timing, before_value, after_value)
 }
 
-fn quadratic_derivative(controls: &[f64; 3], parameter: f64) -> f64 {
-	2.0 * (1.0 - parameter) * (controls[1] - controls[0])
-		+ 2.0 * parameter * (controls[2] - controls[1])
-}
-
-fn cubic_derivative(controls: &[f64; 4], parameter: f64) -> f64 {
-	let remaining = 1.0 - parameter;
-	3.0 * remaining * remaining * (controls[1] - controls[0])
-		+ 6.0 * remaining * parameter * (controls[2] - controls[1])
-		+ 3.0 * parameter * parameter * (controls[3] - controls[2])
+fn bezier_derivative_at(controls: &[f64], parameter: f64, order: usize) -> f64 {
+	let mut controls = controls.to_vec();
+	for _ in 0..order {
+		let degree = controls.len() - 1;
+		controls = controls
+			.windows(2)
+			.map(|pair| degree as f64 * (pair[1] - pair[0]))
+			.collect();
+	}
+	while controls.len() > 1 {
+		controls = controls
+			.windows(2)
+			.map(|pair| pair[0] + parameter * (pair[1] - pair[0]))
+			.collect();
+	}
+	controls[0]
 }
 
 fn binomial(total: usize, chosen: usize) -> f64 {
@@ -1013,7 +1055,7 @@ fn interpolate(before: &Keyframe, after: &Keyframe, time: Rational) -> NodeValue
 	let before_val = before.value.to_double();
 	let after_val = after.value.to_double();
 
-	let Some(timing) = bezier_timing(before, after, time) else {
+	let Ok(Some(timing)) = bezier_timing(before, after, time) else {
 		let period_progress =
 			(time.to_f64() - before.time.to_f64()) / (after.time.to_f64() - before.time.to_f64());
 		return before.value.lerp(&after.value, period_progress);
@@ -1110,26 +1152,24 @@ fn calculate_t_from_x(cubic: bool, x: f64, a: f64, b: f64, c: f64, d: f64) -> f6
 	let mut bottom = 0.0;
 	let mut top = 1.0;
 
-	loop {
-		if bottom == top {
-			return bottom;
-		}
-
+	for _ in 0..64 {
 		let mid = (bottom + top) * 0.5;
+		if mid == bottom || mid == top || top - bottom <= 1e-12 {
+			return mid;
+		}
 		let test = if cubic {
 			cubic_tto_y(a, b, c, d, mid)
 		} else {
 			quadratic_tto_y(a, b, c, mid)
 		};
 
-		if (test - x).abs() < 0.000001 {
-			return mid;
-		} else if x > test {
+		if x > test {
 			bottom = mid;
 		} else {
 			top = mid;
 		}
 	}
+	(bottom + top) * 0.5
 }
 
 /// Evaluate the quadratic Bezier `y` at parameter `t`:

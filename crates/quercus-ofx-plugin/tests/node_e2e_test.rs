@@ -337,8 +337,12 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 			project.clone(),
 			node_id
 		));
-		let bridge_key = node_id.identity() + 1;
 		let instance = node_factory::instance_from_id(handle.0).expect("registered instance");
+		let bridge_key = instance
+			.value
+			.node_identity
+			.load(std::sync::atomic::Ordering::Relaxed)
+			as u64;
 		let instance_handle = quercus_ofx_plugin::suites::tag::make(
 			&instance.value.props as *const quercus_ofx_plugin::property::PropertySet,
 			quercus_ofx_plugin::suites::tag::INSTANCE,
@@ -450,12 +454,138 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 			quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone()),
 			1
 		);
-		assert!(quercus_ofx_plugin::node::node_from_identity(bridge_key as usize).is_some());
+		let rebound_key = instance
+			.value
+			.node_identity
+			.load(std::sync::atomic::Ordering::Relaxed);
+		assert_ne!(rebound_key as u64, bridge_key);
+		let rebound_node = quercus_ofx_plugin::node::node_from_identity(rebound_key)
+			.expect("new binding token resolves");
+		assert_eq!(rebound_node.id, node_id);
+		assert!(std::sync::Arc::ptr_eq(&rebound_node.project, &project));
 		assert!(quercus_ofx_plugin::node::detach_ofx_node(
 			project.clone(),
 			node_id
 		));
 		node_factory::unregister_instance(handle.0);
+		quercus_undo::global::clear().unwrap();
+		Host::global().shutdown();
+	});
+}
+
+#[test]
+fn identical_node_ids_in_two_projects_keep_bindings_isolated() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		quercus_undo::global::clear().unwrap();
+		let first = Project::new();
+		let second = Project::new();
+		let (first_core, first_behavior) = Factory::global().create_any(PLUGIN_ID).unwrap();
+		let (second_core, second_behavior) = Factory::global().create_any(PLUGIN_ID).unwrap();
+		let first_id = first.lock().unwrap().graph.add_node(first_core, first_behavior);
+		let second_id = second
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(second_core, second_behavior);
+		assert_eq!(first_id, second_id);
+
+		let first_handle = first
+			.lock()
+			.unwrap()
+			.graph
+			.get(first_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| {
+				behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
+			})
+			.map(|plugin| plugin.instance_handle())
+			.unwrap();
+		let second_handle = second
+			.lock()
+			.unwrap()
+			.graph
+			.get(second_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| {
+				behavior.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
+			})
+			.map(|plugin| plugin.instance_handle())
+			.unwrap();
+		let first_instance = node_factory::instance_from_id(first_handle.0).unwrap();
+		let second_instance = node_factory::instance_from_id(second_handle.0).unwrap();
+		let first_token = first_instance
+			.value
+			.node_identity
+			.load(std::sync::atomic::Ordering::Relaxed);
+		let second_token = second_instance
+			.value
+			.node_identity
+			.load(std::sync::atomic::Ordering::Relaxed);
+		assert_ne!(first_token, second_token);
+		let first_node = quercus_ofx_plugin::node::node_from_identity(first_token).unwrap();
+		let second_node = quercus_ofx_plugin::node::node_from_identity(second_token).unwrap();
+		assert!(std::sync::Arc::ptr_eq(&first_node.project, &first));
+		assert!(std::sync::Arc::ptr_eq(&second_node.project, &second));
+
+		assert!(quercus_ofx_plugin::node::detach_ofx_instance(
+			second_id,
+			second_handle
+		));
+		assert!(quercus_ofx_plugin::node::node_from_identity(second_token).is_none());
+		assert!(std::sync::Arc::ptr_eq(
+			&quercus_ofx_plugin::node::node_from_identity(first_token)
+				.unwrap()
+				.project,
+			&first
+		));
+
+		let suite = quercus_ofx_plugin::suites::param::suite_v1();
+		let name = std::ffi::CString::new("animatedGain").unwrap();
+		let instance_handle = quercus_ofx_plugin::suites::tag::make(
+			&first_instance.value.props as *const quercus_ofx_plugin::property::PropertySet,
+			quercus_ofx_plugin::suites::tag::INSTANCE,
+		);
+		let mut parameter = std::ptr::null_mut();
+		unsafe {
+			assert_eq!(
+				(suite.param_get_handle)(
+					instance_handle,
+					name.as_ptr(),
+					&mut parameter,
+					std::ptr::null_mut(),
+				),
+				0
+			);
+			assert_eq!((suite.param_set_value)(parameter, 0.75_f64), 0);
+		}
+		assert_eq!(
+			first
+				.lock()
+				.unwrap()
+				.graph
+				.get(first_id)
+				.unwrap()
+				.core
+				.standard_value("animatedGain", -1),
+			NodeValue::Float(0.75)
+		);
+		assert_eq!(
+			second
+				.lock()
+				.unwrap()
+				.graph
+				.get(second_id)
+				.unwrap()
+				.core
+				.standard_value("animatedGain", -1),
+			NodeValue::Float(0.0)
+		);
+
+		node_factory::unregister_instance(first_handle.0);
+		node_factory::unregister_instance(second_handle.0);
 		quercus_undo::global::clear().unwrap();
 		Host::global().shutdown();
 	});
@@ -496,9 +626,29 @@ fn user_and_time_change_notifications_reach_plugin() {
 		assert!(
 			log.contains("instanceChanged begin name=gain reason=OfxChangeUserEdited time=1.25")
 		);
-		assert!(log.contains("instanceChanged begin name= reason=OfxChangeTime time=1.25"));
+		assert!(log.contains("instanceChanged begin name=gain reason=OfxChangeTime time=1.25"));
 		assert_eq!(log.matches("reason=OfxChangeUserEdited").count(), 1);
 		assert_eq!(log.matches("reason=OfxChangeTime").count(), 1);
+
+		let gain = instance.value.params.find("gain").unwrap();
+		let gain_handle = quercus_ofx_plugin::suites::tag::make(
+			&gain.props as *const quercus_ofx_plugin::property::PropertySet,
+			quercus_ofx_plugin::suites::tag::PARAM_INSTANCE,
+		);
+		unsafe {
+			assert_eq!(
+				(quercus_ofx_plugin::suites::param::suite_v1().param_set_value)(
+					gain_handle,
+					0.5_f64,
+				),
+				0
+			);
+		}
+		std::fs::write(&marker, "").unwrap();
+		quercus_undo::global::undo().unwrap();
+		let undo_log = std::fs::read_to_string(&marker).expect("undo change trace");
+		assert!(undo_log.contains("name=gain reason=OfxChangeUserEdited"));
+		assert!(!undo_log.contains("reason=OfxChangePluginEdited"));
 
 		unsafe { std::env::remove_var("QUERCUS_TEST_PLUGIN_CHANGE_MARKER") };
 		let _ = std::fs::remove_file(marker);
@@ -507,6 +657,7 @@ fn user_and_time_change_notifications_reach_plugin() {
 			node_id
 		));
 		node_factory::unregister_instance(handle.0);
+		quercus_undo::global::clear().unwrap();
 		Host::global().shutdown();
 	});
 }

@@ -69,7 +69,7 @@ struct ChangeState {
 	dispatching: bool,
 	dispatched: usize,
 	pending: VecDeque<PendingChange>,
-	last_time: Option<f64>,
+	last_times: HashMap<String, f64>,
 }
 
 impl ChangeState {
@@ -78,7 +78,7 @@ impl ChangeState {
 			dispatching: false,
 			dispatched: 0,
 			pending: VecDeque::new(),
-			last_time: None,
+			last_times: HashMap::new(),
 		}
 	}
 }
@@ -1246,6 +1246,7 @@ impl Instance {
 		scale: RenderScale,
 	) -> crate::error::Result<()> {
 		use crate::host::{
+			ACTION_BEGIN_INSTANCE_CHANGED, ACTION_END_INSTANCE_CHANGED,
 			ACTION_INSTANCE_CHANGED, CHANGE_PLUGIN_EDITED, CHANGE_TIME, CHANGE_USER_EDITED,
 			PROP_CHANGE_REASON, PROP_RENDER_SCALE, PROP_TIME,
 		};
@@ -1279,19 +1280,30 @@ impl Instance {
 			&self.props as *const PropertySet,
 			crate::suites::tag::INSTANCE,
 		);
-		let out = PropertySet::new();
-		let stat = unsafe {
-			self.plugin.call_action(
-				ACTION_INSTANCE_CHANGED,
-				inst_handle,
-				Some(&in_args),
-				Some(&out),
-			)
-		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
-			return Err(crate::error::Error::Failed(format!(
-				"instanceChanged failed: {stat}"
-			)));
+		for action in [
+			ACTION_BEGIN_INSTANCE_CHANGED,
+			ACTION_INSTANCE_CHANGED,
+			ACTION_END_INSTANCE_CHANGED,
+		] {
+			let stat = unsafe {
+				self.plugin
+					.call_action(action, inst_handle, Some(&in_args), None)
+			};
+			if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+				if action == ACTION_INSTANCE_CHANGED {
+					unsafe {
+						self.plugin.call_action(
+							ACTION_END_INSTANCE_CHANGED,
+							inst_handle,
+							Some(&in_args),
+							None,
+						);
+					}
+				}
+				return Err(crate::error::Error::Failed(format!(
+					"instanceChanged failed: {stat}"
+				)));
+			}
 		}
 		Ok(())
 	}
@@ -1334,15 +1346,7 @@ impl Instance {
 			state.pending.push_back(event);
 		}
 
-		let result = self.drain_changes(key);
-		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
-		let state = guard.entry(key).or_insert_with(ChangeState::new);
-		state.dispatching = false;
-		state.dispatched = 0;
-		if result.is_err() {
-			state.pending.clear();
-		}
-		result
+		self.drain_changes(key)
 	}
 
 	fn drain_changes(&self, key: usize) -> crate::error::Result<()> {
@@ -1350,21 +1354,30 @@ impl Instance {
 			let event = {
 				let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 				let state = guard.entry(key).or_insert_with(ChangeState::new);
-				state.pending.pop_front()
+				match state.pending.pop_front() {
+					Some(event) => event,
+					None => {
+						state.dispatching = false;
+						state.dispatched = 0;
+						return Ok(());
+					}
+				}
 			};
-			let Some(event) = event else {
-				return Ok(());
-			};
-			self.dispatch_instance_changed(
+			if let Err(error) = self.dispatch_instance_changed(
 				&event.param_name,
 				event.reason,
 				event.time,
 				event.scale,
-			)?;
+			) {
+				self.finish_changes(key);
+				return Err(error);
+			}
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 			let state = guard.entry(key).or_insert_with(ChangeState::new);
 			state.dispatched += 1;
 			if state.dispatched > MAX_CHANGE_DISPATCHES {
+				state.dispatching = false;
+				state.dispatched = 0;
 				return Err(crate::error::Error::Failed(
 					"instanceChanged reentrancy limit reached".into(),
 				));
@@ -1372,19 +1385,30 @@ impl Instance {
 		}
 	}
 
-	/// Notify a time change once for each distinct node time.
-	pub fn time_changed(&self, time: f64, scale: RenderScale) -> crate::error::Result<()> {
+	fn finish_changes(&self, key: usize) {
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.entry(key).or_insert_with(ChangeState::new);
+		state.dispatching = false;
+		state.dispatched = 0;
+	}
+
+	/// Notify a time change once for each distinct parameter and node time.
+	pub fn time_changed(&self, param_name: &str, time: f64, scale: RenderScale) -> crate::error::Result<()> {
 		let key = &self.props as *const _ as usize;
 		{
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 			let state = guard.entry(key).or_insert_with(ChangeState::new);
-			if state.last_time == Some(time) {
+			if state.last_times.get(param_name) == Some(&time) {
 				return Ok(());
 			}
 		}
-		self.instance_changed("", crate::param::ChangeReason::TimeChanged, time, scale)?;
+		self.instance_changed(param_name, crate::param::ChangeReason::TimeChanged, time, scale)?;
 		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
-		guard.entry(key).or_insert_with(ChangeState::new).last_time = Some(time);
+		guard
+			.entry(key)
+			.or_insert_with(ChangeState::new)
+			.last_times
+			.insert(param_name.to_string(), time);
 		Ok(())
 	}
 
