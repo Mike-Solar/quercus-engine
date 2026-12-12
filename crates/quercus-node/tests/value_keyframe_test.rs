@@ -20,7 +20,9 @@ use std::sync::atomic::Ordering;
 
 use quercus_core::Rational;
 use quercus_node::handle::{self, CHandle, RefBox};
-use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeMathError, KeyframeTrack};
+use quercus_node::keyframe::{
+	ExtrapolationMode, Interpolation, Keyframe, KeyframeMathError, KeyframeTrack, TrackBehavior,
+};
 use quercus_node::value::{NodeValue, NodeValueTable, ValueType};
 
 /// NodeValueTable: last-push-wins per type, tag preserved, `get` of an
@@ -515,6 +517,189 @@ fn derivative_rejects_singular_and_non_finite_curves() {
 	assert_eq!(
 		non_finite.derivative_at(Rational::new(1, 2), 0),
 		Err(KeyframeMathError::NonFiniteValue)
+	);
+}
+
+fn linear_track_with_behavior(pre: ExtrapolationMode, post: ExtrapolationMode) -> KeyframeTrack {
+	let mut track = KeyframeTrack::default();
+	track.behavior = TrackBehavior { pre, post };
+	track.set_key(key(0, 0.0));
+	track.set_key(key(1, 1.0));
+	track
+}
+
+#[test]
+fn loop_extrapolation_repeats_values_derivative_and_integral() {
+	let track = linear_track_with_behavior(ExtrapolationMode::Loop, ExtrapolationMode::Loop);
+	assert_eq!(
+		track.value_at(Rational::new(-1, 4)),
+		Some(NodeValue::Float(0.75))
+	);
+	assert_eq!(
+		track.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(0.25))
+	);
+	assert_eq!(
+		track.value_at(Rational::new(2, 1)),
+		Some(NodeValue::Float(0.0))
+	);
+	assert_eq!(track.derivative_at(Rational::new(5, 4), 0), Ok(Some(1.0)));
+	let integral = track
+		.integral(Rational::new(-1, 1), Rational::new(2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((integral - 1.5).abs() < 1e-9);
+	assert_eq!(
+		track.integral(Rational::new(2, 1), Rational::new(-1, 1), 0),
+		Ok(Some(-1.5))
+	);
+}
+
+#[test]
+fn ping_pong_extrapolation_reverses_direction_and_integral() {
+	let track =
+		linear_track_with_behavior(ExtrapolationMode::PingPong, ExtrapolationMode::PingPong);
+	assert_eq!(
+		track.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(0.75))
+	);
+	assert_eq!(track.derivative_at(Rational::new(5, 4), 0), Ok(Some(-1.0)));
+	let integral = track
+		.integral(Rational::new(0, 1), Rational::new(2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!(integral.abs() < 1e-9);
+	let two_cycles = track
+		.integral(Rational::new(0, 1), Rational::new(4, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!(two_cycles.abs() < 1e-9);
+}
+
+#[test]
+fn relative_extrapolation_accumulates_delta_and_integral() {
+	let track =
+		linear_track_with_behavior(ExtrapolationMode::Relative, ExtrapolationMode::Relative);
+	assert_eq!(
+		track.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(1.25))
+	);
+	assert_eq!(
+		track.value_at(Rational::new(-1, 4)),
+		Some(NodeValue::Float(-0.25))
+	);
+	let integral = track
+		.integral(Rational::new(0, 1), Rational::new(2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((integral - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn bezier_extrapolation_reuses_base_curve_math() {
+	let mut track = KeyframeTrack::default();
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Loop,
+		post: ExtrapolationMode::Loop,
+	};
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (1.0 / 3.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-1.0 / 3.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(track.derivative_at(Rational::new(3, 2), 0), Ok(Some(1.5)));
+	let integral = track
+		.integral(Rational::new(0, 1), Rational::new(2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((integral - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn pre_and_post_modes_are_independent() {
+	let track = linear_track_with_behavior(ExtrapolationMode::Hold, ExtrapolationMode::Loop);
+	assert_eq!(
+		track.value_at(Rational::new(-1, 4)),
+		Some(NodeValue::Float(0.0))
+	);
+	assert_eq!(
+		track.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(0.25))
+	);
+	let relative = linear_track_with_behavior(ExtrapolationMode::Relative, ExtrapolationMode::Hold);
+	assert_eq!(
+		relative.value_at(Rational::new(-1, 4)),
+		Some(NodeValue::Float(-0.25))
+	);
+	assert_eq!(
+		relative.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(1.0))
+	);
+}
+
+#[test]
+fn relative_color_offsets_are_component_wise() {
+	let mut track = KeyframeTrack::default();
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::Relative,
+	};
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Color([0.0, 1.0, 2.0, 1.0]),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Color([1.0, 3.0, 5.0, 2.0]),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(
+		track.value_at(Rational::new(2, 1)),
+		Some(NodeValue::Color([2.0, 5.0, 8.0, 3.0]))
+	);
+	let integral = track
+		.integral(Rational::new(0, 1), Rational::new(2, 1), 1)
+		.unwrap()
+		.unwrap();
+	assert!((integral - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn extrapolated_empty_and_single_key_tracks_remain_constant() {
+	let mut empty = KeyframeTrack::default();
+	empty.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Loop,
+		post: ExtrapolationMode::PingPong,
+	};
+	assert_eq!(empty.value_at(Rational::new(-10, 1)), None);
+	let mut single =
+		linear_track_with_behavior(ExtrapolationMode::Relative, ExtrapolationMode::Relative);
+	single.remove_key(Rational::new(1, 1));
+	assert_eq!(
+		single.value_at(Rational::new(100, 1)),
+		Some(NodeValue::Float(0.0))
+	);
+	assert_eq!(
+		single.derivative_at(Rational::new(100, 1), 0),
+		Ok(Some(0.0))
+	);
+	assert_eq!(
+		single.integral(Rational::new(-1, 1), Rational::new(1, 1), 0),
+		Ok(Some(0.0))
 	);
 }
 
