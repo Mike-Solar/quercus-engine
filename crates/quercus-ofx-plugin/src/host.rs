@@ -239,6 +239,8 @@ mod win32 {
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 mod cuda;
+#[cfg(test)]
+pub(crate) use cuda::test_factory;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
 #[cfg(test)]
 pub(crate) use cuda::{CudaTestFactory, CudaTestFactoryGuard};
@@ -830,6 +832,8 @@ pub(crate) const PROP_LABEL: &str = "OfxPropLabel";
 
 /// kOfxImageEffectPropCPURenderSupported
 pub(crate) const PROP_CPU_RENDER_SUPPORTED: &str = "OfxImageEffectPropCPURenderSupported";
+pub(crate) const PROP_RENDER_THREAD_SAFETY: &str = "OfxImageEffectPluginRenderThreadSafety";
+pub(crate) const RENDER_UNSAFE: &str = "OfxImageEffectRenderUnsafe";
 /// kOfxImageEffectPropCudaRenderSupported (ofxGPURender.h:539).
 pub(crate) const PROP_CUDA_RENDER_SUPPORTED: &str = "OfxImageEffectPropCudaRenderSupported";
 /// kOfxImageEffectPropCudaStreamSupported (ofxGPURender.h:572).
@@ -989,6 +993,31 @@ pub(crate) fn overlay_interact_entry(props: &PropertySet) -> Option<EntryPoint> 
 }
 
 impl Plugin {
+	/// Returns the per-effect lock required by `OfxImageEffectRenderUnsafe`.
+	/// The weak registry avoids retaining effect identifiers after unloading.
+	pub(crate) fn render_unsafe_lock(&self) -> Option<Arc<Mutex<()>>> {
+		let is_unsafe = matches!(
+			self.descriptor.props.get(PROP_RENDER_THREAD_SAFETY, 0),
+			Some(Value::String(value)) if value.to_bytes() == RENDER_UNSAFE.as_bytes()
+		);
+		if !is_unsafe {
+			return None;
+		}
+		static LOCKS: std::sync::LazyLock<
+			Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+		> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+		let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(lock) = locks
+			.get(&self.identifier)
+			.and_then(std::sync::Weak::upgrade)
+		{
+			return Some(lock);
+		}
+		let lock = Arc::new(Mutex::new(()));
+		locks.insert(self.identifier.clone(), Arc::downgrade(&lock));
+		Some(lock)
+	}
+
 	/// Calls a plugin action. `handle` depends on the action (the descriptor for
 	/// describe, the instance for render). `in_args`/`out_args` are property sets
 	/// assembled per the OFX spec.
@@ -1696,6 +1725,10 @@ impl Host {
 	/// Returns the host-level CUDA buffer and stream capabilities published to
 	/// plug-ins through the OFX host property set.
 	pub fn cuda_capabilities(&self) -> CudaCapabilities {
+		#[cfg(test)]
+		if let Some(capabilities) = cuda::test_capabilities() {
+			return capabilities;
+		}
 		CudaCapabilities {
 			render: string_prop_is(&self.props, PROP_CUDA_RENDER_SUPPORTED, "true"),
 			stream: string_prop_is(&self.props, PROP_CUDA_STREAM_SUPPORTED, "true"),

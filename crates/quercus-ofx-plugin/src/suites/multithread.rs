@@ -113,13 +113,19 @@ unsafe extern "C" fn multi_thread(
 		let arg = thread_arg as usize;
 		let render_ctx = crate::suites::render_ctx();
 		let current_output = crate::suites::current_output();
+		#[cfg(test)]
+		let cuda_test_factory = crate::host::test_factory();
 		let worker_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		thread::scope(|scope| {
 			for i in 0..n_threads {
 				let worker_failed = worker_failed.clone();
 				let current_output = current_output.clone();
+				#[cfg(test)]
+				let cuda_test_factory = cuda_test_factory;
 				scope.spawn(move || {
 					THREAD_INDEX.with(|t| t.set(Some(i)));
+					#[cfg(test)]
+					let _cuda_test_factory = cuda_test_factory.map(crate::host::CudaTestFactoryGuard::new);
 					crate::suites::set_render_ctx(render_ctx);
 					crate::suites::set_current_output(current_output.clone());
 					let _cuda_action = if render_ctx.is_some_and(|ctx| ctx.cuda_enabled) {

@@ -203,6 +203,7 @@ impl Instance {
 			.is_some()
 	}
 
+	#[cfg(test)]
 	fn cuda_stream_for_action(
 		&self,
 		fallback: Option<*mut std::ffi::c_void>,
@@ -827,7 +828,6 @@ impl Instance {
 		output: std::sync::Arc<crate::image::CudaImage>,
 		cuda_stream: Option<*mut std::ffi::c_void>,
 	) -> crate::error::Result<()> {
-		let cuda_stream = self.cuda_stream_for_action(cuda_stream);
 		self.render_with_backing(
 			time,
 			scale,
@@ -846,7 +846,6 @@ impl Instance {
 		output: std::sync::Arc<crate::image::CudaImage>,
 		cuda_stream: Option<*mut std::ffi::c_void>,
 	) -> crate::error::Result<()> {
-		let cuda_stream = self.cuda_stream_for_action(cuda_stream);
 		self.render_with_backing_locked(
 			time,
 			scale,
@@ -884,6 +883,22 @@ impl Instance {
 		if self.sequence_mode().is_some_and(|active| active != mode) {
 			return Err(crate::error::Error::State);
 		}
+		let (cuda_stream, _retained_cuda_stream) = if mode == RenderMode::Cuda {
+			let sequence = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+			match sequence.as_ref() {
+				Some(sequence) => (
+					sequence.stream.as_ref().map(|stream| stream.raw()),
+					sequence.stream.clone(),
+				),
+				None => (cuda_stream, None),
+			}
+		} else {
+			(cuda_stream, None)
+		};
+		let unsafe_render_lock = self.plugin.render_unsafe_lock();
+		let _unsafe_render_guard = unsafe_render_lock
+			.as_ref()
+			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
 		let in_args = Self::render_in_args(time, scale, window, mode, cuda_stream);
 
 		// facade cancel flag: the render entry short-circuits immediately
@@ -955,13 +970,12 @@ impl Instance {
 	/// GL render action (M11 §4; the GL mode of ofxGPURender.h's Render
 	/// action). Coexists with [`Instance::render`] (CPU).
 	///
-	/// Preconditions (honored by the render driver): the caller has already
-	/// made the `renderer`'s GL context current (ofxGPURender.h "OpenGL
-	/// Current Context": the host only requires a current context during
-	/// Render/Begin/EndSequenceRender/Attach/Detach — this implementation's
-	/// convention is that quercusrender's PluginJob path does so on entry),
-	/// and `output_texture` is already attached as the renderer's output
-	/// target (equivalent to C++ `PluginRenderer::attach_output_texture`).
+	/// The public entry acquires the host GL context after `render_lock`,
+	/// matching the render driver's lock order; callers must not hold a
+	/// `GlGuard` while invoking it. The internal locked variant instead
+	/// requires the caller to hold that context already. `output_texture` is
+	/// attached as the renderer's output target (equivalent to C++
+	/// `PluginRenderer::attach_output_texture`).
 	/// `output_gl_texture` is the real GL texture name the host created for
 	/// the output frame (in GL mode clipLoadTexture(Output)'s
 	/// OpenGLTextureIndex uses it); None = CPU fallback semantics.
@@ -988,6 +1002,10 @@ impl Instance {
 		output_gl_texture: Option<i32>,
 	) -> crate::error::Result<()> {
 		let _lock = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		// Match the driver's lock order: instance first, then the process-wide
+		// GL context. Callers must not hold a `GlGuard` across this public call.
+		#[cfg(not(test))]
+		let _gl_guard = crate::gl_bridge::acquire()?;
 		self.render_gl_locked(
 			time,
 			scale,
@@ -1015,6 +1033,10 @@ impl Instance {
 		{
 			return Err(crate::error::Error::State);
 		}
+		let unsafe_render_lock = self.plugin.render_unsafe_lock();
+		let _unsafe_render_guard = unsafe_render_lock
+			.as_ref()
+			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
 		let in_args = Self::render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1450,13 +1472,11 @@ impl Instance {
 		if self.sequence_mode() != Some(mode) {
 			return Err(crate::error::Error::State);
 		}
-		let sequence = self
-			.cuda_sequence
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.take()
-			.expect("active sequence mode was checked");
-		let cuda_stream = sequence.stream.as_ref().map(|stream| stream.raw());
+		let sequence = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		let sequence_ref = sequence.as_ref().expect("active sequence mode was checked");
+		let retained_stream = sequence_ref.stream.clone();
+		let cuda_stream = retained_stream.as_ref().map(|stream| stream.raw());
+		drop(sequence);
 		let _cuda_action = if mode == RenderMode::Cuda {
 			crate::host::CudaActionContext::optional()?
 		} else {
@@ -1470,6 +1490,10 @@ impl Instance {
 			self.plugin
 				.call_action(ACTION_END_SEQUENCE, inst_handle, Some(&in_args), Some(&out))
 		};
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.take();
 		self.sequence_range
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())

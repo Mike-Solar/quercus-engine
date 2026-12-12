@@ -77,8 +77,10 @@ fn shared_runtime() -> Option<Arc<CudaRuntime>> {
 
 /// Keeps the shared primary context current for one OFX action on this thread.
 pub(crate) struct CudaActionContext {
-	runtime: Arc<CudaRuntime>,
+	runtime: Option<Arc<CudaRuntime>>,
 	previous: *mut c_void,
+	#[cfg(test)]
+	test_factory: Option<CudaTestFactory>,
 }
 
 impl CudaActionContext {
@@ -101,14 +103,25 @@ impl CudaActionContext {
 				return Err(Error::Failed("failed to activate the CUDA context".into()));
 			}
 			Ok(Self {
-				runtime: runtime.clone(),
+				runtime: Some(runtime.clone()),
 				previous,
+				#[cfg(test)]
+				test_factory: None,
 			})
 		}
 	}
 
 	/// Allows CPU-only tests to exercise the action path without a driver.
 	pub(crate) fn optional() -> Result<Option<Self>> {
+		#[cfg(test)]
+		if let Some(factory) = test_factory() {
+			(factory.activate)()?;
+			return Ok(Some(Self {
+				runtime: None,
+				previous: ptr::null_mut(),
+				test_factory: Some(factory),
+			}));
+		}
 		if shared_runtime().is_none() {
 			return Ok(None);
 		}
@@ -116,14 +129,23 @@ impl CudaActionContext {
 	}
 
 	pub(crate) fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()> {
-		self.runtime.synchronize(stream)
+		if let Some(runtime) = &self.runtime {
+			return runtime.synchronize(stream);
+		}
+		#[cfg(test)]
+		if let Some(factory) = self.test_factory {
+			return (factory.synchronize)(stream);
+		}
+		Ok(())
 	}
 }
 
 impl Drop for CudaActionContext {
 	fn drop(&mut self) {
-		unsafe {
-			(self.runtime.api.ctx_set_current)(self.previous);
+		if let Some(runtime) = &self.runtime {
+			unsafe {
+				(runtime.api.ctx_set_current)(self.previous);
+			}
 		}
 	}
 }
@@ -134,7 +156,7 @@ pub(super) fn detect() -> CudaCapabilities {
 
 /// Host-owned CUDA stream passed to a plug-in as `kOfxImageEffectPropCudaStream`.
 pub(crate) struct CudaStream {
-	runtime: Arc<CudaRuntime>,
+	runtime: Option<Arc<CudaRuntime>>,
 	raw: *mut c_void,
 }
 
@@ -144,6 +166,11 @@ unsafe impl Sync for CudaStream {}
 impl CudaStream {
 	/// Creates a stream only when the shared runtime negotiated stream support.
 	pub(crate) fn new() -> Result<Option<Arc<Self>>> {
+		#[cfg(test)]
+		if let Some(factory) = test_factory() {
+			return (factory.stream_create)()
+				.map(|raw| raw.map(|raw| Arc::new(Self { runtime: None, raw })));
+		}
 		let Some(runtime) = shared_runtime() else {
 			return Ok(None);
 		};
@@ -160,7 +187,10 @@ impl CudaStream {
 			return Err(Error::Failed("CUDA stream creation failed".into()));
 		}
 		drop(_guard);
-		Ok(Some(Arc::new(Self { runtime, raw })))
+		Ok(Some(Arc::new(Self {
+			runtime: Some(runtime),
+			raw,
+		})))
 	}
 
 	pub(crate) fn raw(&self) -> *mut c_void {
@@ -170,9 +200,12 @@ impl CudaStream {
 
 impl Drop for CudaStream {
 	fn drop(&mut self) {
-		let _ = self.runtime.synchronize(Some(self.raw));
-		if let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) {
-			if let Some(destroy) = self.runtime.api.stream_destroy {
+		let Some(runtime) = &self.runtime else {
+			return;
+		};
+		let _ = runtime.synchronize(Some(self.raw));
+		if let Ok(_guard) = CudaActionContext::from_runtime(runtime) {
+			if let Some(destroy) = runtime.api.stream_destroy {
 				unsafe {
 					destroy(self.raw);
 				}
@@ -198,46 +231,50 @@ pub(crate) struct CudaBuffer {
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct CudaTestFactory {
+	pub capabilities: CudaCapabilities,
+	pub activate: fn() -> Result<()>,
 	pub from_bytes: fn(&[u8]) -> Arc<dyn CudaMemory>,
-	pub zeroed: fn(usize) -> Arc<dyn CudaMemory>,
+	pub zeroed: fn(usize, Option<*mut c_void>) -> Arc<dyn CudaMemory>,
+	pub synchronize: fn(Option<*mut c_void>) -> Result<()>,
+	pub stream_create: fn() -> Result<Option<*mut c_void>>,
 }
 
 #[cfg(test)]
-static TEST_FACTORY: std::sync::Mutex<Option<CudaTestFactory>> = std::sync::Mutex::new(None);
-#[cfg(test)]
-static TEST_FACTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+	static TEST_FACTORY: std::cell::RefCell<Option<CudaTestFactory>> =
+		const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 pub(crate) struct CudaTestFactoryGuard {
 	previous: Option<CudaTestFactory>,
-	_lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 #[cfg(test)]
 impl CudaTestFactoryGuard {
 	pub(crate) fn new(factory: CudaTestFactory) -> Self {
-		let lock = TEST_FACTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-		let previous = TEST_FACTORY
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.replace(factory);
-		Self {
-			previous,
-			_lock: Some(lock),
-		}
+		let previous = TEST_FACTORY.with(|current| current.replace(Some(factory)));
+		Self { previous }
 	}
 }
 
 #[cfg(test)]
 impl Drop for CudaTestFactoryGuard {
 	fn drop(&mut self) {
-		*TEST_FACTORY.lock().unwrap_or_else(|e| e.into_inner()) = self.previous;
+		TEST_FACTORY.with(|current| {
+			current.replace(self.previous);
+		});
 	}
 }
 
 #[cfg(test)]
-fn test_factory() -> Option<CudaTestFactory> {
-	*TEST_FACTORY.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn test_factory() -> Option<CudaTestFactory> {
+	TEST_FACTORY.with(|current| *current.borrow())
+}
+
+#[cfg(test)]
+pub(super) fn test_capabilities() -> Option<CudaCapabilities> {
+	test_factory().map(|factory| factory.capabilities)
 }
 
 unsafe impl Send for CudaBuffer {}
@@ -248,7 +285,7 @@ impl CudaBuffer {
 	pub(crate) fn zeroed(size: usize, stream: Option<*mut c_void>) -> Result<Arc<dyn CudaMemory>> {
 		#[cfg(test)]
 		if let Some(factory) = test_factory() {
-			return Ok((factory.zeroed)(size));
+			return Ok((factory.zeroed)(size, stream));
 		}
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
@@ -261,17 +298,14 @@ impl CudaBuffer {
 		if status != 0 {
 			return Err(Error::NoMem);
 		}
-		// Use the asynchronous driver entry plus an explicit context sync. Some
-		// drivers reject the synchronous memset even with the correct context
-		// current, while this path is also compatible with OFX stream semantics.
-		let cleared = unsafe {
-			(runtime.api.mem_set_d32_async)(ptr, 0, allocation_size / 4, ptr::null_mut())
-		};
-		let status = if cleared != 0 {
-			cleared
-		} else {
+		// Streamed output initialization is ordered before the plug-in's work on
+		// that same stream. Only the no-stream path needs an explicit wait here.
+		let raw_stream = stream.unwrap_or(ptr::null_mut());
+		let cleared =
+			unsafe { (runtime.api.mem_set_d32_async)(ptr, 0, allocation_size / 4, raw_stream) };
+		if cleared == 0 && stream.is_none() {
 			match runtime.synchronize(stream) {
-				Ok(()) => 0,
+				Ok(()) => {}
 				Err(err) => {
 					unsafe {
 						(runtime.api.mem_free)(ptr);
@@ -279,13 +313,13 @@ impl CudaBuffer {
 					return Err(err);
 				}
 			}
-		};
-		if status != 0 {
+		}
+		if cleared != 0 {
 			unsafe {
 				(runtime.api.mem_free)(ptr);
 			}
 			return Err(Error::Failed(format!(
-				"CUDA device-memory initialization failed: {status}"
+				"CUDA device-memory initialization failed: {cleared}"
 			)));
 		}
 		drop(_guard);

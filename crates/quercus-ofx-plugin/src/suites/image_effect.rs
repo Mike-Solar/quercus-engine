@@ -136,14 +136,29 @@ fn register_image(backing: ImageBacking) -> *mut c_void {
 /// its action. This is a defensive cleanup, not permission for plug-ins to
 /// retain image handles beyond the action lifetime required by OFX.
 pub(crate) fn purge_leftovers_for(owner: u64) {
-	LIVE_IMAGES
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.retain(|_, image| image.owner != owner);
-	RETIRED_IMAGES
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.retain(|(image_owner, _)| *image_owner != owner);
+	let leftovers = {
+		let mut live = LIVE_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+		let handles = live
+			.iter()
+			.filter_map(|(handle, image)| (image.owner == owner).then_some(*handle))
+			.collect::<Vec<_>>();
+		handles
+			.into_iter()
+			.filter_map(|handle| live.remove(&handle))
+			.collect::<Vec<_>>()
+	};
+	let retired = {
+		let mut retired = RETIRED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+		let (expired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *retired)
+			.into_iter()
+			.partition(|(image_owner, _)| *image_owner == owner);
+		*retired = kept;
+		expired
+	};
+	// CUDA destruction can enter the driver. Never run it while holding either
+	// global image-table lock.
+	drop(leftovers);
+	drop(retired);
 }
 
 /// Common entry template: wraps a possibly panicking closure into an OFX status code.
@@ -491,13 +506,24 @@ unsafe extern "C" fn clip_release_image(image: *mut c_void) -> c_int {
 			return Err(status::ERR_BAD_HANDLE);
 		}
 		let addr = tag::strip(image) as usize;
-		let mut live = LIVE_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-		match live.remove(&addr) {
+		let image = LIVE_IMAGES
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&addr);
+		match image {
 			Some(image) => {
-				RETIRED_IMAGES
-					.lock()
-					.unwrap_or_else(|e| e.into_inner())
-					.push((image.owner, image._backing));
+				let retain_for_action = matches!(image._backing, ImageBacking::Cuda(_))
+					&& crate::suites::render_ctx()
+						.is_some_and(|ctx| ctx.cuda_enabled && ctx.id == image.owner);
+				if retain_for_action {
+					RETIRED_IMAGES
+						.lock()
+						.unwrap_or_else(|e| e.into_inner())
+						.push((image.owner, image._backing));
+				}
+				// CPU and out-of-action images have no asynchronous users and are
+				// dropped immediately. CUDA images released by the current action
+				// stay alive until its stream has synchronized.
 				Ok(())
 			}
 			None => Err(status::ERR_BAD_HANDLE),
@@ -892,7 +918,10 @@ mod tests {
 		})
 	}
 
-	fn fake_zeroed(size: usize) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+	fn fake_zeroed(
+		size: usize,
+		_stream: Option<*mut std::ffi::c_void>,
+	) -> std::sync::Arc<dyn crate::host::CudaMemory> {
 		std::sync::Arc::new(CountedCudaMemory {
 			bytes: vec![0; size],
 			drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -945,8 +974,15 @@ mod tests {
 	#[test]
 	fn worker_threads_fetch_cpu_and_cuda_backed_images() {
 		let _factory = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
+			capabilities: crate::host::CudaCapabilities {
+				render: true,
+				stream: false,
+			},
+			activate: || Ok(()),
 			from_bytes: fake_from_bytes,
 			zeroed: fake_zeroed,
+			synchronize: |_| Ok(()),
+			stream_create: || Ok(None),
 		});
 		let source = crate::clip::ClipInstance::from_descriptor(
 			&crate::descriptor::ClipDescriptor::new("Source"),
@@ -1002,6 +1038,13 @@ mod tests {
 	#[test]
 	fn cuda_image_handles_balance_backing_on_release_and_purge() {
 		let (backing, drops) = counted_cuda_backing();
+		crate::suites::set_render_ctx(Some(crate::suites::RenderCtx {
+			id: 42,
+			time: 0.0,
+			scale: RenderScale { x: 1.0, y: 1.0 },
+			range: OfxRangeD::default(),
+			cuda_enabled: true,
+		}));
 		let first = register_image(backing.clone());
 		let second = register_image(backing.clone());
 		drop(backing);
@@ -1010,15 +1053,41 @@ mod tests {
 			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
 			assert_eq!((suite_v1().clip_release_image)(second), status::OK);
 			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
-			purge_leftovers_for(0);
+			purge_leftovers_for(42);
 			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 		}
+		crate::suites::set_render_ctx(None);
 
 		let (backing, drops) = counted_cuda_backing();
 		let leaked = register_image(backing);
 		assert!(!leaked.is_null());
 		purge_leftovers_for(0);
 		assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+	}
+
+	#[test]
+	fn release_drops_cpu_images_instead_of_retiring_them() {
+		let image = std::sync::Arc::new(Image::allocate(
+			crate::image::BitDepth::Float,
+			crate::image::Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: 1.0,
+				y2: 1.0,
+			},
+		));
+		let handle = register_image(ImageBacking::Cpu(image.clone()));
+		assert_eq!(std::sync::Arc::strong_count(&image), 2);
+		unsafe {
+			assert_eq!((suite_v1().clip_release_image)(handle), status::OK);
+		}
+		assert_eq!(std::sync::Arc::strong_count(&image), 1);
+		assert!(RETIRED_IMAGES
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.all(|(_, backing)| !matches!(backing, ImageBacking::Cpu(_))));
 	}
 
 	#[test]
