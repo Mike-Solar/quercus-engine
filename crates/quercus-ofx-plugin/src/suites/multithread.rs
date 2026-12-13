@@ -125,7 +125,10 @@ unsafe extern "C" fn multi_thread(
 				scope.spawn(move || {
 					THREAD_INDEX.with(|t| t.set(Some(i)));
 					#[cfg(test)]
-					let _cuda_test_factory = cuda_test_factory.map(crate::host::CudaTestFactoryGuard::new);
+					let _cuda_test_factory = match cuda_test_factory {
+						Some(factory) => Some(crate::host::CudaTestFactoryGuard::new(factory)),
+						None => None,
+					};
 					crate::suites::set_render_ctx(render_ctx);
 					crate::suites::set_current_output(current_output.clone());
 					let _cuda_action = if render_ctx.is_some_and(|ctx| ctx.cuda_enabled) {

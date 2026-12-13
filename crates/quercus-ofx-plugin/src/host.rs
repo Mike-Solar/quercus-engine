@@ -472,15 +472,17 @@ impl CudaApi {
 			}
 			let source = 0x1234_5678_u32;
 			let mut roundtrip = 0_u32;
-			let copied = (self.memcpy_htod)(
+			let uploaded = (self.memcpy_htod)(
 				device_ptr,
 				&source as *const u32 as *const c_void,
 				mem::size_of::<u32>(),
-			) == 0 && (self.memcpy_dtoh)(
+			) == 0;
+			let downloaded = (self.memcpy_dtoh)(
 				&mut roundtrip as *mut u32 as *mut c_void,
 				device_ptr,
 				mem::size_of::<u32>(),
 			) == 0;
+			let copied = uploaded && downloaded;
 			let freed = (self.mem_free)(device_ptr) == 0;
 			copied && roundtrip == source && freed
 		}
