@@ -1049,8 +1049,14 @@ fn build_core_color_and_combo_property_tables() {
 		prop_values(tint, "color_semantic"),
 		vec![NodeValue::Text("color".into())]
 	);
-	assert_eq!(prop_values(tint, "min"), vec![NodeValue::Float(0.0)]);
-	assert_eq!(prop_values(tint, "max"), vec![NodeValue::Float(1.0)]);
+	assert_eq!(
+		prop_values(tint, "min"),
+		vec![NodeValue::Color([0.0, 0.0, 0.0, 1.0])]
+	);
+	assert_eq!(
+		prop_values(tint, "max"),
+		vec![NodeValue::Color([1.0, 1.0, 1.0, 1.0])]
+	);
 	assert_eq!(
 		prop_values(tint, "tooltip"),
 		vec![NodeValue::Text("Pick me".into())]

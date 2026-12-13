@@ -931,10 +931,7 @@ fn instance_changed_reentrant_edit_is_queued() {
 		vec![],
 	);
 	let param = inst.params.find("gain").unwrap();
-	crate::suites::param::register_param_owner(
-		&param.props as *const _ as usize,
-		&inst.props as *const _ as usize,
-	);
+	crate::suites::param::register_param_owner(&param.props as *const _ as usize, &inst);
 	inst.instance_changed("gain", ChangeReason::PluginEdited, 0.0, scale())
 		.unwrap();
 	assert_eq!(REENTRANT_CALLS.load(Ordering::SeqCst), 2);
@@ -1005,6 +1002,41 @@ fn concurrent_instance_changed_does_not_drop_queued_events() {
 		worker.join().unwrap();
 	}
 	assert_eq!(CONCURRENT_CHANGED_CALLS.load(Ordering::SeqCst), 4 * 8);
+}
+
+#[test]
+fn change_drain_allows_64_and_recovers_after_aborted_queues() {
+	CONCURRENT_CHANGED_CALLS.store(0, Ordering::SeqCst);
+	let inst = make_instance(entry_count_concurrent_changes, vec![]);
+	let key = &inst.props as *const _ as usize;
+	let event = |index| PendingChange {
+		param_name: format!("param-{index}"),
+		reason: ChangeReason::PluginEdited,
+		time: 0.0,
+		scale: scale(),
+	};
+	{
+		let mut guard = changes().lock().unwrap();
+		let state = guard.entry(key).or_insert_with(ChangeState::new);
+		state.dispatching = true;
+		state.pending = (0..64).map(event).collect();
+	}
+	inst.drain_changes(key).unwrap();
+	assert_eq!(CONCURRENT_CHANGED_CALLS.load(Ordering::SeqCst), 64);
+	{
+		let mut guard = changes().lock().unwrap();
+		let state = guard.entry(key).or_insert_with(ChangeState::new);
+		state.dispatching = true;
+		state.pending = (0..65).map(event).collect();
+	}
+	assert!(inst.drain_changes(key).is_err());
+	assert!(changes().lock().unwrap()[&key].pending.is_empty());
+	assert!(inst
+		.instance_changed("bad\0name", ChangeReason::PluginEdited, 0.0, scale())
+		.is_err());
+	inst.instance_changed("valid", ChangeReason::PluginEdited, 0.0, scale())
+		.unwrap();
+	assert_eq!(CONCURRENT_CHANGED_CALLS.load(Ordering::SeqCst), 129);
 }
 
 unsafe extern "C" fn overlay_default(

@@ -131,10 +131,41 @@ pub fn unregister_instance(id: u64) {
 /// This only refreshes the local parameter mirror; it never creates an undo
 /// command or calls back into the plugin.
 pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
-	sync_ofx_node_instance_changes(project, node_id).is_some()
+	let Some(instance) = instance_from_node(&project, node_id) else {
+		return false;
+	};
+	let Ok(_guard) = instance.value.render_lock.try_lock() else {
+		return false;
+	};
+	sync_ofx_node_instance_changes_unlocked(project, node_id).is_some()
 }
 
 pub(crate) fn sync_ofx_node_instance_changes(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Option<Vec<String>> {
+	let instance = instance_from_node(&project, node_id)?;
+	let _guard = instance.value.render_lock.lock().ok()?;
+	sync_ofx_node_instance_changes_unlocked(project, node_id)
+}
+
+fn instance_from_node(
+	project: &Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Option<Arc<RefBox<Instance>>> {
+	let handle = {
+		let guard = project.lock().ok()?;
+		guard
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+	};
+	instance_from_id(handle?.0)
+}
+
+pub(crate) fn sync_ofx_node_instance_changes_unlocked(
 	project: Arc<Mutex<Project>>,
 	node_id: NodeId,
 ) -> Option<Vec<String>> {
@@ -152,6 +183,11 @@ pub(crate) fn sync_ofx_node_instance_changes(
 	let entry = guard.graph.get(node_id)?;
 	let mut changed = Vec::new();
 	for param in &instance.value.params.params {
+		if let Some(input) = entry.core.get_input(&param.def.name) {
+			if sync_metadata_properties(param, input) && !changed.contains(&param.def.name) {
+				changed.push(param.def.name.clone());
+			}
+		}
 		let node_value = entry.core.standard_value(&param.def.name, -1);
 		if let Some(value) = param.value_from_node_value(&node_value) {
 			if param.get() != value {
@@ -167,13 +203,153 @@ pub(crate) fn sync_ofx_node_instance_changes(
 				}
 			}
 		}
-		let track = entry.core.keyframe_track(&param.def.name, -1).cloned();
+		let track = entry
+			.core
+			.keyframe_track(&param.def.name, -1)
+			.cloned()
+			.filter(|track| !track.keys().is_empty());
 		if param.animation_track() != track && !changed.contains(&param.def.name) {
 			changed.push(param.def.name.clone());
 		}
 		param.set_animation_track(track);
 	}
 	Some(changed)
+}
+
+fn property_values_equal(left: &[PropValue], right: &[PropValue]) -> bool {
+	left.len() == right.len()
+		&& left
+			.iter()
+			.zip(right)
+			.all(|(left, right)| match (left, right) {
+				(PropValue::Int(left), PropValue::Int(right)) => left == right,
+				(PropValue::Double(left), PropValue::Double(right)) => {
+					left.to_bits() == right.to_bits()
+				}
+				(PropValue::String(left), PropValue::String(right)) => {
+					left.as_bytes() == right.as_bytes()
+				}
+				(PropValue::Pointer(left), PropValue::Pointer(right)) => left == right,
+				_ => false,
+			})
+}
+
+fn replace_property(props: &PropertySet, name: &str, values: Vec<PropValue>) -> bool {
+	let current = props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == name)
+		.map(|property| property.values);
+	if current
+		.as_deref()
+		.is_some_and(|current| property_values_equal(current, &values))
+		|| (current.is_none() && values.is_empty())
+	{
+		return false;
+	}
+	props.define(name, values);
+	true
+}
+
+fn string_property(text: &str) -> Vec<PropValue> {
+	vec![PropValue::String(CString::new(text).unwrap_or_default())]
+}
+
+fn sync_metadata_properties(param: &crate::param::ParamInstance, input: &Input) -> bool {
+	let mut changed = false;
+	changed |= replace_property(
+		&param.props,
+		ofx::P_SECRET,
+		vec![PropValue::Int(
+			(input.flags & input_flags::HIDDEN != 0) as i32,
+		)],
+	);
+	let enabled = input
+		.properties
+		.iter()
+		.find(|(name, _)| name == "enabled")
+		.is_none_or(|(_, value)| !matches!(value, NodeValue::Boolean(false)));
+	changed |= replace_property(
+		&param.props,
+		ofx::P_ENABLED,
+		vec![PropValue::Int(enabled as i32)],
+	);
+	changed |= replace_property(
+		&param.props,
+		ofx::PROP_LABEL,
+		string_property(&input.display_name),
+	);
+	let hint = input
+		.properties
+		.iter()
+		.find(|(name, _)| name == "tooltip")
+		.and_then(|(_, value)| match value {
+			NodeValue::Text(text) => Some(text.as_str()),
+			_ => None,
+		})
+		.unwrap_or("");
+	changed |= replace_property(&param.props, ofx::P_HINT, string_property(hint));
+
+	for (property_name, input_name) in [
+		(ofx::P_MIN, "min"),
+		(ofx::P_MAX, "max"),
+		(ofx::P_DISPLAY_MIN, "display_min"),
+		(ofx::P_DISPLAY_MAX, "display_max"),
+	] {
+		let value = input
+			.properties
+			.iter()
+			.find(|(name, _)| name == input_name)
+			.map(|(_, value)| value);
+		let values = match value {
+			Some(NodeValue::Int(value)) => vec![PropValue::Int(*value as i32)],
+			Some(value) => value
+				.split_into_tracks(value.value_type())
+				.iter()
+				.map(|component| PropValue::Double(component.to_double()))
+				.collect(),
+			None => Vec::new(),
+		};
+		changed |= replace_property(&param.props, property_name, values);
+	}
+
+	let labels = input
+		.properties
+		.iter()
+		.filter(|(name, _)| name == "combo_option")
+		.filter_map(|(_, value)| match value {
+			NodeValue::Text(text) => Some(string_property(text)),
+			_ => None,
+		})
+		.flatten()
+		.collect::<Vec<_>>();
+	let values = input
+		.properties
+		.iter()
+		.filter(|(name, _)| name == "combo_value")
+		.filter_map(|(_, value)| match value {
+			NodeValue::Text(text) => Some(string_property(text)),
+			_ => None,
+		})
+		.flatten()
+		.collect::<Vec<_>>();
+	let values = if values.is_empty() {
+		labels.clone()
+	} else {
+		values
+	};
+	changed |= replace_property(&param.props, ofx::P_CHOICE_OPTION, labels.clone());
+	changed |= replace_property(&param.props, ofx::P_CHOICE_ENUM, values);
+	if param.props.dimension(ofx::P_CHOICE_ORDER) > 0 {
+		changed |= replace_property(
+			&param.props,
+			ofx::P_CHOICE_ORDER,
+			(0..labels.len())
+				.map(|index| PropValue::Int(index as i32))
+				.collect(),
+		);
+	}
+	changed
 }
 
 /// Current registration count (tests/diagnostics).
@@ -467,7 +643,11 @@ pub(crate) fn numeric_input_property(
 			double(0),
 			double(1),
 			double(2),
-			double(3),
+			if props.get(name, 3).is_some() {
+				double(3)
+			} else {
+				1.0
+			},
 		])),
 		_ => None,
 	}
@@ -485,7 +665,11 @@ pub(crate) fn choice_input_properties(
 	for index in 0..props.dimension(ofx::P_CHOICE_ENUM) {
 		option_values.push(prop_str(props, ofx::P_CHOICE_ENUM, index));
 	}
-	if option_labels.is_empty() && !option_values.is_empty() {
+	let option_labels_defined = props
+		.snapshot()
+		.iter()
+		.any(|property| property.name == ofx::P_CHOICE_OPTION);
+	if option_labels.is_empty() && !option_values.is_empty() && !option_labels_defined {
 		option_labels = option_values.clone();
 	}
 	if option_values.is_empty() && !option_labels.is_empty() {
@@ -841,6 +1025,25 @@ fn build_core(inst: &Instance) -> NodeCore {
 				.push(("ui_page".to_string(), NodeValue::Text(page.clone())));
 		}
 
+		for (key, property) in [
+			("min", ofx::P_MIN),
+			("max", ofx::P_MAX),
+			("display_min", ofx::P_DISPLAY_MIN),
+			("display_max", ofx::P_DISPLAY_MAX),
+		] {
+			if def.props.dimension(property) > 0 {
+				if let Some(value) = numeric_input_property(&def.props, property, value_type) {
+					input.properties.push((key.to_string(), value));
+				}
+			}
+		}
+		let hint = prop_str(&def.props, ofx::P_HINT, 0);
+		if !hint.is_empty() {
+			input
+				.properties
+				.push(("tooltip".to_string(), NodeValue::Text(hint)));
+		}
+
 		// Parametric-specific properties (consumer = inspector curve editor;
 		// values moved over from the OfxParametricParameterSuite property
 		// table):
@@ -887,21 +1090,6 @@ fn build_core(inst: &Instance) -> NodeCore {
 				"color_semantic".to_string(),
 				NodeValue::Text(semantic.to_string()),
 			));
-			// display min/max taken from dimension 0 (plugin.cpp:418-424).
-			input.properties.push((
-				"min".to_string(),
-				NodeValue::Float(prop_double(&def.props, ofx::P_DISPLAY_MIN, 0)),
-			));
-			input.properties.push((
-				"max".to_string(),
-				NodeValue::Float(prop_double(&def.props, ofx::P_DISPLAY_MAX, 0)),
-			));
-			let hint = prop_str(&def.props, ofx::P_HINT, 0);
-			if !hint.is_empty() {
-				input
-					.properties
-					.push(("tooltip".to_string(), NodeValue::Text(hint)));
-			}
 		}
 
 		if matches!(value_type, ValueType::Combo | ValueType::StrCombo) {
@@ -1316,6 +1504,9 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
 		crate::node::install_graph_lifecycle_observer();
+		quercus_node::nodes::plugin::set_plugin_destructor(Some(Arc::new(
+			crate::node::destroy_ofx_instance,
+		)));
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
 		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
 			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),

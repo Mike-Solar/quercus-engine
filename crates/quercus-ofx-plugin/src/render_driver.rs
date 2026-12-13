@@ -330,23 +330,23 @@ pub fn render_frame(
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 	apply_param_overrides(inst, &job.values);
 	let mut time_params: Vec<&str> = Vec::new();
-	for name in job
-		.values
-		.iter()
-		.map(|(name, _)| name.as_str())
-		.chain(job.animations.iter().map(|(name, _)| name.as_str()))
-	{
-		if !time_params.contains(&name) {
+	for (name, track) in &job.animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
 			time_params.push(name);
 		}
 	}
-	if time_params.is_empty() {
-		if let Some(param) = inst.params.params.first() {
-			time_params.push(&param.def.name);
-		}
-	}
 	for param_name in time_params {
-		inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })?;
+		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
+		{
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+		}
 	}
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
@@ -955,14 +955,14 @@ fn apply_param_overrides(inst: &Instance, values: &[(String, crate::node::Value)
 			if let crate::param::ParamValue::Double(d, 1) = &mut pv {
 				if d[0].is_nan() || d[0].is_infinite() {
 					eprintln!("[PLUGIN] NaN/Inf in double param {key} replacing with default");
-					d[0] = prop_double(&p.def.props, crate::param::P_DEFAULT, 0);
+					d[0] = prop_double(&p.props, crate::param::P_DEFAULT, 0);
 				}
-				if let Some(Value::Double(min)) = p.def.props.get(crate::param::P_MIN, 0) {
+				if let Some(Value::Double(min)) = p.props.get(crate::param::P_MIN, 0) {
 					if d[0] < min {
 						d[0] = min;
 					}
 				}
-				if let Some(Value::Double(max)) = p.def.props.get(crate::param::P_MAX, 0) {
+				if let Some(Value::Double(max)) = p.props.get(crate::param::P_MAX, 0) {
 					if d[0] > max {
 						d[0] = max;
 					}

@@ -70,10 +70,13 @@ fn worker_binary() -> Option<PathBuf> {
 		let path = PathBuf::from(path);
 		return path.is_file().then_some(path);
 	}
-	let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-	["debug/quercus-worker", "release/quercus-worker"]
+	let target = env::var_os("CARGO_TARGET_DIR")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+	let binary = format!("quercus-worker{}", env::consts::EXE_SUFFIX);
+	["debug", "release"]
 		.into_iter()
-		.map(|relative| target.join(relative))
+		.map(|profile| target.join(profile).join(&binary))
 		.find(|path| path.is_file())
 }
 

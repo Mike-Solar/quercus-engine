@@ -8,8 +8,3 @@ __pycache__/
 
 *.profraw
 *.profdata
-
-/Untitled
-/nvim.log
-/.ai/mcp/mcp.json
-/docs/tmp/

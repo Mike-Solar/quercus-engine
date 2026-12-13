@@ -189,7 +189,10 @@ pub unsafe extern "C" fn quercus_storage_open(
 	let arc = unsafe { nodeutil::project_arc(&result.project) }.ok();
 	nodeutil::release_project(result.project);
 	match arc {
-		Some(inner) => ProjectHandle::from_arc(inner),
+		Some(inner) => {
+			quercus_ofx_plugin::node::rebind_ofx_nodes(inner.clone());
+			ProjectHandle::from_arc(inner)
+		}
 		None => ptr::null_mut(),
 	}
 }

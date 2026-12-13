@@ -656,12 +656,152 @@ fn ping_pong_extrapolation_reverses_direction_and_integral() {
 		.integral(Rational::new(0, 1), Rational::new(2, 1), 0)
 		.unwrap()
 		.unwrap();
-	assert!(integral.abs() < 1e-9);
+	assert!((integral - 1.0).abs() < 1e-9);
 	let two_cycles = track
 		.integral(Rational::new(0, 1), Rational::new(4, 1), 0)
 		.unwrap()
 		.unwrap();
-	assert!(two_cycles.abs() < 1e-9);
+	assert!((two_cycles - 2.0).abs() < 1e-9);
+	let reverse = track
+		.integral(Rational::new(1, 1), Rational::new(2, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((reverse - 0.5).abs() < 1e-9);
+	let negative = track
+		.integral(Rational::new(-1, 1), Rational::new(0, 1), 0)
+		.unwrap()
+		.unwrap();
+	assert!((negative - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn extrapolated_integrals_are_closed_form_on_tiny_and_huge_spans() {
+	let mut track = linear_track_with_behavior(ExtrapolationMode::Loop, ExtrapolationMode::Loop);
+	track.remove_key(Rational::new(1, 1));
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1_000_000_000),
+		..key(0, 1.0)
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		..key(0, 0.0)
+	});
+	for (start, end) in [(10, 11), (2_000_000_000, 2_000_000_001)] {
+		let area = track
+			.integral(Rational::new(start, 1), Rational::new(end, 1), 0)
+			.unwrap()
+			.unwrap();
+		assert!((area - 0.5).abs() < 1e-9);
+	}
+	let tiny = track
+		.integral(
+			Rational::new(1, 1),
+			Rational::new(2_000_000_001, 2_000_000_000),
+			0,
+		)
+		.unwrap()
+		.unwrap();
+	assert!((tiny - 1.25e-10).abs() < 1e-15);
+}
+
+#[test]
+fn exact_cycle_mapping_handles_non_dyadic_periods() {
+	let mut track =
+		linear_track_with_behavior(ExtrapolationMode::Loop, ExtrapolationMode::Relative);
+	track.remove_key(Rational::new(1, 1));
+	track.set_key(Keyframe {
+		time: Rational::new(1, 10),
+		..key(0, 1.0)
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		..key(0, 0.0)
+	});
+	assert_eq!(
+		track.value_at(Rational::new(1, 1)),
+		Some(NodeValue::Float(10.0))
+	);
+	track.behavior.post = ExtrapolationMode::Loop;
+	assert_eq!(
+		track.value_at(Rational::new(1, 1)),
+		Some(NodeValue::Float(0.0))
+	);
+}
+
+#[test]
+fn crossed_bezier_handles_can_still_define_monotonic_time() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.8, 0.8),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.8, -0.8),
+		bezier_out: (0.0, 0.0),
+	});
+	let value = track.value_at(Rational::new(1, 2)).unwrap().to_double();
+	assert!((value - 0.5).abs() < 1e-9);
+	let derivative = track
+		.derivative_at(Rational::new(1, 2), 0)
+		.unwrap()
+		.unwrap();
+	assert!((derivative - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn hold_derivative_non_finite_x_handles_and_int_overflow_are_safe() {
+	let mut track = KeyframeTrack::default();
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 1.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(track.derivative_at(Rational::new(2, 1), 0), Ok(Some(0.0)));
+	track.remove_key(Rational::new(0, 1));
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (f64::NAN, 1.0),
+	});
+	assert_eq!(
+		track.derivative_at(Rational::new(1, 2), 0),
+		Err(KeyframeMathError::NonFiniteValue)
+	);
+
+	let mut integers = KeyframeTrack::default();
+	integers.behavior.post = ExtrapolationMode::Relative;
+	integers.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Int(0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	integers.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Int(i64::MAX),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	assert_eq!(integers.value_at(Rational::new(2, 1)), None);
 }
 
 #[test]
@@ -681,6 +821,11 @@ fn relative_extrapolation_accumulates_delta_and_integral() {
 		.unwrap()
 		.unwrap();
 	assert!((integral - 2.0).abs() < 1e-9);
+	let partial = track
+		.integral(Rational::new(3, 2), Rational::new(7, 2), 0)
+		.unwrap()
+		.unwrap();
+	assert!((partial - 5.0).abs() < 1e-9);
 }
 
 #[test]

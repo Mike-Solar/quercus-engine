@@ -126,10 +126,8 @@ fn value_pushes_job_for_source_clip_only_input() {
 
 #[test]
 fn value_pushes_nothing_without_instance() {
-	let n = PluginNode {
-		instance: PluginInstanceHandle::null(),
-		..node()
-	};
+	let mut n = node();
+	n.instance = PluginInstanceHandle::null();
 	let core = NodeCore::new();
 	let mut row = NodeValueRow::default();
 	row.insert(

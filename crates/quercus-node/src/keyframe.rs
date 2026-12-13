@@ -347,10 +347,14 @@ impl KeyframeTrack {
 		time: Rational,
 		component: usize,
 	) -> Result<Option<f64>, KeyframeMathError> {
-		if self.keys.is_empty() {
+		let Some(first) = self.keys.first() else {
 			return Ok(None);
-		}
+		};
+		component_value(first, component)?;
 		let mapping = self.map_time(time);
+		if mapping.direction == 0 {
+			return Ok(Some(0.0));
+		}
 		let derivative = self.derivative_at_base(mapping.time, component)?;
 		Ok(derivative.map(|value| value * mapping.direction as f64))
 	}
@@ -409,7 +413,7 @@ impl KeyframeTrack {
 		finite_result(total).map(Some)
 	}
 
-	fn relative_offset(&self, cycles: i64, component: usize) -> Result<f64, KeyframeMathError> {
+	fn relative_offset(&self, cycles: i128, component: usize) -> Result<f64, KeyframeMathError> {
 		let first = &self.keys[0];
 		let last = &self.keys[self.keys.len() - 1];
 		let delta = component_value(last, component)? - component_value(first, component)?;
@@ -432,11 +436,6 @@ impl KeyframeTrack {
 		} else {
 			(self.behavior.post, last)
 		};
-		let first_time = first.time.to_f64();
-		let last_time = last.time.to_f64();
-		let period = last_time - first_time;
-		let phase = (time.to_f64() - first_time).rem_euclid(period);
-		let cycles = ((time.to_f64() - first_time) / period).floor() as i64;
 		match mode {
 			ExtrapolationMode::Hold => TimeMapping {
 				time: boundary.time,
@@ -444,91 +443,44 @@ impl KeyframeTrack {
 				cycles: 0,
 				relative: false,
 			},
-			ExtrapolationMode::Loop => TimeMapping {
-				time: Rational::from_double(first_time + phase),
-				direction: 1,
-				cycles,
-				relative: false,
-			},
+			ExtrapolationMode::Loop => {
+				let position = cycle_position(time, first.time, last.time, 1);
+				TimeMapping {
+					time: loop_time(first.time, last.time, position.phase()),
+					direction: 1,
+					cycles: position.cycles,
+					relative: false,
+				}
+			}
 			ExtrapolationMode::PingPong => {
-				let double_period = period * 2.0;
-				let ping_phase = (time.to_f64() - first_time).rem_euclid(double_period);
-				if ping_phase <= period {
+				let position = cycle_position(time, first.time, last.time, 2);
+				let forward = position.remainder * 2 <= position.denominator;
+				let phase = 2.0 * position.phase();
+				if forward {
 					TimeMapping {
-						time: Rational::from_double(first_time + ping_phase),
+						time: loop_time(first.time, last.time, phase),
 						direction: 1,
-						cycles,
+						cycles: 0,
 						relative: false,
 					}
 				} else {
 					TimeMapping {
-						time: Rational::from_double(last_time - (ping_phase - period)),
+						time: loop_time(first.time, last.time, 2.0 - phase),
 						direction: -1,
-						cycles,
+						cycles: 0,
 						relative: false,
 					}
 				}
 			}
-			ExtrapolationMode::Relative => TimeMapping {
-				time: Rational::from_double(first_time + phase),
-				direction: 1,
-				cycles,
-				relative: true,
-			},
-		}
-	}
-
-	fn map_interval(
-		&self,
-		start: Rational,
-		end: Rational,
-		mode: ExtrapolationMode,
-	) -> IntervalMapping {
-		let first = &self.keys[0];
-		let last = &self.keys[self.keys.len() - 1];
-		if mode == ExtrapolationMode::Hold {
-			return IntervalMapping {
-				start,
-				end,
-				cycles: 0,
-				hold_value: Some(if start < first.time {
-					first.value.clone()
-				} else {
-					last.value.clone()
-				}),
-			};
-		}
-		let period = last.time.to_f64() - first.time.to_f64();
-		let midpoint = Rational::from_double((start.to_f64() + end.to_f64()) * 0.5);
-		let mapping = self.map_time(midpoint);
-		let direction = mapping.direction;
-		let boundary = |time: Rational| {
-			let cycles = (time.to_f64() - first.time.to_f64()) / period;
-			(cycles - cycles.round()).abs() < 1e-9
-		};
-		let mapped_start = if boundary(start) {
-			if direction >= 0 {
-				first.time
-			} else {
-				last.time
+			ExtrapolationMode::Relative => {
+				let position = cycle_position(time, first.time, last.time, 1);
+				TimeMapping {
+					time: loop_time(first.time, last.time, position.phase()),
+					direction: 1,
+					cycles: position.cycles,
+					relative: true,
+				}
 			}
-		} else {
-			self.map_time(start).time
-		};
-		let mapped_end = if boundary(end) {
-			if direction >= 0 {
-				last.time
-			} else {
-				first.time
-			}
-		} else {
-			self.map_time(end).time
-		};
-		IntervalMapping {
-			start: mapped_start,
-			end: mapped_end,
-			cycles: mapping.cycles,
-			hold_value: None,
 		}
 	}
 
@@ -544,36 +496,126 @@ impl KeyframeTrack {
 		}
 		let first = &self.keys[0];
 		let last = &self.keys[self.keys.len() - 1];
-		let period = last.time.to_f64() - first.time.to_f64();
-		let mut total = 0.0;
-		let mut cursor = start;
-		while cursor < end {
-			let next = next_cycle_boundary(cursor, first.time, period).min(end);
-			let mapping = self.map_interval(cursor, next, mode);
-			if let Some(value) = mapping.hold_value {
-				let value = component_value(
-					&Keyframe {
-						time: cursor,
-						value,
-						interpolation: Interpolation::Hold,
-						bezier_in: (0.0, 0.0),
-						bezier_out: (0.0, 0.0),
-					},
-					component,
-				)?;
-				total += value * (next.to_f64() - cursor.to_f64());
-			} else {
-				if let Some(value) = self.integral_base(mapping.start, mapping.end, component)? {
-					total += value;
-				}
-				if mode == ExtrapolationMode::Relative {
-					total += self.relative_offset(mapping.cycles, component)?
-						* (next.to_f64() - cursor.to_f64());
-				}
-			}
-			cursor = next;
+		if mode == ExtrapolationMode::Hold {
+			let key = if start < first.time { first } else { last };
+			return finite_result(
+				component_value(key, component)? * (end.to_f64() - start.to_f64()),
+			);
 		}
+		let total = if mode == ExtrapolationMode::PingPong {
+			self.integrate_ping_pong(start, end, component)?
+		} else {
+			self.integrate_repeating(start, end, component, mode == ExtrapolationMode::Relative)?
+		};
 		finite_result(total)
+	}
+
+	fn base_area(&self, component: usize) -> Result<f64, KeyframeMathError> {
+		self.integral_base(
+			self.keys[0].time,
+			self.keys[self.keys.len() - 1].time,
+			component,
+		)?
+		.ok_or(KeyframeMathError::IncompatibleValues)
+	}
+
+	fn integrate_repeating(
+		&self,
+		start: Rational,
+		end: Rational,
+		component: usize,
+		relative: bool,
+	) -> Result<f64, KeyframeMathError> {
+		let first = self.keys[0].time;
+		let last = self.keys[self.keys.len() - 1].time;
+		let start_position = cycle_position(start, first, last, 1);
+		let end_position = cycle_position(end, first, last, 1);
+		let start_time = loop_time(first, last, start_position.phase());
+		let end_time = loop_time(first, last, end_position.phase());
+		let base_area = self.base_area(component)?;
+		let delta = if relative {
+			component_value(&self.keys[self.keys.len() - 1], component)?
+				- component_value(&self.keys[0], component)?
+		} else {
+			0.0
+		};
+		let period = last.to_f64() - first.to_f64();
+		if start_position.cycles == end_position.cycles {
+			let area = self
+				.integral_base(start_time, end_time, component)?
+				.ok_or(KeyframeMathError::IncompatibleValues)?;
+			let offset =
+				start_position.cycles as f64 * delta * (end_time.to_f64() - start_time.to_f64());
+			return finite_result(area + offset);
+		}
+
+		let start_tail = self
+			.integral_base(start_time, last, component)?
+			.ok_or(KeyframeMathError::IncompatibleValues)?
+			+ start_position.cycles as f64 * delta * (last.to_f64() - start_time.to_f64());
+		let end_head = self
+			.integral_base(first, end_time, component)?
+			.ok_or(KeyframeMathError::IncompatibleValues)?
+			+ end_position.cycles as f64 * delta * (end_time.to_f64() - first.to_f64());
+		let full_cycles = end_position.cycles - start_position.cycles - 1;
+		let cycle_sum =
+			full_cycles as f64 * (start_position.cycles + end_position.cycles) as f64 / 2.0;
+		finite_result(
+			start_tail + end_head + full_cycles as f64 * base_area + cycle_sum * delta * period,
+		)
+	}
+
+	fn integrate_ping_pong(
+		&self,
+		start: Rational,
+		end: Rational,
+		component: usize,
+	) -> Result<f64, KeyframeMathError> {
+		let first = self.keys[0].time;
+		let last = self.keys[self.keys.len() - 1].time;
+		let start_position = cycle_position(start, first, last, 2);
+		let end_position = cycle_position(end, first, last, 2);
+		let base_area = self.base_area(component)?;
+		if start_position.cycles == end_position.cycles {
+			return self.integrate_ping_phase(
+				2.0 * start_position.phase(),
+				2.0 * end_position.phase(),
+				component,
+			);
+		}
+		let start_tail = self.integrate_ping_phase(2.0 * start_position.phase(), 2.0, component)?;
+		let end_head = self.integrate_ping_phase(0.0, 2.0 * end_position.phase(), component)?;
+		let full_cycles = end_position.cycles - start_position.cycles - 1;
+		finite_result(start_tail + end_head + 2.0 * full_cycles as f64 * base_area)
+	}
+
+	fn integrate_ping_phase(
+		&self,
+		start: f64,
+		end: f64,
+		component: usize,
+	) -> Result<f64, KeyframeMathError> {
+		if start >= end {
+			return Ok(0.0);
+		}
+		let first = self.keys[0].time;
+		let last = self.keys[self.keys.len() - 1].time;
+		if start < 1.0 && end > 1.0 {
+			return finite_result(
+				self.integrate_ping_phase(start, 1.0, component)?
+					+ self.integrate_ping_phase(1.0, end, component)?,
+			);
+		}
+		let (start_time, end_time) = if end <= 1.0 {
+			(loop_time(first, last, start), loop_time(first, last, end))
+		} else {
+			(
+				loop_time(first, last, 2.0 - end),
+				loop_time(first, last, 2.0 - start),
+			)
+		};
+		self.integral_base(start_time, end_time, component)?
+			.ok_or(KeyframeMathError::IncompatibleValues)
 	}
 
 	/// Sorted keyframes view.
@@ -586,26 +628,61 @@ impl KeyframeTrack {
 struct TimeMapping {
 	time: Rational,
 	direction: i32,
-	cycles: i64,
+	cycles: i128,
 	relative: bool,
 }
 
-struct IntervalMapping {
-	start: Rational,
-	end: Rational,
-	cycles: i64,
-	hold_value: Option<NodeValue>,
+#[derive(Clone, Copy)]
+struct CyclePosition {
+	cycles: i128,
+	remainder: i128,
+	denominator: i128,
 }
 
-fn next_cycle_boundary(time: Rational, first: Rational, period: f64) -> Rational {
-	let cycle = ((time.to_f64() - first.to_f64()) / period).floor() as i64 + 1;
-	Rational::from_double(first.to_f64() + cycle as f64 * period)
+impl CyclePosition {
+	fn phase(self) -> f64 {
+		self.remainder as f64 / self.denominator as f64
+	}
+}
+
+fn cycle_position(time: Rational, first: Rational, last: Rational, periods: i128) -> CyclePosition {
+	let first_num = first.numerator() as i128;
+	let first_den = first.denominator() as i128;
+	let time_num = time.numerator() as i128;
+	let time_den = time.denominator() as i128;
+	let period_num =
+		(last.numerator() as i128 * first_den - first_num * last.denominator() as i128) * periods;
+	let period_den = last.denominator() as i128 * first_den;
+	let delta_num = time_num * first_den - first_num * time_den;
+	let delta_den = time_den * first_den;
+	let numerator = delta_num * period_den;
+	let denominator = delta_den * period_num;
+	CyclePosition {
+		cycles: numerator.div_euclid(denominator),
+		remainder: numerator.rem_euclid(denominator),
+		denominator,
+	}
+}
+
+fn loop_time(first: Rational, last: Rational, phase: f64) -> Rational {
+	if phase <= 0.0 {
+		first
+	} else if phase >= 1.0 {
+		last
+	} else {
+		Rational::from_double(first.to_f64() + (last.to_f64() - first.to_f64()) * phase)
+	}
 }
 
 fn offset_component(value: &NodeValue, offset: f64) -> Option<NodeValue> {
 	let result = match value {
 		NodeValue::Float(current) => NodeValue::Float(current + offset),
-		NodeValue::Int(current) => NodeValue::Int(current + offset as i64),
+		NodeValue::Int(current) => {
+			if !offset.is_finite() || offset < i64::MIN as f64 || offset >= -(i64::MIN as f64) {
+				return None;
+			}
+			return current.checked_add(offset as i64).map(NodeValue::Int);
+		}
 		NodeValue::Rational(current) => {
 			NodeValue::Rational(Rational::from_double(current.to_f64() + offset))
 		}
@@ -779,10 +856,16 @@ impl BezierTiming {
 		for order in 1..time_controls.len() {
 			let time_derivative = bezier_derivative_at(&time_controls, parameter, order);
 			let value_derivative = bezier_derivative_at(&value_controls, parameter, order);
-			if time_derivative != 0.0 {
+			let time_tolerance =
+				(time_controls[time_controls.len() - 1] - time_controls[0]).abs() * 1e-9;
+			let value_tolerance = value_controls
+				.iter()
+				.fold(0.0_f64, |scale, value| scale.max(value.abs()))
+				* 1e-9;
+			if time_derivative.abs() > time_tolerance {
 				return finite_result(value_derivative / time_derivative);
 			}
-			if value_derivative != 0.0 {
+			if value_derivative.abs() > value_tolerance {
 				return Err(KeyframeMathError::SingularDerivative);
 			}
 		}
@@ -850,6 +933,12 @@ fn bezier_timing(
 	if !one_bezier {
 		return Ok(None);
 	}
+	if before.interpolation == Interpolation::Bezier {
+		finite_result(before.bezier_out.0)?;
+	}
+	if after.interpolation == Interpolation::Bezier {
+		finite_result(after.bezier_in.0)?;
+	}
 
 	let start_time = before.time.to_f64();
 	let duration = after.time.to_f64() - start_time;
@@ -870,7 +959,9 @@ fn bezier_timing(
 		{
 			finite_result(value)?;
 		}
-		if normalized_controls.windows(2).any(|pair| pair[0] > pair[1]) {
+		if !(0.0..=1.0).contains(&normalized_controls[1])
+			|| !(0.0..=1.0).contains(&normalized_controls[2])
+		{
 			return Err(KeyframeMathError::NonMonotonicTime);
 		}
 		let time_controls = [

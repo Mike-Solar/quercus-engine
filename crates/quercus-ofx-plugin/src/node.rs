@@ -296,6 +296,8 @@ struct RegistryEntry {
 	id: quercus_node::id::NodeId,
 	/// Owning instance's property-set address.
 	instance_props: usize,
+	/// Public identity of the owning instance.
+	instance: PluginInstanceHandle,
 }
 
 /// Process-wide identity registry (lazily initialised OnceLock; registration may repeat within a test process).
@@ -307,15 +309,18 @@ fn registry() -> &'static Mutex<HashMap<u64, RegistryEntry>> {
 }
 
 fn sync_registered_ofx_nodes() {
+	if quercus_undo::global::is_history_replay() {
+		return;
+	}
 	for (project, node_id) in registered_nodes() {
 		crate::node_factory::sync_ofx_node_instance(project, node_id);
 	}
 }
 
 fn registered_nodes() -> Vec<(Arc<Mutex<quercus_node::project::Project>>, NodeId)> {
-	registry()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
+	let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+	registry.retain(|_, entry| entry.project.strong_count() > 0);
+	registry
 		.values()
 		.filter_map(|entry| entry.project.upgrade().map(|project| (project, entry.id)))
 		.collect()
@@ -323,13 +328,27 @@ fn registered_nodes() -> Vec<(Arc<Mutex<quercus_node::project::Project>>, NodeId
 
 fn sync_registered_ofx_history_changes() {
 	for (project, node_id) in registered_nodes() {
+		let Some(handle) = ({
+			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			plugin_instance_at(&guard, node_id)
+		}) else {
+			continue;
+		};
+		let Some(instance) = instance_from_id(handle.0) else {
+			continue;
+		};
+		let _render_guard = instance
+			.value
+			.render_lock
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
 		let Some(changed) =
-			crate::node_factory::sync_ofx_node_instance_changes(project.clone(), node_id)
+			crate::node_factory::sync_ofx_node_instance_changes_unlocked(project.clone(), node_id)
 		else {
 			continue;
 		};
 		for name in changed {
-			if let Err(error) = notify_ofx_user_edit(project.clone(), node_id, &name, 0.0) {
+			if let Err(error) = notify_instance_user_edit(&instance.value, &name, 0.0) {
 				eprintln!("[ofx] history change notification failed for {name}: {error}");
 			}
 		}
@@ -353,7 +372,9 @@ pub(crate) fn install_graph_lifecycle_observer() {
 			};
 			match event.kind {
 				quercus_node::graph::NodeLifecycleKind::Added => {
-					bind_ofx_instance(project, event.node_id, handle);
+					if let Some(project) = project.upgrade() {
+						bind_ofx_instance(project, event.node_id, handle);
+					}
 				}
 				quercus_node::graph::NodeLifecycleKind::Detached => {
 					detach_ofx_instance(event.node_id, handle);
@@ -378,11 +399,21 @@ fn register_node_with_instance(
 	id: quercus_node::id::NodeId,
 	instance_props: usize,
 ) -> u64 {
+	register_node_with_instance_handle(project, id, instance_props, PluginInstanceHandle::null())
+}
+
+fn register_node_with_instance_handle(
+	project: Arc<Mutex<quercus_node::project::Project>>,
+	id: quercus_node::id::NodeId,
+	instance_props: usize,
+	instance: PluginInstanceHandle,
+) -> u64 {
 	let identity = NEXT_NODE_TOKEN.fetch_add(1, Ordering::Relaxed);
 	let entry = RegistryEntry {
 		project: Arc::downgrade(&project),
 		id,
 		instance_props,
+		instance,
 	};
 	registry()
 		.lock()
@@ -412,6 +443,13 @@ fn unregister_node_for_instance(identity: usize, instance_props: usize) {
 	{
 		registry.remove(&(identity as u64));
 	}
+}
+
+fn unregister_nodes_for_instance(instance: PluginInstanceHandle) {
+	registry()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.retain(|_, entry| entry.instance != instance);
 }
 
 fn plugin_instance_at(project: &Project, node_id: NodeId) -> Option<PluginInstanceHandle> {
@@ -458,7 +496,8 @@ pub fn bind_ofx_instance(
 	if previous != 0 {
 		unregister_node_for_instance(previous, instance_props);
 	}
-	let bridge_key = register_node_with_instance(project.clone(), node_id, instance_props);
+	let bridge_key =
+		register_node_with_instance_handle(project.clone(), node_id, instance_props, handle);
 
 	instance.value.bind_node(bridge_key as usize);
 
@@ -471,6 +510,7 @@ pub fn bind_ofx_instance(
 /// The bridge registry entry is removed even when the instance has already gone.
 pub fn detach_ofx_instance(node_id: NodeId, handle: PluginInstanceHandle) -> bool {
 	let Some(instance) = instance_from_id(handle.0) else {
+		unregister_nodes_for_instance(handle);
 		return false;
 	};
 	let bridge_key = instance.value.node_identity.load(Ordering::Relaxed);
@@ -486,6 +526,15 @@ pub fn detach_ofx_instance(node_id: NodeId, handle: PluginInstanceHandle) -> boo
 	unregister_node_for_instance(bridge_key, instance_props);
 	instance.value.bind_node(0);
 	true
+}
+
+/// Final release invoked by `PluginNode::drop` after Undo no longer retains it.
+pub fn destroy_ofx_instance(handle: PluginInstanceHandle) {
+	unregister_nodes_for_instance(handle);
+	if let Some(instance) = instance_from_id(handle.0) {
+		instance.value.bind_node(0);
+	}
+	crate::node_factory::unregister_instance(handle.0);
 }
 
 /// Detach the OFX instance owned by a graph node, if it has one.
@@ -558,8 +607,20 @@ pub fn notify_ofx_user_edit(
 	let Some(instance) = instance_from_id(handle.0) else {
 		return Err("OFX instance is not registered".into());
 	};
-	instance
+	let _guard = instance
 		.value
+		.render_lock
+		.lock()
+		.map_err(|_| "OFX instance lock is poisoned".to_string())?;
+	notify_instance_user_edit(&instance.value, input, time)
+}
+
+fn notify_instance_user_edit(
+	instance: &crate::instance::Instance,
+	input: &str,
+	time: f64,
+) -> Result<bool, String> {
+	instance
 		.instance_changed(
 			input,
 			crate::param::ChangeReason::UserEdited,
@@ -862,20 +923,6 @@ pub fn read_keyframe_track(
 		return Err(NodeBridgeError::UnknownInput(input.to_string()));
 	}
 	Ok(entry.core.keyframe_track(input, -1).cloned())
-}
-
-/// Evaluates `input` (element `-1`) on the bound node at `time`.
-pub fn read_value_at_time(
-	node: &NodeRef,
-	input: &str,
-	time: quercus_core::Rational,
-) -> Result<quercus_node::value::NodeValue, NodeBridgeError> {
-	let guard = lock_any(&node.project);
-	let entry = guard.graph.get(node.id).ok_or(NodeBridgeError::StaleNode)?;
-	if entry.core.input_data_type(input).is_none() {
-		return Err(NodeBridgeError::UnknownInput(input.to_string()));
-	}
-	Ok(entry.core.value_at_time(input, -1, time))
 }
 
 /// Inserts or updates a keyframe on `input` (element `-1`) at `time` undoably.

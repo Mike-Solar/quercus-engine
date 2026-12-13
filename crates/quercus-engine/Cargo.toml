@@ -12,7 +12,6 @@ readme = "README.md"
 keywords = ["video", "editor", "media", "ffmpeg", "c-abi"]
 categories = ["multimedia::video", "api-bindings"]
 include = [
-  "src/*.rs",
   "src/**/*.rs",
   "include/**/*.h",
   "README.md",
@@ -28,6 +27,12 @@ features = ["docs-only"]
 [lib]
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "quercus-worker"
+path = "src/bin/quercus-worker.rs"
+required-features = ["native"]
+doc = false
 
 [features]
 default = ["native"]

@@ -25,7 +25,7 @@ Legend:
 3. **The clip instance property set is incomplete.** Seven properties that `ofxs` validates and reads on every clip are never written by the host (frame rate, frame range, unmapped values, continuous samples). `ofxs` getters such as `Clip::getFrameRate()` and `Clip::getFrameRange()` read without defaults, so they throw for these clips.
 4. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
 5. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
-6. **Several lifecycle actions are never sent**: `kOfxActionUnload`, `kOfxActionPurgeCaches`, `kOfxActionSyncPrivateData`, `kOfxActionBeginInstanceChanged`, `kOfxActionEndInstanceChanged`, `kOfxActionBeginInstanceEdit`, `kOfxActionEndInstanceEdit`.
+6. **Several lifecycle actions are never sent**: `kOfxActionUnload`, `kOfxActionPurgeCaches`, `kOfxActionSyncPrivateData`, `kOfxActionBeginInstanceEdit`, `kOfxActionEndInstanceEdit`.
 
 ## 2. Capability advertisement vs. implementation
 
@@ -56,8 +56,8 @@ Legend:
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
 | `kOfxActionInstanceChanged` | Full | Begin/End brackets, null `outArgs`, user/plugin/time reasons; Undo/Redo/Load notify changed parameters |
-| `kOfxActionBeginInstanceChanged` | Missing | Plug-ins cannot bracket a batch of changes |
-| `kOfxActionEndInstanceChanged` | Missing | |
+| `kOfxActionBeginInstanceChanged` | Full | Brackets every `InstanceChanged`; `outArgs` is null |
+| `kOfxActionEndInstanceChanged` | Full | Sent after successful and failed change actions |
 | `kOfxActionBeginInstanceEdit` | Missing | No edit brackets for undo grouping |
 | `kOfxActionEndInstanceEdit` | Missing | |
 | `kOfxActionPurgeCaches` | Missing | Plug-in caches are never asked to shrink |
@@ -139,9 +139,10 @@ Host capability flags declare string, choice, boolean and custom animation as un
 - Loop, ping-pong, relative and independent pre/post-key extrapolation are serializable and
   deterministic across value, derivative, integral, XML and worker snapshots; ease remains a
   Bezier preset rather than a new interpolation type.
-- Worker instances are isolated by `(type_id, instance_key)`; main-process and worker renders
-  agree for animated values across random seek and crash/retry, and `quercus-worker` provides
-  the executable used by process-level regression tests.
+- Graph-mode worker instances are isolated by `(type_id, instance_key)`; main-process and worker
+  renders agree for animated values across random seek and crash/retry in that path. The montage
+  path still uses `instance = 0` and does not forward animation tracks, so this guarantee does
+  not cover montage jobs.
 - **Overlay interacts** are implemented (`Instance::new_interact`, `src/instance.rs:1244-1290`).
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
@@ -267,7 +268,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
 6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. Send the lifecycle actions: `Unload` at shutdown, `PurgeCaches` on cache eviction, `SyncPrivateData` before save, `Begin/EndInstanceChanged` around batches, `Begin/EndInstanceEdit` around interactive edits.
+7. Send the lifecycle actions: `Unload` at shutdown, `PurgeCaches` on cache eviction, `SyncPrivateData` before save and `Begin/EndInstanceEdit` around interactive edits.
 8. Add `GetTimeDomain` and `GetFramesNeeded`.
 9. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
 10. Make CPU images carry the negotiated PAR.

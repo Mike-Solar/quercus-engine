@@ -13,6 +13,6 @@ fn main() {
 				.map(String::as_str)
 				.filter(|arg| !arg.starts_with("--"))
 		})
-		.unwrap_or("cpu");
+		.unwrap_or("opengl");
 	std::process::exit(quercus_engine::worker::worker_main(backend));
 }

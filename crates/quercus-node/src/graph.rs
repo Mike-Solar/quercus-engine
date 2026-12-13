@@ -39,6 +39,14 @@ pub struct NodeEntry {
 	pub vacant: bool,
 }
 
+fn plugin_instance(entry: &NodeEntry) -> Option<PluginInstanceHandle> {
+	entry
+		.behavior
+		.as_any()
+		.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
+		.map(|plugin| plugin.instance_handle())
+}
+
 /// A directed edge: `from` node's output feeds `to` node's `input`
 /// (element for array inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,10 +92,11 @@ pub struct NodeLifecycleEvent {
 }
 
 type LifecycleCallback =
-	dyn Fn(Arc<Mutex<crate::project::Project>>, NodeLifecycleEvent) + Send + Sync;
+	dyn Fn(Weak<Mutex<crate::project::Project>>, NodeLifecycleEvent) + Send + Sync;
 static LIFECYCLE_CALLBACKS: OnceLock<Mutex<Vec<Arc<LifecycleCallback>>>> = OnceLock::new();
 
 /// Subscribe to graph ownership changes without introducing an OFX dependency.
+/// The owning project lock is held while callbacks run; callbacks must not relock it.
 pub fn register_node_lifecycle(callback: Arc<LifecycleCallback>) {
 	LIFECYCLE_CALLBACKS
 		.get_or_init(|| Mutex::new(Vec::new()))
@@ -128,7 +137,7 @@ impl Graph {
 		node_id: NodeId,
 		instance: Option<PluginInstanceHandle>,
 	) {
-		let Some(project) = self.owner.as_ref().and_then(Weak::upgrade) else {
+		let Some(project) = self.owner.clone() else {
 			return;
 		};
 		let callbacks = LIFECYCLE_CALLBACKS
@@ -185,11 +194,7 @@ impl Graph {
 			}
 		};
 		let node_id = NodeId::new(index, generation);
-		let instance = self
-			.get(node_id)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
-			.map(|plugin| plugin.instance_handle());
+		let instance = self.get(node_id).and_then(plugin_instance);
 		self.notify_lifecycle(NodeLifecycleKind::Added, node_id, instance);
 		node_id
 	}
@@ -212,11 +217,7 @@ impl Graph {
 			let generation = entry.generation;
 			self.entries[index as usize] = entry;
 			let node_id = NodeId::new(index, generation);
-			let instance = self
-				.get(node_id)
-				.and_then(|entry| entry.behavior.as_any())
-				.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
-				.map(|plugin| plugin.instance_handle());
+			let instance = self.get(node_id).and_then(plugin_instance);
 			self.notify_lifecycle(NodeLifecycleKind::Added, node_id, instance);
 			return node_id;
 		}
@@ -231,13 +232,7 @@ impl Graph {
 					generation: gen,
 					vacant: false,
 				};
-				let instance = self
-					.get(new_id)
-					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| {
-						behavior.downcast_ref::<crate::nodes::plugin::PluginNode>()
-					})
-					.map(|plugin| plugin.instance_handle());
+				let instance = self.get(new_id).and_then(plugin_instance);
 				self.notify_lifecycle(NodeLifecycleKind::Added, new_id, instance);
 				new_id
 			}
@@ -250,13 +245,7 @@ impl Graph {
 					vacant: false,
 				});
 				let node_id = NodeId::new(i, 0);
-				let instance = self
-					.get(node_id)
-					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| {
-						behavior.downcast_ref::<crate::nodes::plugin::PluginNode>()
-					})
-					.map(|plugin| plugin.instance_handle());
+				let instance = self.get(node_id).and_then(plugin_instance);
 				self.notify_lifecycle(NodeLifecycleKind::Added, node_id, instance);
 				node_id
 			}
@@ -294,11 +283,7 @@ impl Graph {
 				entry.core.links.retain(|&l| l != id);
 			}
 		}
-		let instance = taken
-			.behavior
-			.as_any()
-			.and_then(|behavior| behavior.downcast_ref::<crate::nodes::plugin::PluginNode>())
-			.map(|plugin| plugin.instance_handle());
+		let instance = plugin_instance(&taken);
 		self.notify_lifecycle(NodeLifecycleKind::Detached, id, instance);
 		Some(taken)
 	}

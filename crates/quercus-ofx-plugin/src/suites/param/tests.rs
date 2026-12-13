@@ -79,7 +79,10 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 			("OfxParamTypeBoolean", "enabled"),
 			("OfxParamTypeChoice", "choice"),
 			("OfxParamTypeString", "label"),
+			("OfxParamTypeStrChoice", "strChoice"),
 			("OfxParamTypeParametric", "curve"),
+			("OfxParamTypeGroup", "group"),
+			("OfxParamTypePage", "page"),
 			("OfxParamTypeDouble", "staticDouble"),
 		] {
 			let t = cs(t);
@@ -151,6 +154,48 @@ fn ordinary_animation_capability_matrix() {
 	let curve = inst.params.find("curve").unwrap();
 	assert_eq!(curve.def.kind(), None);
 	assert!(!curve.can_animate());
+}
+
+#[test]
+fn string_setter_preserves_str_choice_variant() {
+	let (inst, _) = make_instance();
+	let handle = param_handle(&inst, "strChoice");
+	let text = cs("value");
+	assert_eq!(
+		unsafe { ofx_param_set_string_impl(handle, text.as_ptr()) },
+		status::OK
+	);
+	assert!(matches!(
+		inst.params.find("strChoice").unwrap().get(),
+		ParamValue::StrChoice(ref value) if value == &text
+	));
+}
+
+#[test]
+fn container_metadata_does_not_require_a_node_input() {
+	let (inst, _) = make_instance();
+	let project = quercus_node::project::Project::new();
+	let node = project.lock().unwrap().graph.add_node(
+		quercus_node::node::NodeCore::empty(),
+		Box::new(quercus_node::nodes::EmptyBehavior),
+	);
+	let node = crate::node::NodeRef { project, id: node };
+	for name in ["group", "page"] {
+		let param = inst.params.find(name).unwrap();
+		assert!(metadata_input(param, &node, crate::param::P_SECRET)
+			.unwrap()
+			.is_none());
+	}
+}
+
+#[test]
+fn param_owner_cannot_outlive_the_instance() {
+	let (inst, _) = make_instance();
+	let props = &inst.params.find("gain").unwrap().props as *const PropertySet as usize;
+	register_param_owner(props, &inst);
+	assert!(owner_instance(props).is_some());
+	drop(inst);
+	assert!(owner_instance(props).is_none());
 }
 
 #[test]
@@ -777,7 +822,7 @@ fn set_value_writes_back_to_bound_node() {
 	let identity = crate::node::register_node(project.clone(), node_id);
 	inst.bind_node(identity as usize);
 	let param_addr = tag::strip(gain) as usize;
-	register_param_owner(param_addr, &inst.props as *const PropertySet as usize);
+	register_param_owner(param_addr, &inst);
 
 	unsafe {
 		assert_eq!((s.param_set_value)(gain, 5), 0);
@@ -850,10 +895,7 @@ fn callback_failure_is_a_post_commit_error_without_local_rollback() {
 	};
 	let identity = crate::node::register_node(project.clone(), node_id);
 	inst.bind_node(identity as usize);
-	register_param_owner(
-		tag::strip(gain) as usize,
-		&inst.props as *const PropertySet as usize,
-	);
+	register_param_owner(tag::strip(gain) as usize, &inst);
 
 	let history = quercus_undo::global::count().unwrap();
 	unsafe {
@@ -971,7 +1013,7 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 	inst.bind_node(identity as usize);
 	let inst_props = &inst.props as *const PropertySet as usize;
 	for p in &inst.params.params {
-		register_param_owner(&p.props as *const PropertySet as usize, inst_props);
+		register_param_owner(&p.props as *const PropertySet as usize, &inst);
 	}
 
 	let handle = |name: &str| -> *mut c_void {

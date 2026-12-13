@@ -403,6 +403,7 @@ pub unsafe extern "C" fn quercus_editor_edit(
 		.inner
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
+	let revision_before = quercus_undo::global::index().unwrap_or(0);
 	let (executed, code) = match execute(&mut session_guard, command) {
 		Ok(edit_result) => (true, write_result(edit_result, params, result)),
 		Err(error_text) => {
@@ -410,8 +411,9 @@ pub unsafe extern "C" fn quercus_editor_edit(
 			(false, -1)
 		}
 	};
+	let committed = quercus_undo::global::index().unwrap_or(revision_before) > revision_before;
 	drop(session_guard);
-	if executed {
+	if executed || committed {
 		crate::editor::notify::notify(unsafe { &*session }, op as u32);
 	}
 	code

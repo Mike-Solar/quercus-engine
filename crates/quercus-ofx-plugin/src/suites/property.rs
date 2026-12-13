@@ -265,6 +265,8 @@ fn set_value(
 	index: c_int,
 	value: Value,
 ) -> Result<(), c_int> {
+	let previous =
+		set.with_locked(|props| props.iter().find(|property| property.name == name).cloned());
 	let result = set.with_locked(|props| {
 		let idx = idx(index)?;
 		let Some(p) = props.iter_mut().find(|p| p.name == name) else {
@@ -312,7 +314,15 @@ fn set_value(
 		Ok(())
 	});
 	if result.is_ok() {
-		crate::suites::param::dynamic_property_changed(handle, name)?;
+		if let Err(error) = crate::suites::param::dynamic_property_changed(handle, name) {
+			set.with_locked(|props| {
+				props.retain(|property| property.name != name);
+				if let Some(previous) = previous {
+					props.push(previous);
+				}
+			});
+			return Err(error);
+		}
 	}
 	result
 }
@@ -447,6 +457,8 @@ fn set_values(
 	count: c_int,
 	values: Vec<Value>,
 ) -> Result<(), c_int> {
+	let previous =
+		set.with_locked(|props| props.iter().find(|property| property.name == name).cloned());
 	let result = set.with_locked(|props| {
 		let Some(p) = props.iter_mut().find(|p| p.name == name) else {
 			// Same as single-element set_value: undefined properties are implicitly created per OFX semantics.
@@ -476,7 +488,15 @@ fn set_values(
 		Ok(())
 	});
 	if result.is_ok() {
-		crate::suites::param::dynamic_property_changed(handle, name)?;
+		if let Err(error) = crate::suites::param::dynamic_property_changed(handle, name) {
+			set.with_locked(|props| {
+				props.retain(|property| property.name != name);
+				if let Some(previous) = previous {
+					props.push(previous);
+				}
+			});
+			return Err(error);
+		}
 	}
 	result
 }

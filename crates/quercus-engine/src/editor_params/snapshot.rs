@@ -98,7 +98,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 				.iter()
 				.map(|(key, value)| ParamProperty {
 					key: key.clone(),
-					value: self::value(input.value_type, value),
+					value: self::value(value.value_type(), value),
 				})
 				.collect();
 			if input.value_type == ValueType::Combo
@@ -116,7 +116,12 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 					},
 				));
 			}
-			if let Some((_, _, track)) = core.keyframes.iter().find(|(id, _, _)| id == &input.id) {
+			if let Some((_, _, track)) = core
+				.keyframes
+				.iter()
+				.find(|(id, element, _)| id == &input.id && *element == -1)
+				.or_else(|| core.keyframes.iter().find(|(id, _, _)| id == &input.id))
+			{
 				if track.behavior.pre != keyframe::ExtrapolationMode::Hold {
 					properties.push(ParamProperty {
 						key: "pre_extrapolation".into(),
@@ -193,4 +198,53 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 		})
 		.collect();
 	Some(ParamSnapshot { revision, params })
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use quercus_node::node::NodeCore;
+	use quercus_node::project::Project;
+
+	#[test]
+	fn properties_use_their_own_types_and_scalar_track_behavior() {
+		let project = Project::new();
+		let node = {
+			let mut guard = project.lock().unwrap();
+			let mut core = NodeCore::empty();
+			let mut declared =
+				input::Input::new("color", ValueType::Color, NodeValue::Color([0.0; 4]));
+			declared.properties = vec![
+				("enabled".into(), NodeValue::Boolean(false)),
+				("tooltip".into(), NodeValue::Text("Hint".into())),
+				("min".into(), NodeValue::Color([0.0, 0.0, 0.0, 1.0])),
+				("max".into(), NodeValue::Color([1.0, 1.0, 1.0, 1.0])),
+			];
+			core.add_input(declared);
+			let mut element = keyframe::KeyframeTrack::default();
+			element.behavior.pre = keyframe::ExtrapolationMode::Relative;
+			core.keyframes.push(("color".into(), 0, element));
+			let mut scalar = keyframe::KeyframeTrack::default();
+			scalar.behavior.pre = keyframe::ExtrapolationMode::Loop;
+			core.keyframes.push(("color".into(), -1, scalar));
+			guard
+				.graph
+				.add_node(core, Box::new(quercus_node::nodes::EmptyBehavior))
+		};
+
+		let snapshot = build(&project, node).unwrap();
+		let properties = &snapshot.params[0].properties;
+		let property = |name| {
+			properties
+				.iter()
+				.find(|property| property.key == name)
+				.unwrap()
+		};
+		assert_eq!(property("enabled").value.pod.unwrap().kind, 3);
+		assert_eq!(property("tooltip").value.text.as_deref(), Some("Hint"));
+		assert!(property("tooltip").value.pod.is_none());
+		assert_eq!(property("min").value.pod.unwrap().kind, 5);
+		assert_eq!(property("max").value.pod.unwrap().kind, 5);
+		assert_eq!(property("pre_extrapolation").value.pod.unwrap().num, 1);
+	}
 }

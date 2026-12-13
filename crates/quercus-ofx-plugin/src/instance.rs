@@ -69,7 +69,25 @@ struct ChangeState {
 	dispatching: bool,
 	dispatched: usize,
 	pending: VecDeque<PendingChange>,
-	last_times: HashMap<String, f64>,
+	last_times: HashMap<String, u64>,
+}
+
+struct ChangeDrainGuard {
+	key: usize,
+	active: bool,
+}
+
+impl Drop for ChangeDrainGuard {
+	fn drop(&mut self) {
+		if !self.active {
+			return;
+		}
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.entry(self.key).or_insert_with(ChangeState::new);
+		state.dispatching = false;
+		state.dispatched = 0;
+		state.pending.clear();
+	}
 }
 
 impl ChangeState {
@@ -1253,14 +1271,12 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
+		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
 		in_args.set_one(
 			crate::param::PROP_TYPE,
 			Value::String(CString::new(crate::param::TYPE_PARAMETER).unwrap()),
 		);
-		in_args.set_one(
-			crate::param::PROP_NAME,
-			Value::String(CString::new(param_name).unwrap()),
-		);
+		in_args.set_one(crate::param::PROP_NAME, Value::String(param_name));
 		let reason_str = match reason {
 			crate::param::ChangeReason::UserEdited => CHANGE_USER_EDITED,
 			crate::param::ChangeReason::PluginEdited => CHANGE_PLUGIN_EDITED,
@@ -1342,7 +1358,7 @@ impl Instance {
 				return Ok(());
 			}
 			state.dispatching = true;
-			state.dispatched = 1;
+			state.dispatched = 0;
 			state.pending.push_back(event);
 		}
 
@@ -1350,6 +1366,7 @@ impl Instance {
 	}
 
 	fn drain_changes(&self, key: usize) -> crate::error::Result<()> {
+		let mut drain_guard = ChangeDrainGuard { key, active: true };
 		loop {
 			let event = {
 				let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
@@ -1359,37 +1376,26 @@ impl Instance {
 					None => {
 						state.dispatching = false;
 						state.dispatched = 0;
+						drain_guard.active = false;
 						return Ok(());
 					}
 				}
 			};
-			if let Err(error) = self.dispatch_instance_changed(
+			self.dispatch_instance_changed(
 				&event.param_name,
 				event.reason,
 				event.time,
 				event.scale,
-			) {
-				self.finish_changes(key);
-				return Err(error);
-			}
+			)?;
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 			let state = guard.entry(key).or_insert_with(ChangeState::new);
 			state.dispatched += 1;
-			if state.dispatched > MAX_CHANGE_DISPATCHES {
-				state.dispatching = false;
-				state.dispatched = 0;
+			if state.dispatched >= MAX_CHANGE_DISPATCHES && !state.pending.is_empty() {
 				return Err(crate::error::Error::Failed(
 					"instanceChanged reentrancy limit reached".into(),
 				));
 			}
 		}
-	}
-
-	fn finish_changes(&self, key: usize) {
-		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
-		let state = guard.entry(key).or_insert_with(ChangeState::new);
-		state.dispatching = false;
-		state.dispatched = 0;
 	}
 
 	/// Notify a time change once for each distinct parameter and node time.
@@ -1400,25 +1406,28 @@ impl Instance {
 		scale: RenderScale,
 	) -> crate::error::Result<()> {
 		let key = &self.props as *const _ as usize;
+		let time_bits = time.to_bits();
 		{
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 			let state = guard.entry(key).or_insert_with(ChangeState::new);
-			if state.last_times.get(param_name) == Some(&time) {
+			if state.last_times.get(param_name) == Some(&time_bits) {
 				return Ok(());
 			}
+			state.last_times.insert(param_name.to_string(), time_bits);
 		}
-		self.instance_changed(
+		if let Err(error) = self.instance_changed(
 			param_name,
 			crate::param::ChangeReason::TimeChanged,
 			time,
 			scale,
-		)?;
-		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
-		guard
-			.entry(key)
-			.or_insert_with(ChangeState::new)
-			.last_times
-			.insert(param_name.to_string(), time);
+		) {
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_times.get(param_name) == Some(&time_bits) {
+				state.last_times.remove(param_name);
+			}
+			return Err(error);
+		}
 		Ok(())
 	}
 

@@ -729,7 +729,12 @@ impl ParamInstance {
 			.string_history
 			.lock()
 			.unwrap_or_else(|e| e.into_inner());
-		history.push(text);
+		if history
+			.last()
+			.is_none_or(|last| last.as_bytes() != text.as_bytes())
+		{
+			history.push(text);
+		}
 		history.last().map(|text| text.as_ptr())
 	}
 
@@ -915,7 +920,10 @@ pub(crate) fn write_plugin_value_to_node(
 		None
 	} else {
 		// A nonzero identity that no longer resolves is stale, not an unbound instance.
-		Some(node::node_from_identity(node_id).ok_or(status::ERR_BAD_HANDLE)?)
+		Some(
+			node::node_from_identity_for_instance(node_id, &instance.props as *const _ as usize)
+				.ok_or(status::ERR_BAD_HANDLE)?,
+		)
 	};
 	let Some(param) = instance.params.find(param_name) else {
 		return Err(status::ERR_UNKNOWN);
@@ -963,20 +971,31 @@ fn node_bridge_status(error: node::NodeBridgeError) -> i32 {
 	}
 }
 
-/// Hold the render lock for the duration of a node mutation.
-pub(crate) struct NodeWriteGuard<'a> {
-	_guard: std::sync::MutexGuard<'a, ()>,
+/// Hold the render lock and owning instance for the duration of a node mutation.
+pub(crate) struct NodeWriteGuard {
+	_guard: Option<std::sync::MutexGuard<'static, ()>>,
+	_owner: crate::suites::param::InstanceHandleArc,
 }
 
 /// Acquire write permission before changing any parameter or node state.
 pub(crate) fn node_write_guard(
-	instance: &crate::instance::Instance,
-) -> Result<NodeWriteGuard<'_>, i32> {
-	let guard = instance
-		.render_lock
-		.try_lock()
-		.map_err(|_| status::ERR_UNSUPPORTED)?;
-	Ok(NodeWriteGuard { _guard: guard })
+	owner: crate::suites::param::InstanceHandleArc,
+) -> Result<NodeWriteGuard, i32> {
+	let guard = match owner.render_lock.try_lock() {
+		Ok(guard) => Some(unsafe {
+			std::mem::transmute::<std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'static, ()>>(
+				guard,
+			)
+		}),
+		Err(std::sync::TryLockError::WouldBlock) if quercus_undo::global::is_history_replay() => {
+			None
+		}
+		Err(_) => return Err(status::ERR_UNSUPPORTED),
+	};
+	Ok(NodeWriteGuard {
+		_guard: guard,
+		_owner: owner,
+	})
 }
 
 /// The instanceChanged reason (OFX kOfxChange*).
@@ -1127,6 +1146,9 @@ mod tests {
 			unsafe { std::ffi::CStr::from_ptr(second) }.to_str(),
 			Ok("second")
 		);
+		let second_again = p.string_ptr().unwrap();
+		assert_eq!(second, second_again);
+		assert_eq!(p.string_history.lock().unwrap().len(), 2);
 	}
 
 	/// set_from_node's dimension truncation/zero-padding and the silent string path.

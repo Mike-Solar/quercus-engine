@@ -166,12 +166,16 @@ fn plugin_nodes_register_with_translated_inputs() {
 		assert_eq!(gain.value_type, ValueType::Float);
 		assert_eq!(gain.default, NodeValue::Float(0.0));
 		assert_eq!(gain.display_name, "Gain");
-		// The C++ only sets min/max/tooltip properties for colour inputs
-		// (the k_color branch in plugin.cpp:407-430); Double parameters have none.
-		assert!(gain
-			.properties
-			.iter()
-			.all(|(k, _)| k != "min" && k != "max"));
+		let property = |name| {
+			gain.properties
+				.iter()
+				.find(|(key, _)| key == name)
+				.map(|(_, value)| value.clone())
+		};
+		assert_eq!(property("min"), Some(NodeValue::Float(f64::MIN)));
+		assert_eq!(property("max"), Some(NodeValue::Float(f64::MAX)));
+		assert_eq!(property("display_min"), Some(NodeValue::Float(-2.0)));
+		assert_eq!(property("display_max"), Some(NodeValue::Float(2.0)));
 
 		// animatedGain: Double → Float, default 0.0, display name "Animated
 		// Gain"; instance parameter props: animates=1, default=0, display
@@ -295,6 +299,19 @@ fn render_animated_gain(
 			)]
 		})
 		.unwrap_or_default();
+	let animations = gain
+		.map(|gain| {
+			let mut track = quercus_node::keyframe::KeyframeTrack::default();
+			track.set_key(quercus_node::keyframe::Keyframe {
+				time: Rational::new(0, 1),
+				value: NodeValue::Float(gain),
+				interpolation: quercus_node::keyframe::Interpolation::Linear,
+				bezier_in: (0.0, 0.0),
+				bezier_out: (0.0, 0.0),
+			});
+			vec![("animatedGain".to_string(), track)]
+		})
+		.unwrap_or_default();
 	let dst = eval::generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
 	let src = eval::generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
 	let job = render_driver::RenderJob {
@@ -304,6 +321,7 @@ fn render_animated_gain(
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
 		values,
+		animations,
 		..Default::default()
 	};
 	let (out, _) = render_driver::render_frame(inst, &job).expect("render_frame should succeed");
@@ -371,7 +389,22 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 			assert_eq!(track.keys().len(), 1);
 			assert_eq!(track.keys()[0].time, Rational::new(-1, 2));
 		}
+		unsafe {
+			assert_eq!((suite.param_set_value)(param, 0.25_f64), 0);
+		}
+		assert_eq!(
+			project
+				.lock()
+				.unwrap()
+				.graph
+				.get(node_id)
+				.unwrap()
+				.core
+				.standard_value("animatedGain", -1),
+			NodeValue::Float(0.25)
+		);
 
+		quercus_undo::global::undo().unwrap();
 		quercus_undo::global::undo().unwrap();
 		let mut value_after_undo = -1.0_f64;
 		unsafe {
@@ -421,6 +454,7 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 			Some(NodeValue::Float(0.5))
 		);
 		let render_guard = instance.value.render_lock.lock().unwrap();
+		let secret = std::ffi::CString::new("OfxParamPropSecret").unwrap();
 		unsafe {
 			assert_eq!(
 				(suite.param_set_value_at_time)(param, 0.0, 0.75_f64),
@@ -430,7 +464,26 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 				(suite.param_set_value)(param, 0.75_f64),
 				quercus_ofx_plugin::suites::status::ERR_UNSUPPORTED
 			);
+			assert_eq!(
+				(quercus_ofx_plugin::suites::property::suite_v1().set_int)(
+					param,
+					secret.as_ptr(),
+					0,
+					1,
+				),
+				quercus_ofx_plugin::suites::status::ERR_UNSUPPORTED
+			);
 		}
+		assert!(matches!(
+			instance
+				.value
+				.params
+				.find("animatedGain")
+				.unwrap()
+				.props
+				.get("OfxParamPropSecret", 0,),
+			Some(quercus_ofx_plugin::property::Value::Int(0))
+		));
 		drop(render_guard);
 		let mut current_value = -1.0_f64;
 		unsafe {
@@ -591,6 +644,27 @@ fn identical_node_ids_in_two_projects_keep_bindings_isolated() {
 }
 
 #[test]
+fn deep_copy_and_project_drop_release_plugin_instances() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		let baseline = node_factory::registered_instance_count();
+		let project = Project::new();
+		let (core, behavior) = Factory::global().create_any(PLUGIN_ID).unwrap();
+		project.lock().unwrap().graph.add_node(core, behavior);
+		assert_eq!(node_factory::registered_instance_count(), baseline + 1);
+		let copy = project.lock().unwrap().deep_copy().unwrap();
+		assert_eq!(node_factory::registered_instance_count(), baseline + 2);
+		drop(copy);
+		assert_eq!(node_factory::registered_instance_count(), baseline + 1);
+		drop(project);
+		assert_eq!(node_factory::registered_instance_count(), baseline);
+		Host::global().shutdown();
+	});
+}
+
+#[test]
 fn user_and_time_change_notifications_reach_plugin() {
 	common::with_host(|| {
 		if !scan_and_register() {
@@ -625,8 +699,13 @@ fn user_and_time_change_notifications_reach_plugin() {
 		assert!(
 			log.contains("instanceChanged begin name=gain reason=OfxChangeUserEdited time=1.25")
 		);
-		assert!(log.contains("instanceChanged begin name=gain reason=OfxChangeTime time=1.25"));
 		assert_eq!(log.matches("reason=OfxChangeUserEdited").count(), 1);
+		assert_eq!(log.matches("reason=OfxChangeTime").count(), 0);
+		let _ = render_animated_gain(&instance.value, 1.25, Some(0.5));
+		let log = std::fs::read_to_string(&marker).expect("change trace");
+		assert!(
+			log.contains("instanceChanged begin name=animatedGain reason=OfxChangeTime time=1.25")
+		);
 		assert_eq!(log.matches("reason=OfxChangeTime").count(), 1);
 
 		let gain = instance.value.params.find("gain").unwrap();
@@ -809,6 +888,35 @@ fn dynamic_properties_sync_metadata_without_rebuilding_node() {
 		assert_eq!(quercus_undo::global::count().unwrap(), undo_base + 1);
 
 		let assert_state = |dynamic: bool| {
+			let gain_param = instance.value.params.find("gain").unwrap();
+			assert!(matches!(
+				gain_param.props.get("OfxParamPropSecret", 0),
+				Some(quercus_ofx_plugin::property::Value::Int(value)) if (value != 0) == dynamic
+			));
+			assert!(matches!(
+				gain_param.props.get("OfxParamPropEnabled", 0),
+				Some(quercus_ofx_plugin::property::Value::Int(value)) if (value != 0) != dynamic
+			));
+			let label = gain_param.props.get("OfxPropLabel", 0);
+			assert!(matches!(
+				label,
+				Some(quercus_ofx_plugin::property::Value::String(value))
+					if value.to_string_lossy() == if dynamic { "Dynamic Gain" } else { "Gain" }
+			));
+			assert!(
+				matches!(
+					gain_param.props.get("OfxParamPropMin", 0),
+					Some(quercus_ofx_plugin::property::Value::Double(value))
+						if value == if dynamic { -3.0 } else { f64::MIN }
+				),
+				"dynamic={dynamic} min={:?}",
+				gain_param.props.get("OfxParamPropMin", 0)
+			);
+			assert!(matches!(
+				gain_param.props.get("OfxParamPropMax", 0),
+				Some(quercus_ofx_plugin::property::Value::Double(value))
+					if value == if dynamic { 3.0 } else { f64::MAX }
+			));
 			let guard = project.lock().unwrap();
 			let entry = guard.graph.get(node_id).expect("node identity preserved");
 			let gain = entry.core.get_input("gain").expect("gain input");
@@ -843,16 +951,16 @@ fn dynamic_properties_sync_metadata_without_rebuilding_node() {
 				property("tooltip"),
 				dynamic.then_some(NodeValue::Text("Dynamic hint".into()))
 			);
-			assert_eq!(property("min"), dynamic.then_some(NodeValue::Float(-3.0)));
-			assert_eq!(property("max"), dynamic.then_some(NodeValue::Float(3.0)));
 			assert_eq!(
-				property("display_min"),
-				dynamic.then_some(NodeValue::Float(-2.0))
+				property("min"),
+				Some(NodeValue::Float(if dynamic { -3.0 } else { f64::MIN }))
 			);
 			assert_eq!(
-				property("display_max"),
-				dynamic.then_some(NodeValue::Float(2.0))
+				property("max"),
+				Some(NodeValue::Float(if dynamic { 3.0 } else { f64::MAX }))
 			);
+			assert_eq!(property("display_min"), Some(NodeValue::Float(-2.0)));
+			assert_eq!(property("display_max"), Some(NodeValue::Float(2.0)));
 			let mode = entry.core.get_input("mode").unwrap();
 			let options = mode
 				.properties
@@ -885,6 +993,31 @@ fn dynamic_properties_sync_metadata_without_rebuilding_node() {
 		assert_state(false);
 		quercus_undo::global::redo().unwrap();
 		assert_state(true);
+
+		let choice_name = std::ffi::CString::new("OfxParamPropChoiceOption").unwrap();
+		let choice = instance.value.params.find("mode").unwrap();
+		let choice_handle = quercus_ofx_plugin::suites::tag::make(
+			&choice.props as *const quercus_ofx_plugin::property::PropertySet,
+			quercus_ofx_plugin::suites::tag::PARAM_INSTANCE,
+		);
+		unsafe {
+			assert_eq!(
+				(properties.set_string_n)(choice_handle, choice_name.as_ptr(), 0, std::ptr::null(),),
+				0
+			);
+		}
+		assert!(project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.unwrap()
+			.core
+			.get_input("mode")
+			.unwrap()
+			.properties
+			.iter()
+			.all(|(name, _)| name != "combo_option"));
 
 		assert!(quercus_ofx_plugin::node::detach_ofx_node(
 			project.clone(),
