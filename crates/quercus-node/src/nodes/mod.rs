@@ -20,6 +20,7 @@
 //! [`register_all`].
 
 use crate::factory;
+pub mod audio_dsp;
 pub mod blur;
 mod checkerboard;
 mod chromakey;
@@ -29,6 +30,7 @@ mod colorcorrect;
 mod colordifferencekey;
 mod colormatrix;
 pub mod compositesource;
+mod compressor;
 mod cornerpindistortnode;
 mod cropdistortnode;
 mod despill;
@@ -37,16 +39,20 @@ mod dirblur;
 mod displaytransform;
 mod dissolve;
 mod dropshadowfilter;
+mod ducking;
 mod edgedetect;
+mod eq;
 mod erode;
 mod flipdistortnode;
 mod gamma;
+mod gate;
 mod generatorwithmerge;
 mod grade;
 pub mod graphendpoints;
 pub mod group;
 mod invert;
 mod keymix;
+mod limiter;
 mod mask;
 mod math;
 mod mathbase;
@@ -191,6 +197,15 @@ pub fn register_all() {
 	colorbars::register(&mut meta);
 	ramp::register(&mut meta);
 	multicamnode::register(&mut meta);
+
+	// Built-in Quercus audio effect nodes beyond Olive's Volume/Pan,
+	// registered after the C++ menu order and before the hidden virtual
+	// graph endpoints.
+	eq::register(&mut meta);
+	compressor::register(&mut meta);
+	limiter::register(&mut meta);
+	gate::register(&mut meta);
+	ducking::register(&mut meta);
 
 	// Quercus-only virtual graph endpoints (see
 	// [`graphendpoints`](crate::nodes::graphendpoints)). No C++ menu
