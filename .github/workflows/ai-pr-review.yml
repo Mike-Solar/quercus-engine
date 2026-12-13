@@ -1,0 +1,52 @@
+name: AI PR Review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  ai-review:
+    name: Kimi AI PR review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    # Job-level concurrency ensures unauthorized/unrelated comments skipped by `if:` never cancel active runs.
+    concurrency:
+      group: ai-pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && github.event.pull_request.draft == false
+        && github.event.pull_request.user.type != 'Bot'
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      ||
+      (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request != null
+        && github.event.comment.user.type != 'Bot'
+        && (github.event.comment.body == '/ai-review'
+            || github.event.comment.body == '/ai-review --force'))
+
+    steps:
+      # Security: always check out the trusted default branch only; never check out or run PR head code.
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Run Kimi AI PR review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
+          KIMI_REGION: ${{ vars.KIMI_REGION }}
+          KIMI_MODEL: ${{ vars.KIMI_MODEL }}
+          KIMI_REASONING_EFFORT: ${{ vars.KIMI_REASONING_EFFORT }}
+          KIMI_MAX_COMPLETION_TOKENS: ${{ vars.KIMI_MAX_COMPLETION_TOKENS }}
+        run: python3 tooling/ai_pr_review.py --repo-kind quercus
