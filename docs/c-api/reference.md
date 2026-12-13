@@ -5,11 +5,11 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `77a36b228938316d8a113afc94948cedd0eb25bbc593535c220f170240d7033a` |
-| Header lines | 1595 |
-| Functions | 749 |
+| Header SHA-256 | `8c35a4da8043c9fdad79d6ec8fb34f130d93b1f65811735909c392415f304139` |
+| Header lines | 1606 |
+| Functions | 751 |
 | Modules | 26 |
-| Named POD structs | 61 |
+| Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 15 |
 | Callback typedefs | 13 |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 97 |
+| [`editor`](#module-editor) | 99 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 10 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **749** |
+| **Total** | **751** |
 
 ## Enums (15)
 
@@ -413,7 +413,7 @@ typedef enum VideoRateControl {
 } VideoRateControl;
 ```
 
-## Structs (61 named POD structs)
+## Structs (62 named POD structs)
 
 All structs are plain data (`#[repr(C)]` in Rust). Field declarations are reproduced verbatim from the header. The header also type-checks the layout of `Rational` (16 bytes), `TimeRange` (32 bytes), `NodeValue` (56 bytes), and `StorageProjectHandle` (32 bytes) with static assertions.
 
@@ -925,6 +925,21 @@ The engine's loudness measurement POD. Layout matches `QuercusLoudness` in the e
 struct QuercusLoudness {
     double integrated_lufs;
     double peak_dbfs;
+};
+```
+
+### `QuercusLoudnessNormalization`
+
+Result of normalizing a sequence or clip to a target integrated loudness.
+
+```c
+struct QuercusLoudnessNormalization {
+    double measured_lufs;
+    double measured_peak_dbfs;
+    double gain_db;
+    double linear_gain;
+    bool peak_clamped;
+    bool applied;
 };
 ```
 
@@ -1978,7 +1993,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (97 functions)
+## Module: `editor` (99 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2191,6 +2206,14 @@ bool quercus_editor_multicam_state(const void* session, uint64_t clip, RawMultic
 ### `quercus_editor_new` — Creates a new project and binds it when a default library is configured.
 ```c
 void* quercus_editor_new(void);
+```
+### `quercus_editor_normalize_clip_loudness` — Measures a single `clip` over its timeline span on unclipped samples and adjusts its clip audio gain (`0..=4`) toward `target_lufs` as one undo entry.
+```c
+bool quercus_editor_normalize_clip_loudness(const void* session, uint64_t clip, double target_lufs, bool has_peak_ceiling, double max_true_peak_dbfs, QuercusLoudnessNormalization* out);
+```
+### `quercus_editor_normalize_loudness` — Measures the current sequence over `range` on unclipped post-bus samples and applies the gain adjustment needed to reach `target_lufs` on the master bus as one undo entry.
+```c
+bool quercus_editor_normalize_loudness(const void* session, const TimeRange* range, double target_lufs, bool has_peak_ceiling, double max_true_peak_dbfs, QuercusLoudnessNormalization* out);
 ```
 ### `quercus_editor_open` — Opens any storage URI and binds the loaded project.
 ```c
@@ -4582,6 +4605,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 682 | 749 |
-| Functions (neutral fallback) | 67 | 749 |
-| Types and callbacks (Rust SDK summary) | 67 | 90 |
+| Functions (Rust SDK summary) | 684 | 751 |
+| Functions (neutral fallback) | 67 | 751 |
+| Types and callbacks (Rust SDK summary) | 68 | 91 |

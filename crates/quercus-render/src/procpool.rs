@@ -1618,7 +1618,7 @@ impl ProcessDispatcher {
 				&& !inner.workers[i].reconfiguring
 				&& !inner.workers[i].retiring
 			{
-				self.dispatch_to(inner, i);
+				fired.extend(self.dispatch_to(inner, i));
 			}
 		}
 
@@ -1983,11 +1983,12 @@ impl ProcessDispatcher {
 	/// request needs more bytes than a slot provides, the segment is rebuilt via
 	/// `rebuild_segment` and dispatch stops until the worker's `hello_caps`
 	/// clears `reconfiguring`.
-	fn dispatch_to(&self, inner: &mut Inner, worker: usize) {
+	fn dispatch_to(&self, inner: &mut Inner, worker: usize) -> Vec<(Completion, TicketResult)> {
+		let mut rejected = Vec::new();
 		loop {
 			let credit = inner.workers[worker].free_slots.len();
 			if credit == 0 {
-				return;
+				return rejected;
 			}
 			// Grow-on-demand (M15 S3): if a pending request for this worker
 			// needs a bigger slot than the segment provides, and the worker
@@ -2016,7 +2017,7 @@ impl ProcessDispatcher {
 				// (hello_caps pending). Dispatch resumes on the next pump
 				// once `reconfiguring` clears — sending a batch now would
 				// race the pool swap.
-				return;
+				return rejected;
 			}
 			let max_bytes = inner.workers[worker].slot_bytes;
 			let Some(batch) = inner.scheduler.claim_batch(worker, credit, max_bytes) else {
@@ -2033,7 +2034,7 @@ impl ProcessDispatcher {
 						);
 					}
 				}
-				return;
+				return rejected;
 			};
 			// Slot assignment order MUST match the worker's acquisition
 			// order: the batch is delivered as the video message first and
@@ -2053,6 +2054,27 @@ impl ProcessDispatcher {
 			let mut audio_tickets: Vec<AudioTicketSpec> = Vec::with_capacity(audio_reqs.len());
 			for req in video_reqs.into_iter().chain(audio_reqs) {
 				let ticket = req.payload;
+				if inner.tickets.get(&ticket).is_some_and(|pt| {
+					pt.audio.as_ref().is_some_and(|audio| {
+						audio.unclipped
+							&& !inner.workers[worker]
+								.caps
+								.as_ref()
+								.is_some_and(|c| c.unclipped_audio)
+					})
+				}) {
+					if let Some(mut removed) = inner.tickets.remove(&ticket) {
+						if let Some(done) = removed.done.take() {
+							rejected.push((
+								done,
+								Err(Error::Failed(
+									"worker does not support unclipped audio".into(),
+								)),
+							));
+						}
+					}
+					continue;
+				}
 				let Some(slot) = inner.workers[worker].free_slots.pop_front() else {
 					break; // credit accounting drifted; stop cleanly
 				};
@@ -2083,7 +2105,7 @@ impl ProcessDispatcher {
 				// carry the payload fields.
 				let mut value = match serde_json::to_value(&msg) {
 					Ok(v) => v,
-					Err(_) => return,
+					Err(_) => return rejected,
 				};
 				if let Some(obj) = value.as_object_mut() {
 					obj.insert(
@@ -2100,7 +2122,7 @@ impl ProcessDispatcher {
 				}
 				if self.send_json(&mut inner.workers[worker], &value).is_err() {
 					inner.workers[worker].state = WorkerState::Dead;
-					return;
+					return rejected;
 				}
 			}
 			if !audio_tickets.is_empty() {
@@ -2110,7 +2132,7 @@ impl ProcessDispatcher {
 				};
 				let mut value = match serde_json::to_value(&msg) {
 					Ok(v) => v,
-					Err(_) => return,
+					Err(_) => return rejected,
 				};
 				if let Some(obj) = value.as_object_mut() {
 					obj.insert(
@@ -2120,7 +2142,7 @@ impl ProcessDispatcher {
 				}
 				if self.send_json(&mut inner.workers[worker], &value).is_err() {
 					inner.workers[worker].state = WorkerState::Dead;
-					return;
+					return rejected;
 				}
 			}
 		}
@@ -2384,6 +2406,24 @@ impl ProcessDispatcher {
 	}
 }
 
+/// True when at least one worker is `Alive` and every alive worker explicitly
+/// advertised `unclipped_audio: true` in its `hello_caps`. Returning `false`
+/// causes `ProcessDispatcher::post` to decline unclipped audio tickets so the
+/// caller falls back to inline rendering instead of letting a legacy worker
+/// silently clamp samples.
+fn workers_support_unclipped_audio(workers: &[WorkerHandle]) -> bool {
+	let mut any_alive = false;
+	for w in workers {
+		if matches!(w.state, WorkerState::Alive) {
+			any_alive = true;
+			if !w.caps.as_ref().is_some_and(|c| c.unclipped_audio) {
+				return false;
+			}
+		}
+	}
+	any_alive
+}
+
 /// The handshake reply the dispatcher sends a worker (startup and M15 S3
 /// segment-grow re-attach): the worker's current shm geometry.
 fn handshake_for(handle: &WorkerHandle) -> Value {
@@ -2426,6 +2466,9 @@ impl JobDispatch for ProcessDispatcher {
 					Err(_) => true, // invalid range: let the inline path report it
 				};
 				if too_large {
+					return false;
+				}
+				if audio.unclipped && !workers_support_unclipped_audio(&inner.workers) {
 					return false;
 				}
 			}
@@ -2792,6 +2835,7 @@ fn build_audio_ticket_spec(ticket: i64, slot: u32, params: &AudioTicketParams) -
 		channels: params.channel_layout.count_ones().max(1) as i32,
 		montage,
 		bus_effects,
+		unclipped: params.unclipped,
 	}
 }
 

@@ -34,7 +34,7 @@
 | 变换/变形 | ✅ | Transform、Position、Corner Pin、Crop、Flip、Mirror、Swirl、Ripple、Wave、Tile、Mask（feather/invert） |
 | 生成器 | ✅ | Solid、Ramp、Checkerboard、Color Bars、Noise、Text、Shape、Polygon |
 | 基础滤镜 | ◐ | Blur、Directional Blur、Sharpen、Mosaic、Edge Detect、Dilate/Erode、Drop Shadow、Stroke、Opacity；缺 Glow、Vignette、Grain、Lens Flare、Chromatic Aberration |
-| 音频后期 | ◐ | 片段 gain/pan/fade、静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute、主总线效果和 LUFS/峰值测量已接入混音；缺参数自动化、solo、归一化、轨道级效果和路由 |
+| 音频后期 | ◐ | 片段 gain/pan/fade、静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute、主总线效果、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化、solo、轨道级效果和路由 |
 | 跟踪/稳定/降噪 | ❌ | 没有 tracker、stabilizer、降噪节点 |
 | OFX | ✅ | 有 OFX host（scan/register/instance），可以补风格化/高级滤镜 |
 
@@ -82,7 +82,7 @@
    `encode_subtitle` 的 0/0 时间占位路径。
 
 **P1**
-3. 音频后期：高级效果节点化、显式 sidechain、响度归一化、轨道级效果；
+3. 音频后期：高级效果节点化、显式 sidechain、轨道级效果；
    字幕独立块、OTIO/FCPXML 映射与容器字幕流。
 4. 调色：Curves、HSL qualifier/二级校色；视频示波器（histogram/waveform/vectorscope）
    或至少直方图/饱和度统计 API；LUT 资产/输入色彩空间识别。

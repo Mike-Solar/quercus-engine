@@ -36,7 +36,6 @@
 //! project save.
 
 use std::collections::HashMap;
-use std::f64;
 
 use quercus_node::value::NodeValue;
 use serde::{Deserialize, Serialize};
@@ -69,6 +68,69 @@ pub struct LoudnessMeasurement {
 	pub integrated_lufs: f64,
 	/// Approximate true peak in dBFS. `f64::NEG_INFINITY` for silence.
 	pub peak_dbfs: f64,
+}
+
+/// Gain adjustment computed by [`normalization_gain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoudnessNormalization {
+	/// Gain adjustment in dB (`target_lufs - measured.integrated_lufs`,
+	/// reduced when `max_true_peak_dbfs` clamps the boost).
+	pub gain_db: f64,
+	/// Linear gain multiplier (`10^(gain_db / 20)`).
+	pub linear_gain: f64,
+	/// `true` when `max_true_peak_dbfs` capped the gain below the
+	/// unconstrained target delta.
+	pub peak_clamped: bool,
+}
+
+/// Compute the gain adjustment needed to normalize `measured` to
+/// `target_lufs`, optionally capping gain so the predicted true peak stays
+/// at or below `max_true_peak_dbfs`.
+///
+/// For two-pass export workflows, measure the target range with
+/// [`measure_loudness`], compute the adjustment here (or call
+/// `EditorSession::normalize_loudness`), apply it to the clip or master
+/// bus, and then run export.
+///
+/// Returns `None` for silent/unmeasurable audio (`!integrated_lufs.is_finite()`),
+/// non-finite `target_lufs` or `max_true_peak_dbfs`, non-finite `peak_dbfs`
+/// when peak-guarding is enabled, or when the resulting linear gain overflows
+/// or underflows to zero.
+pub fn normalization_gain(
+	measured: LoudnessMeasurement,
+	target_lufs: f64,
+	max_true_peak_dbfs: Option<f64>,
+) -> Option<LoudnessNormalization> {
+	if !measured.integrated_lufs.is_finite() || !target_lufs.is_finite() {
+		return None;
+	}
+	let raw_gain_db = target_lufs - measured.integrated_lufs;
+	let (gain_db, peak_clamped) = match max_true_peak_dbfs {
+		None => (raw_gain_db, false),
+		Some(ceiling_dbfs) => {
+			if !ceiling_dbfs.is_finite() || !measured.peak_dbfs.is_finite() {
+				return None;
+			}
+			let max_gain_db = ceiling_dbfs - measured.peak_dbfs;
+			if raw_gain_db > max_gain_db {
+				(max_gain_db, true)
+			} else {
+				(raw_gain_db, false)
+			}
+		}
+	};
+	if !gain_db.is_finite() {
+		return None;
+	}
+	let linear_gain = 10f64.powf(gain_db / 20.0);
+	if !linear_gain.is_finite() || linear_gain <= 0.0 {
+		return None;
+	}
+	Some(LoudnessNormalization {
+		gain_db,
+		linear_gain,
+		peak_clamped,
+	})
 }
 
 /// One stored bus-effect parameter (only finite scalar values are
@@ -272,7 +334,7 @@ impl Biquad {
 /// 48 kHz coefficients).
 fn k_weighting(rate: f64) -> (Biquad, Biquad) {
 	let rate = rate.max(1.0);
-	let pi = f64::consts::PI;
+	let pi = std::f64::consts::PI;
 
 	// Stage 1: +4 dB high shelf at ~1.68 kHz.
 	let f0 = 1681.974_450_955_533;
@@ -452,6 +514,116 @@ mod tests {
 		// Invalid geometry is also silence, not a panic.
 		let measured = measure_loudness(&[], 0, 0);
 		assert_eq!(measured.integrated_lufs, f64::NEG_INFINITY);
+	}
+
+	#[test]
+	fn normalization_gain_hits_target_and_guards_true_peak() {
+		let rate = 48_000;
+		let samples = sine(1_000.0, 0.1, rate, 2.0);
+		let measured = measure_loudness(&samples, rate, 1);
+
+		for target in [-14.0, -23.0] {
+			let norm = normalization_gain(measured, target, Some(-1.0)).expect("normalizes");
+			assert!(!norm.peak_clamped);
+			assert!((norm.gain_db - (target - measured.integrated_lufs)).abs() < 1e-12);
+			let scaled: Vec<f32> = samples
+				.iter()
+				.map(|&s| (f64::from(s) * norm.linear_gain) as f32)
+				.collect();
+			let after = measure_loudness(&scaled, rate, 1);
+			assert!(
+				(after.integrated_lufs - target).abs() < 0.05,
+				"expected ~{target} LUFS after scaling, got {}",
+				after.integrated_lufs
+			);
+			assert!(after.peak_dbfs <= -1.0 + 0.05);
+		}
+
+		// True-peak ceiling constrains excessive boost.
+		let dynamic = LoudnessMeasurement {
+			integrated_lufs: -24.0,
+			peak_dbfs: -2.5,
+		};
+		let clamped = normalization_gain(dynamic, -14.0, Some(-1.0)).expect("clamped");
+		assert!(clamped.peak_clamped);
+		assert!((clamped.gain_db - 1.5).abs() < 1e-12);
+		assert!((clamped.linear_gain - 10f64.powf(1.5 / 20.0)).abs() < 1e-12);
+
+		// Without ceiling, full boost is returned.
+		let unclamped = normalization_gain(dynamic, -14.0, None).expect("unclamped");
+		assert!(!unclamped.peak_clamped);
+		assert!((unclamped.gain_db - 10.0).abs() < 1e-12);
+
+		// Peak already above ceiling pulls gain down to respect ceiling.
+		let hot = LoudnessMeasurement {
+			integrated_lufs: -16.0,
+			peak_dbfs: 0.0,
+		};
+		let pulled_down = normalization_gain(hot, -14.0, Some(-1.0)).expect("pulled down");
+		assert!(pulled_down.peak_clamped);
+		assert!((pulled_down.gain_db + 1.0).abs() < 1e-12);
+	}
+
+	#[test]
+	fn normalization_gain_rejects_silence_and_non_finite_inputs() {
+		let silence = LoudnessMeasurement {
+			integrated_lufs: f64::NEG_INFINITY,
+			peak_dbfs: f64::NEG_INFINITY,
+		};
+		assert_eq!(normalization_gain(silence, -14.0, Some(-1.0)), None);
+
+		let valid = LoudnessMeasurement {
+			integrated_lufs: -20.0,
+			peak_dbfs: -6.0,
+		};
+		assert_eq!(normalization_gain(valid, f64::NAN, Some(-1.0)), None);
+		assert_eq!(normalization_gain(valid, f64::INFINITY, Some(-1.0)), None);
+		assert_eq!(
+			normalization_gain(valid, f64::NEG_INFINITY, Some(-1.0)),
+			None
+		);
+		assert_eq!(normalization_gain(valid, -14.0, Some(f64::NAN)), None);
+		assert_eq!(normalization_gain(valid, -14.0, Some(f64::INFINITY)), None);
+		assert_eq!(
+			normalization_gain(valid, -14.0, Some(f64::NEG_INFINITY)),
+			None
+		);
+		assert_eq!(
+			normalization_gain(
+				LoudnessMeasurement {
+					integrated_lufs: -20.0,
+					peak_dbfs: f64::NAN,
+				},
+				-14.0,
+				Some(-1.0),
+			),
+			None
+		);
+		assert_eq!(
+			normalization_gain(
+				LoudnessMeasurement {
+					integrated_lufs: -20.0,
+					peak_dbfs: f64::INFINITY,
+				},
+				-14.0,
+				Some(-1.0),
+			),
+			None
+		);
+		assert_eq!(
+			normalization_gain(
+				LoudnessMeasurement {
+					integrated_lufs: -20.0,
+					peak_dbfs: f64::NEG_INFINITY,
+				},
+				-14.0,
+				Some(-1.0),
+			),
+			None
+		);
+		// Overflow / underflow to zero are rejected.
+		assert_eq!(normalization_gain(valid, 10_000.0, None), None);
+		assert_eq!(normalization_gain(valid, -10_000.0, None), None);
 	}
 
 	#[test]

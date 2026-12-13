@@ -607,9 +607,12 @@ pub(crate) fn mix_audio_montage(
 	apply_bus_effects(acc, channels as usize, &params.bus_effects, rate as f64);
 	// Clamp to [-1, 1]: overlapping clips sum linearly and can exceed
 	// full scale, and the playback sink (cpal) forwards samples without
-	// any clamping of its own.
-	for sample in acc.iter_mut() {
-		*sample = sample.clamp(-1.0, 1.0);
+	// any clamping of its own. Loudness normalization sets `unclipped`
+	// to measure true peak on post-bus, pre-delivery-clamp floats.
+	if !params.unclipped {
+		for sample in acc.iter_mut() {
+			*sample = sample.clamp(-1.0, 1.0);
+		}
 	}
 	Ok(())
 }

@@ -243,6 +243,25 @@ pub struct QuercusLoudness {
 	pub peak_dbfs: f64,
 }
 
+/// C mirror of a loudness-normalization result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QuercusLoudnessNormalization {
+	/// Gated integrated loudness measured before normalization (LUFS).
+	pub measured_lufs: f64,
+	/// Approximate true peak measured before normalization (dBFS).
+	pub measured_peak_dbfs: f64,
+	/// Gain adjustment actually applied in dB.
+	pub gain_db: f64,
+	/// Linear gain multiplier actually applied (`10^(gain_db / 20)`).
+	pub linear_gain: f64,
+	/// Whether the optional true-peak ceiling constrained the boost.
+	pub peak_clamped: bool,
+	/// Whether a gain change was actually applied and pushed to the undo stack
+	/// (`false` on a successful no-op such as unity gain or an already-capped clip).
+	pub applied: bool,
+}
+
 /// The session's current sequence, or `None` when none is selected.
 fn current_sequence(session: &EditorSessionHandle) -> Option<NodeId> {
 	let state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,6 +320,237 @@ pub unsafe extern "C" fn quercus_editor_measure_loudness(
 		peak_dbfs: measured.peak_dbfs,
 	};
 	true
+}
+
+/// Whether scaling `measured_peak_dbfs` by `linear_gain` stays finite and
+/// non-zero in the `f32` render pipeline (guards against `peak * gain`
+/// underflowing quiet samples to silence or overflowing hot mixes to `+inf`).
+fn scaled_peak_representable_f32(measured_peak_dbfs: f64, linear_gain: f64) -> bool {
+	if !measured_peak_dbfs.is_finite() || !linear_gain.is_finite() || linear_gain <= 0.0 {
+		return false;
+	}
+	let peak_linear = 10f64.powf(measured_peak_dbfs / 20.0);
+	if !peak_linear.is_finite() || peak_linear <= 0.0 {
+		return false;
+	}
+	let scaled = (peak_linear * linear_gain) as f32;
+	scaled.is_finite() && scaled > 0.0
+}
+
+/// Measure the current sequence over `range` on unclipped post-bus samples and
+/// apply the loudness-normalization gain to its master bus (as one undo entry
+/// when not already inside an outer undo group).
+///
+/// When `has_peak_ceiling` is `true`, the gain is capped so the predicted true
+/// peak stays at or below `max_true_peak_dbfs`. For two-pass export workflows,
+/// call this over the exact export range (with matching sequence and export
+/// sample rate / channel layout) before export so `ExportTask` inherits the
+/// normalized master bus; if export-only normalization is desired and no outer
+/// undo group is open, call undo afterwards only when `out->applied` is `true`.
+/// `out` may be null; when non-null it is initialized via a raw write only on
+/// success and left untouched on failure.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session or range, no current sequence, non-finite
+/// `target_lufs` or active `max_true_peak_dbfs`, silent/unmeasurable audio,
+/// `f32` gain or scaled-peak overflow/underflow, or a failed audio render/command.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, `range` must be null
+/// or point to one readable [`crate::coretypes::QuercusTimeRange`], and `out`
+/// must be null or point to one writable (possibly uninitialized)
+/// [`QuercusLoudnessNormalization`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_normalize_loudness(
+	session: *const EditorSessionHandle,
+	range: *const crate::coretypes::QuercusTimeRange,
+	target_lufs: f64,
+	has_peak_ceiling: bool,
+	max_true_peak_dbfs: f64,
+	out: *mut QuercusLoudnessNormalization,
+) -> bool {
+	use crate::handle::NativeMirror;
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let (Some(session), Some(range)) = (unsafe { session.as_ref() }, unsafe { range.as_ref() })
+		else {
+			return false;
+		};
+		let ceiling = has_peak_ceiling.then_some(max_true_peak_dbfs);
+		if !target_lufs.is_finite() || ceiling.is_some_and(|c| !c.is_finite()) {
+			return false;
+		}
+		let Some(sequence) = current_sequence(session) else {
+			return false;
+		};
+		let range = range.to_native();
+		let project = session.project();
+		let Ok(audio) =
+			crate::preview_audio::render_sequence_audio_unclipped(project.clone(), sequence, range)
+		else {
+			return false;
+		};
+		let measured = quercus_render::audio::measure_loudness(
+			&audio.samples,
+			audio.sample_rate.max(1) as u32,
+			audio.channel_count.max(1) as u16,
+		);
+		let Some(norm) = quercus_render::audio::normalization_gain(measured, target_lufs, ceiling)
+		else {
+			return false;
+		};
+		if !scaled_peak_representable_f32(measured.peak_dbfs, norm.linear_gain) {
+			return false;
+		}
+		let Ok(applied) =
+			crate::editor_commands::apply_audio_bus_gain(&project, sequence, norm.linear_gain)
+		else {
+			return false;
+		};
+		if !out.is_null() {
+			let (gain_db, linear_gain) = if applied {
+				(norm.gain_db, norm.linear_gain)
+			} else {
+				(0.0, 1.0)
+			};
+			unsafe {
+				out.write(QuercusLoudnessNormalization {
+					measured_lufs: measured.integrated_lufs,
+					measured_peak_dbfs: measured.peak_dbfs,
+					gain_db,
+					linear_gain,
+					peak_clamped: norm.peak_clamped,
+					applied,
+				});
+			}
+		}
+		true
+	}))
+	.unwrap_or(false)
+}
+
+/// Measure one clip over its timeline span on unclipped samples and adjust its
+/// audio gain (`0..=4`) toward `target_lufs` (as one undo entry when not
+/// already inside an outer undo group).
+///
+/// The clip is rendered in isolation at its owning sequence's sample rate and
+/// channel layout (ignoring track mute/solo and master-bus effects; standalone
+/// clips fall back to the current sequence or 48 kHz stereo). Disabled clips
+/// and clips with enabled non-linear audio effects (`Compressor`, `Limiter`,
+/// `Gate`, `Ducking`, or unknown effects) are rejected — use
+/// [`quercus_editor_normalize_loudness`] on the sequence master bus instead.
+///
+/// When `has_peak_ceiling` is `true`, the boost is capped so the predicted true
+/// peak stays at or below `max_true_peak_dbfs`. `out` may be null; when non-null
+/// it is initialized via a raw write only on success with the measured loudness,
+/// the effective gain actually applied (reflecting the `0..=4` clip gain limit),
+/// and whether an undoable change was pushed (`applied`).
+///
+/// # Returns
+///
+/// `false` for a null/invalid session or clip, non-finite `target_lufs` or
+/// active `max_true_peak_dbfs`, a disabled clip, a clip with enabled non-linear
+/// effects, a clip with no audible footage/silence, `f32` gain or scaled-peak
+/// overflow/underflow, or a failed render/command.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out` must be
+/// null or point to one writable (possibly uninitialized)
+/// [`QuercusLoudnessNormalization`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_normalize_clip_loudness(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	target_lufs: f64,
+	has_peak_ceiling: bool,
+	max_true_peak_dbfs: f64,
+	out: *mut QuercusLoudnessNormalization,
+) -> bool {
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let (Some(session), Some(clip)) =
+			(unsafe { session.as_ref() }, NodeId::from_identity(clip))
+		else {
+			return false;
+		};
+		let ceiling = has_peak_ceiling.then_some(max_true_peak_dbfs);
+		if !target_lufs.is_finite() || ceiling.is_some_and(|c| !c.is_finite()) {
+			return false;
+		}
+		let project = session.project();
+		let sequence = current_sequence(session);
+		let Ok((audio, old_gain)) =
+			crate::preview_audio::render_clip_audio(project.clone(), sequence, clip)
+		else {
+			return false;
+		};
+		if !old_gain.is_finite() || old_gain <= 0.0 {
+			return false;
+		}
+		let measured = quercus_render::audio::measure_loudness(
+			&audio.samples,
+			audio.sample_rate.max(1) as u32,
+			audio.channel_count.max(1) as u16,
+		);
+		let Some(norm) = quercus_render::audio::normalization_gain(measured, target_lufs, ceiling)
+		else {
+			return false;
+		};
+		// shortcut: clip audio_gain is capped at 4.0 (+12.04 dB) by BlockCore/MontageAudio;
+		// upgrade to clip Volume effect or master-bus normalization if > +12 dB clip boost is needed.
+		let old_gain_f32 = old_gain as f32;
+		let desired_gain = old_gain * norm.linear_gain;
+		if !desired_gain.is_finite() || desired_gain <= 0.0 {
+			return false;
+		}
+		let new_gain = desired_gain.clamp(0.0, 4.0);
+		let new_gain_f32 = new_gain as f32;
+		if !new_gain_f32.is_finite() || new_gain_f32 <= 0.0 {
+			return false;
+		}
+		let (applied, applied_linear, applied_db) = if new_gain_f32 == old_gain_f32 {
+			// Effective f32 render gain is unchanged: keep stored f64 audio_gain untouched.
+			(false, 1.0, 0.0)
+		} else {
+			let effective_gain = f64::from(new_gain_f32);
+			let applied_linear = effective_gain / old_gain;
+			let applied_db = 20.0 * applied_linear.log10();
+			if !applied_linear.is_finite()
+				|| !applied_db.is_finite()
+				|| !scaled_peak_representable_f32(measured.peak_dbfs, applied_linear)
+			{
+				return false;
+			}
+			let Ok(applied) = crate::editor_commands::set_clip_gain_with_label(
+				&project,
+				clip,
+				effective_gain,
+				"Normalize Clip Loudness",
+			) else {
+				return false;
+			};
+			if applied {
+				(true, applied_linear, applied_db)
+			} else {
+				(false, 1.0, 0.0)
+			}
+		};
+		if !out.is_null() {
+			unsafe {
+				out.write(QuercusLoudnessNormalization {
+					measured_lufs: measured.integrated_lufs,
+					measured_peak_dbfs: measured.peak_dbfs,
+					gain_db: applied_db,
+					linear_gain: applied_linear,
+					peak_clamped: norm.peak_clamped,
+					applied,
+				});
+			}
+		}
+		true
+	}))
+	.unwrap_or(false)
 }
 
 /// Number of entries in the current sequence's master-bus effect chain.
@@ -584,4 +834,386 @@ pub unsafe extern "C" fn quercus_editor_set_audio_bus_effect_param(
 		value,
 	)
 	.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::coretypes::QuercusTimeRange;
+	use crate::editor::{quercus_editor_new, quercus_editor_release};
+	use crate::handle::NativeMirror;
+	use quercus_codec::encoder::create_from_params;
+	use quercus_codec::encodingparams::EncodingParams as CodecParams;
+	use quercus_core::TimeRange;
+	use quercus_node::footage::FootageBehavior;
+	use quercus_node::sequence::SequenceBehavior;
+	use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
+	use std::mem::MaybeUninit;
+	use std::path::PathBuf;
+
+	struct TempWav(PathBuf);
+
+	impl Drop for TempWav {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_file(&self.0);
+		}
+	}
+
+	fn write_stereo_sine_wav(tag: &str, rate: i32, amp: f32) -> TempWav {
+		let path = std::env::temp_dir().join(format!(
+			"quercus_engine_audio_norm_{tag}_{}.wav",
+			std::process::id()
+		));
+		let path_str = path.to_string_lossy().into_owned();
+		let mut filename = [0u8; 1024];
+		let bytes = path_str.as_bytes();
+		filename[..bytes.len()].copy_from_slice(bytes);
+		let params = CodecParams {
+			filename,
+			format: quercus_codec::exportformat::Format::WAV as i32,
+			audio_enabled: 1,
+			audio_codec: quercus_codec::exportcodec::Codec::PCM as i32,
+			audio_sample_rate: rate,
+			audio_channel_layout: 0x3,
+			audio_sample_format: quercus_core::SampleFormat::F32,
+			..Default::default()
+		};
+		let enc = create_from_params(&params).expect("wav encoder");
+		enc.open().expect("open wav");
+		let mut samples = Vec::with_capacity(rate as usize * 2);
+		for frame in 0..rate as usize {
+			let v = (frame as f32 * 1_000.0 * std::f32::consts::TAU / rate as f32).sin() * amp;
+			samples.push(v);
+			samples.push(v);
+		}
+		enc.write_audio(&samples, rate).expect("write wav");
+		let _ = enc.flush();
+		enc.close();
+		TempWav(path)
+	}
+
+	fn attach_wav_clip(
+		project: &crate::editor_commands::ProjectRef,
+		sequence: NodeId,
+		wav_path: &std::path::Path,
+	) -> NodeId {
+		let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		let (fc, fb) = FootageBehavior::create();
+		let footage = guard.graph.add_node(fc, fb);
+		if let Some(f) = guard
+			.graph
+			.get_mut(footage)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<FootageBehavior>())
+		{
+			f.filename = wav_path.to_string_lossy().into_owned();
+			f.streams.push(quercus_node::footage::StreamInfo {
+				index: 0,
+				is_video: false,
+				video: None,
+				audio: None,
+				duration: Rational::new(1, 1),
+			});
+		}
+		let (cc, cb) = quercus_node::block::clip_create();
+		let clip = guard.graph.add_node(cc, cb);
+		if let Some(c) = guard
+			.graph
+			.get_mut(clip)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
+		{
+			c.core.range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 1));
+		}
+		let _ = guard.graph.connect(
+			footage,
+			clip,
+			quercus_node::block::clip_input::TEXTURE_INPUT,
+			-1,
+		);
+		let audio_track = guard
+			.graph
+			.get(sequence)
+			.and_then(|e| e.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<SequenceBehavior>())
+			.and_then(|seq| {
+				seq.track_lists.iter().find_map(|&list_id| {
+					let list = guard
+						.graph
+						.get(list_id)
+						.and_then(|e| e.behavior.as_any())
+						.and_then(|a| a.downcast_ref::<TrackListBehavior>())?;
+					(list.kind == TrackType::Audio)
+						.then(|| list.tracks.first().copied())
+						.flatten()
+				})
+			})
+			.expect("audio track");
+		if let Some(t) = guard
+			.graph
+			.get_mut(audio_track)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<TrackBehavior>())
+		{
+			t.blocks.push(clip);
+		}
+		clip
+	}
+
+	#[test]
+	fn normalize_ffi_rejects_null_and_non_finite_inputs() {
+		let range = QuercusTimeRange::from_native(&TimeRange::new(
+			Rational::new(0, 1),
+			Rational::new(1, 1),
+		));
+		let mut out = QuercusLoudnessNormalization::default();
+		unsafe {
+			assert!(!quercus_editor_normalize_loudness(
+				std::ptr::null(),
+				&range,
+				-14.0,
+				true,
+				-1.0,
+				&mut out,
+			));
+			assert!(!quercus_editor_normalize_loudness(
+				std::ptr::null(),
+				std::ptr::null(),
+				f64::NAN,
+				false,
+				0.0,
+				std::ptr::null_mut(),
+			));
+			assert!(!quercus_editor_normalize_clip_loudness(
+				std::ptr::null(),
+				0,
+				-14.0,
+				true,
+				-1.0,
+				&mut out,
+			));
+			assert!(!quercus_editor_normalize_clip_loudness(
+				std::ptr::null(),
+				1,
+				f64::INFINITY,
+				false,
+				0.0,
+				std::ptr::null_mut(),
+			));
+		}
+	}
+
+	#[test]
+	fn normalize_ffi_out_pointer_contract_disabled_clip_and_cross_sequence_params() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		quercus_undo::global::clear().unwrap();
+
+		let session_ptr = quercus_editor_new();
+		assert!(!session_ptr.is_null());
+		let session = unsafe { &*session_ptr };
+		let project = session.project();
+
+		let seq_a = crate::editor_commands::create_sequence(&project, "Stereo48k");
+		let seq_b = crate::editor_commands::create_sequence(&project, "Mono44k");
+		{
+			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			if let Some(seq) = guard
+				.graph
+				.get_mut(seq_b)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<SequenceBehavior>())
+			{
+				seq.audio_params = vec![quercus_node::value::AudioParams {
+					sample_rate: 44_100,
+					channel_layout: 0x4, // mono
+					..Default::default()
+				}];
+			}
+		}
+		// Keep seq_a (48kHz stereo) as the active session sequence.
+		{
+			let mut state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+			state.current_sequence = seq_a;
+		}
+
+		let wav = write_stereo_sine_wav("ffi_contract", 48_000, 0.1);
+		let clip_a = attach_wav_clip(&project, seq_a, &wav.0);
+		let clip_b = attach_wav_clip(&project, seq_b, &wav.0);
+
+		let range = QuercusTimeRange::from_native(&TimeRange::new(
+			Rational::new(0, 1),
+			Rational::new(1, 1),
+		));
+		let sentinel = QuercusLoudnessNormalization {
+			measured_lufs: -99.0,
+			measured_peak_dbfs: -88.0,
+			gain_db: 77.0,
+			linear_gain: 66.0,
+			peak_clamped: true,
+			applied: true,
+		};
+
+		// 1. Failure leaves sentinel `out` untouched.
+		let mut out = sentinel;
+		assert!(!unsafe {
+			quercus_editor_normalize_loudness(session_ptr, &range, f64::NAN, false, 0.0, &mut out)
+		});
+		assert_eq!(out, sentinel);
+
+		// 2. Success with `out == null` returns true.
+		assert!(unsafe {
+			quercus_editor_normalize_loudness(
+				session_ptr,
+				&range,
+				-14.0,
+				true,
+				-1.0,
+				std::ptr::null_mut(),
+			)
+		});
+		assert!(quercus_undo::global::undo().is_ok());
+
+		// 3. Success writing into uninitialized `MaybeUninit` works without UB.
+		let mut uninit = MaybeUninit::<QuercusLoudnessNormalization>::uninit();
+		assert!(unsafe {
+			quercus_editor_normalize_loudness(
+				session_ptr,
+				&range,
+				-14.0,
+				true,
+				-1.0,
+				uninit.as_mut_ptr(),
+			)
+		});
+		let written = unsafe { uninit.assume_init() };
+		assert!(written.applied);
+		assert!(!written.peak_clamped);
+		assert!(written.gain_db > 0.0);
+		assert!(quercus_undo::global::undo().is_ok());
+
+		// 4. Disabled clip is rejected and leaves sentinel `out` untouched.
+		{
+			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			if let Some(c) = guard
+				.graph
+				.get_mut(clip_a)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
+			{
+				c.core.enabled = false;
+			}
+		}
+		let mut disabled_out = sentinel;
+		assert!(!unsafe {
+			quercus_editor_normalize_clip_loudness(
+				session_ptr,
+				clip_a.identity(),
+				-14.0,
+				true,
+				-1.0,
+				&mut disabled_out,
+			)
+		});
+		assert_eq!(disabled_out, sentinel);
+
+		// 5. Cross-sequence clip in mono seq_b uses seq_b's mono layout (correlated stereo
+		//    0.1 downmixes to ~0.1414 -> -17.0 dBFS peak vs -20.0 dBFS in stereo seq_a)
+		//    and marks Project.modified = true.
+		{
+			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			guard.modified = false;
+		}
+		let mut clip_b_out = MaybeUninit::<QuercusLoudnessNormalization>::uninit();
+		assert!(unsafe {
+			quercus_editor_normalize_clip_loudness(
+				session_ptr,
+				clip_b.identity(),
+				-14.0,
+				true,
+				-1.0,
+				clip_b_out.as_mut_ptr(),
+			)
+		});
+		let clip_b_res = unsafe { clip_b_out.assume_init() };
+		assert!(clip_b_res.applied);
+		assert!(
+			(clip_b_res.measured_peak_dbfs - (-17.0)).abs() < 0.5,
+			"expected mono downmix peak near -17 dBFS from seq_b, got {}",
+			clip_b_res.measured_peak_dbfs
+		);
+		assert!(project.lock().unwrap_or_else(|e| e.into_inner()).modified);
+
+		// 6. Non-exact-f32 clip gain (0.8) normalized to its own current LUFS is a no-op:
+		//    must keep exact stored 0.8_f64, report applied == false, and leave Project.modified false.
+		{
+			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			if let Some(c) = guard
+				.graph
+				.get_mut(clip_b)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
+			{
+				c.core.audio_gain = 0.8;
+			}
+		}
+		let (buf_08, _) =
+			crate::preview_audio::render_clip_audio(project.clone(), Some(seq_a), clip_b)
+				.expect("render 0.8 clip");
+		let lufs_08 = quercus_render::audio::measure_loudness(
+			&buf_08.samples,
+			buf_08.sample_rate.max(1) as u32,
+			buf_08.channel_count.max(1) as u16,
+		)
+		.integrated_lufs;
+		quercus_undo::global::clear().expect("clear undo stack");
+		let undo_before = quercus_undo::global::count().expect("undo count");
+		{
+			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			guard.modified = false;
+		}
+		let mut noop_08 = MaybeUninit::<QuercusLoudnessNormalization>::uninit();
+		assert!(unsafe {
+			quercus_editor_normalize_clip_loudness(
+				session_ptr,
+				clip_b.identity(),
+				lufs_08,
+				false,
+				0.0,
+				noop_08.as_mut_ptr(),
+			)
+		});
+		let noop_08 = unsafe { noop_08.assume_init() };
+		assert!(!noop_08.applied);
+		assert_eq!(noop_08.gain_db, 0.0);
+		assert_eq!(noop_08.linear_gain, 1.0);
+		assert_eq!(
+			quercus_undo::global::count().expect("undo count"),
+			undo_before
+		);
+		assert!(!project.lock().unwrap_or_else(|e| e.into_inner()).modified);
+		let stored_gain = project
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.get(clip_b)
+			.and_then(|e| e.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+			.map(|c| c.core.audio_gain);
+		assert_eq!(stored_gain, Some(0.8));
+
+		unsafe { quercus_editor_release(session_ptr) };
+	}
+
+	#[test]
+	fn scaled_peak_representable_f32_rejects_sample_underflow_and_overflow() {
+		// Amplitude 0.1 (-20 dBFS) * min positive f32 subnormal underflows to 0.0 in f32.
+		assert!(!scaled_peak_representable_f32(
+			-20.0,
+			f64::from(f32::from_bits(1))
+		));
+		// Amplitude 2.0 (+6.02 dBFS) * 2e38 overflows to +inf in f32.
+		assert!(!scaled_peak_representable_f32(20.0 * 2.0_f64.log10(), 2e38));
+		// Normal gain stays finite and non-zero.
+		assert!(scaled_peak_representable_f32(-20.0, 2.0));
+	}
 }

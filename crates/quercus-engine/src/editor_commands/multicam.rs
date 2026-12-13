@@ -407,6 +407,19 @@ pub fn switch_multicam(
 /// Returns a message when `gain` is non-finite or out of range, when the node
 /// is not a clip, or when the command cannot be pushed.
 pub fn set_clip_gain(project: &ProjectRef, clip: NodeId, gain: f64) -> Result<(), String> {
+	set_clip_gain_with_label(project, clip, gain, "Set Clip Gain").map(|_| ())
+}
+
+/// Set a clip's audio gain (`0.0..=4.0`) under a custom undo label.
+///
+/// Returns `Ok(true)` when a change was applied and pushed to the undo stack,
+/// or `Ok(false)` when the clip already had that gain (no-op).
+pub(crate) fn set_clip_gain_with_label(
+	project: &ProjectRef,
+	clip: NodeId,
+	gain: f64,
+	label: &'static str,
+) -> Result<bool, String> {
 	if !gain.is_finite() || !(0.0..=4.0).contains(&gain) {
 		return Err("audio gain must be finite and within 0..=4".into());
 	}
@@ -421,14 +434,15 @@ pub fn set_clip_gain(project: &ProjectRef, clip: NodeId, gain: f64) -> Result<()
 			.ok_or_else(|| "the node is not a clip".to_string())?
 	};
 	if (old - gain).abs() < f64::EPSILON {
-		return Ok(());
+		return Ok(false);
 	}
 	let redo_project = project.clone();
 	let undo_project = project.clone();
 	super::media::push_command(
 		quercus_undo::undocommand::UndoCommand::from_closures(
 			move || {
-				if let Some(clip) = lock(&redo_project)
+				let mut guard = lock(&redo_project);
+				if let Some(clip) = guard
 					.graph
 					.get_mut(clip)
 					.and_then(|entry| entry.behavior.as_any_mut())
@@ -436,10 +450,12 @@ pub fn set_clip_gain(project: &ProjectRef, clip: NodeId, gain: f64) -> Result<()
 						behavior.downcast_mut::<quercus_node::block::ClipBlockBehavior>()
 					}) {
 					clip.core.audio_gain = gain;
+					guard.modified = true;
 				}
 			},
 			move || {
-				if let Some(clip) = lock(&undo_project)
+				let mut guard = lock(&undo_project);
+				if let Some(clip) = guard
 					.graph
 					.get_mut(clip)
 					.and_then(|entry| entry.behavior.as_any_mut())
@@ -447,11 +463,13 @@ pub fn set_clip_gain(project: &ProjectRef, clip: NodeId, gain: f64) -> Result<()
 						behavior.downcast_mut::<quercus_node::block::ClipBlockBehavior>()
 					}) {
 					clip.core.audio_gain = old;
+					guard.modified = true;
 				}
 			},
 		),
-		"Set Clip Gain",
-	)
+		label,
+	)?;
+	Ok(true)
 }
 
 /// Replace one clip's whole [`BlockCore`] (undo/redo hook for the
