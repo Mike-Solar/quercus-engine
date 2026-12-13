@@ -1,0 +1,308 @@
+name: PR Preflight
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Early PR checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: C ABI header and docs drift check
+        run: |
+          python3 tooling/gen_c_header.py --check
+          python3 tooling/gen_c_api_docs.py --check
+
+      - name: C11 and C++17 header syntax check
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I crates/quercus-engine/include -fsyntax-only examples/c/hello.c
+          c++ -std=c++17 -Wall -Wextra -Werror -I crates/quercus-engine/include -fsyntax-only -x c++ examples/c/hello.c
+
+      - name: Install rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting on changed Rust files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys, tempfile, tomllib
+          from collections import defaultdict
+          from pathlib import Path
+
+          base = os.environ["BASE_SHA"]
+          root = Path.cwd().resolve()
+
+          raw = subprocess.check_output(
+              ["git", "diff", "--name-status", "--diff-filter=ACMRT", "-z", base, "HEAD"]
+          )
+          tokens = [t for t in raw.split(b"\x00") if t]
+          entries: list[tuple[str, str, str | None]] = []
+          i = 0
+          while i < len(tokens):
+              status = os.fsdecode(tokens[i])
+              i += 1
+              if status.startswith(("R", "C")):
+                  if i + 1 >= len(tokens):
+                      break
+                  old_rel = os.fsdecode(tokens[i])
+                  new_rel = os.fsdecode(tokens[i + 1])
+                  i += 2
+                  if status == "R100":
+                      continue
+                  entries.append((status, new_rel, old_rel))
+              else:
+                  if i >= len(tokens):
+                      break
+                  new_rel = os.fsdecode(tokens[i])
+                  i += 1
+                  old_rel = None if status == "A" else new_rel
+                  entries.append((status, new_rel, old_rel))
+
+          rs_entries: list[tuple[str, str, str | None]] = []
+          for status, rel, old_rel in entries:
+              if not rel.endswith(".rs") or rel.startswith("vendor/"):
+                  continue
+              path = root / rel
+              if path.is_symlink() or not path.is_file():
+                  continue
+              try:
+                  resolved = path.resolve()
+              except OSError:
+                  continue
+              if not resolved.is_relative_to(root):
+                  continue
+              rs_entries.append((status, rel, old_rel))
+
+          if not rs_entries:
+              print("No non-vendored Rust files changed in this PR; skipping rustfmt.")
+              sys.exit(0)
+
+          def find_workspace_edition(start_dir: Path) -> str | None:
+              cur = start_dir
+              while True:
+                  cargo = cur / "Cargo.toml"
+                  if cargo.is_file() and not cargo.is_symlink():
+                      data = tomllib.loads(cargo.read_text(encoding="utf-8"))
+                      ws = data.get("workspace")
+                      if isinstance(ws, dict):
+                          pkg = ws.get("package")
+                          if isinstance(pkg, dict) and isinstance(pkg.get("edition"), str):
+                              return pkg["edition"]
+                          return None
+                  if cur == root or cur.parent == cur:
+                      return None
+                  cur = cur.parent
+
+          def resolve_edition(rel: str) -> str:
+              cur = (root / rel).parent
+              while True:
+                  cargo = cur / "Cargo.toml"
+                  if cargo.is_file() and not cargo.is_symlink():
+                      data = tomllib.loads(cargo.read_text(encoding="utf-8"))
+                      pkg = data.get("package")
+                      if isinstance(pkg, dict) and "edition" in pkg:
+                          ed = pkg["edition"]
+                          if isinstance(ed, str):
+                              return ed
+                          if isinstance(ed, dict) and ed.get("workspace") is True:
+                              ws_ed = find_workspace_edition(cur)
+                              if ws_ed:
+                                  return ws_ed
+                              print(f"::notice::Could not resolve workspace edition for {rel}; defaulting to 2021.")
+                              return "2021"
+                  if cur == root or cur.parent == cur:
+                      ws_ed = find_workspace_edition(root)
+                      if ws_ed:
+                          return ws_ed
+                      print(f"::notice::No package edition found for {rel}; defaulting to 2021.")
+                      return "2021"
+                  cur = cur.parent
+
+          def find_rustfmt_config(rel: str) -> Path | None:
+              cur = (root / rel).parent
+              while True:
+                  for name in ("rustfmt.toml", ".rustfmt.toml"):
+                      cfg = cur / name
+                      if cfg.is_file() and not cfg.is_symlink():
+                          return cfg
+                  if cur == root or cur.parent == cur:
+                      return None
+                  cur = cur.parent
+
+          def base_file_was_clean(old_rel: str, edition: str, cfg: Path | None) -> bool | None:
+              tree = subprocess.run(
+                  ["git", "ls-tree", "-z", base, "--", old_rel],
+                  capture_output=True,
+              )
+              if tree.returncode != 0 or not tree.stdout:
+                  return None
+              entry = tree.stdout.split(b"\x00", 1)[0]
+              meta = entry.split(b"\t", 1)[0].decode("ascii", errors="replace").split()
+              if len(meta) < 2 or meta[0] not in ("100644", "100755") or meta[1] != "blob":
+                  return None
+              blob = subprocess.run(
+                  ["git", "show", f"{base}:{old_rel}"],
+                  capture_output=True,
+              )
+              if blob.returncode != 0:
+                  return None
+              with tempfile.TemporaryDirectory() as td:
+                  tmp_rs = Path(td) / "baseline.rs"
+                  tmp_rs.write_bytes(blob.stdout)
+                  cmd = ["rustfmt", "--edition", edition, "--check", "--config", "skip_children=true"]
+                  if cfg is not None:
+                      cmd.extend(["--config-path", str(cfg)])
+                  cmd.extend(["--", str(tmp_rs)])
+                  res = subprocess.run(cmd, capture_output=True)
+                  return res.returncode == 0
+
+          by_edition: dict[str, list[tuple[str, str, str | None]]] = defaultdict(list)
+          for entry in rs_entries:
+              by_edition[resolve_edition(entry[1])].append(entry)
+
+          blocking: list[tuple[str, str]] = []
+          legacy_warn: list[str] = []
+
+          for edition, group in sorted(by_edition.items()):
+              files = [rel for _, rel, _ in group]
+              print(f"Checking {len(files)} file(s) with rustfmt --edition {edition}")
+              batch_res = subprocess.run(
+                  ["rustfmt", "--edition", edition, "--check", "--config", "skip_children=true", "--", *files],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              if batch_res.returncode == 0:
+                  continue
+              for status, rel, old_rel in group:
+                  res = subprocess.run(
+                      ["rustfmt", "--edition", edition, "--check", "--config", "skip_children=true", "--", rel],
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                  )
+                  if res.returncode == 0:
+                      continue
+                  diff_out = (res.stdout + res.stderr).strip()
+                  if status == "A" or not old_rel:
+                      blocking.append((rel, diff_out))
+                      continue
+                  was_clean = base_file_was_clean(old_rel, edition, find_rustfmt_config(rel))
+                  if was_clean is False:
+                      legacy_warn.append(rel)
+                  else:
+                      blocking.append((rel, diff_out))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if legacy_warn:
+              print(
+                  f"::warning::Pre-existing formatting debt in {len(legacy_warn)} modified legacy Rust file(s); "
+                  "non-blocking so unrelated reformatting does not pollute feature PRs."
+              )
+              for rel in legacy_warn:
+                  print(f"  [advisory] {rel}")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("### Rustfmt Advisory (Pre-existing Legacy Debt)\n\n")
+                      fh.write(
+                          "The following modified file(s) already had formatting diffs on the base commit "
+                          "(non-blocking; prefer a dedicated formatting commit if cleaning them up):\n\n"
+                      )
+                      for rel in legacy_warn[:20]:
+                          safe_rel = rel.replace("`", "").replace("\r", "").replace("\n", "")
+                          fh.write(f"- `{safe_rel}`\n")
+                      if len(legacy_warn) > 20:
+                          fh.write(f"- ... and {len(legacy_warn) - 20} more\n")
+                      fh.write("\n")
+
+          if blocking:
+              for rel, diff_out in blocking:
+                  if diff_out:
+                      print(diff_out)
+              names = [rel for rel, _ in blocking]
+              print(
+                  "::error::Formatting check failed on new or previously clean Rust file(s): "
+                  + ", ".join(names)
+                  + ". Run cargo fmt (or rustfmt) locally."
+              )
+              sys.exit(1)
+
+          print("Rustfmt preflight passed.")
+          PY
+
+      - name: CLA Signed-off-by trailer reminder
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          out = subprocess.check_output(
+              [
+                  "git",
+                  "log",
+                  "--no-merges",
+                  "-z",
+                  "--format=%H%n%(trailers:key=Signed-off-by,valueonly)",
+                  f"{base}..{head}",
+              ]
+          )
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          missing: list[str] = []
+          for raw_rec in out.split(b"\x00"):
+              if not raw_rec:
+                  continue
+              rec = raw_rec.decode("utf-8", errors="replace")
+              sha, _, trailers = rec.partition("\n")
+              sha = sha.strip()
+              if not sha_re.fullmatch(sha):
+                  continue
+              has_signoff = any(line.strip() for line in trailers.splitlines())
+              if not has_signoff:
+                  missing.append(sha[:12])
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if missing:
+              print(
+                  f"::notice::Signed-off-by reminder: {len(missing)} commit(s) lack a Signed-off-by trailer "
+                  "(see CLA.md; non-blocking trailer check only)."
+              )
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("### `Signed-off-by` Trailer Reminder\n\n")
+                      fh.write(
+                          "The following commit(s) do not include a `Signed-off-by:` trailer "
+                          "(non-blocking reminder; see `CLA.md` for full contribution terms):\n\n"
+                      )
+                      for short_sha in missing[:20]:
+                          fh.write(f"- `{short_sha}`\n")
+                      if len(missing) > 20:
+                          fh.write(f"- ... and {len(missing) - 20} more\n")
+                      fh.write("\n")
+          else:
+              print("All non-merge PR commits include a Signed-off-by trailer.")
+          PY
