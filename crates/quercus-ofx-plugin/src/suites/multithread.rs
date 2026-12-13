@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::{c_int, c_uint, c_void};
 use std::panic;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -115,7 +115,7 @@ unsafe extern "C" fn multi_thread(
 		let current_output = crate::suites::current_output();
 		#[cfg(test)]
 		let cuda_test_factory = crate::host::test_factory();
-		let worker_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let worker_failed = Arc::new(AtomicBool::new(false));
 		thread::scope(|scope| {
 			for i in 0..n_threads {
 				let worker_failed = worker_failed.clone();
@@ -132,7 +132,7 @@ unsafe extern "C" fn multi_thread(
 						match crate::host::CudaActionContext::optional() {
 							Ok(context) => context,
 							Err(_) => {
-								worker_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+								worker_failed.store(true, Ordering::Relaxed);
 								None
 							}
 						}
@@ -141,7 +141,7 @@ unsafe extern "C" fn multi_thread(
 					};
 					// func is plugin code: per OFX contract it does not panic; the Rust side
 					// only does TLS registration and has no panic source.
-					if !worker_failed.load(std::sync::atomic::Ordering::Relaxed) {
+					if !worker_failed.load(Ordering::Relaxed) {
 						unsafe { (func)(i, n_threads, arg as *mut c_void) };
 					}
 					crate::suites::set_current_output(None);
@@ -150,7 +150,7 @@ unsafe extern "C" fn multi_thread(
 				});
 			}
 		});
-		if worker_failed.load(std::sync::atomic::Ordering::Relaxed) {
+		if worker_failed.load(Ordering::Relaxed) {
 			status::FAILED
 		} else {
 			status::OK

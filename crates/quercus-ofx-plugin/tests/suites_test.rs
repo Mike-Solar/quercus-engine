@@ -707,6 +707,7 @@ fn timeline_suite_values() {
 			max: 200.0,
 		},
 		cuda_enabled: false,
+		cuda_stream: None,
 	}));
 	unsafe {
 		assert_eq!((s.get_time)(handle, &mut t), OK);

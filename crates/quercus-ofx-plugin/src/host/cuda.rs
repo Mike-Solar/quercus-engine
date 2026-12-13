@@ -24,20 +24,12 @@ unsafe impl Sync for CudaRuntime {}
 impl CudaRuntime {
 	fn load() -> Option<Arc<Self>> {
 		let api = CudaApi::load()?;
-		let capabilities = api.probe();
-		if !capabilities.render {
-			return None;
-		}
-		let device = 0;
-		let mut context = ptr::null_mut();
-		if unsafe { (api.device_primary_ctx_retain)(&mut context, device) } != 0 {
-			return None;
-		}
+		let probe = api.probe()?;
 		Some(Arc::new(Self {
 			api,
-			device,
-			context,
-			capabilities,
+			device: probe.device,
+			context: probe.context,
+			capabilities: probe.capabilities,
 		}))
 	}
 
@@ -183,7 +175,9 @@ impl CudaStream {
 			.stream_create
 			.ok_or_else(|| Error::Failed("CUDA stream creation is unavailable".into()))?;
 		let mut raw = ptr::null_mut();
-		if unsafe { create(&mut raw, 0) } != 0 {
+		// CU_STREAM_NON_BLOCKING: do not synchronize with CUDA's legacy
+		// default stream used by unstreamed plug-ins.
+		if unsafe { create(&mut raw, 1) } != 0 {
 			return Err(Error::Failed("CUDA stream creation failed".into()));
 		}
 		drop(_guard);
@@ -217,7 +211,6 @@ impl Drop for CudaStream {
 /// Device-memory operations needed by the OFX CUDA image backing.
 pub(crate) trait CudaMemory: Send + Sync {
 	fn device_ptr(&self) -> u64;
-	fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()>;
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>>;
 }
 
@@ -233,7 +226,7 @@ pub(crate) struct CudaBuffer {
 pub(crate) struct CudaTestFactory {
 	pub capabilities: CudaCapabilities,
 	pub activate: fn() -> Result<()>,
-	pub from_bytes: fn(&[u8]) -> Arc<dyn CudaMemory>,
+	pub from_bytes: fn(&[u8], Option<*mut c_void>) -> Arc<dyn CudaMemory>,
 	pub zeroed: fn(usize, Option<*mut c_void>) -> Arc<dyn CudaMemory>,
 	pub synchronize: fn(Option<*mut c_void>) -> Result<()>,
 	pub stream_create: fn() -> Result<Option<*mut c_void>>,
@@ -328,21 +321,42 @@ impl CudaBuffer {
 
 	/// Allocates device memory and initializes it from a complete OFX image
 	/// buffer, including any row padding.
-	pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Arc<dyn CudaMemory>> {
+	pub(crate) fn from_bytes(
+		bytes: &[u8],
+		stream: Option<*mut c_void>,
+	) -> Result<Arc<dyn CudaMemory>> {
 		#[cfg(test)]
 		if let Some(factory) = test_factory() {
-			return Ok((factory.from_bytes)(bytes));
+			return Ok((factory.from_bytes)(bytes, stream));
 		}
 		let runtime = shared_runtime()
 			.ok_or_else(|| Error::Failed("CUDA rendering is unavailable on this host".into()))?;
 		let _guard = CudaActionContext::from_runtime(&runtime)?;
+		let copy_async = if stream.is_some() {
+			Some(runtime.api.memcpy_htod_async.ok_or_else(|| {
+				Error::Failed("CUDA asynchronous host-to-device copy is unavailable".into())
+			})?)
+		} else {
+			None
+		};
 		let mut ptr = 0_u64;
 		let status = unsafe { (runtime.api.mem_alloc)(&mut ptr, bytes.len()) };
 		if status != 0 {
 			return Err(Error::NoMem);
 		}
-		let copied =
-			unsafe { (runtime.api.memcpy_htod)(ptr, bytes.as_ptr() as *const c_void, bytes.len()) };
+		let copied = if let Some(raw_stream) = stream {
+			let copy = copy_async.expect("async copy was resolved for a streamed upload");
+			unsafe {
+				copy(
+					ptr,
+					bytes.as_ptr() as *const c_void,
+					bytes.len(),
+					raw_stream,
+				)
+			}
+		} else {
+			unsafe { (runtime.api.memcpy_htod)(ptr, bytes.as_ptr() as *const c_void, bytes.len()) }
+		};
 		if copied != 0 {
 			unsafe {
 				(runtime.api.mem_free)(ptr);
@@ -350,6 +364,14 @@ impl CudaBuffer {
 			return Err(Error::Failed(format!(
 				"CUDA host-to-device copy failed: {copied}"
 			)));
+		}
+		if stream.is_some() {
+			if let Err(err) = runtime.synchronize(stream) {
+				unsafe {
+					(runtime.api.mem_free)(ptr);
+				}
+				return Err(err);
+			}
 		}
 		drop(_guard);
 		Ok(Arc::new(Self {
@@ -365,20 +387,37 @@ impl CudaMemory for CudaBuffer {
 		self.ptr
 	}
 
-	fn synchronize(&self, stream: Option<*mut c_void>) -> Result<()> {
-		self.runtime.synchronize(stream)
-	}
-
-	fn download(&self, _stream: Option<*mut c_void>) -> Result<Vec<u8>> {
+	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
 		let _guard = CudaActionContext::from_runtime(&self.runtime)?;
 		let mut bytes = vec![0_u8; self.size];
-		let status = unsafe {
-			(self.runtime.api.memcpy_dtoh)(bytes.as_mut_ptr() as *mut c_void, self.ptr, self.size)
+		let status = if let Some(raw_stream) = stream {
+			let copy = self.runtime.api.memcpy_dtoh_async.ok_or_else(|| {
+				Error::Failed("CUDA asynchronous device-to-host copy is unavailable".into())
+			})?;
+			unsafe {
+				copy(
+					bytes.as_mut_ptr() as *mut c_void,
+					self.ptr,
+					self.size,
+					raw_stream,
+				)
+			}
+		} else {
+			unsafe {
+				(self.runtime.api.memcpy_dtoh)(
+					bytes.as_mut_ptr() as *mut c_void,
+					self.ptr,
+					self.size,
+				)
+			}
 		};
 		if status != 0 {
 			return Err(Error::Failed(format!(
 				"CUDA device-to-host copy failed: {status}"
 			)));
+		}
+		if stream.is_some() {
+			self.runtime.synchronize(stream)?;
 		}
 		Ok(bytes)
 	}

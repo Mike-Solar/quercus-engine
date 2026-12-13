@@ -486,10 +486,6 @@ impl crate::host::CudaMemory for FakeCudaMemory {
 		0x1234_5678
 	}
 
-	fn synchronize(&self, _: Option<*mut c_void>) -> crate::error::Result<()> {
-		Ok(())
-	}
-
 	fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
 		Ok(self.bytes.clone())
 	}
@@ -515,7 +511,10 @@ fn cuda_output_with_counter() -> (Arc<crate::image::CudaImage>, Arc<AtomicUsize>
 	(cuda, drops)
 }
 
-fn fake_cuda_allocation(bytes: &[u8]) -> Arc<dyn crate::host::CudaMemory> {
+fn fake_cuda_allocation(
+	bytes: &[u8],
+	_stream: Option<*mut c_void>,
+) -> Arc<dyn crate::host::CudaMemory> {
 	Arc::new(FakeCudaMemory {
 		bytes: bytes.to_vec(),
 		drops: Arc::new(AtomicUsize::new(0)),
@@ -523,7 +522,7 @@ fn fake_cuda_allocation(bytes: &[u8]) -> Arc<dyn crate::host::CudaMemory> {
 }
 
 fn fake_cuda_zeroed(size: usize, _stream: Option<*mut c_void>) -> Arc<dyn crate::host::CudaMemory> {
-	fake_cuda_allocation(&vec![0; size])
+	fake_cuda_allocation(&vec![0; size], None)
 }
 
 fn fake_cuda_factory(activate: fn() -> crate::error::Result<()>) -> crate::host::CudaTestFactory {
@@ -542,6 +541,13 @@ fn fake_cuda_factory(activate: fn() -> crate::error::Result<()>) -> crate::host:
 
 fn install_fake_cuda_action() -> crate::host::CudaTestFactoryGuard {
 	crate::host::CudaTestFactoryGuard::new(fake_cuda_factory(|| Ok(())))
+}
+
+static CUDA_EARLY_EXIT_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+fn count_cuda_early_exit_sync(_: Option<*mut c_void>) -> crate::error::Result<()> {
+	CUDA_EARLY_EXIT_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	Ok(())
 }
 
 #[test]
@@ -623,6 +629,58 @@ fn render_paths_and_progress_reporters() {
 		cpu.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(0))
 	));
+}
+
+#[test]
+fn cuda_sync_failure_does_not_replace_plugin_ofx_status() {
+	let mut factory = fake_cuda_factory(|| Ok(()));
+	factory.synchronize = |_| {
+		Err(crate::error::Error::Failed(
+			"injected CUDA synchronization failure".into(),
+		))
+	};
+	let _cuda = crate::host::CudaTestFactoryGuard::new(factory);
+	let inst = make_instance(entry_err, vec![]);
+	let (cuda, _) = cuda_output_with_counter();
+	let err = inst
+		.render_cuda(0.0, scale(), window(), cuda, None)
+		.expect_err("plug-in error must be preserved");
+	assert_eq!(err.ofx_status(), Some(status::ERR_FATAL));
+}
+
+#[test]
+fn cuda_early_exits_synchronize_pending_output_work() {
+	let mut factory = fake_cuda_factory(|| Ok(()));
+	factory.synchronize = count_cuda_early_exit_sync;
+	let _cuda = crate::host::CudaTestFactoryGuard::new(factory);
+	let stream = 0x1234_usize as *mut c_void;
+
+	CUDA_EARLY_EXIT_SYNCS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let inst = make_instance(entry_ok, vec![]);
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	let (cuda, _) = cuda_output_with_counter();
+	assert!(inst
+		.render_cuda(0.0, scale(), window(), cuda, Some(stream))
+		.is_err());
+	assert_eq!(
+		CUDA_EARLY_EXIT_SYNCS.load(std::sync::atomic::Ordering::SeqCst),
+		1
+	);
+
+	CUDA_EARLY_EXIT_SYNCS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render(OfxRangeD { min: 0.0, max: 1.0 })
+		.expect("CPU sequence");
+	let (cuda, _) = cuda_output_with_counter();
+	assert!(matches!(
+		inst.render_cuda(0.0, scale(), window(), cuda, Some(stream)),
+		Err(crate::error::Error::State)
+	));
+	assert_eq!(
+		CUDA_EARLY_EXIT_SYNCS.load(std::sync::atomic::Ordering::SeqCst),
+		1
+	);
 }
 
 #[test]

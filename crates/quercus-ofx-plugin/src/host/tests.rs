@@ -214,6 +214,8 @@ fn fixture_lib() -> Option<PathBuf> {
 	let out = PathBuf::from(env!("OUT_DIR"));
 	let lib = out.join(if cfg!(target_os = "macos") {
 		"quercus_test_plugin.dylib"
+	} else if cfg!(target_os = "windows") {
+		"quercus_test_plugin.dll"
 	} else {
 		"quercus_test_plugin.so"
 	});

@@ -474,11 +474,15 @@ unsafe extern "C" fn clip_get_image(
 				c.name
 			);
 		}
-		if render_ctx.is_some_and(|ctx| ctx.cuda_enabled) {
-			let cuda = crate::image::CudaImage::from_image(&image).map_err(|err| match err {
-				crate::error::Error::NoMem => status::ERR_MEMORY,
-				_ => status::FAILED,
-			})?;
+		if let Some(ctx) = render_ctx.filter(|ctx| ctx.cuda_enabled) {
+			let stream = ctx.cuda_stream.map(|stream| stream as *mut c_void);
+			let cuda =
+				crate::image::CudaImage::from_image_on_stream(&image, stream).map_err(|err| {
+					match err {
+						crate::error::Error::NoMem => status::ERR_MEMORY,
+						_ => status::FAILED,
+					}
+				})?;
 			unsafe { *out = register_image(ImageBacking::Cuda(std::sync::Arc::new(cuda))) };
 		} else {
 			unsafe { *out = register_image(ImageBacking::Cpu(std::sync::Arc::new(image))) };
@@ -871,10 +875,6 @@ mod tests {
 			0xabcd_1234
 		}
 
-		fn synchronize(&self, _: Option<*mut c_void>) -> crate::error::Result<()> {
-			Ok(())
-		}
-
 		fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
 			Ok(self.bytes.clone())
 		}
@@ -911,7 +911,16 @@ mod tests {
 		(backing, drops)
 	}
 
-	fn fake_from_bytes(bytes: &[u8]) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+	static UPLOAD_STREAMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+	fn fake_from_bytes(
+		bytes: &[u8],
+		stream: Option<*mut c_void>,
+	) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+		UPLOAD_STREAMS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.push(stream.map_or(0, |stream| stream as usize));
 		std::sync::Arc::new(CountedCudaMemory {
 			bytes: bytes.to_vec(),
 			drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -973,6 +982,10 @@ mod tests {
 
 	#[test]
 	fn worker_threads_fetch_cpu_and_cuda_backed_images() {
+		UPLOAD_STREAMS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.clear();
 		let _factory = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
 			capabilities: crate::host::CudaCapabilities {
 				render: true,
@@ -1011,6 +1024,7 @@ mod tests {
 			scale: RenderScale { x: 1.0, y: 1.0 },
 			range: OfxRangeD::default(),
 			cuda_enabled: true,
+			cuda_stream: Some(0x1234),
 		}));
 		let args = WorkerFetchArgs {
 			clips,
@@ -1030,6 +1044,13 @@ mod tests {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.is_empty());
+		assert_eq!(
+			UPLOAD_STREAMS
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.as_slice(),
+			&[0x1234]
+		);
 		crate::suites::set_current_output(None);
 		crate::suites::set_render_ctx(None);
 		purge_leftovers_for(42);
@@ -1044,6 +1065,7 @@ mod tests {
 			scale: RenderScale { x: 1.0, y: 1.0 },
 			range: OfxRangeD::default(),
 			cuda_enabled: true,
+			cuda_stream: None,
 		}));
 		let first = register_image(backing.clone());
 		let second = register_image(backing.clone());
@@ -1102,6 +1124,7 @@ mod tests {
 					scale: RenderScale { x: 1.0, y: 1.0 },
 					range: OfxRangeD::default(),
 					cuda_enabled: true,
+					cuda_stream: None,
 				}));
 				let (backing, drops) = counted_cuda_backing();
 				let handle = register_image(backing);
@@ -1121,6 +1144,7 @@ mod tests {
 					scale: RenderScale { x: 1.0, y: 1.0 },
 					range: OfxRangeD::default(),
 					cuda_enabled: true,
+					cuda_stream: None,
 				}));
 				let (backing, drops) = counted_cuda_backing();
 				let second_handle = register_image(backing);

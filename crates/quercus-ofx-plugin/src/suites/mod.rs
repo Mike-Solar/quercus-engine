@@ -34,6 +34,7 @@ use crate::instance;
 use crate::render;
 use std::cell;
 use std::ffi;
+use std::sync::atomic::{AtomicU64, Ordering};
 pub mod draw;
 pub mod gl_render;
 pub mod image_effect;
@@ -179,11 +180,14 @@ pub struct RenderCtx {
 	pub range: instance::OfxRangeD,
 	/// Whether image data pointers use CUDA device memory for this action.
 	pub cuda_enabled: bool,
+	/// Active CUDA stream, represented as an integer so scoped worker threads
+	/// can propagate the render context without raw-pointer `Send` bounds.
+	pub cuda_stream: Option<usize>,
 }
 
 pub(crate) fn next_render_id() -> u64 {
-	static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-	NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+	static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+	NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 thread_local! {
@@ -393,6 +397,7 @@ mod tests {
 				max: 100.0,
 			},
 			cuda_enabled: false,
+			cuda_stream: None,
 		};
 		set_render_ctx(Some(ctx));
 		let got = render_ctx().unwrap();

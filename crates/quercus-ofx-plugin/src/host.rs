@@ -53,6 +53,7 @@
 use crate::clip;
 use crate::error;
 use crate::param;
+use std::collections::HashMap;
 use std::env;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs;
@@ -61,7 +62,7 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use crate::descriptor::EffectDescriptor;
 use crate::handle::RefBox;
@@ -165,6 +166,7 @@ mod win32 {
 	/// module's dependent DLLs from the module's own directory first, so a
 	/// plugin bundle's sibling DLLs are found next to the binary.
 	const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+	const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 	#[link(name = "kernel32")]
 	unsafe extern "C" {
@@ -194,6 +196,21 @@ mod win32 {
 		} else {
 			Some(h)
 		}
+	}
+
+	/// Loads a Windows system DLL without searching the application or current
+	/// directory. Unlike `LOAD_WITH_ALTERED_SEARCH_PATH`, this flag is defined
+	/// for a bare system-library filename such as `nvcuda.dll`.
+	pub(super) fn dl_open_system(path: &Path) -> Option<*mut c_void> {
+		let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+		let h = unsafe {
+			LoadLibraryExW(
+				wide.as_ptr(),
+				std::ptr::null_mut(),
+				LOAD_LIBRARY_SEARCH_SYSTEM32,
+			)
+		};
+		(!h.is_null()).then_some(h)
 	}
 
 	/// Look up an exported symbol by name; `None` on failure. The symbol
@@ -292,6 +309,8 @@ type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
 type CuMemsetD32Async = unsafe extern "C" fn(u64, c_uint, usize, *mut c_void) -> c_int;
 type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type CuMemcpyHtoDAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+type CuMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
 type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
 type CuStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -316,6 +335,8 @@ struct CudaApi {
 	mem_set_d32_async: CuMemsetD32Async,
 	memcpy_htod: CuMemcpyHtoD,
 	memcpy_dtoh: CuMemcpyDtoH,
+	memcpy_htod_async: Option<CuMemcpyHtoDAsync>,
+	memcpy_dtoh_async: Option<CuMemcpyDtoHAsync>,
 	stream_create: Option<CuStreamCreate>,
 	stream_synchronize: Option<CuStreamSynchronize>,
 	stream_destroy: Option<CuStreamDestroy>,
@@ -336,7 +357,11 @@ impl CudaApi {
 	/// report no CUDA capability without attempting a dynamic load.
 	fn load() -> Option<Self> {
 		for name in CUDA_DRIVER_LIBRARIES {
-			let Some(handle) = dl_open(Path::new(name)) else {
+			#[cfg(target_os = "windows")]
+			let handle = win32::dl_open_system(Path::new(name));
+			#[cfg(not(target_os = "windows"))]
+			let handle = dl_open(Path::new(name));
+			let Some(handle) = handle else {
 				continue;
 			};
 			if let Some(api) = Self::from_handle(handle) {
@@ -368,6 +393,8 @@ impl CudaApi {
 				mem_set_d32_async: dlsym_fn(handle, "cuMemsetD32Async")?,
 				memcpy_htod: dlsym_fn(handle, "cuMemcpyHtoD_v2")?,
 				memcpy_dtoh: dlsym_fn(handle, "cuMemcpyDtoH_v2")?,
+				memcpy_htod_async: dlsym_fn(handle, "cuMemcpyHtoDAsync_v2"),
+				memcpy_dtoh_async: dlsym_fn(handle, "cuMemcpyDtoHAsync_v2"),
 				stream_create: dlsym_fn(handle, "cuStreamCreate"),
 				stream_synchronize: dlsym_fn(handle, "cuStreamSynchronize"),
 				stream_destroy: dlsym_fn(handle, "cuStreamDestroy_v2"),
@@ -378,35 +405,34 @@ impl CudaApi {
 	/// Probes actual render and stream functionality rather than merely
 	/// checking that the CUDA driver library exists.
 	///
-	/// The probe retains device 0's primary context and temporarily makes it
-	/// current on this thread. The thread's previous context is restored and
-	/// the primary-context reference is released on every post-retain path.
-	/// CUDA is not advertised if that cleanup fails.
-	fn probe(&self) -> CudaCapabilities {
+	/// Probes on the device handle returned by `cuDeviceGet` and retains its
+	/// primary context once. A successful probe transfers that retained
+	/// reference to the runtime; every failure path releases it.
+	fn probe(&self) -> Option<CudaProbe> {
 		unsafe {
 			// Initialization and device discovery are mandatory. A machine
 			// without a usable driver or device gets the all-false result.
 			if (self.init)(0) != 0 {
-				return CudaCapabilities::default();
+				return None;
 			}
 			let mut count = 0;
 			if (self.device_get_count)(&mut count) != 0 || count <= 0 {
-				return CudaCapabilities::default();
+				return None;
 			}
 			let mut actual_device = 0;
 			if (self.device_get)(&mut actual_device, 0) != 0 {
-				return CudaCapabilities::default();
+				return None;
 			}
 			// Preserve the caller's CUDA state before replacing its current
 			// context. Host initialization must not silently change the
 			// surrounding application's CUDA context.
 			let mut previous_context = ptr::null_mut();
 			if (self.ctx_get_current)(&mut previous_context) != 0 {
-				return CudaCapabilities::default();
+				return None;
 			}
 			let mut context = ptr::null_mut();
 			if (self.device_primary_ctx_retain)(&mut context, actual_device) != 0 {
-				return CudaCapabilities::default();
+				return None;
 			}
 			// Buffer access is the base render capability. Stream support is
 			// queried only after that base path has succeeded, so the result
@@ -418,16 +444,18 @@ impl CudaApi {
 					capabilities.stream = self.probe_stream();
 				}
 			}
-			// Cleanup is part of capability correctness: failure to restore
-			// the old context or balance retain/release is not a successful
-			// probe.
+			// A usable probe transfers the retained reference to CudaRuntime.
+			// Failed probes restore the caller and balance the retain here.
 			let restored = (self.ctx_set_current)(previous_context) == 0;
-			let released = (self.device_primary_ctx_release)(actual_device) == 0;
-			if restored && released {
-				capabilities
-			} else {
-				CudaCapabilities::default()
+			if !restored || !capabilities.render {
+				(self.device_primary_ctx_release)(actual_device);
+				return None;
 			}
+			Some(CudaProbe {
+				device: actual_device,
+				context,
+				capabilities,
+			})
 		}
 	}
 
@@ -464,16 +492,18 @@ impl CudaApi {
 	/// `CudaStreamSupported`; the caller may still advertise CUDA rendering
 	/// with `CudaEnabled=1` and no `CudaStream` property.
 	fn probe_stream(&self) -> bool {
-		let (Some(create), Some(synchronize), Some(destroy)) = (
+		let (Some(create), Some(synchronize), Some(destroy), Some(_), Some(_)) = (
 			self.stream_create,
 			self.stream_synchronize,
 			self.stream_destroy,
+			self.memcpy_htod_async,
+			self.memcpy_dtoh_async,
 		) else {
 			return false;
 		};
 		unsafe {
 			let mut stream = ptr::null_mut();
-			if create(&mut stream, 0) != 0 {
+			if create(&mut stream, 1) != 0 {
 				return false;
 			}
 			let synchronized = synchronize(stream) == 0;
@@ -481,6 +511,12 @@ impl CudaApi {
 			synchronized && destroyed
 		}
 	}
+}
+
+struct CudaProbe {
+	device: c_int,
+	context: *mut c_void,
+	capabilities: CudaCapabilities,
 }
 
 /// Probes the capabilities published by [`init_host_props`].
@@ -1003,14 +1039,10 @@ impl Plugin {
 		if !is_unsafe {
 			return None;
 		}
-		static LOCKS: std::sync::LazyLock<
-			Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
-		> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+		static LOCKS: LazyLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+			LazyLock::new(|| Mutex::new(HashMap::new()));
 		let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(lock) = locks
-			.get(&self.identifier)
-			.and_then(std::sync::Weak::upgrade)
-		{
+		if let Some(lock) = locks.get(&self.identifier).and_then(Weak::upgrade) {
 			return Some(lock);
 		}
 		let lock = Arc::new(Mutex::new(()));

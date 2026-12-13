@@ -270,6 +270,7 @@ mod tests {
 				max: 200.0,
 			},
 			cuda_enabled: false,
+			cuda_stream: None,
 		}));
 		unsafe {
 			assert_eq!((s.get_time)(handle, &mut t), status::OK);

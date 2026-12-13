@@ -490,9 +490,9 @@ static int load_cuda_driver(void)
     if (!lib)
         return 0;
     g_cuCtxGetCurrent = (QuercusCudaCtxGetCurrent)GetProcAddress(lib, "cuCtxGetCurrent");
-    g_cuMemsetD32 = (QuercusCudaMemsetD32)GetProcAddress(lib, "cuMemsetD32");
+    g_cuMemsetD32 = (QuercusCudaMemsetD32)GetProcAddress(lib, "cuMemsetD32_v2");
     g_cuMemsetD32Async = (QuercusCudaMemsetD32Async)GetProcAddress(lib, "cuMemsetD32Async");
-    g_cuMemcpyDtoHAsync = (QuercusCudaMemcpyDtoHAsync)GetProcAddress(lib, "cuMemcpyDtoHAsync");
+    g_cuMemcpyDtoHAsync = (QuercusCudaMemcpyDtoHAsync)GetProcAddress(lib, "cuMemcpyDtoHAsync_v2");
 #elif defined(__linux__)
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib)
@@ -500,9 +500,9 @@ static int load_cuda_driver(void)
     if (!lib)
         return 0;
     *(void **)(&g_cuCtxGetCurrent) = dlsym(lib, "cuCtxGetCurrent");
-    *(void **)(&g_cuMemsetD32) = dlsym(lib, "cuMemsetD32");
+    *(void **)(&g_cuMemsetD32) = dlsym(lib, "cuMemsetD32_v2");
     *(void **)(&g_cuMemsetD32Async) = dlsym(lib, "cuMemsetD32Async");
-    *(void **)(&g_cuMemcpyDtoHAsync) = dlsym(lib, "cuMemcpyDtoHAsync");
+    *(void **)(&g_cuMemcpyDtoHAsync) = dlsym(lib, "cuMemcpyDtoHAsync_v2");
 #else
     return 0;
 #endif

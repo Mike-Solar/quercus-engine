@@ -880,9 +880,7 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		if self.sequence_mode().is_some_and(|active| active != mode) {
-			return Err(crate::error::Error::State);
-		}
+		let mode_mismatch = self.sequence_mode().is_some_and(|active| active != mode);
 		let (cuda_stream, _retained_cuda_stream) = if mode == RenderMode::Cuda {
 			let sequence = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
 			match sequence.as_ref() {
@@ -895,6 +893,17 @@ impl Instance {
 		} else {
 			(cuda_stream, None)
 		};
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
+		if mode_mismatch {
+			if let Some(context) = &_cuda_action {
+				context.synchronize(cuda_stream)?;
+			}
+			return Err(crate::error::Error::State);
+		}
 		let unsafe_render_lock = self.plugin.render_unsafe_lock();
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
@@ -904,13 +913,13 @@ impl Instance {
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+			// Output allocation may already have queued a clear on this stream.
+			// Finish that work before the caller drops the device backing.
+			if let Some(context) = &_cuda_action {
+				context.synchronize(cuda_stream)?;
+			}
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
-		let _cuda_action = if mode == RenderMode::Cuda {
-			crate::host::CudaActionContext::optional()?
-		} else {
-			None
-		};
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let render_id = crate::suites::next_render_id();
@@ -925,6 +934,7 @@ impl Instance {
 			scale,
 			range,
 			cuda_enabled: mode == RenderMode::Cuda,
+			cuda_stream: cuda_stream.map(|stream| stream as usize),
 		}));
 		set_current_output(Some(output));
 
@@ -957,13 +967,13 @@ impl Instance {
 		set_render_ctx(None);
 		progress::set_current(None);
 
-		sync_result?;
 		if stat != status::OK {
 			return Err(crate::error::Error::OfxAction {
 				action: ACTION_RENDER,
 				status: stat,
 			});
 		}
+		sync_result?;
 		Ok(())
 	}
 
@@ -1054,6 +1064,7 @@ impl Instance {
 			scale,
 			range,
 			cuda_enabled: false,
+			cuda_stream: None,
 		}));
 		// GL texture bit-depth negotiation (plugin kOfxOpenGLPropPixelDepth →
 		// pipeline F32; the caller already decided on GL via the negotiation

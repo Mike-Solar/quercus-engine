@@ -18,16 +18,16 @@ impl crate::host::CudaMemory for FakeCudaMemory {
 		0x1234_5678
 	}
 
-	fn synchronize(&self, _: Option<*mut std::ffi::c_void>) -> crate::error::Result<()> {
-		Ok(())
-	}
-
 	fn download(&self, _: Option<*mut std::ffi::c_void>) -> crate::error::Result<Vec<u8>> {
 		Ok(self.bytes.clone())
 	}
 }
 
-fn fake_from_bytes(bytes: &[u8]) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+fn fake_from_bytes(
+	bytes: &[u8],
+	stream: Option<*mut std::ffi::c_void>,
+) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+	LAST_UPLOAD_STREAM.with(|last| last.set(stream.map_or(0, |stream| stream as usize)));
 	std::sync::Arc::new(FakeCudaMemory {
 		bytes: bytes.to_vec(),
 	})
@@ -45,6 +45,7 @@ fn fake_zeroed(
 
 thread_local! {
 	static LAST_ZERO_STREAM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+	static LAST_UPLOAD_STREAM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn fake_cuda_synchronize(_stream: Option<*mut std::ffi::c_void>) -> crate::error::Result<()> {
@@ -637,12 +638,10 @@ fn cuda_fallback_closes_old_sequence_and_opens_cpu_sequence() {
 		action: crate::host::ACTION_RENDER,
 		status: crate::suites::status::GPU_OUT_OF_MEMORY,
 	}));
-	assert!(!is_recoverable_cuda_error(
-		&crate::error::Error::OfxAction {
-			action: crate::host::ACTION_RENDER,
-			status: crate::suites::status::GPU_RENDER_FAILED,
-		}
-	));
+	assert!(is_recoverable_cuda_error(&crate::error::Error::OfxAction {
+		action: crate::host::ACTION_RENDER,
+		status: crate::suites::status::GPU_RENDER_FAILED,
+	}));
 }
 
 #[test]
@@ -698,6 +697,8 @@ fn cuda_test_environment_is_thread_local_and_zero_uses_the_render_stream() {
 	let stream = 0x1234_usize as *mut std::ffi::c_void;
 	let _allocation = crate::host::CudaBuffer::zeroed(64, Some(stream)).expect("fake allocation");
 	LAST_ZERO_STREAM.with(|last| assert_eq!(last.get(), stream as usize));
+	let _upload = crate::host::CudaBuffer::from_bytes(&[0; 4], Some(stream)).expect("fake upload");
+	LAST_UPLOAD_STREAM.with(|last| assert_eq!(last.get(), stream as usize));
 }
 
 #[test]
@@ -712,7 +713,7 @@ fn render_frame_recoverable_cuda_error_falls_back_to_cpu() {
 			),
 			(
 				"test.cuda_fail_status",
-				Value::Int(crate::suites::status::ERR_MEMORY),
+				Value::Int(crate::suites::status::GPU_RENDER_FAILED),
 			),
 		],
 		&["Source", "Output"],
@@ -877,6 +878,152 @@ fn cuda_to_gl_retry_preserves_input_components() {
 		inst.clips[1].props.get(crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS, 0),
 		Some(Value::String(components)) if components.to_bytes() == b"OfxImageComponentAlpha"
 	));
+}
+
+#[test]
+fn unbracketed_dual_backend_render_prefers_gl_and_float_depth() {
+	let _environment = install_cuda_test_environment();
+	let _gl = GlAcquireTestGuard::new(false);
+	let inst = make_instance(
+		vec![(
+			crate::host::PROP_GL_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			("test.gl_succeed", Value::Int(1)),
+			("test.record_actions", Value::Int(1)),
+			("test.depth", Value::String(cs("OfxBitDepthByte"))),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = Some(std::sync::Arc::new(crate::render::GlKindMarker));
+	render_frame(&inst, &render_job).expect("unbracketed GL render");
+	assert!(matches!(
+		inst.props.get("test.action_log", 0),
+		Some(Value::String(log)) if log.to_string_lossy() == "render.gl;"
+	));
+	assert!(matches!(
+		inst.clips[1].props.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0),
+		Some(Value::String(depth)) if depth.to_bytes() == b"OfxBitDepthFloat"
+	));
+}
+
+#[test]
+fn begin_sequence_gl_setup_failure_falls_back_to_cuda_or_cpu() {
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	let renderer: Renderer = std::sync::Arc::new(crate::render::GlKindMarker);
+	{
+		let _environment = install_cuda_test_environment();
+		let _gl = GlAcquireTestGuard::new(true);
+		let inst = make_instance(
+			vec![(
+				crate::host::PROP_GL_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			)],
+			vec![
+				(
+					crate::host::PROP_CUDA_RENDER_SUPPORTED,
+					Value::String(cs("true")),
+				),
+				("test.gl_succeed", Value::Int(1)),
+				("test.record_actions", Value::Int(1)),
+			],
+			&["Output"],
+			vec![],
+		);
+		begin_sequence(&inst, range, Some(renderer.clone())).expect("CUDA fallback");
+		assert_eq!(
+			inst.sequence_mode(),
+			Some(crate::instance::RenderMode::Cuda)
+		);
+		assert!(matches!(
+			inst.props.get("test.action_log", 0),
+			Some(Value::String(log)) if log.to_string_lossy() == "begin.cuda;"
+		));
+	}
+	{
+		let _gl = GlAcquireTestGuard::new(true);
+		let inst = make_instance(
+			vec![(
+				crate::host::PROP_GL_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			)],
+			vec![
+				("test.gl_succeed", Value::Int(1)),
+				("test.record_actions", Value::Int(1)),
+			],
+			&["Output"],
+			vec![],
+		);
+		begin_sequence(&inst, range, Some(renderer)).expect("CPU fallback");
+		assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+		assert!(matches!(
+			inst.props.get("test.action_log", 0),
+			Some(Value::String(log)) if log.to_string_lossy() == "begin.cpu;"
+		));
+	}
+}
+
+#[test]
+fn begin_sequence_rejects_cpu_disabled_instance_without_dispatch() {
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CPU_RENDER_SUPPORTED,
+				Value::String(cs("false")),
+			),
+			("test.record_actions", Value::Int(1)),
+		],
+		&["Output"],
+		vec![],
+	);
+	assert!(begin_sequence(&inst, OfxRangeD { min: 0.0, max: 1.0 }, None).is_err());
+	assert!(inst.props.get("test.action_log", 0).is_none());
+	assert_eq!(inst.sequence_mode(), None);
+}
+
+#[test]
+fn cuda_gl_setup_failure_still_falls_back_to_cpu_sequence() {
+	let _environment = install_cuda_test_environment();
+	let _gl = GlAcquireTestGuard::new(true);
+	let inst = make_instance(
+		vec![(
+			crate::host::PROP_GL_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				"test.cuda_fail_status",
+				Value::Int(crate::suites::status::ERR_MEMORY),
+			),
+			("test.gl_succeed", Value::Int(1)),
+			("test.record_actions", Value::Int(1)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	begin_sequence(&inst, range, None).expect("CUDA begin");
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = Some(std::sync::Arc::new(crate::render::GlKindMarker));
+	render_frame(&inst, &render_job).expect("CPU fallback after GL setup failure");
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert!(matches!(
+		inst.props.get("test.action_log", 0),
+		Some(Value::String(log)) if log.to_string_lossy() == "begin.cuda;render.cuda;end.cuda;begin.cpu;render.cpu;"
+	));
+	end_sequence(&inst, range, None).expect("matching CPU end");
 }
 
 #[test]

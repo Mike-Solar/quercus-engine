@@ -491,7 +491,13 @@ impl CudaImage {
 
 	/// Uploads an existing CPU image, preserving its negotiated metadata.
 	pub fn from_image(image: &Image) -> Result<Self> {
-		let memory = CudaBuffer::from_bytes(image.data.as_slice())?;
+		Self::from_image_on_stream(image, None)
+	}
+
+	/// Uploads an image and waits only for the supplied stream before the CPU
+	/// source storage can be released.
+	pub fn from_image_on_stream(image: &Image, stream: Option<*mut c_void>) -> Result<Self> {
+		let memory = CudaBuffer::from_bytes(image.data.as_slice(), stream)?;
 		Ok(Self::from_image_with_memory(image, memory))
 	}
 
@@ -510,27 +516,43 @@ impl CudaImage {
 		}
 	}
 
-	/// Downloads the CUDA allocation after synchronizing the supplied stream.
-	/// A missing stream defensively synchronizes the whole primary context.
+	/// Downloads the CUDA allocation on the supplied stream. The memory
+	/// implementation synchronizes that stream before exposing host bytes.
 	pub fn read_image(&self, stream: Option<*mut c_void>) -> Result<Image> {
-		self.memory.synchronize(stream)?;
 		self.read_image_after_sync(stream)
 	}
 
-	/// Downloads without another stream sync. The caller must have completed
-	/// synchronization for `stream` before invoking this method.
+	/// Downloads after the caller has synchronized the plug-in's preceding
+	/// work. The readback itself is still completed on `stream`.
 	pub fn read_image_after_sync(&self, stream: Option<*mut c_void>) -> Result<Image> {
 		let bytes = self.memory.download(stream)?;
-		let mut image = Image::allocate(self.depth, self.components, self.bounds);
-		if bytes.len() != image.data.len() {
+		let (row_bytes, height) = Image::layout(self.depth, self.components, self.bounds);
+		let expected = row_bytes
+			.checked_mul(height)
+			.ok_or_else(|| Error::Failed("CUDA image size overflow".into()))?;
+		if bytes.len() != expected {
 			return Err(Error::Failed(format!(
 				"CUDA image size mismatch: expected {}, got {}",
-				image.data.len(),
+				expected,
 				bytes.len()
 			)));
 		}
-		image.data.as_mut_slice().copy_from_slice(&bytes);
-		Ok(image)
+		let mut data = bytes;
+		let props = Image::make_props(
+			self.depth,
+			self.components,
+			self.bounds,
+			row_bytes,
+			data.as_mut_ptr() as *mut c_void,
+		);
+		Ok(Image {
+			props,
+			data,
+			depth: self.depth,
+			components: self.components,
+			bounds: self.bounds,
+			row_bytes,
+		})
 	}
 }
 
@@ -575,10 +597,6 @@ mod tests {
 	impl CudaMemory for FakeCudaMemory {
 		fn device_ptr(&self) -> u64 {
 			self.ptr
-		}
-
-		fn synchronize(&self, _: Option<*mut c_void>) -> Result<()> {
-			Ok(())
 		}
 
 		fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
