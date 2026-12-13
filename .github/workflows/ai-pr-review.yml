@@ -1,0 +1,83 @@
+name: AI PR Review
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  # Stage 1: credential-free read-only authorization gate before touching the protected environment or concurrency group.
+  authorize:
+    name: Authorize AI PR review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && github.event.pull_request.draft == false
+        && github.event.pull_request.user.type != 'Bot'
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      ||
+      (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request != null
+        && github.event.comment.user.type != 'Bot'
+        && (github.event.comment.body == '/ai-review'
+            || github.event.comment.body == '/ai-review --force'))
+    outputs:
+      authorized: ${{ steps.gate.outputs.authorized }}
+      pr_number: ${{ steps.gate.outputs.pr_number }}
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Verify maintainer write permission
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tooling/ai_pr_review.py --repo-kind quercus --mode authorize
+
+  # Stage 2: only authorized requests enter the main-only 'ai-review' environment and concurrency group.
+  ai-review:
+    name: Kimi AI PR review
+    needs: authorize
+    if: needs.authorize.outputs.authorized == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    environment: ai-review
+    concurrency:
+      group: ai-pr-review-${{ needs.authorize.outputs.pr_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+
+    steps:
+      # Security: always check out the trusted default branch only; never check out or run PR head code.
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Run Kimi AI PR review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
+          KIMI_REGION: ${{ vars.KIMI_REGION }}
+          KIMI_MODEL: ${{ vars.KIMI_MODEL }}
+          KIMI_REASONING_EFFORT: ${{ vars.KIMI_REASONING_EFFORT }}
+          KIMI_MAX_COMPLETION_TOKENS: ${{ vars.KIMI_MAX_COMPLETION_TOKENS }}
+        run: python3 tooling/ai_pr_review.py --repo-kind quercus --mode review
