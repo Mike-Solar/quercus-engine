@@ -313,10 +313,9 @@ pub fn apply_audio_bus_gain(
 						.unwrap_or(1.0);
 					let updated = existing * linear_gain;
 					let updated_f32 = updated as f32;
-					if !updated.is_finite()
-						|| updated == 0.0 || !updated_f32.is_finite()
-						|| updated_f32 == 0.0
-					{
+					let valid_f64 = updated.is_finite() && updated != 0.0;
+					let valid_f32 = updated_f32.is_finite() && updated_f32 != 0.0;
+					if !valid_f64 || !valid_f32 {
 						return Err(
 							"normalized master-bus gain overflowed or underflowed f32".into()
 						);

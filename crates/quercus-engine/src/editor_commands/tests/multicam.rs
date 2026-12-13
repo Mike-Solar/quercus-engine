@@ -574,16 +574,14 @@ pub(crate) fn apply_audio_bus_gain_updates_trailing_volume_and_is_undoable() {
 	// Second gain scales the trailing enabled Volume in place.
 	assert_eq!(apply_audio_bus_gain(&project, sequence, 0.5), Ok(true));
 	assert_eq!(audio_bus_effects(&project, sequence).len(), 1);
-	assert!(
-		(audio_bus_effect_param(
-			&project,
-			sequence,
-			0,
-			quercus_node::block::AUDIO_VOLUME_INPUT
-		)
-		.unwrap() - 1.0)
-			.abs() < 1e-12
-	);
+	let scaled = audio_bus_effect_param(
+		&project,
+		sequence,
+		0,
+		quercus_node::block::AUDIO_VOLUME_INPUT,
+	)
+	.unwrap();
+	assert!((scaled - 1.0).abs() < 1e-12);
 
 	// Undo/redo round-trip.
 	quercus_undo::global::undo().unwrap();
