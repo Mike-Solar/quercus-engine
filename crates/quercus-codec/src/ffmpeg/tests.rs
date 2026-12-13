@@ -490,6 +490,20 @@ fn frame_interval_ts_edges() {
 
 	let no_pts = video_state(vec![cached_frame(None), cached_frame(None)], false, false);
 	assert_eq!(DecoderState::frame_interval_ts(&no_pts), None);
+
+	// Extreme opposite-sign PTS values must not overflow signed subtraction.
+	let extreme = video_state(
+		vec![
+			cached_frame(Some(i64::MIN + 1)),
+			cached_frame(Some(i64::MAX)),
+		],
+		false,
+		false,
+	);
+	assert_eq!(
+		DecoderState::frame_interval_ts(&extreme),
+		Some(u64::MAX - 1)
+	);
 }
 
 #[test]
@@ -2078,4 +2092,97 @@ fn retrieve_audio_resampled_chunks_stay_contiguous_and_keep_carry_remainder() {
 
 	d.close().expect("close");
 	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn resolve_audio_frame_start_handles_extreme_pts_and_drift_boundaries() {
+	let rate = 48_000;
+	let max_drift = (rate as i64 / 20).max(256); // 2400
+
+	// Within drift boundary (inclusive): stay contiguous on cursor.
+	assert_eq!(
+		resolve_audio_frame_start(Some(10_000), Some(10_000 + max_drift), 0, rate),
+		10_000
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(10_000), Some(10_000 - max_drift), 0, rate),
+		10_000
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(-100), Some(100), 0, rate),
+		-100
+	);
+
+	// Beyond drift boundary: snap to stream PTS.
+	assert_eq!(
+		resolve_audio_frame_start(Some(10_000), Some(10_000 + max_drift + 1), 0, rate),
+		10_000 + max_drift + 1
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(10_000), Some(10_000 - max_drift - 1), 0, rate),
+		10_000 - max_drift - 1
+	);
+
+	// Low/non-positive sample rates clamp max_drift to 256 without negative wrap.
+	assert_eq!(
+		resolve_audio_frame_start(Some(1_000), Some(1_256), 0, 1_000),
+		1_000
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(1_000), Some(1_257), 0, 1_000),
+		1_257
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(1_000), Some(1_256), 0, -48_000),
+		1_000
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(1_000), Some(1_257), 0, -48_000),
+		1_257
+	);
+
+	// Extreme / corrupt PTS values that previously overflowed `(pts - cursor).abs()`.
+	assert_eq!(
+		resolve_audio_frame_start(Some(0), Some(i64::MIN), 0, rate),
+		i64::MIN
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(100), Some(i64::MIN), 0, rate),
+		i64::MIN
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(-100), Some(i64::MAX), 0, rate),
+		i64::MAX
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MAX), Some(i64::MIN), 0, rate),
+		i64::MIN
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MIN), Some(i64::MAX), 0, rate),
+		i64::MAX
+	);
+
+	// Exact boundary near i64::MIN and i64::MAX.
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MIN), Some(i64::MIN + max_drift), 0, rate),
+		i64::MIN
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MIN), Some(i64::MIN + max_drift + 1), 0, rate),
+		i64::MIN + max_drift + 1
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MAX), Some(i64::MAX - max_drift), 0, rate),
+		i64::MAX
+	);
+	assert_eq!(
+		resolve_audio_frame_start(Some(i64::MAX), Some(i64::MAX - max_drift - 1), 0, rate),
+		i64::MAX - max_drift - 1
+	);
+
+	// Missing cursor / missing PTS fallbacks.
+	assert_eq!(resolve_audio_frame_start(Some(500), None, 42, rate), 500);
+	assert_eq!(resolve_audio_frame_start(None, Some(900), 42, rate), 900);
+	assert_eq!(resolve_audio_frame_start(None, None, 42, rate), 42);
 }

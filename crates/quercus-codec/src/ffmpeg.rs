@@ -1339,15 +1339,15 @@ impl DecoderState {
 	/// The smallest positive PTS gap between consecutive cached frames, in
 	/// the stream's time base. `None` when it cannot be derived (fewer than
 	/// two frames, or all frames share a PTS).
-	fn frame_interval_ts(video: &VideoDecodeState) -> Option<i64> {
-		let mut min: Option<i64> = None;
+	fn frame_interval_ts(video: &VideoDecodeState) -> Option<u64> {
+		let mut min: Option<u64> = None;
 		for pair in video.cache.iter().zip(video.cache.iter().skip(1)) {
 			let a = pair.0.pts().unwrap_or(AV_NOPTS_VALUE);
 			let b = pair.1.pts().unwrap_or(AV_NOPTS_VALUE);
 			if a != AV_NOPTS_VALUE && b != AV_NOPTS_VALUE {
-				let gap = (b - a).abs();
+				let gap = b.abs_diff(a);
 				if gap > 0 {
-					min = Some(min.map_or(gap, |m: i64| m.min(gap)));
+					min = Some(min.map_or(gap, |m: u64| m.min(gap)));
 				}
 			}
 		}
@@ -1637,7 +1637,7 @@ impl DecoderState {
 							(return_frame.as_ref(), Self::frame_interval_ts(&video))
 						{
 							let got = frame.pts().unwrap_or(AV_NOPTS_VALUE);
-							if got != AV_NOPTS_VALUE && (got - target_ts).abs() > gap {
+							if got != AV_NOPTS_VALUE && got.abs_diff(target_ts) > gap {
 								eprintln!(
 									"quercus-codec: EOF fallback in '{}': target {} got {} (frame gap {})",
 									self.filename, target_ts, got, gap
@@ -1964,21 +1964,8 @@ impl DecoderState {
 						.to_f64();
 					(secs * sample_rate as f64).round() as i64
 				});
-				let frame_start = match (next_sample, pts_sample) {
-					(Some(cursor), Some(pts)) => {
-						// Keep resampled frames contiguous across packet boundaries
-						// unless the stream PTS genuinely jumped past filter delay.
-						let max_drift = (sample_rate as i64 / 20).max(256);
-						if (pts - cursor).abs() <= max_drift {
-							cursor
-						} else {
-							pts
-						}
-					}
-					(Some(cursor), None) => cursor,
-					(None, Some(pts)) => pts,
-					(None, None) => start_sample,
-				};
+				let frame_start =
+					resolve_audio_frame_start(next_sample, pts_sample, start_sample, sample_rate);
 				let offset = frame_start - start_sample;
 				if offset < dest_frames && offset + chunk_samples > 0 {
 					let copy_start = offset.max(0) as usize;
@@ -4253,6 +4240,36 @@ fn sample_format_to_ffmpeg(f: SampleFormat) -> Option<Sample> {
 fn c_string_1024(buf: &[u8; 1024]) -> String {
 	let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
 	String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Choose the starting sample index for a decoded audio frame.
+///
+/// When both a contiguous stream `cursor` and a packet `pts` are known,
+/// resampled frames stay contiguous across packet boundaries unless the
+/// stream PTS genuinely jumped past filter delay (`max_drift`). Uses
+/// [`i64::abs_diff`] so corrupt or extreme timestamps (such as `i64::MIN`
+/// or large opposite-sign deltas) never overflow.
+fn resolve_audio_frame_start(
+	next_sample: Option<i64>,
+	pts_sample: Option<i64>,
+	start_sample: i64,
+	sample_rate: i32,
+) -> i64 {
+	match (next_sample, pts_sample) {
+		(Some(cursor), Some(pts)) => {
+			// `.max(256)` guarantees `max_drift` is strictly positive even for
+			// non-positive sample rates, so converting to `u64` cannot wrap.
+			let max_drift = (sample_rate as i64 / 20).max(256) as u64;
+			if pts.abs_diff(cursor) <= max_drift {
+				cursor
+			} else {
+				pts
+			}
+		}
+		(Some(cursor), None) => cursor,
+		(None, Some(pts)) => pts,
+		(None, None) => start_sample,
+	}
 }
 
 #[cfg(test)]
