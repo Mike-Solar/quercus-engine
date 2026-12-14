@@ -318,12 +318,8 @@ fn value_uses_plain_text_when_a_backend_is_installed() {
 	let (core, behavior) = create();
 	let mut row = NodeValueRow::default();
 	row.insert(TEXT_INPUT.to_string(), NodeValue::Text(String::new()));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let handle = push_value(&core, behavior.as_ref(), &row);
+	assert!(handle.is_null());
 
 	// The public layout request follows the installed backend.
 	let mut req_row = NodeValueRow::default();
@@ -351,12 +347,8 @@ fn value_pushes_job_when_text_nonempty() {
 		NodeValue::Text("<p>Hi</p>".to_string()),
 	);
 	row.insert(USE_ARGS_INPUT.to_string(), NodeValue::Boolean(false));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let handle = push_value(&core, behavior.as_ref(), &row);
+	assert!(handle.is_null());
 }
 
 #[test]
@@ -371,12 +363,8 @@ fn value_expands_args_from_row() {
 	);
 	row.insert(USE_ARGS_INPUT.to_string(), NodeValue::Boolean(true));
 	row.insert(ARGS_INPUT.to_string(), NodeValue::Text("World".to_string()));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let handle = push_value(&core, behavior.as_ref(), &row);
+	assert!(handle.is_null());
 	// The expanded text is carried by the (deferred) job, which has no
 	// payload here; the expansion math itself is covered by
 	// format_string tests.
@@ -720,9 +708,14 @@ fn post_row(outline: bool, glow: bool) -> NodeValueRow {
 fn push_value(core: &NodeCore, behavior: &dyn NodeBehavior, row: &NodeValueRow) -> CHandle {
 	let mut table = NodeValueTable::default();
 	behavior.value(core, row, Rational::new(0, 1), &mut table);
-	match table.get(ValueType::Texture) {
+	let handle = match table.get(ValueType::Texture) {
 		Some(NodeValue::Texture(handle)) => *handle,
 		other => panic!("expected a texture row, got {other:?}"),
+	};
+	if !handle.is_null() && shader_id_of(&handle) == "cpu_present" {
+		*param_texture(&handle, POST_TEXTURE_INPUT)
+	} else {
+		handle
 	}
 }
 
@@ -797,6 +790,30 @@ fn pixel_of(handle: &CHandle, x: usize, y: usize) -> [f32; 4] {
 		*v = f32::from_le_bytes(frame.data[at + c * 4..at + c * 4 + 4].try_into().unwrap());
 	}
 	out
+}
+
+#[test]
+fn value_wraps_the_shape_raster_in_a_sequence_presentation_job() {
+	let _guard = BACKEND_LOCK.lock().unwrap();
+	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
+	let (core, behavior) = create();
+	let row = post_row(false, false);
+	let mut table = NodeValueTable::default();
+	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
+	crate::nodes::textbackend::set_text_backends(None, None);
+	let Some(NodeValue::Texture(handle)) = table.get(ValueType::Texture) else {
+		panic!("expected a presentation job");
+	};
+	assert_eq!(shader_id_of(handle), "cpu_present");
+	assert_eq!(
+		param_vec2(handle, crate::nodes::shapenodebase::POSITION_INPUT),
+		[0.0, 0.0]
+	);
+	assert_eq!(
+		param_vec2(handle, crate::nodes::shapenodebase::SIZE_INPUT),
+		[16.0, 16.0]
+	);
+	assert_cpu_texture(param_texture(handle, POST_TEXTURE_INPUT));
 }
 
 #[test]

@@ -283,6 +283,68 @@ pub(crate) fn video_montage_with_adjustments(
 	(clips, adjustments)
 }
 
+/// Whether this sequence needs node-graph rendering at `time`: an active
+/// clip has a texture source but no footage ancestor (text generators,
+/// nested sequences, and other generated content). Such a clip is omitted
+/// by the media montage and must not fall through to an empty frame.
+pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rational) -> bool {
+	let Some(sequence) = project
+		.graph
+		.get(sequence)
+		.and_then(|entry| entry.behavior.as_any())
+		.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
+	else {
+		return false;
+	};
+	for list_id in &sequence.track_lists {
+		let Some(list) = project
+			.graph
+			.get(*list_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<TrackListBehavior>())
+		else {
+			continue;
+		};
+		if list.kind != TrackType::Video {
+			continue;
+		}
+		for track_id in &list.tracks {
+			let Some(track) = project
+				.graph
+				.get(*track_id)
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|behavior| behavior.downcast_ref::<TrackBehavior>())
+			else {
+				continue;
+			};
+			if track.muted {
+				continue;
+			}
+			for block_id in &track.blocks {
+				let Some(clip) = project
+					.graph
+					.get(*block_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+				else {
+					continue;
+				};
+				if time < clip.core.in_() || time >= clip.core.out() {
+					continue;
+				}
+				let has_texture_source = project
+					.graph
+					.connected_output(*block_id, clip_input::TEXTURE_INPUT, -1)
+					.is_some();
+				if has_texture_source && ops::find_input_footage(&project.graph, *block_id).is_none() {
+					return true;
+				}
+			}
+		}
+	}
+	false
+}
+
 /// Build a montage containing only video track `track` of `sequence`.
 ///
 /// `project` supplies the graph; `sequence` and `track` are node ids; `time` is

@@ -233,6 +233,19 @@ fn html_to_plain_decodes_and_breaks() {
 }
 
 #[test]
+fn font_options_have_display_names_and_shaping_families() {
+	let options = font_options();
+	assert!(!options.is_empty(), "the system font database has no faces");
+	assert!(options.iter().all(|(display, family)| {
+		!display.trim().is_empty() && !family.trim().is_empty()
+	}));
+	let mut sorted = options.clone();
+	sorted.sort();
+	sorted.dedup();
+	assert_eq!(options, sorted);
+}
+
+#[test]
 fn font_families_are_sorted_and_unique() {
 	let _guard = FONT_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let families = font_families();

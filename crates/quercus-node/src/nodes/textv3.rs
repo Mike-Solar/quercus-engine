@@ -607,7 +607,14 @@ impl NodeBehavior for TextGeneratorV3 {
 					}
 				}
 			};
-			nodes::generatorwithmerge::GeneratorWithMerge::push_mergable_job(inputs, job, table);
+			// Present the shape raster on the sequence-sized output frame;
+			// otherwise the track compositor rejects its mismatched geometry.
+			let presentation = Self::presentation_job(core, inputs, time, job);
+			nodes::generatorwithmerge::GeneratorWithMerge::push_mergable_job(
+				inputs,
+				presentation,
+				table,
+			);
 		} else if let Some(base @ NodeValue::Texture(_)) =
 			inputs.get(nodes::generatorwithmerge::BASE_INPUT)
 		{
@@ -983,6 +990,34 @@ impl TextGeneratorV3 {
 			time,
 		));
 		(Self::clamp_raster(size[0]), Self::clamp_raster(size[1]))
+	}
+
+	/// Wrap the shape-sized raster in the renderer's sequence-presentation
+	/// job, carrying the centre-relative position and shape size.
+	fn presentation_job(
+		core: &NodeCore,
+		inputs: &NodeValueRow,
+		time: Rational,
+		raster: handle::CHandle,
+	) -> handle::CHandle {
+		let mut params = NodeValueRow::new();
+		params.insert(POST_TEXTURE_INPUT.to_string(), NodeValue::Texture(raster));
+		params.insert(
+			nodes::shapenodebase::POSITION_INPUT.to_string(),
+			Self::input_value(core, inputs, nodes::shapenodebase::POSITION_INPUT, time),
+		);
+		params.insert(
+			nodes::shapenodebase::SIZE_INPUT.to_string(),
+			Self::input_value(core, inputs, nodes::shapenodebase::SIZE_INPUT, time),
+		);
+		Self::shader_job(
+			time,
+			"org.olivevideoeditor.Olive.text3",
+			"cpu_present",
+			POST_TEXTURE_INPUT,
+			1,
+			params,
+		)
 	}
 
 	/// Box one post-process shader job (REDESIGN, no C++ counterpart): this

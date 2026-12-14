@@ -37,7 +37,8 @@ pub extern "C" fn quercus_render_gpu_set_display_transform_required(required: bo
 
 use crate::handle::NativeMirror;
 use montage::{
-	clamp_render_size, preview_media, single_track_video_montage, video_montage_with_adjustments,
+	clamp_render_size, preview_media, requires_graph_mode, single_track_video_montage,
+	video_montage_with_adjustments,
 };
 
 /// Original producer of an owned frame's bytes.
@@ -596,12 +597,13 @@ pub(crate) fn render_video(
 		}
 	};
 	if let Some(manager) = RenderManager::global() {
-		let (montage, adjustments, footage) = {
+		let (montage, adjustments, footage, graph_project) = {
 			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 			if let Some(track) = track {
 				(
 					single_track_video_montage(&guard, viewer, track, time),
 					Vec::new(),
+					None,
 					None,
 				)
 			} else {
@@ -614,7 +616,9 @@ pub(crate) fn render_video(
 				if is_sequence {
 					let (montage, adjustments) =
 						video_montage_with_adjustments(&guard, viewer, time);
-					(montage, adjustments, None)
+					let graph_project = requires_graph_mode(&guard, viewer, time)
+						.then(|| guard.uuid.clone());
+					(montage, adjustments, None, graph_project)
 				} else {
 					let footage = guard
 						.graph
@@ -622,7 +626,7 @@ pub(crate) fn render_video(
 						.and_then(|entry| entry.behavior.as_any())
 						.and_then(|behavior| behavior.downcast_ref::<FootageBehavior>())
 						.and_then(preview_media);
-					(Vec::new(), Vec::new(), footage)
+					(Vec::new(), Vec::new(), footage, None)
 				}
 			}
 		};
@@ -632,9 +636,10 @@ pub(crate) fn render_video(
 			} else {
 				viewer.identity()
 			},
-			// P5C exercises the semantic montage path explicitly. A project UUID
-			// would select graph-snapshot mode and bypass adjustments/proxy limits.
-			project: String::new(),
+			// Media-only sequences keep the semantic montage path. Generated
+			// clips need the graph evaluator: they have no media filename and
+			// would otherwise be skipped as an empty montage.
+			project: graph_project.unwrap_or_default(),
 			time,
 			force_size: Some((width, height)),
 			force_format: (pixel_format == VideoPixelFormat::F32Rgba).then_some(PixelFormat::F32),
