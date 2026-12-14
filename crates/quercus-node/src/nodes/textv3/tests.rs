@@ -47,12 +47,13 @@ fn create_wires_inherited_and_own_inputs() {
 		core.get_input(TEXT_INPUT).unwrap().value_type,
 		ValueType::Text
 	);
-	assert!(core
-		.get_input(TEXT_INPUT)
-		.unwrap()
-		.properties
-		.iter()
-		.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true)));
+	assert!(
+		core.get_input(TEXT_INPUT)
+			.unwrap()
+			.properties
+			.iter()
+			.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true))
+	);
 	let valign = core.get_input(VERTICAL_ALIGNMENT_INPUT).unwrap();
 	assert_ne!(valign.flags & crate::input::flags::HIDDEN, 0);
 	assert_ne!(valign.flags & crate::input::flags::NOT_CONNECTABLE, 0);
@@ -61,10 +62,11 @@ fn create_wires_inherited_and_own_inputs() {
 	assert_eq!(use_args.default, NodeValue::Boolean(true));
 	let args = core.get_input(ARGS_INPUT).unwrap();
 	assert_ne!(args.flags & crate::input::flags::ARRAY, 0);
-	assert!(args
-		.properties
-		.iter()
-		.any(|(k, v)| k == "arraystart" && v == &NodeValue::Int(1)));
+	assert!(
+		args.properties
+			.iter()
+			.any(|(k, v)| k == "arraystart" && v == &NodeValue::Int(1))
+	);
 	// The base has no color input of its own (ShapeNodeBase(false));
 	// the font color input (REDESIGN wave 3) takes that exact slot.
 	assert_eq!(
@@ -473,10 +475,11 @@ fn redesign_inputs_have_defaults_and_flags() {
 	let size = core.get_input(FONT_SIZE_INPUT).unwrap();
 	assert_eq!(size.value_type, ValueType::Float);
 	assert_eq!(size.default, NodeValue::Float(72.0));
-	assert!(size
-		.properties
-		.iter()
-		.any(|(k, v)| k == "min" && v == &NodeValue::Float(1.0)));
+	assert!(
+		size.properties
+			.iter()
+			.any(|(k, v)| k == "min" && v == &NodeValue::Float(1.0))
+	);
 
 	let outline = core.get_input(OUTLINE_ENABLED_INPUT).unwrap();
 	assert_eq!(outline.value_type, ValueType::Boolean);
@@ -492,10 +495,12 @@ fn redesign_inputs_have_defaults_and_flags() {
 	let outline_width = core.get_input(OUTLINE_WIDTH_INPUT).unwrap();
 	assert_eq!(outline_width.value_type, ValueType::Float);
 	assert_eq!(outline_width.default, NodeValue::Float(2.0));
-	assert!(outline_width
-		.properties
-		.iter()
-		.any(|(k, v)| k == "min" && v == &NodeValue::Float(0.0)));
+	assert!(
+		outline_width
+			.properties
+			.iter()
+			.any(|(k, v)| k == "min" && v == &NodeValue::Float(0.0))
+	);
 
 	let glow = core.get_input(GLOW_ENABLED_INPUT).unwrap();
 	assert_eq!(glow.value_type, ValueType::Boolean);
@@ -508,10 +513,12 @@ fn redesign_inputs_have_defaults_and_flags() {
 	let glow_radius = core.get_input(GLOW_RADIUS_INPUT).unwrap();
 	assert_eq!(glow_radius.value_type, ValueType::Float);
 	assert_eq!(glow_radius.default, NodeValue::Float(8.0));
-	assert!(glow_radius
-		.properties
-		.iter()
-		.any(|(k, v)| k == "min" && v == &NodeValue::Float(0.0)));
+	assert!(
+		glow_radius
+			.properties
+			.iter()
+			.any(|(k, v)| k == "min" && v == &NodeValue::Float(0.0))
+	);
 
 	// Every redesign input is user-facing (none hidden).
 	for id in [
@@ -539,10 +546,12 @@ fn redesign_inputs_have_defaults_and_flags() {
 		NodeValue::Text(LEGACY_DEFAULT_TEXT_HTML.to_string())
 	);
 	assert_ne!(legacy.flags & crate::input::flags::HIDDEN, 0);
-	assert!(legacy
-		.properties
-		.iter()
-		.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true)));
+	assert!(
+		legacy
+			.properties
+			.iter()
+			.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true))
+	);
 
 	// The shape base still has no color input of its own
 	// (ShapeNodeBase(false)); the REDESIGN wave-3 font color input

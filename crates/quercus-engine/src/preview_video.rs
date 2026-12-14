@@ -616,8 +616,8 @@ pub(crate) fn render_video(
 				if is_sequence {
 					let (montage, adjustments) =
 						video_montage_with_adjustments(&guard, viewer, time);
-					let graph_project = requires_graph_mode(&guard, viewer, time)
-						.then(|| guard.uuid.clone());
+					let graph_project =
+						requires_graph_mode(&guard, viewer, time).then(|| guard.uuid.clone());
 					(montage, adjustments, None, graph_project)
 				} else {
 					let footage = guard

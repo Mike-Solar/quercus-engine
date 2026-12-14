@@ -76,8 +76,8 @@ use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use quercus_node::nodes::textbackend::{
-	set_text_backends, TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget,
-	TextRenderTransform,
+	TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform,
+	set_text_backends,
 };
 
 /// Fallback font size in points (the text nodes' `font_size_in` default).
@@ -333,8 +333,7 @@ fn font_display_name(
 	post_script_name: &str,
 ) -> Option<String> {
 	fn normalized(name: &str) -> String {
-		name
-			.chars()
+		name.chars()
 			.filter(|c| c.is_alphanumeric())
 			.flat_map(char::to_lowercase)
 			.collect()

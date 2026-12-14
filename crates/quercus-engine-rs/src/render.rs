@@ -582,8 +582,10 @@ mod tests {
 		);
 		let options = font_options();
 		assert!(!options.is_empty());
-		assert!(options.iter().all(|(display, family)| {
-			!display.is_empty() && !family.is_empty()
-		}));
+		assert!(
+			options
+				.iter()
+				.all(|(display, family)| { !display.is_empty() && !family.is_empty() })
+		);
 	}
 }

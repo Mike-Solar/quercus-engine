@@ -36,27 +36,20 @@ fn text_clip_project() -> (Arc<Mutex<Project>>, NodeId) {
 	let text = p.graph.add_node(core, behavior);
 	{
 		let core = &mut p.graph.get_mut(text).unwrap().core;
-		core.set_standard_value(
-			"plain_text_in",
-			-1,
-			NodeValue::Text("O".to_string()),
-		);
-		core.set_standard_value(
-			"font_size_in",
-			-1,
-			NodeValue::Float(48.0),
-		);
-		core.set_standard_value(
-			"size_in",
-			-1,
-			NodeValue::Vec2([128.0, 128.0]),
-		);
+		core.set_standard_value("plain_text_in", -1, NodeValue::Text("O".to_string()));
+		core.set_standard_value("font_size_in", -1, NodeValue::Float(48.0));
+		core.set_standard_value("size_in", -1, NodeValue::Vec2([128.0, 128.0]));
 	}
 
 	let (core, behavior) = quercus_node::block::clip_create();
 	let clip = p.graph.add_node(core, behavior);
 	p.graph
-		.connect(text, clip, quercus_node::block::clip_input::TEXTURE_INPUT, -1)
+		.connect(
+			text,
+			clip,
+			quercus_node::block::clip_input::TEXTURE_INPUT,
+			-1,
+		)
 		.expect("connect the text generator to its timeline clip");
 	p.graph
 		.get_mut(clip)

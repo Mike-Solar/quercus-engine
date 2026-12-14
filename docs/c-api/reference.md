@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `77a36b228938316d8a113afc94948cedd0eb25bbc593535c220f170240d7033a` |
-| Header lines | 1595 |
-| Functions | 749 |
+| Header SHA-256 | `a9596fef7377a68d8a80a906d4df5ddca344d30ed4f66ace08db7eb410f17392` |
+| Header lines | 1598 |
+| Functions | 752 |
 | Modules | 26 |
 | Named POD structs | 61 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 95 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 32 |
+| [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
 | [`task`](#module-task) | 22 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **749** |
+| **Total** | **752** |
 
 ## Enums (15)
 
@@ -4150,7 +4150,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (32 functions)
+## Module: `render` (35 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4275,6 +4275,18 @@ int32_t quercus_render_textengine_font_family_at(int32_t index, uint8_t* buf, si
 ### `quercus_render_textengine_font_family_count` — System font families from the same backend used by render workers.
 ```c
 int32_t quercus_render_textengine_font_family_count(void);
+```
+### `quercus_render_textengine_font_option_count` — Font choices as `(full display name, shaping family)` pairs.
+```c
+int32_t quercus_render_textengine_font_option_count(void);
+```
+### `quercus_render_textengine_font_option_display_at` — Font choices as `(full display name, shaping family)` pairs.
+```c
+int32_t quercus_render_textengine_font_option_display_at(int32_t index, uint8_t* buf, size_t buf_len);
+```
+### `quercus_render_textengine_font_option_family_at` — Font choices as `(full display name, shaping family)` pairs.
+```c
+int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_render_textengine_install` — Installs the text measure/render backends (idempotent; text nodes render empty without them).
 ```c
@@ -4582,6 +4594,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 682 | 749 |
-| Functions (neutral fallback) | 67 | 749 |
+| Functions (Rust SDK summary) | 685 | 752 |
+| Functions (neutral fallback) | 67 | 752 |
 | Types and callbacks (Rust SDK summary) | 67 | 90 |

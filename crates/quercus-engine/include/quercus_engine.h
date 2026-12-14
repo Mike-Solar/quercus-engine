@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 61 POD structs, 15 enums, 749 functions. */
+/* 61 POD structs, 15 enums, 752 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;

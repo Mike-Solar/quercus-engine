@@ -336,7 +336,9 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 					.graph
 					.connected_output(*block_id, clip_input::TEXTURE_INPUT, -1)
 					.is_some();
-				if has_texture_source && ops::find_input_footage(&project.graph, *block_id).is_none() {
+				if has_texture_source
+					&& ops::find_input_footage(&project.graph, *block_id).is_none()
+				{
 					return true;
 				}
 			}
