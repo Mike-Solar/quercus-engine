@@ -27,7 +27,7 @@ fn base_type_from_format_mapping() {
 		u.get_oiio_base_type_from_format(PixelFormat::F32).unwrap(),
 		11
 	); // FLOAT
-	// Invalid / count fall through to UNKNOWN.
+	   // Invalid / count fall through to UNKNOWN.
 	assert_eq!(
 		u.get_oiio_base_type_from_format(PixelFormat::Invalid)
 			.unwrap(),

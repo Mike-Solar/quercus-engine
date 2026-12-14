@@ -1301,7 +1301,8 @@ impl RenderTask {
 				.finished
 				.lock()
 				.unwrap_or_else(|e| e.into_inner())
-				.is_empty() && dispatch_ref.running.load(Ordering::SeqCst) == 0
+				.is_empty()
+				&& dispatch_ref.running.load(Ordering::SeqCst) == 0
 			{
 				// Every ticket finished and its queue copy was consumed.
 				break;

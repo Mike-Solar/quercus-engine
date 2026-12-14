@@ -221,7 +221,8 @@ impl SaveOTIOTask {
 							)
 						} else {
 							let sample_rate = nodeops::footage_audio_sample_rate(project, media)
-								.unwrap_or(48000) as f64;
+								.unwrap_or(48000)
+								as f64;
 							TimeRange::new(
 								RationalTime::new(0.0, sample_rate),
 								RationalTime::new(
