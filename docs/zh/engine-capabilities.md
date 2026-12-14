@@ -4,13 +4,13 @@
 所以本文不把“没有镜头检测工具”算作引擎缺口。这里只评估引擎作为 NLE 的
 **效果与后期能力**，不重复列出正在修复的导出 bug，也不讨论 MCP 工具暴露。
 
-## 1. 内置效果清单（68 个）
+## 1. 内置效果清单（73 个）
 
 | 类别 | 数量 | 节点 |
 |---|---:|---|
 | Color | 13 | Display Transform、OCIO Color Grading (Linear/Log)、White Balance、OCIO LUT、Three-Way Color、Color Matrix、Color Correct、Gamma、Saturation、Invert、Clamp、Grade |
 | Distort | 11 | Transform、Crop、Flip、Corner Pin、Mask、Wave、Tile、Swirl、Ripple、Position、Mirror |
-| Filter | 12 | Volume、Pan、Blur、Stroke、Mosaic、Opacity、Drop Shadow、Dilate、Edge Detect、Erode、Directional Blur、Sharpen |
+| Filter | 17 | Volume、Pan、EQ、Compressor、Limiter、Gate、Ducking、Blur、Stroke、Mosaic、Opacity、Drop Shadow、Dilate、Edge Detect、Erode、Directional Blur、Sharpen |
 | Generator | 13 | Polygon、Orthographic Matrix、Solid、Text (Legacy ×2)、Text、Value、Shape、Noise、Time Format、Checkerboard、Color Bars、Ramp |
 | Keying | 3 | Color Difference Key、Despill、Chroma Key |
 | Math | 7 | Math、Trigonometry、Merge、Dissolve、KeyMix、Premultiply、Unpremultiply |
@@ -82,7 +82,7 @@
    `encode_subtitle` 的 0/0 时间占位路径。
 
 **P1**
-3. 音频后期：高级效果节点化、显式 sidechain、响度归一化、轨道级效果；
+3. 音频后期：显式 sidechain、响度归一化、轨道级效果；
    字幕独立块、OTIO/FCPXML 映射与容器字幕流。
 4. 调色：Curves、HSL qualifier/二级校色；视频示波器（histogram/waveform/vectorscope）
    或至少直方图/饱和度统计 API；LUT 资产/输入色彩空间识别。
@@ -96,7 +96,7 @@
 
 ## 6. 结论
 
-- 68 个内置效果覆盖了 **剪辑、一级调色、变换、键控、生成器、文字、基础滤镜**，
+- 73 个内置效果覆盖了 **剪辑、一级调色、变换、键控、生成器、文字、基础滤镜**，
   对一个纪录片式短片（原片主要靠硬切 + 一级调色 + 字幕 + 音乐）来说，
   **调色和标题够用**。
 - 基础音频后期和 SRT 烧录工作流已经可用；剩余关键是 **音频自动化/solo**、
