@@ -20,8 +20,8 @@ use quercus_node::project::Project;
 use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior};
 use quercus_storage::error::{
-	QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_OK, QUERCUSSTORAGE_TOO_NEW,
-	QUERCUSSTORAGE_TOO_OLD, QUERCUSSTORAGE_UNKNOWN_VERSION,
+	QUERCUSSTORAGE_E_FAILED, QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_OK,
+	QUERCUSSTORAGE_TOO_NEW, QUERCUSSTORAGE_TOO_OLD, QUERCUSSTORAGE_UNKNOWN_VERSION,
 };
 use quercus_timeline::util::GraphBlockRange;
 
@@ -2866,7 +2866,7 @@ pub(crate) fn set_standard_value_impl(
 		"Set Parameter",
 	)
 	.map_err(|e| e.to_string())?;
-	quercus_ofx_plugin::node::notify_ofx_user_edit(project_ref.clone(), id, &input, 0.0)?;
+	crate::editor_commands::parameters::notify_user_edit(project_ref, id, &input, 0.0)?;
 	Ok(())
 }
 
@@ -3295,7 +3295,10 @@ pub unsafe extern "C" fn quercus_project_load_from_bytes(
 	if probe == quercus_node::serializer::VersionProbe::Old {
 		*version_info = QUERCUSSTORAGE_TOO_OLD;
 	}
-	quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone());
+	if quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(project.clone()).is_err() {
+		*error = QUERCUSSTORAGE_E_FAILED;
+		return std::ptr::null_mut();
+	}
 	crate::handle::into_ffi(ProjectHandle { inner: project }) as *mut ProjectHandle
 }
 
@@ -3543,8 +3546,11 @@ pub unsafe extern "C" fn quercus_project_deep_copy(
 	};
 	match copy {
 		Ok(inner) => {
-			quercus_ofx_plugin::node::rebind_ofx_nodes(inner.clone());
-			crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle
+			if quercus_ofx_plugin::node::rebind_ofx_nodes_silently(inner.clone()).is_ok() {
+				crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle
+			} else {
+				std::ptr::null_mut()
+			}
 		}
 		Err(_) => std::ptr::null_mut(),
 	}

@@ -433,8 +433,8 @@ impl WireEffectAnimation {
 			.collect();
 		Self {
 			input: input.to_string(),
-			pre_extrapolation: track.behavior.pre.to_u8(),
-			post_extrapolation: track.behavior.post.to_u8(),
+			pre_extrapolation: track.behavior.pre.into(),
+			post_extrapolation: track.behavior.post.into(),
 			keys,
 		}
 	}
@@ -444,8 +444,8 @@ impl WireEffectAnimation {
 		use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
 		let mut track = KeyframeTrack::default();
 		track.behavior = quercus_node::keyframe::TrackBehavior {
-			pre: quercus_node::keyframe::ExtrapolationMode::from_u8(self.pre_extrapolation),
-			post: quercus_node::keyframe::ExtrapolationMode::from_u8(self.post_extrapolation),
+			pre: quercus_node::keyframe::ExtrapolationMode::from(self.pre_extrapolation),
+			post: quercus_node::keyframe::ExtrapolationMode::from(self.post_extrapolation),
 		};
 		for k in &self.keys {
 			if k.time_den == 0 {

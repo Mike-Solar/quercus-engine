@@ -291,25 +291,21 @@ fn render_animated_gain(
 	time: f64,
 	gain: Option<f64>,
 ) -> [f32; 4] {
+	render_animated_gain_with_animations(inst, time, gain, Vec::new())
+}
+
+fn render_animated_gain_with_animations(
+	inst: &quercus_ofx_plugin::instance::Instance,
+	time: f64,
+	gain: Option<f64>,
+	animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+) -> [f32; 4] {
 	let values = gain
 		.map(|g| {
 			vec![(
 				"animatedGain".to_string(),
 				quercus_ofx_plugin::node::Value::float(g),
 			)]
-		})
-		.unwrap_or_default();
-	let animations = gain
-		.map(|gain| {
-			let mut track = quercus_node::keyframe::KeyframeTrack::default();
-			track.set_key(quercus_node::keyframe::Keyframe {
-				time: Rational::new(0, 1),
-				value: NodeValue::Float(gain),
-				interpolation: quercus_node::keyframe::Interpolation::Linear,
-				bezier_in: (0.0, 0.0),
-				bezier_out: (0.0, 0.0),
-			});
-			vec![("animatedGain".to_string(), track)]
 		})
 		.unwrap_or_default();
 	let dst = eval::generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
@@ -503,7 +499,7 @@ fn bound_plugin_suite_writes_node_and_detach_rebinds() {
 			0
 		);
 		assert_eq!(
-			quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone()),
+			quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone()).unwrap(),
 			1
 		);
 		let rebound_key = instance
@@ -696,16 +692,27 @@ fn user_and_time_change_notifications_reach_plugin() {
 		let instance = node_factory::instance_from_id(handle.0).expect("registered instance");
 		let _ = render_animated_gain(&instance.value, 1.25, None);
 		let log = std::fs::read_to_string(&marker).expect("change trace");
-		assert!(
-			log.contains("instanceChanged begin name=gain reason=OfxChangeUserEdited time=1.25")
-		);
+		assert!(log.contains("BeginInstanceChanged name=gain"));
+		assert!(log.contains("instanceChanged name=gain reason=OfxChangeUserEdited time=1.25"));
+		assert!(log.contains("EndInstanceChanged name=gain"));
 		assert_eq!(log.matches("reason=OfxChangeUserEdited").count(), 1);
 		assert_eq!(log.matches("reason=OfxChangeTime").count(), 0);
-		let _ = render_animated_gain(&instance.value, 1.25, Some(0.5));
-		let log = std::fs::read_to_string(&marker).expect("change trace");
-		assert!(
-			log.contains("instanceChanged begin name=animatedGain reason=OfxChangeTime time=1.25")
+		let mut track = quercus_node::keyframe::KeyframeTrack::default();
+		track.set_key(quercus_node::keyframe::Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.5),
+			interpolation: quercus_node::keyframe::Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		let _ = render_animated_gain_with_animations(
+			&instance.value,
+			1.25,
+			Some(0.5),
+			vec![("animatedGain".to_string(), track)],
 		);
+		let log = std::fs::read_to_string(&marker).expect("change trace");
+		assert!(log.contains("instanceChanged name=animatedGain reason=OfxChangeTime time=1.25"));
 		assert_eq!(log.matches("reason=OfxChangeTime").count(), 1);
 
 		let gain = instance.value.params.find("gain").unwrap();

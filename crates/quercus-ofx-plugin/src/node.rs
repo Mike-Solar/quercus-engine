@@ -328,28 +328,42 @@ fn registered_nodes() -> Vec<(Arc<Mutex<quercus_node::project::Project>>, NodeId
 
 fn sync_registered_ofx_history_changes() {
 	for (project, node_id) in registered_nodes() {
-		let Some(handle) = ({
-			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		let handle = {
+			let Ok(guard) = project.lock() else {
+				quercus_undo::global::report_history_notification_error(
+					"OFX project lock is poisoned".into(),
+				);
+				continue;
+			};
 			plugin_instance_at(&guard, node_id)
-		}) else {
+		};
+		let Some(handle) = handle else {
 			continue;
 		};
 		let Some(instance) = instance_from_id(handle.0) else {
 			continue;
 		};
-		let _render_guard = instance
-			.value
-			.render_lock
-			.lock()
-			.unwrap_or_else(|e| e.into_inner());
-		let Some(changed) =
-			crate::node_factory::sync_ofx_node_instance_changes_unlocked(project.clone(), node_id)
-		else {
+		let Ok(_render_guard) = crate::param::lock_instance_action(&instance.value, false) else {
+			quercus_undo::global::report_history_notification_error(
+				"OFX instance lock is poisoned".into(),
+			);
 			continue;
+		};
+		let changed = match crate::node_factory::sync_ofx_node_instance_changes_unlocked(
+			project.clone(),
+			node_id,
+			&instance.value,
+		) {
+			Ok(changed) => changed,
+			Err(error) => {
+				quercus_undo::global::report_history_notification_error(error);
+				continue;
+			}
 		};
 		for name in changed {
 			if let Err(error) = notify_instance_user_edit(&instance.value, &name, 0.0) {
 				eprintln!("[ofx] history change notification failed for {name}: {error}");
+				quercus_undo::global::report_history_notification_error(format!("{name}: {error}"));
 			}
 		}
 	}
@@ -554,12 +568,29 @@ pub fn detach_ofx_node(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
 
 /// Rebind every OFX node in a newly assembled or copied graph.
 ///
-/// Returns the number of rebound plugin nodes. Graph and registry locks are
-/// never held while an individual instance is being bound.
-pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> usize {
+/// Returns the number of rebound plugin nodes, or the aggregated post-commit
+/// action errors after every changed parameter has been notified. Graph and
+/// registry locks are never held while an individual instance is being bound.
+pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> Result<usize, String> {
+	rebind_ofx_nodes_impl(project, true)
+}
+
+/// Rebind a freshly loaded graph without recording plugin-derived changes in
+/// the interactive global undo stack.
+pub fn rebind_ofx_nodes_for_load(project: Arc<Mutex<Project>>) -> Result<usize, String> {
+	quercus_undo::global::without_history_recording(|| rebind_ofx_nodes_impl(project, true))
+}
+
+/// Rebind a temporary/deep-copied graph without treating initial synchronization
+/// as a user edit.
+pub fn rebind_ofx_nodes_silently(project: Arc<Mutex<Project>>) -> Result<usize, String> {
+	quercus_undo::global::without_history_recording(|| rebind_ofx_nodes_impl(project, false))
+}
+
+fn rebind_ofx_nodes_impl(project: Arc<Mutex<Project>>, notify: bool) -> Result<usize, String> {
 	let nodes = {
 		let Ok(guard) = project.lock() else {
-			return 0;
+			return Err("OFX project lock is poisoned".into());
 		};
 		guard
 			.graph
@@ -571,20 +602,35 @@ pub fn rebind_ofx_nodes(project: Arc<Mutex<Project>>) -> usize {
 			.collect::<Vec<_>>()
 	};
 	let mut rebound = 0;
+	let mut errors = Vec::new();
 	for (node_id, handle) in nodes {
 		if bind_ofx_instance(project.clone(), node_id, handle) {
 			let changed =
-				crate::node_factory::sync_ofx_node_instance_changes(project.clone(), node_id)
-					.unwrap_or_default();
-			for name in changed {
+				match crate::node_factory::sync_ofx_node_instance_changes(project.clone(), node_id)
+				{
+					Ok(changed) => changed,
+					Err(error) => {
+						errors.push(error);
+						continue;
+					}
+				};
+			for name in changed.into_iter().filter(|_| notify) {
 				if let Err(error) = notify_ofx_user_edit(project.clone(), node_id, &name, 0.0) {
 					eprintln!("[ofx] load change notification failed for {name}: {error}");
+					errors.push(format!("{name}: {error}"));
 				}
 			}
 			rebound += 1;
 		}
 	}
-	rebound
+	if errors.is_empty() {
+		Ok(rebound)
+	} else {
+		Err(format!(
+			"OFX instances bound with notification errors: {}",
+			errors.join("; ")
+		))
+	}
 }
 
 /// Send a host-originated parameter edit to an OFX instance, if the node is a plugin.
@@ -607,10 +653,7 @@ pub fn notify_ofx_user_edit(
 	let Some(instance) = instance_from_id(handle.0) else {
 		return Err("OFX instance is not registered".into());
 	};
-	let _guard = instance
-		.value
-		.render_lock
-		.lock()
+	let _guard = crate::param::lock_instance_action(&instance.value, false)
 		.map_err(|_| "OFX instance lock is poisoned".to_string())?;
 	notify_instance_user_edit(&instance.value, input, time)
 }

@@ -566,12 +566,15 @@ fn save_immediate(writer: &mut dyn XmlWrite, core: &NodeCore, id: &str, element:
 		if let Some(track) = core.keyframe_track(id, element) {
 			writer.start_element("track");
 			if track.behavior.pre != crate::keyframe::ExtrapolationMode::Hold {
-				writer.attribute("pre_extrapolation", &track.behavior.pre.to_u8().to_string());
+				writer.attribute(
+					"pre_extrapolation",
+					&u8::from(track.behavior.pre).to_string(),
+				);
 			}
 			if track.behavior.post != crate::keyframe::ExtrapolationMode::Hold {
 				writer.attribute(
 					"post_extrapolation",
-					&track.behavior.post.to_u8().to_string(),
+					&u8::from(track.behavior.post).to_string(),
 				);
 			}
 			for key in track.keys() {
@@ -1055,12 +1058,12 @@ fn load_immediate(
 						behavior.pre = reader
 							.attribute("pre_extrapolation")
 							.and_then(|value| value.parse::<u8>().ok())
-							.map(crate::keyframe::ExtrapolationMode::from_u8)
+							.map(crate::keyframe::ExtrapolationMode::from)
 							.unwrap_or(crate::keyframe::ExtrapolationMode::Hold);
 						behavior.post = reader
 							.attribute("post_extrapolation")
 							.and_then(|value| value.parse::<u8>().ok())
-							.map(crate::keyframe::ExtrapolationMode::from_u8)
+							.map(crate::keyframe::ExtrapolationMode::from)
 							.unwrap_or(crate::keyframe::ExtrapolationMode::Hold);
 						let mut track = Vec::new();
 						while reader.next_start_element() {

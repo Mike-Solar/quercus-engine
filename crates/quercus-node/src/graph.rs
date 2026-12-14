@@ -121,14 +121,18 @@ impl Graph {
 		self.owner = Some(owner);
 	}
 
-	pub(crate) fn reset(&mut self) {
+	pub(crate) fn reset(&mut self) -> Vec<NodeEntry> {
+		let mut removed = Vec::new();
 		for id in self.node_ids() {
-			self.take_node(id);
+			if let Some(entry) = self.take_node(id) {
+				removed.push(entry);
+			}
 		}
 		self.entries.clear();
 		self.free_list.clear();
 		self.edges.clear();
 		self.input_names.clear();
+		removed
 	}
 
 	fn notify_lifecycle(

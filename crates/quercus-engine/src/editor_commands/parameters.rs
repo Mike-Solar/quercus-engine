@@ -4,9 +4,89 @@ use quercus_core::Rational;
 use quercus_node::id::NodeId;
 use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
 use quercus_node::value::QuercusNodeValue;
+use std::cell::RefCell;
 
 use super::prelude::*;
 use super::{project::lock, push, push_command};
+
+pub(crate) enum DeferredParameterAction {
+	Notify {
+		project: ProjectRef,
+		node: NodeId,
+		input: String,
+		time: f64,
+	},
+	PushButton {
+		instance: u64,
+		input: String,
+	},
+}
+
+impl DeferredParameterAction {
+	pub(crate) fn run(self) -> Result<(), String> {
+		match self {
+			Self::Notify {
+				project,
+				node,
+				input,
+				time,
+			} => quercus_ofx_plugin::node::notify_ofx_user_edit(project, node, &input, time)
+				.map(|_| ()),
+			Self::PushButton { instance, input } => {
+				quercus_ofx_plugin::node_factory::push_button_clicked(instance, &input)
+			}
+		}
+	}
+}
+
+thread_local! {
+	static DEFERRED_ACTIONS: RefCell<Option<Vec<DeferredParameterAction>>> =
+		const { RefCell::new(None) };
+}
+
+pub(crate) fn defer_actions<R>(action: impl FnOnce() -> R) -> (R, Vec<DeferredParameterAction>) {
+	struct Reset(Option<Vec<DeferredParameterAction>>);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			DEFERRED_ACTIONS.with(|actions| {
+				*actions.borrow_mut() = self.0.take();
+			});
+		}
+	}
+	let previous = DEFERRED_ACTIONS.with(|actions| actions.borrow_mut().replace(Vec::new()));
+	let _reset = Reset(previous);
+	let result = action();
+	let actions = DEFERRED_ACTIONS.with(|actions| actions.borrow_mut().take().unwrap_or_default());
+	(result, actions)
+}
+
+fn defer(action: DeferredParameterAction) -> bool {
+	DEFERRED_ACTIONS.with(|actions| {
+		let mut actions = actions.borrow_mut();
+		let Some(deferred) = actions.as_mut() else {
+			return false;
+		};
+		deferred.push(action);
+		true
+	})
+}
+
+pub(crate) fn notify_user_edit(
+	p: &ProjectRef,
+	node: NodeId,
+	input: &str,
+	time: f64,
+) -> Result<(), String> {
+	if defer(DeferredParameterAction::Notify {
+		project: p.clone(),
+		node,
+		input: input.to_string(),
+		time,
+	}) {
+		return Ok(());
+	}
+	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time).map(|_| ())
+}
 
 /// Looks up the declared value type of a node input.
 ///
@@ -96,7 +176,7 @@ pub fn upsert_keyframe(
 		bezier_out,
 	});
 	restore_track_command(p, node, input, element, old, new, "Set Keyframe")?;
-	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	notify_user_edit(p, node, input, time.to_f64())?;
 	Ok(())
 }
 
@@ -125,7 +205,7 @@ pub fn remove_keyframe(
 		return Err("keyframe: no key at that time".into());
 	}
 	restore_track_command(p, node, input, element, Some(old), new, "Remove Keyframe")?;
-	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	notify_user_edit(p, node, input, time.to_f64())?;
 	Ok(())
 }
 
@@ -157,7 +237,7 @@ pub fn set_value_at_time(
 		.map_err(|e| e.to_string())?
 	};
 	push(command, "Set Parameter at Time")?;
-	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	notify_user_edit(p, node, input, time.to_f64())?;
 	Ok(())
 }
 
@@ -179,10 +259,13 @@ pub fn push_button(p: &ProjectRef, node: NodeId, input: &str) -> Result<(), Stri
 	let Some(instance) = instance else {
 		return Err("push button: node is not an OFX plugin".into());
 	};
-	if quercus_ofx_plugin::node_factory::push_button_clicked(instance, input) {
+	if defer(DeferredParameterAction::PushButton {
+		instance,
+		input: input.to_string(),
+	}) {
 		Ok(())
 	} else {
-		Err(format!("push button: \"{input}\" is not a plugin button"))
+		quercus_ofx_plugin::node_factory::push_button_clicked(instance, input)
 	}
 }
 
@@ -231,6 +314,6 @@ pub fn set_text_value(
 		),
 		"Set Parameter",
 	)?;
-	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, 0.0)?;
+	notify_user_edit(p, node, input, 0.0)?;
 	Ok(())
 }

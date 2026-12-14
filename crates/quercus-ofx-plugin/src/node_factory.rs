@@ -120,10 +120,11 @@ pub fn instance_from_id(id: u64) -> Option<Arc<RefBox<Instance>>> {
 ///
 /// * `id` - Handle key to remove.
 pub fn unregister_instance(id: u64) {
-	instances()
+	let removed = instances()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.remove(&id);
+	drop(removed);
 }
 
 /// Synchronize one bound instance from its node after a history or project edit.
@@ -137,16 +138,18 @@ pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: Node
 	let Ok(_guard) = instance.value.render_lock.try_lock() else {
 		return false;
 	};
-	sync_ofx_node_instance_changes_unlocked(project, node_id).is_some()
+	sync_ofx_node_instance_changes_unlocked(project, node_id, &instance.value).is_ok()
 }
 
 pub(crate) fn sync_ofx_node_instance_changes(
 	project: Arc<Mutex<Project>>,
 	node_id: NodeId,
-) -> Option<Vec<String>> {
-	let instance = instance_from_node(&project, node_id)?;
-	let _guard = instance.value.render_lock.lock().ok()?;
-	sync_ofx_node_instance_changes_unlocked(project, node_id)
+) -> Result<Vec<String>, String> {
+	let instance = instance_from_node(&project, node_id)
+		.ok_or_else(|| "OFX instance is not registered".to_string())?;
+	let _guard = crate::param::lock_instance_action(&instance.value, false)
+		.map_err(|_| "OFX instance lock is poisoned".to_string())?;
+	sync_ofx_node_instance_changes_unlocked(project, node_id, &instance.value)
 }
 
 fn instance_from_node(
@@ -168,25 +171,19 @@ fn instance_from_node(
 pub(crate) fn sync_ofx_node_instance_changes_unlocked(
 	project: Arc<Mutex<Project>>,
 	node_id: NodeId,
-) -> Option<Vec<String>> {
-	let handle = {
-		let guard = project.lock().ok()?;
-		guard
-			.graph
-			.get(node_id)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
-			.map(|plugin| plugin.instance_handle())
-	};
-	let instance = instance_from_id(handle?.0)?;
-	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-	let entry = guard.graph.get(node_id)?;
+	instance: &crate::instance::Instance,
+) -> Result<Vec<String>, String> {
+	let guard = project
+		.lock()
+		.map_err(|_| "OFX project lock is poisoned".to_string())?;
+	let entry = guard
+		.graph
+		.get(node_id)
+		.ok_or_else(|| "OFX node is stale".to_string())?;
 	let mut changed = Vec::new();
-	for param in &instance.value.params.params {
+	for param in &instance.params.params {
 		if let Some(input) = entry.core.get_input(&param.def.name) {
-			if sync_metadata_properties(param, input) && !changed.contains(&param.def.name) {
-				changed.push(param.def.name.clone());
-			}
+			sync_metadata_properties(param, input);
 		}
 		let node_value = entry.core.standard_value(&param.def.name, -1);
 		if let Some(value) = param.value_from_node_value(&node_value) {
@@ -197,7 +194,7 @@ pub(crate) fn sync_ofx_node_instance_changes_unlocked(
 		} else if param.def.ofx_type == ofx::TYPE_PARAMETRIC {
 			if let NodeValue::Text(ref text) = node_value {
 				let previous = param.get();
-				set_text_param(&instance.value, &param.def.name, &text);
+				set_text_param(instance, &param.def.name, &text);
 				if param.get() != previous {
 					changed.push(param.def.name.clone());
 				}
@@ -213,7 +210,7 @@ pub(crate) fn sync_ofx_node_instance_changes_unlocked(
 		}
 		param.set_animation_track(track);
 	}
-	Some(changed)
+	Ok(changed)
 }
 
 fn property_values_equal(left: &[PropValue], right: &[PropValue]) -> bool {
@@ -253,6 +250,17 @@ fn replace_property(props: &PropertySet, name: &str, values: Vec<PropValue>) -> 
 
 fn string_property(text: &str) -> Vec<PropValue> {
 	vec![PropValue::String(CString::new(text).unwrap_or_default())]
+}
+
+fn default_property(param: &crate::param::ParamInstance, name: &str) -> Vec<PropValue> {
+	param
+		.def
+		.props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == name)
+		.map(|property| property.values)
+		.unwrap_or_default()
 }
 
 fn sync_metadata_properties(param: &crate::param::ParamInstance, input: &Input) -> bool {
@@ -303,12 +311,22 @@ fn sync_metadata_properties(param: &crate::param::ParamInstance, input: &Input) 
 			.map(|(_, value)| value);
 		let values = match value {
 			Some(NodeValue::Int(value)) => vec![PropValue::Int(*value as i32)],
-			Some(value) => value
-				.split_into_tracks(value.value_type())
-				.iter()
-				.map(|component| PropValue::Double(component.to_double()))
-				.collect(),
-			None => Vec::new(),
+			Some(value) => {
+				let mut components = value.split_into_tracks(value.value_type());
+				if param.def.ofx_type == crate::param::TYPE_RGB {
+					components.truncate(3);
+				}
+				components
+					.iter()
+					.map(|component| match param.def.ofx_type.as_str() {
+						crate::param::TYPE_INTEGER
+						| crate::param::TYPE_INTEGER2D
+						| crate::param::TYPE_INTEGER3D => PropValue::Int(component.to_double() as i32),
+						_ => PropValue::Double(component.to_double()),
+					})
+					.collect()
+			}
+			None => default_property(param, property_name),
 		};
 		changed |= replace_property(&param.props, property_name, values);
 	}
@@ -333,13 +351,15 @@ fn sync_metadata_properties(param: &crate::param::ParamInstance, input: &Input) 
 		})
 		.flatten()
 		.collect::<Vec<_>>();
-	let values = if values.is_empty() {
-		labels.clone()
-	} else {
-		values
-	};
 	changed |= replace_property(&param.props, ofx::P_CHOICE_OPTION, labels.clone());
-	changed |= replace_property(&param.props, ofx::P_CHOICE_ENUM, values);
+	if !values.is_empty() || param.def.ofx_type == crate::param::TYPE_STRCHOICE {
+		let values = if values.is_empty() {
+			labels.clone()
+		} else {
+			values
+		};
+		changed |= replace_property(&param.props, ofx::P_CHOICE_ENUM, values);
+	}
 	if param.props.dimension(ofx::P_CHOICE_ORDER) > 0 {
 		changed |= replace_property(
 			&param.props,
@@ -362,21 +382,26 @@ pub fn registered_instance_count() -> usize {
 /// set on the parameter, then the press is routed to the plugin as
 /// `kOfxActionInstanceChanged` (UserEdited) so the plugin reacts in its
 /// own instanceChanged action (the OFX contract, ofxCore.h:405-435;
-/// real plugins such as CImg depend on that action). Locates the
-/// instance and parameter, type-checks, marks the value, then dispatches
-/// the action. Returns false when the instance/parameter is unknown or
-/// the parameter is not a push button; an instanceChanged failure is
-/// logged and still reported as a successful press (the value was set).
-pub fn push_button_clicked(instance: u64, param_name: &str) -> bool {
+/// real plugins such as CImg depend on that action). Unknown parameters and
+/// action failures are errors; the already-set value is not rolled back.
+pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String> {
 	let Some(inst) = instance_from_id(instance) else {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	};
 	let Some(p) = inst.value.params.find(param_name) else {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	};
 	if p.def.ofx_type != ofx::TYPE_PUSHBUTTON {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	}
+	let _write_guard = crate::suites::param::instance_node_write_guard(&inst)
+		.map_err(|_| "push button: OFX instance is busy or its lock is poisoned".to_string())?;
 	p.set_ofx(ParamValue::PushButton);
 	// The current render context supplies the time / render scale when the
 	// press happens during a render; outside one, time 0 and scale 1:1.
@@ -390,8 +415,11 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> bool {
 		scale,
 	) {
 		eprintln!("push_button_clicked: instanceChanged failed for \"{param_name}\": {e}");
+		return Err(format!(
+			"push button: instanceChanged failed for \"{param_name}\": {e}"
+		));
 	}
-	true
+	Ok(())
 }
 
 // ---------------------------------------------------------------------------

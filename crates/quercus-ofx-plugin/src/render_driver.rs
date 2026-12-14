@@ -244,7 +244,7 @@ pub fn render_frame(
 
 	// 1. Instance lock (pluginrenderer.cpp:1436-1444: OlivePluginInstance is not
 	// thread-safe; concurrent setInputTexture/renderAction corrupts internal state).
-	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _lock = crate::param::lock_instance_action(inst, true).map_err(|_| Error::State)?;
 	// Cancel check must precede any plugin call (entry points are unloaded after shutdown).
 	if inst.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 		return Err(Error::Failed("cancelled".into()));
@@ -346,6 +346,7 @@ pub fn render_frame(
 		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
 		{
 			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
 		}
 	}
 

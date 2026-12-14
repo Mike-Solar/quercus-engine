@@ -128,7 +128,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 						value: ParamValue {
 							pod: QuercusNodeValue::from_node_value(
 								ValueType::Int,
-								&NodeValue::Int(track.behavior.pre.to_u8() as i64),
+								&NodeValue::Int(u8::from(track.behavior.pre) as i64),
 							)
 							.ok(),
 							text: None,
@@ -141,7 +141,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 						value: ParamValue {
 							pod: QuercusNodeValue::from_node_value(
 								ValueType::Int,
-								&NodeValue::Int(track.behavior.post.to_u8() as i64),
+								&NodeValue::Int(u8::from(track.behavior.post) as i64),
 							)
 							.ok(),
 							text: None,

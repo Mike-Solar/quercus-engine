@@ -265,6 +265,7 @@ fn set_value(
 	index: c_int,
 	value: Value,
 ) -> Result<(), c_int> {
+	let _write_guard = crate::suites::param::property_write_guard(handle, name)?;
 	let previous =
 		set.with_locked(|props| props.iter().find(|property| property.name == name).cloned());
 	let result = set.with_locked(|props| {
@@ -457,6 +458,7 @@ fn set_values(
 	count: c_int,
 	values: Vec<Value>,
 ) -> Result<(), c_int> {
+	let _write_guard = crate::suites::param::property_write_guard(handle, name)?;
 	let previous =
 		set.with_locked(|props| props.iter().find(|property| property.name == name).cloned());
 	let result = set.with_locked(|props| {

@@ -974,26 +974,91 @@ fn node_bridge_status(error: node::NodeBridgeError) -> i32 {
 /// Hold the render lock and owning instance for the duration of a node mutation.
 pub(crate) struct NodeWriteGuard {
 	_guard: Option<std::sync::MutexGuard<'static, ()>>,
+	_scope: InstanceLockScope,
 	_owner: crate::suites::param::InstanceHandleArc,
+}
+
+#[derive(Clone, Copy)]
+struct InstanceLockState {
+	instance_props: usize,
+	in_render: bool,
+}
+
+thread_local! {
+	static INSTANCE_LOCKS: std::cell::RefCell<Vec<InstanceLockState>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct InstanceLockScope;
+
+impl InstanceLockScope {
+	fn enter(instance_props: usize, in_render: bool) -> Self {
+		INSTANCE_LOCKS.with(|locks| {
+			locks.borrow_mut().push(InstanceLockState {
+				instance_props,
+				in_render,
+			});
+		});
+		Self
+	}
+}
+
+impl Drop for InstanceLockScope {
+	fn drop(&mut self) {
+		INSTANCE_LOCKS.with(|locks| {
+			locks.borrow_mut().pop();
+		});
+	}
+}
+
+/// Holds an instance action lock and records whether this is a render action.
+pub(crate) struct InstanceActionGuard<'a> {
+	_guard: std::sync::MutexGuard<'a, ()>,
+	_scope: InstanceLockScope,
+}
+
+pub(crate) fn lock_instance_action(
+	instance: &crate::instance::Instance,
+	in_render: bool,
+) -> Result<InstanceActionGuard<'_>, ()> {
+	let guard = instance.render_lock.lock().map_err(|_| ())?;
+	let scope = InstanceLockScope::enter(&instance.props as *const _ as usize, in_render);
+	Ok(InstanceActionGuard {
+		_guard: guard,
+		_scope: scope,
+	})
 }
 
 /// Acquire write permission before changing any parameter or node state.
 pub(crate) fn node_write_guard(
 	owner: crate::suites::param::InstanceHandleArc,
 ) -> Result<NodeWriteGuard, i32> {
+	let instance_props = &owner.props as *const _ as usize;
 	let guard = match owner.render_lock.try_lock() {
 		Ok(guard) => Some(unsafe {
 			std::mem::transmute::<std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'static, ()>>(
 				guard,
 			)
 		}),
-		Err(std::sync::TryLockError::WouldBlock) if quercus_undo::global::is_history_replay() => {
+		Err(std::sync::TryLockError::WouldBlock) => {
+			let reentrant_non_render = INSTANCE_LOCKS.with(|locks| {
+				locks
+					.borrow()
+					.iter()
+					.rev()
+					.any(|state| state.instance_props == instance_props && !state.in_render)
+			});
+			if !reentrant_non_render {
+				return Err(status::ERR_UNSUPPORTED);
+			}
 			None
 		}
 		Err(_) => return Err(status::ERR_UNSUPPORTED),
 	};
+	let scope = InstanceLockScope::enter(instance_props, false);
 	Ok(NodeWriteGuard {
 		_guard: guard,
+		_scope: scope,
 		_owner: owner,
 	})
 }

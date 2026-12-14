@@ -736,22 +736,111 @@ fn crossed_bezier_handles_can_still_define_monotonic_time() {
 		value: NodeValue::Float(0.0),
 		interpolation: Interpolation::Bezier,
 		bezier_in: (0.0, 0.0),
-		bezier_out: (0.8, 0.8),
+		bezier_out: (0.8, 0.0),
 	});
 	track.set_key(Keyframe {
 		time: Rational::new(1, 1),
 		value: NodeValue::Float(1.0),
 		interpolation: Interpolation::Bezier,
-		bezier_in: (-0.8, -0.8),
+		bezier_in: (-0.8, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
 	let value = track.value_at(Rational::new(1, 2)).unwrap().to_double();
-	assert!((value - 0.5).abs() < 1e-9);
+	assert!((value - 0.5).abs() < 1e-9, "{value}");
 	let derivative = track
 		.derivative_at(Rational::new(1, 2), 0)
 		.unwrap()
 		.unwrap();
-	assert!((derivative - 1.0).abs() < 1e-6);
+	assert!((derivative - 5.0).abs() < 1e-6, "{derivative}");
+}
+
+#[test]
+fn bezier_handles_keep_precision_at_large_time_origins() {
+	fn track(origin: i64) -> KeyframeTrack {
+		let mut track = KeyframeTrack::default();
+		track.set_key(Keyframe {
+			time: Rational::new(origin, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (1e-8, 0.25),
+		});
+		track.set_key(Keyframe {
+			time: Rational::new(2 * origin + 1, 2),
+			value: NodeValue::Float(1.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-1e-8, -0.25),
+			bezier_out: (0.0, 0.0),
+		});
+		track
+	}
+	let small = track(0);
+	let large = track(100_000_000);
+	let small_time = Rational::new(1, 4);
+	let large_time = Rational::new(400_000_001, 4);
+	let small_derivative = small.derivative_at(small_time, 0).unwrap().unwrap();
+	let large_derivative = large.derivative_at(large_time, 0).unwrap().unwrap();
+	assert!(
+		(small_derivative - large_derivative).abs() < 1e-6,
+		"small={small_derivative}, large={large_derivative}"
+	);
+	let small_integral = small
+		.integral(Rational::new(0, 1), small_time, 0)
+		.unwrap()
+		.unwrap();
+	let large_integral = large
+		.integral(Rational::new(100_000_000, 1), large_time, 0)
+		.unwrap()
+		.unwrap();
+	assert!((small_integral - large_integral).abs() < 1e-9);
+}
+
+#[test]
+fn later_bezier_segments_use_local_time_controls_at_large_origins() {
+	fn track(origin: i64) -> KeyframeTrack {
+		let mut track = KeyframeTrack::default();
+		track.set_key(Keyframe {
+			time: Rational::new(origin - 1, 1),
+			value: NodeValue::Float(-1.0),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		track.set_key(Keyframe {
+			time: Rational::new(origin, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (1e-8, 0.25),
+		});
+		track.set_key(Keyframe {
+			time: Rational::new(2 * origin + 1, 2),
+			value: NodeValue::Float(1.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-1e-8, -0.25),
+			bezier_out: (0.0, 0.0),
+		});
+		track
+	}
+	let small = track(0);
+	let large = track(100_000_000);
+	let small_time = Rational::new(1, 4);
+	let large_time = Rational::new(400_000_001, 4);
+	let small_derivative = small.derivative_at(small_time, 0).unwrap().unwrap();
+	let large_derivative = large.derivative_at(large_time, 0).unwrap().unwrap();
+	assert!(
+		(small_derivative - large_derivative).abs() < 1e-6,
+		"small={small_derivative}, large={large_derivative}"
+	);
+	let small_integral = small
+		.integral(Rational::new(0, 1), small_time, 0)
+		.unwrap()
+		.unwrap();
+	let large_integral = large
+		.integral(Rational::new(100_000_000, 1), large_time, 0)
+		.unwrap()
+		.unwrap();
+	assert!((small_integral - large_integral).abs() < 1e-9);
 }
 
 #[test]
@@ -771,7 +860,7 @@ fn hold_derivative_non_finite_x_handles_and_int_overflow_are_safe() {
 		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
-	assert_eq!(track.derivative_at(Rational::new(2, 1), 0), Ok(Some(0.0)));
+	assert_eq!(track.derivative_at(Rational::new(-1, 1), 0), Ok(Some(0.0)));
 	track.remove_key(Rational::new(0, 1));
 	track.set_key(Keyframe {
 		time: Rational::new(0, 1),
@@ -801,7 +890,65 @@ fn hold_derivative_non_finite_x_handles_and_int_overflow_are_safe() {
 		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
+	assert_eq!(
+		integers.value_at(Rational::new(3, 2)),
+		Some(NodeValue::Int(i64::MAX))
+	);
 	assert_eq!(integers.value_at(Rational::new(2, 1)), None);
+}
+
+#[test]
+fn relative_short_period_integral_keeps_large_offset_precision() {
+	let mut track = KeyframeTrack::default();
+	track.behavior.pre = ExtrapolationMode::Relative;
+	track.set_key(Keyframe {
+		time: Rational::new(2_000, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(2_000_000_001, 1_000_000),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	let third = track
+		.integral(Rational::new(0, 1), Rational::new(1, 3_000_000), 0)
+		.unwrap()
+		.unwrap();
+	let half = track
+		.integral(Rational::new(0, 1), Rational::new(1, 2_000_000), 0)
+		.unwrap()
+		.unwrap();
+	assert!((third + 2_000.0 / 3.0).abs() < 1e-6, "{third}");
+	assert!((half + 1_000.0).abs() < 1e-6, "{half}");
+}
+
+#[test]
+fn non_finite_cycle_time_is_rejected_without_panicking() {
+	let track = linear_track_with_behavior(ExtrapolationMode::Loop, ExtrapolationMode::Relative);
+	assert_eq!(track.value_at(Rational::NULL), None);
+	assert_eq!(
+		track.derivative_at(Rational::NULL, 0),
+		Err(KeyframeMathError::NonFiniteValue)
+	);
+	assert_eq!(
+		track.integral(Rational::NULL, Rational::new(1, 1), 0),
+		Err(KeyframeMathError::NonFiniteValue)
+	);
+	let hold = linear_track_with_behavior(ExtrapolationMode::Hold, ExtrapolationMode::Hold);
+	assert_eq!(hold.value_at(Rational::NULL), None);
+	assert_eq!(
+		hold.derivative_at(Rational::NULL, 0),
+		Err(KeyframeMathError::NonFiniteValue)
+	);
+	assert_eq!(
+		hold.integral(Rational::NULL, Rational::NULL, 0),
+		Err(KeyframeMathError::NonFiniteValue)
+	);
 }
 
 #[test]

@@ -63,8 +63,8 @@ fn animation_probe_records_capability_matrix_and_action_order() {
 			assert_eq!(inst.value.params.find(name).unwrap().def.ofx_type, ofx_type);
 		}
 
-		assert!(node_factory::push_button_clicked(id, "animationProbe"));
-		assert!(node_factory::push_button_clicked(id, "dynamicProbe"));
+		assert!(node_factory::push_button_clicked(id, "animationProbe").is_ok());
+		assert!(node_factory::push_button_clicked(id, "dynamicProbe").is_ok());
 
 		let log = fs::read_to_string(&marker).expect("animation probe trace");
 		for expected in [
@@ -106,19 +106,18 @@ fn animation_probe_records_capability_matrix_and_action_order() {
 			assert!(log.contains(expected), "missing `{expected}` in:\n{log}");
 		}
 
-		assert_eq!(log.matches("instanceChanged begin").count(), 10);
-		assert_eq!(log.matches("instanceChanged begin name=probe").count(), 8);
-		let animation_begin = log
-			.find("instanceChanged begin name=animationProbe")
-			.unwrap();
+		assert_eq!(
+			log.matches("action OfxActionBeginInstanceChanged").count(),
+			10
+		);
+		assert_eq!(log.matches("instanceChanged name=probe").count(), 8);
+		let animation_changed = log.find("instanceChanged name=animationProbe").unwrap();
 		let first_query = log.find("keys probeDouble").unwrap();
-		let animation_end = log.find("instanceChanged end name=animationProbe").unwrap();
-		let dynamic_begin = log.find("instanceChanged begin name=dynamicProbe").unwrap();
-		assert!(animation_begin < first_query && first_query < animation_end);
-		assert!(animation_end < dynamic_begin);
-		assert!(log.contains(
-			"instanceChanged begin name=animationProbe reason=OfxChangeUserEdited time=0"
-		));
+		let dynamic_changed = log.find("instanceChanged name=dynamicProbe").unwrap();
+		assert!(animation_changed < first_query && first_query < dynamic_changed);
+		assert!(
+			log.contains("instanceChanged name=animationProbe reason=OfxChangeUserEdited time=0")
+		);
 
 		let scalar = inst.value.params.find("probeDouble").unwrap();
 		assert_eq!(int_property(&scalar.props, "OfxParamPropSecret"), 1);

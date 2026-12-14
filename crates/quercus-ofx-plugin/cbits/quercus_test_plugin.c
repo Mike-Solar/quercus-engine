@@ -141,9 +141,20 @@ static void record_parameter_instance_changed(const char *name, OfxPropertySetHa
     FILE *f = fopen(marker, "a");
     if (!f)
         return;
-    fprintf(f, "instanceChanged begin name=%s reason=%s time=%g\n", name ? name : "",
+    fprintf(f, "instanceChanged name=%s reason=%s time=%g\n", name ? name : "",
             reason ? reason : "", time);
-    fprintf(f, "instanceChanged end name=%s\n", name ? name : "");
+    fclose(f);
+}
+
+static void record_parameter_change_action(const char *action, const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_CHANGE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s name=%s\n", action, name ? name : "");
     fclose(f);
 }
 
@@ -726,6 +737,13 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         }
         return kOfxStatOK;
     }
+    if (strcmp(action, kOfxActionBeginInstanceChanged) == 0 ||
+        strcmp(action, kOfxActionEndInstanceChanged) == 0) {
+        char *name = NULL;
+        g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
+        record_parameter_change_action(action, name);
+        return kOfxStatOK;
+    }
     return kOfxStatReplyDefault;
 }
 
@@ -925,13 +943,12 @@ static OfxStatus mainEntryAnimation(const char *action, const void *handle,
         g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
         g_propSuite->propGetString(inArgs, kOfxPropChangeReason, 0, &reason);
         propGetDouble(inArgs, kOfxPropTime, 0, &time);
-        animation_record("instanceChanged begin name=%s reason=%s time=%g\n",
+        animation_record("instanceChanged name=%s reason=%s time=%g\n",
                          name ? name : "", reason ? reason : "", time);
         if (name && strcmp(name, "animationProbe") == 0)
             animation_probe_values(handle);
         if (name && strcmp(name, "dynamicProbe") == 0)
             animation_probe_dynamic_properties(handle);
-        animation_record("instanceChanged end name=%s\n", name ? name : "");
         return kOfxStatOK;
     }
     return mainEntry(action, handle, inArgs, outArgs);

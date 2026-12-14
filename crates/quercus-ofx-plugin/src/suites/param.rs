@@ -422,6 +422,15 @@ impl std::borrow::Borrow<Instance> for InstanceHandleArc {
 	}
 }
 
+pub(crate) fn instance_node_write_guard<T>(
+	owner: &std::sync::Arc<T>,
+) -> Result<crate::param::NodeWriteGuard, c_int>
+where
+	T: InstanceHandle + 'static,
+{
+	crate::param::node_write_guard(InstanceHandleArc(owner.clone()))
+}
+
 /// param -> owning instance write-back lookup table (used by instanceChanged).
 /// `// TODO(instance)`: registered by the host after createInstance, removed on
 /// destroy.
@@ -530,9 +539,7 @@ fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
 pub(crate) fn set_and_notify(param: &ParamInstance, value: ParamValue) -> Result<(), c_int> {
 	let props_addr = &param.props as *const _ as usize;
 	let previous = param.get();
-	let guard = owner_instance(props_addr)
-		.map(crate::param::node_write_guard)
-		.transpose()?;
+	let guard = edit_value_write_guard(props_addr)?;
 	if previous == value {
 		let Some((_, node_ref)) = bound_node(props_addr)? else {
 			return Ok(());
@@ -571,6 +578,33 @@ fn edit_write_guard(param_props: usize) -> Result<Option<crate::param::NodeWrite
 	owner_instance(param_props)
 		.map(crate::param::node_write_guard)
 		.transpose()
+}
+
+fn edit_value_write_guard(
+	param_props: usize,
+) -> Result<Option<crate::param::NodeWriteGuard>, c_int> {
+	if quercus_undo::global::is_history_replay() {
+		return Err(status::ERR_UNSUPPORTED);
+	}
+	edit_write_guard(param_props)
+}
+
+fn sync_animation_from_node(
+	param: &ParamInstance,
+	node_ref: &crate::node::NodeRef,
+) -> Result<(), c_int> {
+	let track = {
+		let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
+		let entry = guard.graph.get(node_ref.id).ok_or(status::ERR_BAD_HANDLE)?;
+		entry
+			.core
+			.keyframe_track(&param.def.name, -1)
+			.cloned()
+			.filter(|track| !track.keys().is_empty())
+	};
+	param.set_is_animating(track.is_some());
+	param.set_animation_track(track);
+	Ok(())
 }
 
 fn dispatch_plugin_changed(
@@ -703,6 +737,44 @@ fn metadata_input(
 	Ok(Some(input.clone()))
 }
 
+fn is_synced_metadata_property(param: &ParamInstance, property_name: &str) -> bool {
+	!matches!(
+		param.def.ofx_type.as_str(),
+		crate::param::TYPE_GROUP | crate::param::TYPE_PAGE
+	) && matches!(
+		property_name,
+		crate::param::P_SECRET
+			| crate::param::P_ENABLED
+			| crate::param::PROP_LABEL
+			| crate::param::P_HINT
+			| crate::param::P_MIN
+			| crate::param::P_MAX
+			| crate::param::P_DISPLAY_MIN
+			| crate::param::P_DISPLAY_MAX
+			| crate::param::P_CHOICE_OPTION
+			| crate::param::P_CHOICE_ENUM
+			| crate::param::P_CHOICE_ORDER
+	)
+}
+
+/// Acquire the node write lock only for properties mirrored into `NodeCore`.
+pub(crate) fn property_write_guard(
+	handle: *mut std::ffi::c_void,
+	property_name: &str,
+) -> Result<Option<crate::param::NodeWriteGuard>, c_int> {
+	if tag::kind(handle) != tag::PARAM_INSTANCE {
+		return Ok(None);
+	}
+	let param = match resolve_param(handle)? {
+		ParamRef::Instance(param) => param,
+		ParamRef::Def(_) => return Ok(None),
+	};
+	if !is_synced_metadata_property(param, property_name) {
+		return Ok(None);
+	}
+	edit_write_guard(&param.props as *const _ as usize)
+}
+
 /// Synchronize one changed instance property into the bound node metadata.
 ///
 /// Describe-time definitions and unbound instances have no node to update.
@@ -717,6 +789,9 @@ pub(crate) fn dynamic_property_changed(
 		ParamRef::Instance(param) => param,
 		ParamRef::Def(_) => return Ok(()),
 	};
+	if !is_synced_metadata_property(param, property_name) {
+		return Ok(());
+	}
 	let props_addr = &param.props as *const _ as usize;
 	let write_guard = edit_write_guard(props_addr)?;
 	let Some((instance, node_ref)) = bound_node(props_addr)? else {
@@ -958,20 +1033,20 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 		}
 		let nv = crate::param::to_node_value(&value).ok_or(status::ERR_UNSUPPORTED)?;
 		let props_addr = &p.props as *const _ as usize;
-		let mut updated_node = false;
-		let write_guard = edit_write_guard(props_addr)?;
+		let mut updated_node = None;
+		let write_guard = edit_value_write_guard(props_addr)?;
 		if let Some((inst, node_ref)) = bound_node(props_addr)? {
 			match crate::node::upsert_keyframe_undoable(&node_ref, &p.def.name, time, &nv) {
 				Ok(cmd) => {
 					inst.submit_undo_command(cmd, &format!("Set {} keyframe", p.def.name));
-					updated_node = true;
+					updated_node = Some(node_ref);
 				}
 				Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 				Err(crate::node::NodeBridgeError::InvalidTime(_)) => return Err(status::ERR_VALUE),
 				Err(_) => return Err(status::FAILED),
 			}
 		}
-		if !updated_node {
+		if updated_node.is_none() {
 			let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
 			let node_val = nv.to_node_value().ok_or(status::FAILED)?;
 			let mut track = p.animation_track().unwrap_or_default();
@@ -994,10 +1069,10 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 				});
 			}
 			p.set_animation_track(Some(track));
-		} else {
-			p.set_is_animating(true);
 		}
-		if !updated_node {
+		if let Some(node_ref) = updated_node {
+			sync_animation_from_node(p, &node_ref)?;
+		} else {
 			p.set_ofx(value);
 		}
 		drop(write_guard);
@@ -1535,13 +1610,12 @@ unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_i
 			return Err(status::ERR_BAD_INDEX);
 		}
 		let props_addr = &p.props as *const _ as usize;
-		let write_guard = edit_write_guard(props_addr)?;
+		let write_guard = edit_value_write_guard(props_addr)?;
 		if let Some((inst, node_ref)) = bound_node(props_addr)? {
 			match crate::node::delete_keyframe_undoable(&node_ref, &p.def.name, time) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Delete {} keyframe", p.def.name));
-					let still_animating = resolve_track(p).is_some_and(|t| !t.keys().is_empty());
-					p.set_is_animating(still_animating);
+					sync_animation_from_node(p, &node_ref)?;
 					drop(write_guard);
 					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
@@ -1578,26 +1652,22 @@ unsafe extern "C" fn param_delete_all_keys(param: *mut c_void) -> c_int {
 		if !p.can_animate() {
 			return Ok(());
 		}
+		let props_addr = &p.props as *const _ as usize;
+		let write_guard = edit_value_write_guard(props_addr)?;
+		let bound = bound_node(props_addr)?;
 		if resolve_track(p).is_none_or(|track| track.keys().is_empty()) {
 			return Ok(());
 		}
-		let props_addr = &p.props as *const _ as usize;
-		let write_guard = edit_write_guard(props_addr)?;
-		if let Some((inst, node_ref)) = bound_node(props_addr)? {
+		if let Some((inst, node_ref)) = bound {
 			match crate::node::delete_all_keyframes_undoable(&node_ref, &p.def.name) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Clear {} keyframes", p.def.name));
-					p.set_is_animating(false);
+					sync_animation_from_node(p, &node_ref)?;
 					drop(write_guard);
 					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
-				Ok(None) => {
-					p.set_is_animating(false);
-					drop(write_guard);
-					dispatch_plugin_changed(inst, &p.def.name)?;
-					return Ok(());
-				}
+				Ok(None) => return Ok(()),
 				Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 				Err(_) => return Err(status::FAILED),
 			}
@@ -1682,8 +1752,8 @@ unsafe extern "C" fn param_copy(
 		}
 
 		let dst_addr = &dst_p.props as *const _ as usize;
-		let mut updated_node = false;
-		let write_guard = edit_write_guard(dst_addr)?;
+		let mut updated_node = None;
+		let write_guard = edit_value_write_guard(dst_addr)?;
 		if let Some((inst, node_ref)) = bound_node(dst_addr)? {
 			if let Some(pod) = crate::param::to_node_value(&src_val) {
 				if let Some(nv) = pod.to_node_value() {
@@ -1695,7 +1765,7 @@ unsafe extern "C" fn param_copy(
 					) {
 						Ok(cmd) => {
 							inst.submit_undo_command(cmd, &format!("Copy {}", dst_p.def.name));
-							updated_node = true;
+							updated_node = Some(node_ref.clone());
 						}
 						Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 						Err(_) => return Err(status::FAILED),
@@ -1706,7 +1776,7 @@ unsafe extern "C" fn param_copy(
 					match crate::node::set_input_string_undoable(&node_ref, &dst_p.def.name, text) {
 						Ok(cmd) => {
 							inst.submit_undo_command(cmd, &format!("Copy {}", dst_p.def.name));
-							updated_node = true;
+							updated_node = Some(node_ref.clone());
 						}
 						Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 						Err(_) => return Err(status::FAILED),
@@ -1716,8 +1786,8 @@ unsafe extern "C" fn param_copy(
 		}
 
 		dst_p.set_ofx(src_val);
-		if updated_node {
-			dst_p.set_is_animating(!new_track.keys().is_empty());
+		if let Some(node_ref) = updated_node {
+			sync_animation_from_node(dst_p, &node_ref)?;
 		} else {
 			dst_p.set_animation_track((!new_track.keys().is_empty()).then_some(new_track));
 		}

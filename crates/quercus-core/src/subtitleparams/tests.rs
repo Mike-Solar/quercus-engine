@@ -304,7 +304,7 @@ fn load_xml_enabled_variants() {
 	sp.load_xml("<subtitleparams><enabled>2</enabled><subtitles/></subtitleparams>")
 		.unwrap();
 	assert!(sp.enabled); // any nonzero is true (C++ bool conversion)
-						 // std::stoi throws on junk -> E_FAILED.
+					  // std::stoi throws on junk -> E_FAILED.
 	assert!(sp
 		.load_xml("<subtitleparams><enabled>abc</enabled><subtitles/></subtitleparams>")
 		.is_err());

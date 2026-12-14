@@ -179,6 +179,8 @@ existing C++ libraries (OTIO, OCIO, OIIO, FFmpeg) are NEVER rewritten
 — they are consumed through their C ABI / bridge layers.
 
 Current dependency inventory:
+- `quercus-ofx-plugin` (path dep): rebinds loaded OFX node instances and
+  synchronizes their initial parameter state without recording load-time undo.
 - `quercuscore-rs` (path dep, `Rational`/`TimeRange` for frame/audio timing).
 - `quercusotio` (path dep, `crates/quercusotio` — pure-Rust serde model of the
   OpenTimelineIO JSON format used by `LoadOTIOTask`/`SaveOTIOTask`; brings in

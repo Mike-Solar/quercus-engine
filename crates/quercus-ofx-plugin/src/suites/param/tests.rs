@@ -199,6 +199,74 @@ fn param_owner_cannot_outlive_the_instance() {
 }
 
 #[test]
+fn write_guard_allows_only_same_instance_non_render_reentry() {
+	let (inst, _) = make_instance();
+	let props = &inst.params.find("gain").unwrap().props as *const PropertySet as usize;
+	register_param_owner(props, &inst);
+	let owner = owner_instance(props).unwrap();
+
+	let action = crate::param::lock_instance_action(&inst, false).unwrap();
+	assert!(crate::param::node_write_guard(owner.clone()).is_ok());
+	drop(action);
+
+	let render = crate::param::lock_instance_action(&inst, true).unwrap();
+	assert_eq!(
+		crate::param::node_write_guard(owner.clone()).err().unwrap(),
+		status::ERR_UNSUPPORTED
+	);
+	drop(render);
+
+	let foreign_lock = inst.render_lock.lock().unwrap();
+	assert_eq!(
+		crate::param::node_write_guard(owner).err().unwrap(),
+		status::ERR_UNSUPPORTED
+	);
+	drop(foreign_lock);
+}
+
+#[test]
+fn render_rejects_synced_properties_before_mutation_but_allows_data_ptr() {
+	let (inst, _) = make_instance();
+	let handle = param_handle(&inst, "gain");
+	let props = &inst.params.find("gain").unwrap().props as *const PropertySet as usize;
+	register_param_owner(props, &inst);
+	let _render = crate::param::lock_instance_action(&inst, true).unwrap();
+	let suite = crate::suites::property::suite_v1();
+	unsafe {
+		assert_eq!(
+			(suite.set_pointer)(
+				handle,
+				cs(crate::param::P_DATA_PTR).as_ptr(),
+				0,
+				std::ptr::null_mut(),
+			),
+			status::OK
+		);
+		let label = cs("changed");
+		assert_eq!(
+			(suite.set_string)(
+				handle,
+				cs(crate::param::PROP_LABEL).as_ptr(),
+				0,
+				label.as_ptr()
+			),
+			status::ERR_UNSUPPORTED
+		);
+		let mut current = std::ptr::null_mut();
+		assert_eq!(
+			(suite.get_string)(
+				handle,
+				cs(crate::param::PROP_LABEL).as_ptr(),
+				0,
+				&mut current,
+			),
+			status::OK
+		);
+		assert_eq!(std::ffi::CStr::from_ptr(current).to_bytes(), b"gain");
+	}
+}
+
+#[test]
 fn vector_and_color_keyframe_baseline() {
 	let (inst, _) = make_instance();
 	let suite = suite_v1();
@@ -1074,6 +1142,14 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 			.get(crate::param::P_IS_ANIMATING, 0),
 		Some(crate::property::Value::Int(1))
 	));
+	assert_eq!(
+		inst.params
+			.find("opacity")
+			.unwrap()
+			.animation_track()
+			.map(|track| track.keys().len()),
+		Some(3)
+	);
 
 	// Key count, times, neighbor search, and interpolated evaluation.
 	unsafe {
@@ -1185,6 +1261,12 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 		assert_eq!((s.param_get_num_keys)(opacity, &mut n), 0);
 		assert_eq!(n, 0);
 	}
+	assert!(inst
+		.params
+		.find("opacity")
+		.unwrap()
+		.animation_track()
+		.is_none());
 	assert!(matches!(
 		inst.params
 			.find("opacity")
