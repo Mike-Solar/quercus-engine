@@ -52,9 +52,9 @@ use crate::node::{Category, NodeBehavior, NodeCore};
 use crate::nodes;
 use crate::serializer;
 use crate::value::{NodeValue, NodeValueRow, NodeValueTable};
-use quercus_core::Rational;
 use quercus_core::frame::VideoParamsPod;
 use quercus_core::texture::{Frame, Texture};
+use quercus_core::Rational;
 use std::any;
 
 use super::textbackend::{TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTransform};

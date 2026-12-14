@@ -76,8 +76,8 @@ use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use quercus_node::nodes::textbackend::{
-	TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform,
-	set_text_backends,
+	set_text_backends, TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget,
+	TextRenderTransform,
 };
 
 /// Fallback font size in points (the text nodes' `font_size_in` default).

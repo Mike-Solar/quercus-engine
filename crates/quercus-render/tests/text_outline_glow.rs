@@ -5,7 +5,7 @@ use quercus_core::{PixelFormat, Rational};
 use quercus_node::value::{NodeValue, NodeValueRow, NodeValueTable, ValueType};
 
 use quercus_node::nodes::textbackend::{
-	TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform, set_text_backends,
+	set_text_backends, TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform,
 };
 
 #[allow(dead_code)]
