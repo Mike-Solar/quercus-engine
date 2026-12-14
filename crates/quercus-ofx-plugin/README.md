@@ -465,7 +465,8 @@ cargo tarpaulin --out stdout --features test-stubs   # coverage gate
   pixel read/write, node write-back, undo packaging) are runnable end to end
   — **coverage is measured in this mode** (M11 phase 1 measured 82.93% line
   coverage; phase 2 gate ≥80%, see COVERAGE);
-- Minimal test plugin (cbits/quercus_test_plugin.c, six effects:
+- Minimal test plugin (cbits/quercus_test_plugin.c, six portable effects
+  plus a CUDA fixture when CUDA is advertised:
   org.quercus.test-plugin / org.quercus.test-plugin.gl /
   org.quercus.test-plugin.identity / org.quercus.test-plugin.interact /
   org.quercus.test-plugin.slow / org.quercus.test-plugin.mask) is
@@ -487,6 +488,24 @@ cargo tarpaulin --out stdout --features test-stubs   # coverage gate
   graceful degradation (GL suite without context → MissingHostFeature,
   render falls back to CPU). The real GPU golden is behind the
   `QUERCUS_GPU_TESTS` gate (`common::gpu_available`), skipped in CI.
+- **CUDA test case strategy** (`cuda_render_test.rs`): capability negotiation,
+  action arguments, CPU fallback, device-pointer metadata and backing lifetime
+  are covered with mocks and do not require CUDA on CI. The C fixture's CUDA
+  variant uses the Driver API directly (no toolkit or NVCC), and its
+  deterministic device-buffer render is gated by `QUERCUS_CUDA_TESTS=1`;
+  machines without a usable driver/device fail explicitly when that variable
+  is set, so an opt-in run cannot silently pass without rendering.
+- **CUDA platform and format support**: production CUDA rendering is
+  available on 64-bit Linux and Windows after a real driver/device/context
+  and buffer round trip succeeds. Byte, Short, Half and Float images with
+  RGBA, RGB or Alpha components are accepted and read back into the engine's
+  F32 frames. Negotiated non-blocking streams scope output initialization,
+  input uploads, readbacks and asynchronous image retention; CPU or OpenGL
+  fallback remains available when the plug-in permits it.
+- **CUDA limitations**: device ordinal 0 and its primary context are used,
+  results are read back to CPU memory rather than shared with Vulkan, and
+  macOS has no CUDA path. CUDA device pointers and stream state must not
+  escape the render action/sequence that owns them.
 - **golden cases** (`golden_test.rs`) are `#[ignore]` because M11 phase 0
   infrastructure (the snapshot and frame library under tests/ofx/) has not
   been generated yet (reason written in each case's doc); the CImg full

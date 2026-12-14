@@ -34,7 +34,7 @@ use crate::instance;
 use crate::render;
 use std::cell;
 use std::ffi;
-use std::sync;
+use std::sync::atomic::{AtomicU64, Ordering};
 pub mod draw;
 pub mod gl_render;
 pub mod image_effect;
@@ -82,6 +82,10 @@ pub mod status {
 	pub const REPLY_NO: i32 = 13;
 	/// kOfxStatReplyDefault.
 	pub const REPLY_DEFAULT: i32 = 14;
+	/// kOfxStatGPUOutOfMemory
+	pub const GPU_OUT_OF_MEMORY: i32 = 1001;
+	/// kOfxStatGPURenderFailed
+	pub const GPU_RENDER_FAILED: i32 = 1002;
 }
 
 /// Handle convention: every OFX handle handed to a plugin = the address of the
@@ -166,12 +170,24 @@ pub mod tag {
 /// ofxhImageEffect.cpp's Render in_args).
 #[derive(Clone, Copy)]
 pub struct RenderCtx {
+	/// Unique owner of image handles created during this action.
+	pub id: u64,
 	/// The current render time (seconds).
 	pub time: f64,
 	/// The render scale.
 	pub scale: instance::RenderScale,
 	/// The project time domain (timeline getTimeBounds).
 	pub range: instance::OfxRangeD,
+	/// Whether image data pointers use CUDA device memory for this action.
+	pub cuda_enabled: bool,
+	/// Active CUDA stream, represented as an integer so scoped worker threads
+	/// can propagate the render context without raw-pointer `Send` bounds.
+	pub cuda_stream: Option<usize>,
+}
+
+pub(crate) fn next_render_id() -> u64 {
+	static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+	NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 thread_local! {
@@ -194,18 +210,18 @@ pub(crate) fn render_ctx() -> Option<RenderCtx> {
 thread_local! {
 	/// The current render's output image (set by the render driver; the image effect
 	/// suite's clipGetImage returns it for the Output clip).
-	static CURRENT_OUTPUT: cell::RefCell<Option<sync::Arc<image::Image>>> =
+	static CURRENT_OUTPUT: cell::RefCell<Option<image::ImageBacking>> =
 		const { cell::RefCell::new(None) };
 }
 
 /// Set/clear the current output image (called by the render driver; it must be
 /// cleared before the action returns).
-pub(crate) fn set_current_output(image: Option<sync::Arc<image::Image>>) {
+pub(crate) fn set_current_output(image: Option<image::ImageBacking>) {
 	CURRENT_OUTPUT.with(|c| *c.borrow_mut() = image);
 }
 
 /// Read the current output image.
-pub(crate) fn current_output() -> Option<sync::Arc<image::Image>> {
+pub(crate) fn current_output() -> Option<image::ImageBacking> {
 	CURRENT_OUTPUT.with(|c| c.borrow().clone())
 }
 
@@ -283,7 +299,7 @@ pub fn fetch_suite(name: &str, version: i32) -> Option<*const ffi::c_void> {
 		("OfxMemorySuite", 1) => ptr(memory::suite_v1()),
 		("OfxImageEffectSuite", 1) => ptr(image_effect::suite_v1()),
 		("OfxParameterSuite", 1) => ptr(param::suite_v1()),
-		("OfxMessageSuite", 1) => ptr(message::suite_v2()),
+		("OfxMessageSuite", 1) => ptr(message::suite_v1()),
 		("OfxMessageSuite", 2) => ptr(message::suite_v2()),
 		("OfxProgressSuite", 1) => ptr(progress::suite_v1()),
 		("OfxProgressSuite", 2) => ptr(progress::suite_v2()),
@@ -341,6 +357,20 @@ mod tests {
 		assert!(fetch_suite("", 1).is_none());
 	}
 
+	/// `OfxMessageSuite` v1 and v2 must resolve to their exact, distinct static
+	/// function tables (regression guard against returning v2 for v1).
+	#[test]
+	fn fetch_suite_message_version_pointer_identity() {
+		let v1 = fetch_suite("OfxMessageSuite", 1).expect("OfxMessageSuite v1");
+		let v2 = fetch_suite("OfxMessageSuite", 2).expect("OfxMessageSuite v2");
+		let expected_v1 = ptr(message::suite_v1());
+		let expected_v2 = ptr(message::suite_v2());
+
+		assert!(std::ptr::eq(v1, expected_v1));
+		assert!(std::ptr::eq(v2, expected_v2));
+		assert!(!std::ptr::eq(v1, v2));
+	}
+
 	/// Handle tags: make/strip/read-kind round-trip; the alignment bits of the
 	/// address are 0.
 	#[test]
@@ -373,12 +403,15 @@ mod tests {
 	fn render_ctx_tls() {
 		assert!(render_ctx().is_none());
 		let ctx = RenderCtx {
+			id: 0,
 			time: 1.5,
 			scale: crate::instance::RenderScale { x: 2.0, y: 2.0 },
 			range: crate::instance::OfxRangeD {
 				min: 0.0,
 				max: 100.0,
 			},
+			cuda_enabled: false,
+			cuda_stream: None,
 		};
 		set_render_ctx(Some(ctx));
 		let got = render_ctx().unwrap();
