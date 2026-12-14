@@ -92,6 +92,7 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});
@@ -425,6 +426,7 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});

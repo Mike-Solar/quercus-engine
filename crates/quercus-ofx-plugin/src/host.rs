@@ -627,6 +627,13 @@ fn global_ofx_host() -> *mut OfxHost {
 
 /// kOfxActionLoad.
 pub(crate) const ACTION_LOAD: &str = "OfxActionLoad";
+/// kOfxActionUnload.
+#[allow(dead_code)] // Dispatched by the binary-unload integration in the next #38 step.
+pub(crate) const ACTION_UNLOAD: &str = "OfxActionUnload";
+/// kOfxActionPurgeCaches.
+pub(crate) const ACTION_PURGE_CACHES: &str = "OfxActionPurgeCaches";
+/// kOfxActionSyncPrivateData.
+pub(crate) const ACTION_SYNC_PRIVATE_DATA: &str = "OfxActionSyncPrivateData";
 /// kOfxActionDescribe.
 pub(crate) const ACTION_DESCRIBE: &str = "OfxActionDescribe";
 /// kOfxActionCreateInstance.
@@ -660,6 +667,14 @@ pub(crate) const ACTION_GET_OUTPUT_COLOURSPACE: &str = "OfxImageEffectActionGetO
 /// notification. After a push button is pressed, the host must call it with the
 /// kOfxChangeUserEdited reason (the inArgs contract in ofxCore.h:405-435).
 pub(crate) const ACTION_INSTANCE_CHANGED: &str = "OfxActionInstanceChanged";
+/// kOfxActionBeginInstanceChanged (ofxCore.h:492).
+pub(crate) const ACTION_BEGIN_INSTANCE_CHANGED: &str = "OfxActionBeginInstanceChanged";
+/// kOfxActionEndInstanceChanged (ofxCore.h:495).
+pub(crate) const ACTION_END_INSTANCE_CHANGED: &str = "OfxActionEndInstanceChanged";
+/// kOfxActionBeginInstanceEdit (ofxCore.h:524).
+pub(crate) const ACTION_BEGIN_INSTANCE_EDIT: &str = "OfxActionBeginInstanceEdit";
+/// kOfxActionEndInstanceEdit (ofxCore.h:551).
+pub(crate) const ACTION_END_INSTANCE_EDIT: &str = "OfxActionEndInstanceEdit";
 // ---- Interact (OFX custom interaction; ofxInteract.h / ofxDrawSuite.h / ofxKeySyms.h) ----
 
 /// kOfxInteractActionIdle: the host's idle pump (task contract; not included in the
@@ -1887,6 +1902,7 @@ impl Host {
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+			lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 			render_lock: std::sync::Mutex::new(()),
 			interact: std::sync::Mutex::new(None),
 		};
