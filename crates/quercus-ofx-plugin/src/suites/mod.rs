@@ -299,7 +299,7 @@ pub fn fetch_suite(name: &str, version: i32) -> Option<*const ffi::c_void> {
 		("OfxMemorySuite", 1) => ptr(memory::suite_v1()),
 		("OfxImageEffectSuite", 1) => ptr(image_effect::suite_v1()),
 		("OfxParameterSuite", 1) => ptr(param::suite_v1()),
-		("OfxMessageSuite", 1) => ptr(message::suite_v2()),
+		("OfxMessageSuite", 1) => ptr(message::suite_v1()),
 		("OfxMessageSuite", 2) => ptr(message::suite_v2()),
 		("OfxProgressSuite", 1) => ptr(progress::suite_v1()),
 		("OfxProgressSuite", 2) => ptr(progress::suite_v2()),
@@ -355,6 +355,20 @@ mod tests {
 		assert!(fetch_suite("OfxParametricParameterSuite", 2).is_none());
 		assert!(fetch_suite("OfxBogusSuite", 1).is_none());
 		assert!(fetch_suite("", 1).is_none());
+	}
+
+	/// `OfxMessageSuite` v1 and v2 must resolve to their exact, distinct static
+	/// function tables (regression guard against returning v2 for v1).
+	#[test]
+	fn fetch_suite_message_version_pointer_identity() {
+		let v1 = fetch_suite("OfxMessageSuite", 1).expect("OfxMessageSuite v1");
+		let v2 = fetch_suite("OfxMessageSuite", 2).expect("OfxMessageSuite v2");
+		let expected_v1 = ptr(message::suite_v1());
+		let expected_v2 = ptr(message::suite_v2());
+
+		assert!(std::ptr::eq(v1, expected_v1));
+		assert!(std::ptr::eq(v2, expected_v2));
+		assert!(!std::ptr::eq(v1, v2));
 	}
 
 	/// Handle tags: make/strip/read-kind round-trip; the alignment bits of the
