@@ -2186,3 +2186,17 @@ fn resolve_audio_frame_start_handles_extreme_pts_and_drift_boundaries() {
 	assert_eq!(resolve_audio_frame_start(None, Some(900), 42, rate), 900);
 	assert_eq!(resolve_audio_frame_start(None, None, 42, rate), 42);
 }
+
+#[test]
+fn audio_frame_position_rejects_extreme_timestamp_arithmetic() {
+	assert_eq!(audio_frame_position(100, 40, 10).unwrap(), (60, 70, 110));
+	assert_eq!(audio_frame_position(40, 100, 10).unwrap(), (-60, -50, 50));
+
+	// The destination-relative end overflows.
+	assert!(audio_frame_position(i64::MAX, 0, 1).is_err());
+	// The initial destination-relative offset underflows.
+	assert!(audio_frame_position(i64::MIN, 1, 1).is_err());
+	// The relative calculations fit, but advancing the absolute cursor does not.
+	assert!(audio_frame_position(i64::MAX, 100, 50).is_err());
+	assert!(audio_frame_position(0, i64::MIN, 1).is_err());
+}

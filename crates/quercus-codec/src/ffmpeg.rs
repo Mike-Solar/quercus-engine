@@ -1966,10 +1966,11 @@ impl DecoderState {
 				});
 				let frame_start =
 					resolve_audio_frame_start(next_sample, pts_sample, start_sample, sample_rate);
-				let offset = frame_start - start_sample;
-				if offset < dest_frames && offset + chunk_samples > 0 {
+				let (offset, offset_end, frame_end) =
+					audio_frame_position(frame_start, start_sample, chunk_samples)?;
+				if offset < dest_frames && offset_end > 0 {
 					let copy_start = offset.max(0) as usize;
-					let copy_end = (offset + chunk_samples).min(dest_frames).max(0) as usize;
+					let copy_end = offset_end.min(dest_frames).max(0) as usize;
 					if copy_end > copy_start {
 						let src_off = (copy_start as i64 - offset) as usize * dst_channels;
 						let n = (copy_end - copy_start) * dst_channels;
@@ -1980,7 +1981,7 @@ impl DecoderState {
 						}
 					}
 				}
-				if offset + chunk_samples > dest_frames {
+				if offset_end > dest_frames {
 					let inside = (dest_frames - offset).clamp(0, chunk_samples) as usize;
 					let pos = frame_start + inside as i64;
 					if !new_carry.is_empty()
@@ -1996,8 +1997,8 @@ impl DecoderState {
 					}
 					new_carry.extend_from_slice(&converted[inside * dst_channels..]);
 				}
-				next_sample = Some(frame_start + chunk_samples);
-				if offset + chunk_samples >= dest_frames {
+				next_sample = Some(frame_end);
+				if offset_end >= dest_frames {
 					hit_eof = false;
 					break;
 				}
@@ -2022,11 +2023,11 @@ impl DecoderState {
 					if !flush.is_empty() {
 						let chunk_samples = (flush.len() / dst_channels) as i64;
 						let frame_start = next_sample.unwrap_or(start_sample);
-						let offset = frame_start - start_sample;
-						if offset < dest_frames && offset + chunk_samples > 0 {
+						let (offset, offset_end, _) =
+							audio_frame_position(frame_start, start_sample, chunk_samples)?;
+						if offset < dest_frames && offset_end > 0 {
 							let copy_start = offset.max(0) as usize;
-							let copy_end =
-								(offset + chunk_samples).min(dest_frames).max(0) as usize;
+							let copy_end = offset_end.min(dest_frames).max(0) as usize;
 							if copy_end > copy_start {
 								let src_off = (copy_start as i64 - offset) as usize * dst_channels;
 								let n = (copy_end - copy_start) * dst_channels;
@@ -2037,7 +2038,7 @@ impl DecoderState {
 								}
 							}
 						}
-						if offset + chunk_samples > dest_frames {
+						if offset_end > dest_frames {
 							let inside = (dest_frames - offset).clamp(0, chunk_samples) as usize;
 							let pos = frame_start + inside as i64;
 							if !new_carry.is_empty()
@@ -4270,6 +4271,29 @@ fn resolve_audio_frame_start(
 		(None, Some(pts)) => pts,
 		(None, None) => start_sample,
 	}
+}
+
+/// Calculate a decoded frame's position relative to the destination chunk.
+///
+/// All three values are checked together: corrupt timestamps must return an
+/// error instead of overflowing the copy, carry, or continuity calculations.
+/// The returned `frame_end` also guarantees that later `frame_start + inside`
+/// calculations are safe because `inside <= chunk_samples`.
+fn audio_frame_position(
+	frame_start: i64,
+	start_sample: i64,
+	chunk_samples: i64,
+) -> error::Result<(i64, i64, i64)> {
+	let offset = frame_start
+		.checked_sub(start_sample)
+		.ok_or_else(|| fail("audio sample position overflow"))?;
+	let offset_end = offset
+		.checked_add(chunk_samples)
+		.ok_or_else(|| fail("audio sample position overflow"))?;
+	let frame_end = frame_start
+		.checked_add(chunk_samples)
+		.ok_or_else(|| fail("audio sample position overflow"))?;
+	Ok((offset, offset_end, frame_end))
 }
 
 #[cfg(test)]
