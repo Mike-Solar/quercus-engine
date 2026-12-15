@@ -1965,16 +1965,16 @@ impl Host {
 		let list = self.instances.lock().unwrap_or_else(|e| e.into_inner());
 		for w in list.iter() {
 			if let Some(arc) = w.upgrade() {
-				// Set the destroyed flag before notifying: the instance's
-				// subsequent Drop must not call unloaded plugin entries again
-				// (a second destroyInstance → dangling).
-				arc.value
-					.destroyed
-					.store(true, std::sync::atomic::Ordering::Relaxed);
-				arc.value.notify_destroy();
 				arc.value
 					.cancel
 					.store(true, std::sync::atomic::Ordering::Relaxed);
+				if !arc
+					.value
+					.destroyed
+					.load(std::sync::atomic::Ordering::Acquire)
+				{
+					arc.value.notify_destroy();
+				}
 			}
 		}
 		self.cache.unload_all();

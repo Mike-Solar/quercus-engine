@@ -1176,6 +1176,7 @@ fn cuda_end_context_failure_preserves_sequence_for_retry() {
 // ---- instanceChanged / interact --------------------------------------
 
 static LIFECYCLE_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" fn entry_record_lifecycle(
 	action: *const c_char,
@@ -1219,6 +1220,9 @@ fn lifecycle_events() -> Vec<String> {
 
 #[test]
 fn lifecycle_scopes_nest_and_close_in_order() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
 	LIFECYCLE_EVENTS
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -1269,6 +1273,30 @@ fn lifecycle_scopes_nest_and_close_in_order() {
 	);
 	assert_eq!(inst.lifecycle.lock().unwrap().instance_changed_depth, 0);
 	assert_eq!(inst.lifecycle.lock().unwrap().instance_edit_depth, 0);
+}
+
+#[test]
+fn interact_create_and_destroy_bracket_instance_edit() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let inst = make_instance(entry_record_lifecycle, vec![]);
+	inst.plugin.descriptor.props.set_one(
+		crate::host::PROP_OVERLAY_INTERACT_V2,
+		PropValue::Pointer(entry_record_lifecycle as *const () as *mut c_void),
+	);
+	let interact = inst.new_interact().expect("overlay interact");
+	assert_eq!(interact.create_instance(), status::OK);
+	assert_eq!(lifecycle_events(), vec!["OfxActionBeginInstanceEdit"]);
+	interact.destroy();
+	assert_eq!(
+		lifecycle_events(),
+		vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
+	);
 }
 
 #[test]

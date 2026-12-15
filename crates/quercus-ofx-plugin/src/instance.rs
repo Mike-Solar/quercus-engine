@@ -69,6 +69,7 @@ impl EditTransaction {
 pub struct LifecycleState {
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
+	change_notification_active: bool,
 	instance_edit_depth: u32,
 }
 
@@ -112,6 +113,21 @@ impl Drop for InstanceActionGuard<'_> {
 		if let Err(error) = self.instance.end_lifecycle_scope(self.scope) {
 			eprintln!("failed to close OFX lifecycle scope: {error}");
 		}
+	}
+}
+
+/// Suppresses nested InstanceChanged notifications while a plug-in handles an
+/// outer notification. Parameter values and node write-backs still run; only
+/// the recursive action dispatch is skipped.
+struct ChangeNotificationGuard<'a>(&'a Instance);
+
+impl Drop for ChangeNotificationGuard<'_> {
+	fn drop(&mut self) {
+		self.0
+			.lifecycle
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.change_notification_active = false;
 	}
 }
 
@@ -225,10 +241,7 @@ pub struct Instance {
 /// destroyInstance action, then remove param write-back registrations.
 impl Drop for Instance {
 	fn drop(&mut self) {
-		if !self
-			.destroyed
-			.swap(true, std::sync::atomic::Ordering::Relaxed)
-		{
+		if !self.destroyed.load(std::sync::atomic::Ordering::Acquire) {
 			self.notify_destroy();
 		}
 		param::unregister_params_of(&self.props as *const _ as usize);
@@ -1669,6 +1682,19 @@ impl Instance {
 	/// The first editor sends BeginInstanceEdit and the last guard sends
 	/// EndInstanceEdit, matching the multiple-editor semantics in ofxCore.h.
 	pub fn instance_edit_scope(&self) -> crate::error::Result<InstanceActionGuard<'_>> {
+		self.begin_instance_edit()?;
+		Ok(InstanceActionGuard {
+			instance: self,
+			scope: LifecycleScope::InstanceEdit,
+			active: true,
+		})
+	}
+
+	/// Marks one interactive editor as open on this instance.
+	///
+	/// Every call must be paired with [`Self::end_instance_edit`]. Only the first
+	/// editor sends the OFX BeginInstanceEdit action.
+	pub fn begin_instance_edit(&self) -> crate::error::Result<()> {
 		let dispatch = {
 			let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
 			if state.instance_edit_depth == u32::MAX {
@@ -1688,11 +1714,15 @@ impl Instance {
 				return Err(error);
 			}
 		}
-		Ok(InstanceActionGuard {
-			instance: self,
-			scope: LifecycleScope::InstanceEdit,
-			active: true,
-		})
+		Ok(())
+	}
+
+	/// Marks one interactive editor as closed on this instance.
+	///
+	/// Closing the last editor sends EndInstanceEdit. Calling this without a
+	/// matching [`Self::begin_instance_edit`] returns [`crate::error::Error::State`].
+	pub fn end_instance_edit(&self) -> crate::error::Result<()> {
+		self.end_lifecycle_scope(LifecycleScope::InstanceEdit)
 	}
 
 	fn end_lifecycle_scope(&self, scope: LifecycleScope) -> crate::error::Result<()> {
@@ -1747,8 +1777,22 @@ impl Instance {
 		}
 	}
 
+	fn begin_change_notification(&self) -> Option<ChangeNotificationGuard<'_>> {
+		let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+		if state.change_notification_active {
+			return None;
+		}
+		state.change_notification_active = true;
+		Some(ChangeNotificationGuard(self))
+	}
+
 	/// Host-side dispatch of `kOfxActionInstanceChanged` (the inArgs contract
 	/// of ofxCore.h:405-435).
+	///
+	/// Every call is wrapped in Begin/EndInstanceChanged. An already open
+	/// [`Self::instance_changed_scope`] turns consecutive calls into one batch,
+	/// and a plug-in changing parameters from inside InstanceChanged does not
+	/// recursively dispatch another notification.
 	///
 	/// `param_name` is the name of the changed parameter; `reason` determines
 	/// `kOfxPropChangeReason` (UserEdited / PluginEdited / Time); `time` is
@@ -1765,6 +1809,20 @@ impl Instance {
 	/// status other than OK/ReplyDefault, or [`crate::error::Error::State`]
 	/// when the instance is already destroyed or its plug-in is unloaded.
 	pub fn instance_changed(
+		&self,
+		param_name: &str,
+		reason: crate::param::ChangeReason,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
+		let Some(_notification) = self.begin_change_notification() else {
+			return Ok(());
+		};
+		let _scope = self.instance_changed_scope(reason)?;
+		self.dispatch_instance_changed(param_name, reason, time, scale)
+	}
+
+	fn dispatch_instance_changed(
 		&self,
 		param_name: &str,
 		reason: crate::param::ChangeReason,
@@ -1880,6 +1938,11 @@ impl Instance {
 		{
 			i.destroy();
 		}
+		// Interact::destroy closes its InstanceEdit scope while ordinary
+		// lifecycle actions are still permitted. Block later re-entry before
+		// announcing destruction of the effect instance itself.
+		self.destroyed
+			.store(true, std::sync::atomic::Ordering::Release);
 		// A failed notification is only logged (the destroy path cannot roll back).
 		let stat = unsafe {
 			self.plugin.call_action(

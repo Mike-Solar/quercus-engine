@@ -96,6 +96,8 @@ pub struct Interact {
 	/// Whether destroy has been signaled (idempotence gate; also triggered by
 	/// Instance destruction).
 	pub destroyed: AtomicBool,
+	/// Whether this interact opened an InstanceEdit scope on its effect instance.
+	pub edit_active: AtomicBool,
 }
 
 // SAFETY: effect_handle is an opaque token (like [`crate::property::Value::Pointer`],
@@ -122,6 +124,7 @@ impl Interact {
 			swap_requested: AtomicBool::new(false),
 			redraw_requested: AtomicBool::new(false),
 			destroyed: AtomicBool::new(false),
+			edit_active: AtomicBool::new(false),
 		});
 		init_interact_props(&i.props);
 		i
@@ -149,6 +152,18 @@ impl Interact {
 		Value::Pointer(self.effect_handle)
 	}
 
+	/// Resolves the owning effect instance while it is alive. Tests that use a
+	/// stand-alone interact may pass a null/non-instance effect handle; those
+	/// interacts simply have no InstanceEdit lifecycle.
+	fn effect_instance(&self) -> Option<&crate::instance::Instance> {
+		if self.effect_handle.is_null() || tag::kind(self.effect_handle) != tag::INSTANCE {
+			return None;
+		}
+		// SAFETY: the handle is created by Instance::new_interact and the owning
+		// instance keeps this interact alive until its own destruction path.
+		Some(unsafe { &*(tag::strip(self.effect_handle) as *const crate::instance::Instance) })
+	}
+
 	/// The current pixelScale (from the interact props, default 1,1).
 	fn pixel_scale(&self) -> (f64, f64) {
 		read_double2(&self.props, crate::host::PROP_INTERACT_PIXEL_SCALE).unwrap_or((1.0, 1.0))
@@ -166,7 +181,18 @@ impl Interact {
 	/// A prerequisite for draw/pen/key (the \pre of the actions in ofxInteract.h).
 	pub fn create_instance(&self) -> i32 {
 		let empty = PropertySet::new();
-		self.call(crate::host::ACTION_CREATE_INSTANCE, &empty, &empty)
+		let stat = self.call(crate::host::ACTION_CREATE_INSTANCE, &empty, &empty);
+		if (stat == status::OK || stat == status::REPLY_DEFAULT)
+			&& !self.edit_active.swap(true, Ordering::AcqRel)
+		{
+			if let Some(instance) = self.effect_instance() {
+				if let Err(error) = instance.begin_instance_edit() {
+					self.edit_active.store(false, Ordering::Release);
+					return error.ofx_status().unwrap_or(status::FAILED);
+				}
+			}
+		}
+		stat
 	}
 
 	/// The draw action (ofxInteract.h:265). Before calling, the host keeps the
@@ -460,6 +486,13 @@ impl Interact {
 	pub fn destroy(&self) {
 		if self.destroyed.swap(true, Ordering::Relaxed) {
 			return;
+		}
+		if self.edit_active.swap(false, Ordering::AcqRel) {
+			if let Some(instance) = self.effect_instance() {
+				if let Err(error) = instance.end_instance_edit() {
+					eprintln!("EndInstanceEdit during interact destroy failed: {error}");
+				}
+			}
 		}
 		let empty = PropertySet::new();
 		self.call(crate::host::ACTION_DESTROY_INSTANCE, &empty, &empty);
