@@ -655,6 +655,11 @@ pub fn notify_ofx_user_edit(
 	};
 	let _guard = crate::param::lock_instance_action(&instance.value, false)
 		.map_err(|_| "OFX instance lock is poisoned".to_string())?;
+	crate::node_factory::sync_ofx_node_instance_changes_unlocked(
+		project,
+		node_id,
+		&instance.value,
+	)?;
 	notify_instance_user_edit(&instance.value, input, time)
 }
 
@@ -1463,5 +1468,134 @@ mod tests {
 			set_input_string_undoable(&node, "opacity", "1.0"),
 			Err(NodeBridgeError::NotStringInput(_))
 		));
+	}
+
+	#[test]
+	fn notify_ofx_user_edit_syncs_mirror_before_callback() {
+		use std::ffi::{c_char, c_void, CStr};
+		use std::ptr;
+		use std::sync::atomic::{
+			AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+		};
+
+		use crate::descriptor::EffectDescriptor;
+		use crate::handle::RefBox;
+		use crate::host::Plugin;
+		use crate::instance::{EditTransaction, Instance};
+		use crate::param::{ParamDef, ParamInstance, ParamSetInstance, ParamValue, TYPE_DOUBLE};
+		use crate::property::PropertySet;
+		use quercus_node::input::Input;
+		use quercus_node::node::NodeCore;
+		use quercus_node::value::{NodeValue, ValueType};
+
+		static PARAM_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+		static OBSERVED_BITS: AtomicU64 = AtomicU64::new(0);
+		static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+		unsafe extern "C" fn capture_gain_on_user_edit(
+			action: *const c_char,
+			_: *const c_void,
+			_: *mut c_void,
+			_: *mut c_void,
+		) -> i32 {
+			if !action.is_null()
+				&& unsafe { CStr::from_ptr(action) }.to_bytes() == b"OfxActionInstanceChanged"
+			{
+				let handle = PARAM_HANDLE.load(Ordering::SeqCst);
+				let mut got = -1.0_f64;
+				let status = unsafe {
+					(crate::suites::param::suite_v1().param_get_value)(handle, &mut got as *mut f64)
+				};
+				assert_eq!(status, crate::suites::status::OK);
+				OBSERVED_BITS.store(got.to_bits(), Ordering::SeqCst);
+				CALLBACK_COUNT.fetch_add(1, Ordering::SeqCst);
+			}
+			crate::suites::status::OK
+		}
+
+		let instance = Arc::new(RefBox {
+			refs: AtomicU32::new(1),
+			value: Instance {
+				props: PropertySet::new(),
+				plugin: Arc::new(Plugin {
+					identifier: "test.user-edit-mirror-sync".into(),
+					version: (1, 0),
+					bundle_path: Default::default(),
+					contexts: Vec::new(),
+					descriptor: EffectDescriptor::new(),
+					lib: ptr::null_mut(),
+					entry: capture_gain_on_user_edit,
+					ofx_plugin: ptr::null_mut(),
+					unloaded: AtomicBool::new(false),
+				}),
+				context: "OfxImageEffectContextFilter".into(),
+				params: ParamSetInstance {
+					params: vec![Box::new(ParamInstance::from_def(ParamDef {
+						props: PropertySet::new(),
+						name: "gain".into(),
+						ofx_type: TYPE_DOUBLE.into(),
+						default: ParamValue::Double([0.0, 0.0, 0.0], 1),
+					}))],
+				},
+				clips: Vec::new(),
+				node_identity: AtomicUsize::new(0),
+				destroyed: AtomicBool::new(false),
+				sequence_range: Mutex::new(None),
+				progress_cb: Mutex::new(None),
+				cancel: AtomicBool::new(false),
+				edit: Mutex::new(EditTransaction::new()),
+				render_lock: Mutex::new(()),
+				interact: Mutex::new(None),
+			},
+		});
+		let gain = instance.value.params.find("gain").unwrap();
+		let gain_handle = crate::suites::tag::make(
+			&gain.props as *const PropertySet,
+			crate::suites::tag::PARAM_INSTANCE,
+		);
+		PARAM_HANDLE.store(gain_handle, Ordering::SeqCst);
+		OBSERVED_BITS.store(f64::NAN.to_bits(), Ordering::SeqCst);
+		CALLBACK_COUNT.store(0, Ordering::SeqCst);
+
+		let instance_id = crate::node_factory::register_instance(instance);
+		let project = Project::new();
+		let node_id = {
+			let mut guard = project.lock().unwrap();
+			let mut core = NodeCore::empty();
+			core.add_input(Input::new("gain", ValueType::Float, NodeValue::Float(0.0)));
+			guard.graph.add_node(
+				core,
+				Box::new(PluginNode::new(
+					PluginInstanceHandle(instance_id),
+					"test".into(),
+					"test.user-edit-mirror-sync".into(),
+					"test".into(),
+					"test".into(),
+				)),
+			)
+		};
+		assert!(bind_ofx_node(project.clone(), node_id));
+
+		// Simulate a committed node edit whose undo observer did not sync the mirror
+		// (e.g. inside an open undo group or while a concurrent render held render_lock).
+		{
+			let mut guard = project.lock().unwrap();
+			guard
+				.graph
+				.get_mut(node_id)
+				.unwrap()
+				.core
+				.set_standard_value("gain", -1, NodeValue::Float(2.5));
+		}
+
+		assert_eq!(
+			notify_ofx_user_edit(project, node_id, "gain", 0.0),
+			Ok(true)
+		);
+		assert_eq!(CALLBACK_COUNT.load(Ordering::SeqCst), 1);
+		assert_eq!(f64::from_bits(OBSERVED_BITS.load(Ordering::SeqCst)), 2.5);
+
+		PARAM_HANDLE.store(ptr::null_mut(), Ordering::SeqCst);
+		crate::node_factory::unregister_instance(instance_id);
 	}
 }
