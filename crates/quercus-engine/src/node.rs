@@ -1420,9 +1420,12 @@ pub unsafe extern "C" fn quercus_block_speed(project: *const ProjectHandle, id: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quercus_block_link_count(project: *const ProjectHandle, id: u64) -> i32 {
 	let Some(id) = node_id(id) else { return 0 };
-	with_project(project, |p| block_core(p, id).map(|c| c.links.len() as i32))
-		.flatten()
-		.unwrap_or(0)
+	with_project(project, |p| {
+		block_core(p, id)?;
+		p.graph.get(id).map(|entry| entry.core.links.len() as i32)
+	})
+	.flatten()
+	.unwrap_or(0)
 }
 
 /// One block token linked to this block (the linked A/V group).
@@ -1452,8 +1455,12 @@ pub unsafe extern "C" fn quercus_block_link_at(
 		return QUERCUS_NODE_ID_INVALID;
 	}
 	with_project(project, |p| {
-		block_core(p, id)
-			.and_then(|c| c.links.get(index as usize).copied())
+		if block_core(p, id).is_none() {
+			return QUERCUS_NODE_ID_INVALID;
+		}
+		p.graph
+			.get(id)
+			.and_then(|entry| entry.core.links.get(index as usize).copied())
 			.map(|l| l.identity())
 			.unwrap_or(QUERCUS_NODE_ID_INVALID)
 	})
