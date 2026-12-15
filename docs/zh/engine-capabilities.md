@@ -34,7 +34,7 @@
 | 变换/变形 | ✅ | Transform、Position、Corner Pin、Crop、Flip、Mirror、Swirl、Ripple、Wave、Tile、Mask（feather/invert） |
 | 生成器 | ✅ | Solid、Ramp、Checkerboard、Color Bars、Noise、Text、Shape、Polygon |
 | 基础滤镜 | ◐ | Blur、Directional Blur、Sharpen、Mosaic、Edge Detect、Dilate/Erode、Drop Shadow、Stroke、Opacity；缺 Glow、Vignette、Grain、Lens Flare、Chromatic Aberration |
-| 音频后期 | ◐ | 片段 gain/pan/fade、静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute/solo、主总线效果、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化、轨道级效果和路由 |
+| 音频后期 | ◐ | 片段 gain/pan/fade、片段/轨道/主总线静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化和子混音/路由 |
 | 跟踪/稳定/降噪 | ❌ | 没有 tracker、stabilizer、降噪节点 |
 | OFX | ✅ | 有 OFX host（scan/register/instance），可以补风格化/高级滤镜 |
 
@@ -45,9 +45,10 @@
   `transitionfx.rs` 额外有 `color_in`、`direction_in`。能力在引擎，SDK 的
   `AddTransitionAtSeam` 没有 type 参数。
 - **音频混音已接入**：`crates/quercus-render/src/ticket.rs` 的 `MontageClip`
-  携带 gain/pan/fade 和 `audio_effects`；`crates/quercus-render/src/eval/audio.rs`
-  统一处理片段包络、效果链、ducking 和主总线。预览、导出和 worker 均传递这些字段。
-  当前参数是静态值，尚无关键帧包络；轨道支持 mute/solo。
+  携带 gain/pan/fade 和 `audio_effects`，`AudioTicketParams` 携带 `track_buses`
+  与 `bus_effects`；`crates/quercus-render/src/eval/audio.rs` 统一处理片段包络、
+  片段效果链、轨道级效果链、ducking 和主总线。预览、导出和 worker 均传递这些字段。
+  当前参数是静态值，尚无关键帧包络；轨道支持 mute/solo 与轨道级效果链。
 - **字幕采用 Text3 工作流**：`crates/quercus-codec/src/subtitles.rs` 提供 SRT
   解析/写出，`crates/quercus-engine/src/editor_commands/subtitles.rs` 把 cue 导入为
   视频轨 Text3 片段并导出。它不是独立字幕块模型；`margin_h/margin_v/line_spacing`
@@ -82,7 +83,7 @@
    `encode_subtitle` 的 0/0 时间占位路径。
 
 **P1**
-3. 音频后期：显式 sidechain、轨道级效果；
+3. 音频后期：显式 sidechain、子混音/路由；
    字幕独立块、OTIO/FCPXML 映射与容器字幕流。
 4. 调色：Curves、HSL qualifier/二级校色；视频示波器（histogram/waveform/vectorscope）
    或至少直方图/饱和度统计 API；LUT 资产/输入色彩空间识别。

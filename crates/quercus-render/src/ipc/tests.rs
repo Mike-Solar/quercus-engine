@@ -568,6 +568,61 @@ fn render_audio_batch_wire_roundtrip() {
 		bare.bus_effects.is_empty(),
 		"v2 additive bus field defaults"
 	);
+	assert!(
+		bare.track_buses.is_empty(),
+		"v2 additive track_buses field defaults"
+	);
+}
+
+#[test]
+fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() {
+	let ticket_bus = crate::ticket::AudioTrackBus {
+		clip_start: 1,
+		clip_end: 4,
+		effects: vec![crate::ticket::MontageAudioEffect {
+			type_id: "org.olivevideoeditor.Olive.compressor".into(),
+			enabled: true,
+			params: vec![(
+				"threshold_db".into(),
+				quercus_node::value::NodeValue::Float(-18.0),
+			)],
+		}],
+	};
+	let wire_bus = wire_audio_track_bus_from(&ticket_bus);
+	assert_eq!(audio_track_bus_from(&wire_bus), ticket_bus);
+
+	let spec = AudioTicketSpec {
+		ticket: 9,
+		slot: 1,
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		channels: 2,
+		track_buses: vec![wire_bus],
+		..Default::default()
+	};
+	let json_val = serde_json::to_value(&spec).unwrap();
+	assert_eq!(json_val["track_buses"][0]["clip_start"], 1);
+	assert_eq!(json_val["track_buses"][0]["clip_end"], 4);
+	assert_eq!(
+		json_val["track_buses"][0]["effects"][0]["type_id"],
+		"org.olivevideoeditor.Olive.compressor"
+	);
+	let round: AudioTicketSpec = serde_json::from_value(json_val).unwrap();
+	assert_eq!(round, spec);
+
+	// Legacy hello_caps without `track_audio_effects` defaults to false.
+	let legacy_caps: HelloCapsMsg = serde_json::from_str(
+		r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096,"unclipped_audio":true}"#,
+	)
+	.unwrap();
+	assert!(!legacy_caps.track_audio_effects);
+
+	// Upgraded hello_caps advertises `track_audio_effects: true`.
+	let modern_caps: HelloCapsMsg = serde_json::from_str(
+		r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true}"#,
+	)
+	.unwrap();
+	assert!(modern_caps.track_audio_effects);
 }
 
 #[test]

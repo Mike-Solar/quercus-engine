@@ -405,6 +405,34 @@ fn audio_param_from_text(kind: &str, text: &str) -> NodeValue {
 	}
 }
 
+/// Writes an ordered audio-effect chain as `<audio_effects>...</audio_effects>`.
+/// Writes nothing when `effects` is empty so legacy / effect-free files stay
+/// clean and backward-compatible. Reader counterpart: [`load_audio_effects`].
+pub(crate) fn save_audio_effects(
+	writer: &mut dyn serializer::XmlWrite,
+	effects: &[ClipAudioEffect],
+) {
+	if effects.is_empty() {
+		return;
+	}
+	writer.start_element("audio_effects");
+	for effect in effects {
+		writer.start_element("audio_effect");
+		writer.attribute("type_id", &effect.type_id);
+		writer.attribute("enabled", if effect.enabled { "1" } else { "0" });
+		for (input, value) in &effect.params {
+			let (kind, text) = audio_param_to_text(value);
+			writer.start_element("param");
+			writer.attribute("input", input);
+			writer.attribute("type", kind);
+			writer.characters(&text);
+			writer.end_element(); // param
+		}
+		writer.end_element(); // audio_effect
+	}
+	writer.end_element(); // audio_effects
+}
+
 /// Writes the shared [`BlockCore`] fields as the block's custom segment.
 ///
 /// `writer` must already be positioned inside the node's custom section (no
@@ -434,24 +462,7 @@ fn save_block_core(writer: &mut dyn serializer::XmlWrite, core: &BlockCore) {
 	writer.text_element("audio_pan", &core.audio_pan.to_string());
 	writer.text_element("audio_fade_in", &core.audio_fade_in.to_display_string());
 	writer.text_element("audio_fade_out", &core.audio_fade_out.to_display_string());
-	if !core.audio_effects.is_empty() {
-		writer.start_element("audio_effects");
-		for effect in &core.audio_effects {
-			writer.start_element("audio_effect");
-			writer.attribute("type_id", &effect.type_id);
-			writer.attribute("enabled", if effect.enabled { "1" } else { "0" });
-			for (input, value) in &effect.params {
-				let (kind, text) = audio_param_to_text(value);
-				writer.start_element("param");
-				writer.attribute("input", input);
-				writer.attribute("type", kind);
-				writer.characters(&text);
-				writer.end_element(); // param
-			}
-			writer.end_element(); // audio_effect
-		}
-		writer.end_element(); // audio_effects
-	}
+	save_audio_effects(writer, &core.audio_effects);
 	if let Some(t) = core.track {
 		writer.text_element("track", &t.identity().to_string());
 	}
@@ -460,8 +471,11 @@ fn save_block_core(writer: &mut dyn serializer::XmlWrite, core: &BlockCore) {
 /// Parse one `<audio_effect>` child list (the reader is positioned at
 /// `<audio_effects>`). Uses the same nested-element walk as the other
 /// custom segments: unknown children are skipped, never fatal.
-fn load_audio_effects(reader: &mut dyn serializer::XmlRead, core: &mut BlockCore) {
-	core.audio_effects.clear();
+pub(crate) fn load_audio_effects(
+	reader: &mut dyn serializer::XmlRead,
+	effects: &mut Vec<ClipAudioEffect>,
+) {
+	effects.clear();
 	while reader.next_start_element() {
 		if reader.name() != "audio_effect" {
 			reader.skip_current_element();
@@ -486,7 +500,7 @@ fn load_audio_effects(reader: &mut dyn serializer::XmlRead, core: &mut BlockCore
 					.push((input, audio_param_from_text(&kind, &text)));
 			}
 		}
-		core.audio_effects.push(effect);
+		effects.push(effect);
 	}
 }
 
@@ -556,7 +570,7 @@ fn load_block_core(
 			"audio_fade_out" => {
 				core.audio_fade_out = Rational::from_string(&reader.read_element_text())
 			}
-			"audio_effects" => load_audio_effects(reader, core),
+			"audio_effects" => load_audio_effects(reader, &mut core.audio_effects),
 			"track" => core.track = serializer::parse_node_ref(&reader.read_element_text()),
 			_ => {
 				if !extra(&name, reader) {

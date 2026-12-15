@@ -617,6 +617,7 @@ impl WorkerSession {
 			"formats": [PixelFormat::F32 as i32, SLOT_FORMAT_BGRA8, SLOT_FORMAT_AUDIO_F32],
 			"max_slot_bytes": hs.slot_data_bytes,
 			"unclipped_audio": true,
+			"track_audio_effects": true,
 		}))
 	}
 
@@ -1165,6 +1166,17 @@ impl WorkerSession {
 			.iter()
 			.map(crate::worker::ipc::montage_clip_from)
 			.collect();
+		let montage_len = montage.len();
+		let track_buses = spec
+			.track_buses
+			.iter()
+			.map(|wire| {
+				let mut bus = crate::worker::ipc::audio_track_bus_from(wire);
+				bus.clip_start = bus.clip_start.min(montage_len);
+				bus.clip_end = bus.clip_end.min(montage_len);
+				bus
+			})
+			.collect();
 		let bus_effects = spec
 			.bus_effects
 			.iter()
@@ -1176,6 +1188,7 @@ impl WorkerSession {
 			sample_rate: spec.sample_rate,
 			channel_layout: spec.channel_layout,
 			montage,
+			track_buses,
 			bus_effects,
 			unclipped: spec.unclipped,
 		})

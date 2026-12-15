@@ -1852,6 +1852,18 @@ fn build_audio_ticket_spec_carries_montage() {
 				quercus_node::value::NodeValue::Float(-1.0),
 			)],
 		}],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![crate::ticket::MontageAudioEffect {
+				type_id: "org.olivevideoeditor.Olive.eq".into(),
+				enabled: true,
+				params: vec![(
+					"low_gain_db".into(),
+					quercus_node::value::NodeValue::Float(2.5),
+				)],
+			}],
+		}],
 		unclipped: true,
 	};
 	let spec = build_audio_ticket_spec(5, 2, &params);
@@ -1877,6 +1889,17 @@ fn build_audio_ticket_spec_carries_montage() {
 		"org.olivevideoeditor.Olive.limiter"
 	);
 	assert_eq!(spec.bus_effects[0].params[0].input, "ceiling_db");
+	assert_eq!(spec.track_buses.len(), 1);
+	assert_eq!(spec.track_buses[0].clip_start, 0);
+	assert_eq!(spec.track_buses[0].clip_end, 1);
+	assert_eq!(
+		spec.track_buses[0].effects[0].type_id,
+		"org.olivevideoeditor.Olive.eq"
+	);
+	assert_eq!(
+		spec.track_buses[0].effects[0].params[0].input,
+		"low_gain_db"
+	);
 }
 
 #[test]
@@ -1933,6 +1956,191 @@ fn post_refuses_unclipped_audio_when_worker_lacks_cap() {
 		assert!(inner.workers[0].caps.as_ref().unwrap().unclipped_audio);
 	}
 	assert!(dispatcher.post(test_job(1, 2, Some(make_audio(true)), &results)));
+}
+
+#[test]
+fn post_refuses_track_audio_effects_when_worker_lacks_cap() {
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("track-fx-cap"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		// Legacy worker hello_caps (no `track_audio_effects` field -> defaults to false).
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096}"#,
+			&mut fired,
+		);
+		assert_eq!(inner.workers[0].state, WorkerState::Alive);
+		assert!(!inner.workers[0].caps.as_ref().unwrap().track_audio_effects);
+	}
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+	let make_audio = |enabled: bool| {
+		Arc::new(AudioTicketParams {
+			viewer: 1,
+			range: quercus_core::TimeRange::new(
+				quercus_core::Rational::new(0, 1),
+				quercus_core::Rational::new(1, 100),
+			),
+			sample_rate: 48_000,
+			channel_layout: 0x3,
+			montage: vec![crate::ticket::MontageClip {
+				filename: "clip.wav".into(),
+				stream_index: 0,
+				in_time: quercus_core::Rational::new(0, 1),
+				out_time: quercus_core::Rational::new(1, 100),
+				media_in: quercus_core::Rational::new(0, 1),
+				gain: 1.0,
+				pan: 0.0,
+				fade_in: quercus_core::Rational::new(0, 1),
+				fade_out: quercus_core::Rational::new(0, 1),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			}],
+			track_buses: vec![crate::ticket::AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![crate::ticket::MontageAudioEffect {
+					type_id: "org.olivevideoeditor.Olive.limiter".into(),
+					enabled,
+					params: Vec::new(),
+				}],
+			}],
+			..Default::default()
+		})
+	};
+
+	// Legacy worker declines active track_buses, but accepts disabled-only track_buses.
+	assert!(!dispatcher.post(test_job(1, 0, Some(make_audio(true)), &results)));
+	assert!(dispatcher.post(test_job(1, 1, Some(make_audio(false)), &results)));
+
+	// Upgraded worker advertising `track_audio_effects: true` accepts active track_buses.
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true}"#,
+			&mut fired,
+		);
+		assert!(inner.workers[0].caps.as_ref().unwrap().track_audio_effects);
+	}
+	assert!(dispatcher.post(test_job(1, 2, Some(make_audio(true)), &results)));
+}
+
+#[test]
+fn pump_fails_enqueued_track_audio_effect_ticket_when_worker_cap_downgrades() {
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("track-fx-downgrade"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true}"#,
+			&mut fired,
+		);
+		assert_eq!(inner.workers[0].state, WorkerState::Alive);
+		assert!(inner.workers[0].caps.as_ref().unwrap().track_audio_effects);
+	}
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+	let audio = Arc::new(AudioTicketParams {
+		viewer: 1,
+		range: quercus_core::TimeRange::new(
+			quercus_core::Rational::new(0, 1),
+			quercus_core::Rational::new(1, 100),
+		),
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		montage: vec![crate::ticket::MontageClip {
+			filename: "clip.wav".into(),
+			stream_index: 0,
+			in_time: quercus_core::Rational::new(0, 1),
+			out_time: quercus_core::Rational::new(1, 100),
+			media_in: quercus_core::Rational::new(0, 1),
+			gain: 1.0,
+			pan: 0.0,
+			fade_in: quercus_core::Rational::new(0, 1),
+			fade_out: quercus_core::Rational::new(0, 1),
+			effects: Vec::new(),
+			audio_effects: Vec::new(),
+		}],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![crate::ticket::MontageAudioEffect {
+				type_id: "org.olivevideoeditor.Olive.limiter".into(),
+				enabled: true,
+				params: Vec::new(),
+			}],
+		}],
+		..Default::default()
+	});
+
+	// Simulate a busy/reconfiguring worker so `post` accepts and queues the
+	// ticket without dispatching it during `post`'s immediate `poll()`.
+	{
+		let mut inner = lock(&dispatcher.inner);
+		inner.workers[0].reconfiguring = true;
+	}
+	assert!(dispatcher.post(test_job(1, 0, Some(audio), &results)));
+	{
+		let inner = lock(&dispatcher.inner);
+		assert_eq!(inner.scheduler.pending_len(), 1);
+		assert_eq!(inner.tickets.len(), 1);
+		assert_eq!(inner.workers[0].free_slots.len(), 2);
+	}
+
+	// Downgrade worker caps via `hello_caps` before pump (clears `reconfiguring`
+	// and flips `track_audio_effects` to `false`).
+	let mut fired = Vec::new();
+	{
+		let mut inner = lock(&dispatcher.inner);
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096}"#,
+			&mut fired,
+		);
+		assert!(!inner.workers[0].caps.as_ref().unwrap().track_audio_effects);
+		assert!(!inner.workers[0].reconfiguring);
+		dispatcher.pump(&mut inner, &mut fired);
+		assert_eq!(
+			inner.scheduler.pending_len(),
+			0,
+			"pending queue must be drained"
+		);
+		assert!(inner.tickets.is_empty(), "ticket table must be cleared");
+		assert!(
+			inner.workers[0].outstanding.is_empty(),
+			"rejected ticket must not remain outstanding"
+		);
+		assert_eq!(
+			inner.workers[0].free_slots.len(),
+			2,
+			"no shm slot may be leaked on dispatch-time cap rejection"
+		);
+	}
+	assert_eq!(fired.len(), 1, "ticket completion must fire exactly once");
+	for (done, res) in fired {
+		done(res);
+	}
+	let got = results.lock().unwrap();
+	assert_eq!(got.len(), 1);
+	assert!(got[0].is_err());
 }
 
 #[test]

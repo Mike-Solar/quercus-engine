@@ -883,3 +883,203 @@ fn loudness_normalization_regression_overloaded_mix_nonlinear_effects_and_noop()
 		.expect("disabled limiter allows clip normalization");
 	assert!(enabled_after_disable.applied);
 }
+
+#[test]
+fn track_audio_effects_parity_isolation_ordering_and_mute_solo() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	// --- 1. Preview / Export / Loudness parity with track-level effects ---
+	let tone = write_wav_fixture("track_fx_tone", 48_000, 0x3, 1_000.0, 0.4);
+	let (session, sequence, _clip0) = setup_audio_sequence("TrackFxParity", &tone.0);
+	let track0 = session
+		.snapshot()
+		.sequences
+		.first()
+		.expect("sequence")
+		.tracks
+		.iter()
+		.find(|t| t.kind == Some(TrackKind::Audio))
+		.expect("audio track 0")
+		.id;
+
+	let dry_loudness = session.measure_loudness(one_sec()).expect("dry loudness");
+
+	assert!(session.add_track_audio_effect(track0, AUDIO_VOLUME_ID, 0));
+	assert!(session.set_track_audio_effect_param(track0, 0, "volume_in", 0.5));
+
+	let preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let exported =
+		export_and_decode_wav(&session.project(), sequence, "track_fx_parity", 48_000, 0x3);
+	let wet_loudness = session.measure_loudness(one_sec()).expect("wet loudness");
+
+	let (s_start, s_end) = frame_range(48_000, 0.1, 0.9);
+	let preview_rms = channel_rms(&preview.samples(), 2, 0, s_start, s_end);
+	let export_rms = channel_rms(&exported.samples(), 2, 0, s_start, s_end);
+	assert!(
+		(preview_rms - export_rms).abs() < 1e-3,
+		"preview/export RMS mismatch with track effect: preview={preview_rms}, export={export_rms}"
+	);
+	let expected_rms = 0.2 * std::f32::consts::FRAC_1_SQRT_2;
+	assert!(
+		(preview_rms - expected_rms).abs() < 0.01,
+		"expected halved track RMS ~{expected_rms}, got {preview_rms}"
+	);
+	// Halving linear gain lowers loudness by ~6.02 dB.
+	assert!(
+		((dry_loudness.integrated_lufs - wet_loudness.integrated_lufs) - 6.02).abs() < 0.3,
+		"expected ~6 dB loudness drop, dry={} wet={}",
+		dry_loudness.integrated_lufs,
+		wet_loudness.integrated_lufs
+	);
+
+	// Loudness normalization accounts for active track effects and stays consistent with export.
+	let norm = session
+		.normalize_loudness(one_sec(), -14.0, Some(-1.0))
+		.expect("normalize with track effects");
+	assert!(norm.applied);
+	let post_norm = session
+		.measure_loudness(one_sec())
+		.expect("post-norm loudness");
+	assert!(
+		(post_norm.integrated_lufs - (-14.0)).abs() < 0.5,
+		"expected ~-14 LUFS after normalization, got {}",
+		post_norm.integrated_lufs
+	);
+	let norm_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let norm_export = export_and_decode_wav(
+		&session.project(),
+		sequence,
+		"track_fx_norm_parity",
+		48_000,
+		0x3,
+	);
+	let norm_prev_rms = channel_rms(&norm_preview.samples(), 2, 0, s_start, s_end);
+	let norm_exp_rms = channel_rms(&norm_export.samples(), 2, 0, s_start, s_end);
+	assert!(
+		(norm_prev_rms - norm_exp_rms).abs() < 1e-3,
+		"post-norm preview/export mismatch: preview={norm_prev_rms} export={norm_exp_rms}"
+	);
+
+	// --- 2. Track isolation & Clip -> Track -> Master-Bus ordering ---
+	let iso_tone = write_wav_fixture("track_fx_iso", 48_000, 0x3, 1_000.0, 0.4);
+	let (iso, iso_seq, iso_clip0) = setup_audio_sequence("TrackFxIsolation", &iso_tone.0);
+	let fps = iso
+		.snapshot()
+		.sequences
+		.first()
+		.map(|s| s.frame_rate)
+		.unwrap_or(Rational::new(25, 1));
+	let one_sec_ticks = (fps.num as f64 / fps.den.max(1) as f64).round().max(1.0) as i64;
+	let footage1 = iso
+		.project()
+		.import_footage(iso_tone.0.to_str().expect("utf-8 iso path"))
+		.expect("import second track footage");
+	let iso_clip1 = iso
+		.execute(EditCommand::PlaceFootageClip {
+			footage: footage1,
+			kind: TrackKind::Audio,
+			track_index: 1,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place track 1 clip")
+		.primary
+		.expect("track 1 clip id");
+
+	let audio_tracks: Vec<NodeId> = iso
+		.snapshot()
+		.sequences
+		.first()
+		.expect("iso sequence")
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.map(|t| t.id)
+		.collect();
+	assert!(audio_tracks.len() >= 2);
+	let t0 = audio_tracks[0];
+	let t1 = audio_tracks[1];
+
+	// Route clip 0 hard-left (L only) and clip 1 hard-right (R only) so each
+	// track's signal is independently observable in stereo channels.
+	assert!(iso.set_clip_pan(iso_clip0, -1.0));
+	assert!(iso.set_clip_pan(iso_clip1, 1.0));
+
+	// Non-commutative Clip -> Track -> Master-Bus chain on track 0:
+	// Clip 0: 0.4 * clip Volume(2.5) = 1.0 on L (0 on R).
+	// Track 0: Limiter ceiling_db = -6.0 (~0.501 linear) caps L to ~0.501 without affecting R!
+	// Master Bus: Volume(0.5) halves both L (~0.25) and R (0.4 * 0.5 = 0.20).
+	assert!(iso.add_clip_audio_effect(iso_clip0, AUDIO_VOLUME_ID, 0));
+	assert!(iso.set_clip_audio_effect_param(iso_clip0, 0, "volume_in", 2.5));
+	assert!(iso.add_track_audio_effect(t0, AUDIO_LIMITER_ID, 0));
+	assert!(iso.set_track_audio_effect_param(t0, 0, "ceiling_db", -6.0));
+	assert!(iso.add_audio_bus_effect(AUDIO_VOLUME_ID, 0));
+	assert!(iso.set_audio_bus_effect_param(0, "volume_in", 0.5));
+
+	let ordered = render_sequence_block(&iso.project(), iso_seq, 48_000, 0x3);
+	let samples = ordered.samples();
+	let peak_l = channel_peak(&samples, 2, 0, s_start, s_end);
+	let peak_r = channel_peak(&samples, 2, 1, s_start, s_end);
+	// L: clip(1.0) -> track limiter(~0.501) -> master volume(0.5) => ~0.251.
+	// (If master volume ran before track limiter, L would be ~0.50 instead!)
+	assert!(
+		(peak_l - 0.251).abs() < 0.03,
+		"expected L peak ~0.251 from Clip->Track->Master order, got {peak_l}"
+	);
+	// R: track 1 has no track limiter -> 0.4 * master volume(0.5) = 0.20.
+	assert!(
+		(peak_r - 0.20).abs() < 0.02,
+		"expected R peak ~0.20 unaffected by track 0 limiter, got {peak_r}"
+	);
+
+	// --- 3. Muted / non-solo track with track effects contributes zero output ---
+	iso.execute(EditCommand::SetTrackMuted {
+		track: t0,
+		muted: true,
+	})
+	.expect("mute track 0");
+	let muted_block = render_sequence_block(&iso.project(), iso_seq, 48_000, 0x3);
+	assert!(
+		channel_peak(&muted_block.samples(), 2, 0, s_start, s_end) < 1e-6,
+		"muted track with track effects must contribute zero on L"
+	);
+	assert!(
+		(channel_peak(&muted_block.samples(), 2, 1, s_start, s_end) - 0.20).abs() < 0.02,
+		"unmuted track 1 must remain audible"
+	);
+
+	// Unmute track 0, solo track 1: non-solo track 0 with track effects must contribute zero.
+	iso.execute(EditCommand::SetTrackMuted {
+		track: t0,
+		muted: false,
+	})
+	.expect("unmute track 0");
+	iso.execute(EditCommand::SetTrackSolo {
+		track: t1,
+		solo: true,
+	})
+	.expect("solo track 1");
+	let solo_block = render_sequence_block(&iso.project(), iso_seq, 48_000, 0x3);
+	assert!(
+		channel_peak(&solo_block.samples(), 2, 0, s_start, s_end) < 1e-6,
+		"non-solo track with track effects must contribute zero on L"
+	);
+	assert!(
+		(channel_peak(&solo_block.samples(), 2, 1, s_start, s_end) - 0.20).abs() < 0.02,
+		"soloed track 1 must remain audible"
+	);
+
+	// Muting soloed track 1 leaves no audible track at all: exact silence.
+	iso.execute(EditCommand::SetTrackMuted {
+		track: t1,
+		muted: true,
+	})
+	.expect("mute soloed track 1");
+	let silent_block = render_sequence_block(&iso.project(), iso_seq, 48_000, 0x3);
+	assert!(
+		silent_block.samples().iter().all(|&s| s == 0.0),
+		"when no track is audible, output must be exact 0.0 silence"
+	);
+}

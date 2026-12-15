@@ -79,6 +79,9 @@ pub struct TrackBehavior {
 	pub index: i32,
 	/// Owning track list id (None when detached).
 	pub track_list: Option<NodeId>,
+	/// Ordered track-level audio effect chain (applied to the track's summed
+	/// clips before mixing into the master bus).
+	pub audio_effects: Vec<crate::block::ClipAudioEffect>,
 }
 
 /// Track list behavior (C++ `TrackList`): the per-type collection of
@@ -141,6 +144,7 @@ impl TrackBehavior {
 			height: DEFAULT_HEIGHT_INTERNAL,
 			index: 0,
 			track_list: None,
+			audio_effects: Vec::new(),
 		}
 	}
 
@@ -423,16 +427,7 @@ impl NodeBehavior for TrackBehavior {
 	}
 
 	fn duplicate(&self, _core: &NodeCore) -> Option<Box<dyn NodeBehavior>> {
-		Some(Box::new(TrackBehavior {
-			kind: self.kind,
-			blocks: self.blocks.clone(),
-			muted: self.muted,
-			solo: self.solo,
-			locked: self.locked,
-			height: self.height,
-			index: self.index,
-			track_list: self.track_list,
-		}))
+		Some(Box::new(self.clone()))
 	}
 
 	/// Custom project save (C++ `Track::SaveCustom` writes only the
@@ -456,6 +451,7 @@ impl NodeBehavior for TrackBehavior {
 			}
 			writer.end_element(); // blocks
 		}
+		crate::block::save_audio_effects(writer, &self.audio_effects);
 	}
 
 	/// Custom project load. The block/track-list references are packed
@@ -509,6 +505,9 @@ impl NodeBehavior for TrackBehavior {
 							reader.skip_current_element();
 						}
 					}
+				}
+				"audio_effects" => {
+					crate::block::load_audio_effects(reader, &mut self.audio_effects)
 				}
 				_ => reader.skip_current_element(),
 			}
@@ -662,7 +661,13 @@ pub fn is_audio_track_audible(muted: bool, solo: bool, any_solo: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use super::is_audio_track_audible;
+	use super::{is_audio_track_audible, TrackBehavior, TrackType};
+	use crate::block::{
+		ClipAudioEffect, AUDIO_EFFECT_LIMITER_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID,
+		AUDIO_LIMITER_CEILING_INPUT, AUDIO_VOLUME_INPUT,
+	};
+	use crate::node::{NodeBehavior, NodeCore};
+	use crate::value::NodeValue;
 
 	#[test]
 	fn audio_track_audibility_truth_table() {
@@ -685,5 +690,31 @@ mod tests {
 				"muted={muted}, solo={solo}, any_solo={any_solo}"
 			);
 		}
+	}
+
+	#[test]
+	fn new_audio_track_starts_with_empty_audio_effects() {
+		let track = TrackBehavior::new(TrackType::Audio);
+		assert!(track.audio_effects.is_empty());
+	}
+
+	#[test]
+	fn duplicate_preserves_audio_effects() {
+		let mut track = TrackBehavior::new(TrackType::Audio);
+		let mut vol = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+		vol.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.75));
+		let mut limiter = ClipAudioEffect::new(AUDIO_EFFECT_LIMITER_TYPE_ID);
+		limiter.enabled = false;
+		limiter.set_param(AUDIO_LIMITER_CEILING_INPUT, NodeValue::Float(-1.5));
+		track.audio_effects = vec![vol, limiter];
+
+		let dup_box = track
+			.duplicate(&NodeCore::empty())
+			.expect("duplicate track");
+		let dup = dup_box
+			.as_any()
+			.and_then(|a| a.downcast_ref::<TrackBehavior>())
+			.expect("downcast TrackBehavior");
+		assert_eq!(dup.audio_effects, track.audio_effects);
 	}
 }

@@ -425,9 +425,90 @@ pub(crate) fn apply_audio_effect(
 	behavior.process_samples(&core, &inputs, range, &mut output);
 	for channel in 0..channels {
 		for frame in 0..frames {
-			buf[frame * channels + channel] = output.sample_value(channel, frame) as f32;
+			let sample = output.sample_value(channel, frame) as f32;
+			buf[frame * channels + channel] = if sample.is_finite() { sample } else { 0.0 };
 		}
 	}
+}
+
+/// Decode, process and accumulate one montage clip into `dest`.
+///
+/// When `sidechain` is `Some(sc)`, clip-level `Ducking` reads `sc` (the
+/// prior-tracks accumulator when mixing into a per-track buffer); when
+/// `None`, `dest` itself is the accumulator so `dest`'s pre-addition slice
+/// serves as the sidechain. Returns `Ok(true)` when at least one decoded
+/// sample frame was mixed into `dest`.
+fn mix_clip_into(
+	clip: &crate::ticket::MontageClip,
+	params: &crate::ticket::AudioTicketParams,
+	rate: i32,
+	channels: usize,
+	total_frames: usize,
+	dest: &mut [f32],
+	sidechain: Option<&[f32]>,
+) -> Result<bool> {
+	// Overlap of the clip with the requested range.
+	let in_time = params.range.in_().max(clip.in_time);
+	let out_time = params.range.out().min(clip.out_time);
+	if out_time <= in_time {
+		return Ok(false);
+	}
+	// Round to the absolute sample grid like the decode side (which
+	// anchors at `round(media_start·rate)`): truncation would shift a
+	// clip's mix by up to one sample per chunk.
+	let start_frame = ((in_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
+	let end_frame = ((out_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
+	if start_frame >= total_frames {
+		return Ok(false);
+	}
+	let frames = (end_frame - start_frame).min(total_frames - start_frame);
+	if frames == 0 {
+		return Ok(false);
+	}
+
+	// Media time of the overlap start; the media-out is
+	// media_start + (overlap duration).
+	let media_start = clip.media_in + (in_time - clip.in_time);
+	let media_end = media_start + (out_time - in_time);
+	let mut buf = vec![0.0f32; frames * channels];
+	let decoder = open_decoder(&clip.filename, clip.stream_index)?;
+	let range = TimeRange::new(media_start, media_end);
+	let status = decoder
+		.retrieve_audio(&mut buf, &range, rate, params.channel_layout)
+		.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?;
+	let written = match status {
+		RetrieveAudioStatus::Success => frames,
+		_ => 0,
+	};
+	if written == 0 {
+		return Ok(false);
+	}
+	// Gain, stereo balance pan, clip fades and the audio effect chain
+	// all run through the shared per-clip processor. The first decoded
+	// frame sits at the rounded absolute sequence time. Ducking reads
+	// the accumulator over this clip's window: it holds exactly the
+	// clips already mixed (montage order), never future clips.
+	let first_time = params.range.in_().to_f64() + start_frame as f64 / rate as f64;
+	let start_sample = start_frame * channels;
+	let sample_count = written * channels;
+	let sc = match sidechain {
+		Some(sc) => &sc[start_sample..start_sample + sample_count],
+		None => &dest[start_sample..start_sample + sample_count],
+	};
+	process_clip_audio(
+		&mut buf,
+		written,
+		channels,
+		clip,
+		first_time,
+		rate,
+		Some(sc),
+	);
+	// Mix into the destination buffer.
+	for i in 0..sample_count {
+		dest[start_sample + i] += buf[i];
+	}
+	Ok(true)
 }
 
 /// Mix the audio montage into `acc` (`total_frames * channels` samples,
@@ -441,73 +522,129 @@ pub(crate) fn mix_audio_montage(
 	total_frames: usize,
 	acc: &mut [f32],
 ) -> Result<()> {
-	for clip in &params.montage {
-		// Overlap of the clip with the requested range.
-		let in_time = params.range.in_().max(clip.in_time);
-		let out_time = params.range.out().min(clip.out_time);
-		if out_time <= in_time {
-			continue;
-		}
-		// Round to the absolute sample grid like the decode side (which
-		// anchors at `round(media_start·rate)`): truncation would shift a
-		// clip's mix by up to one sample per chunk.
-		let start_frame = ((in_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
-		let end_frame = ((out_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
-		if start_frame >= total_frames {
-			continue;
-		}
-		let frames = (end_frame - start_frame).min(total_frames - start_frame);
-		if frames == 0 {
-			continue;
-		}
+	let ch = channels.max(1) as usize;
+	let montage_len = params.montage.len();
 
-		// Media time of the overlap start; the media-out is
-		// media_start + (overlap duration).
-		let media_start = clip.media_in + (in_time - clip.in_time);
-		let media_end = media_start + (out_time - in_time);
-		let mut buf = vec![0.0f32; frames * channels as usize];
-		let decoder = open_decoder(&clip.filename, clip.stream_index)?;
-		let range = TimeRange::new(media_start, media_end);
-		let status = decoder
-			.retrieve_audio(&mut buf, &range, rate, params.channel_layout)
-			.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?;
-		let written = match status {
-			RetrieveAudioStatus::Success => frames,
-			_ => 0,
-		};
-		// Gain, constant-power pan, clip fades and the audio effect chain
-		// all run through the shared per-clip processor. The first decoded
-		// frame sits at the rounded absolute sequence time. Ducking reads
-		// the accumulator over this clip's window: it holds exactly the
-		// clips already mixed (montage order), never future clips.
-		let first_time = params.range.in_().to_f64() + start_frame as f64 / rate as f64;
-		let start_sample = start_frame * channels as usize;
-		let sample_count = written * channels as usize;
-		let sidechain = &acc[start_sample..start_sample + sample_count];
-		process_clip_audio(
-			&mut buf,
-			written,
-			channels as usize,
-			clip,
-			first_time,
-			rate,
-			Some(sidechain),
-		);
-		// Mix into the accumulator.
-		for i in 0..sample_count {
-			acc[start_sample + i] += buf[i];
+	// Fast path: when no track bus has an active, in-range clip slice with
+	// at least one enabled effect, mix directly into `acc` with zero extra
+	// buffer allocations.
+	let has_active_bus = params.has_active_track_buses();
+
+	if !has_active_bus {
+		for clip in &params.montage {
+			mix_clip_into(clip, params, rate, ch, total_frames, acc, None)?;
+		}
+	} else {
+		// Defensively normalize and sort active buses: clamp bounds to
+		// `montage_len` and advance a single monotonic `clip_idx` cursor so
+		// malformed overlapping ranges never panic or double-mix any clip.
+		let mut active_buses: Vec<(usize, usize, &[crate::ticket::MontageAudioEffect])> = params
+			.track_buses
+			.iter()
+			.filter_map(|bus| {
+				let start = bus.clip_start.min(montage_len);
+				let end = bus.clip_end.min(montage_len);
+				if start < end && bus.effects.iter().any(|e| e.enabled) {
+					Some((start, end, bus.effects.as_slice()))
+				} else {
+					None
+				}
+			})
+			.collect();
+		active_buses.sort_by_key(|(start, end, _)| (*start, *end));
+
+		let mut track_buf: Vec<f32> = Vec::new();
+		let mut clip_idx = 0usize;
+		for (bus_start, bus_end, effects) in active_buses {
+			while clip_idx < bus_start {
+				mix_clip_into(
+					&params.montage[clip_idx],
+					params,
+					rate,
+					ch,
+					total_frames,
+					acc,
+					None,
+				)?;
+				clip_idx += 1;
+			}
+			let start = bus_start.max(clip_idx);
+			if start >= bus_end {
+				continue;
+			}
+			if track_buf.is_empty() {
+				track_buf.resize(acc.len(), 0.0);
+			} else {
+				track_buf.fill(0.0);
+			}
+			let mut wrote_any = false;
+			for clip in &params.montage[start..bus_end] {
+				if mix_clip_into(
+					clip,
+					params,
+					rate,
+					ch,
+					total_frames,
+					&mut track_buf,
+					Some(acc),
+				)? {
+					wrote_any = true;
+				}
+			}
+			clip_idx = bus_end;
+			// All built-in audio effects are zero-preserving and stateless per
+			// chunk, so an empty track buffer is mathematically silent.
+			if wrote_any {
+				for effect in effects {
+					apply_audio_effect(
+						&mut track_buf,
+						total_frames,
+						ch,
+						effect,
+						rate as f64,
+						Some(acc),
+					);
+				}
+				for (dst, src) in acc.iter_mut().zip(track_buf.iter()) {
+					*dst += *src;
+				}
+			}
+		}
+		while clip_idx < montage_len {
+			mix_clip_into(
+				&params.montage[clip_idx],
+				params,
+				rate,
+				ch,
+				total_frames,
+				acc,
+				None,
+			)?;
+			clip_idx += 1;
 		}
 	}
+
 	// Master bus: the sequence-level chain runs on the fully mixed
 	// accumulator, then the playback/delivery full-scale clamp.
-	apply_bus_effects(acc, channels as usize, &params.bus_effects, rate as f64);
+	apply_bus_effects(acc, ch, &params.bus_effects, rate as f64);
 	// Clamp to [-1, 1]: overlapping clips sum linearly and can exceed
 	// full scale, and the playback sink (cpal) forwards samples without
 	// any clamping of its own. Loudness normalization sets `unclipped`
-	// to measure true peak on post-bus, pre-delivery-clamp floats.
+	// to measure true peak on post-bus, pre-delivery-clamp floats. Non-finite
+	// samples (NaN/Inf) are sanitized to 0.0 in both modes.
 	if !params.unclipped {
 		for sample in acc.iter_mut() {
-			*sample = sample.clamp(-1.0, 1.0);
+			*sample = if sample.is_finite() {
+				sample.clamp(-1.0, 1.0)
+			} else {
+				0.0
+			};
+		}
+	} else {
+		for sample in acc.iter_mut() {
+			if !sample.is_finite() {
+				*sample = 0.0;
+			}
 		}
 	}
 	Ok(())

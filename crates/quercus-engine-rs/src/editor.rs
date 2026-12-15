@@ -1101,4 +1101,145 @@ mod clip_audio_post_tests {
 		assert!(!session.set_audio_bus_effect_param(9, "ceiling_db", -1.0));
 		assert!(!session.set_audio_bus_effect_param(0, "ceiling_db", f64::NAN));
 	}
+
+	/// Track audio effect CRUD, undo/redo, validation, and `.ove` save/open
+	/// persistence cross the C ABI cleanly.
+	#[test]
+	fn track_audio_effects_crud_undo_redo_and_save_roundtrip() {
+		let _guard = crate::node::UNDO_SERIAL
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		crate::node::undo_clear();
+		let session = EditorSession::new().expect("session");
+		let _sequence = session.create_sequence("Track FX").expect("sequence");
+		let snapshot = session.snapshot();
+		let seq_snap = snapshot.sequences.first().expect("created sequence");
+		let audio_track = seq_snap
+			.tracks
+			.iter()
+			.find(|t| t.kind == Some(TrackKind::Audio))
+			.expect("default audio track")
+			.id;
+		let video_track = seq_snap
+			.tracks
+			.iter()
+			.find(|t| t.kind == Some(TrackKind::Video))
+			.expect("default video track")
+			.id;
+
+		// Initially empty on audio track; video track rejected.
+		assert!(session.track_audio_effects(audio_track).is_empty());
+		assert!(!session.add_track_audio_effect(
+			video_track,
+			"org.olivevideoeditor.Olive.volume",
+			0
+		));
+
+		assert!(session.add_track_audio_effect(
+			audio_track,
+			"org.olivevideoeditor.Olive.volume",
+			0
+		));
+		assert!(session.set_track_audio_effect_param(audio_track, 0, "volume_in", 0.5));
+		assert!(session.add_track_audio_effect(
+			audio_track,
+			"org.olivevideoeditor.Olive.limiter",
+			99
+		));
+		assert!(session.set_track_audio_effect_param(audio_track, 1, "ceiling_db", -2.0));
+
+		let effects = session.track_audio_effects(audio_track);
+		assert_eq!(effects.len(), 2);
+		assert_eq!(effects[0].type_id, "org.olivevideoeditor.Olive.volume");
+		assert!(effects[0].enabled);
+		assert!(
+			effects[0]
+				.params
+				.iter()
+				.any(|(k, v)| k == "volume_in" && (*v - 0.5).abs() < 1e-9)
+		);
+		assert_eq!(effects[1].type_id, "org.olivevideoeditor.Olive.limiter");
+		assert!(
+			effects[1]
+				.params
+				.iter()
+				.any(|(k, v)| k == "ceiling_db" && (*v + 2.0).abs() < 1e-9)
+		);
+
+		// Save and reopen `.ove`: track audio effects persist on the track node.
+		let path = std::env::temp_dir()
+			.join(format!(
+				"quercus_sdk_track_audio_roundtrip_{}.ove",
+				std::process::id()
+			))
+			.to_string_lossy()
+			.into_owned();
+		session.save(&path).expect("save");
+		let opened = EditorSession::open(&path).expect("open");
+		let reopened_track = opened
+			.snapshot()
+			.sequences
+			.first()
+			.expect("reopened sequence")
+			.tracks
+			.iter()
+			.find(|t| t.kind == Some(TrackKind::Audio))
+			.expect("reopened audio track")
+			.id;
+		let persisted = opened.track_audio_effects(reopened_track);
+		assert_eq!(persisted, effects);
+
+		// Tampered `.ove` with an overlong (>= 128-byte) effect type_id at index 0:
+		// SDK preserves 1:1 engine index alignment via a placeholder entry so
+		// index 1 still refers to the limiter and `remove_track_audio_effect(1)`
+		// removes the right entry.
+		let xml = std::fs::read_to_string(&path).expect("read saved ove");
+		let overlong = "z".repeat(130);
+		let tampered = xml.replacen("org.olivevideoeditor.Olive.volume", &overlong, 1);
+		assert_ne!(tampered, xml, "expected volume effect type_id in saved xml");
+		std::fs::write(&path, tampered).expect("write tampered ove");
+		let reopened_tampered = EditorSession::open(&path).expect("open tampered");
+		let tampered_track = reopened_tampered
+			.snapshot()
+			.sequences
+			.first()
+			.expect("tampered sequence")
+			.tracks
+			.iter()
+			.find(|t| t.kind == Some(TrackKind::Audio))
+			.expect("tampered audio track")
+			.id;
+		let aligned = reopened_tampered.track_audio_effects(tampered_track);
+		assert_eq!(aligned.len(), 2);
+		assert_eq!(aligned[0].type_id, "");
+		assert!(!aligned[0].enabled);
+		assert!(aligned[0].params.is_empty());
+		assert_eq!(aligned[1].type_id, "org.olivevideoeditor.Olive.limiter");
+		assert!(reopened_tampered.remove_track_audio_effect(tampered_track, 1));
+		let after_remove = reopened_tampered.track_audio_effects(tampered_track);
+		assert_eq!(after_remove.len(), 1);
+		assert_eq!(after_remove[0].type_id, "");
+		let _ = std::fs::remove_file(&path);
+
+		// Disable + remove + undo + redo.
+		assert!(session.set_track_audio_effect_enabled(audio_track, 0, false));
+		assert!(!session.track_audio_effects(audio_track)[0].enabled);
+		assert!(session.remove_track_audio_effect(audio_track, 1));
+		assert_eq!(session.track_audio_effects(audio_track).len(), 1);
+
+		assert!(crate::node::undo());
+		assert_eq!(session.track_audio_effects(audio_track).len(), 2);
+		assert!(!session.track_audio_effects(audio_track)[0].enabled);
+		assert!(crate::node::undo());
+		assert!(session.track_audio_effects(audio_track)[0].enabled);
+		assert!(crate::node::redo());
+		assert!(!session.track_audio_effects(audio_track)[0].enabled);
+
+		// Invalid inputs return false without panicking.
+		assert!(!session.add_track_audio_effect(audio_track, "", 0));
+		assert!(!session.remove_track_audio_effect(audio_track, 9));
+		assert!(!session.set_track_audio_effect_enabled(audio_track, 9, false));
+		assert!(!session.set_track_audio_effect_param(audio_track, 9, "volume_in", 1.0));
+		assert!(!session.set_track_audio_effect_param(audio_track, 0, "volume_in", f64::NAN));
+	}
 }

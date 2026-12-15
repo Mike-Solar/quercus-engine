@@ -447,3 +447,225 @@ pub(crate) fn deleting_one_of_a_linked_pair_clears_the_partner_link() {
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(&media);
 }
+
+#[test]
+pub(crate) fn track_audio_effects_crud_undo_redo_noop_and_validation() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+
+	let (project, seq, audio_track) = project_with_track(TrackType::Audio);
+	let video_idx = add_track(&project, seq, TrackType::Video).expect("add video track");
+	let subtitle_idx = add_track(&project, seq, TrackType::Subtitle).expect("add subtitle track");
+	let (video_track, subtitle_track) = {
+		let g = lock(&project);
+		(
+			track_ids(&g.graph, seq, TrackType::Video)[video_idx],
+			track_ids(&g.graph, seq, TrackType::Subtitle)[subtitle_idx],
+		)
+	};
+
+	// Empty initially on audio track; video, subtitle, and invalid ids rejected.
+	assert_eq!(track_audio_effects(&project, audio_track).unwrap(), vec![]);
+	assert!(track_audio_effects(&project, video_track).is_err());
+	assert!(track_audio_effects(&project, subtitle_track).is_err());
+	assert!(track_audio_effects(&project, NodeId::INVALID).is_err());
+	assert!(add_track_audio_effect(&project, video_track, VOLUME_AUDIO_EFFECT, 0).is_err());
+	assert!(add_track_audio_effect(&project, subtitle_track, VOLUME_AUDIO_EFFECT, 0).is_err());
+
+	// Add with clamped index, insert at 0, set param, toggle enabled.
+	add_track_audio_effect(&project, audio_track, VOLUME_AUDIO_EFFECT, 99).unwrap();
+	add_track_audio_effect(&project, audio_track, PAN_AUDIO_EFFECT, 0).unwrap();
+	let effects = track_audio_effects(&project, audio_track).unwrap();
+	assert_eq!(effects.len(), 2);
+	assert_eq!(effects[0].type_id, PAN_AUDIO_EFFECT);
+	assert_eq!(effects[1].type_id, VOLUME_AUDIO_EFFECT);
+	assert!(effects[1].enabled);
+
+	set_track_audio_effect_param(&project, audio_track, 1, VOLUME_AUDIO_EFFECT_INPUT, 0.5).unwrap();
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 1, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.5)
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 1, "missing_input"),
+		None
+	);
+
+	// Unrelated TrackBehavior fields (solo/height) must survive effect undo/redo.
+	set_track_solo(&project, audio_track, true).unwrap();
+	set_track_height(&project, audio_track, 123.0);
+
+	// No-op calls must not push undo entries.
+	let count_before_noop = quercus_undo::global::count().unwrap();
+	set_track_audio_effect_enabled(&project, audio_track, 1, true).unwrap();
+	set_track_audio_effect_param(&project, audio_track, 1, VOLUME_AUDIO_EFFECT_INPUT, 0.5).unwrap();
+	assert_eq!(quercus_undo::global::count().unwrap(), count_before_noop);
+
+	// Real toggle and remove push undo entries.
+	set_track_audio_effect_enabled(&project, audio_track, 1, false).unwrap();
+	assert!(!track_audio_effects(&project, audio_track).unwrap()[1].enabled);
+	remove_track_audio_effect(&project, audio_track, 0).unwrap();
+	assert_eq!(track_audio_effects(&project, audio_track).unwrap().len(), 1);
+
+	// Undo remove -> undo disable; solo and height stay intact.
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(track_audio_effects(&project, audio_track).unwrap().len(), 2);
+	assert!(!track_audio_effects(&project, audio_track).unwrap()[1].enabled);
+	quercus_undo::global::undo().unwrap();
+	assert!(track_audio_effects(&project, audio_track).unwrap()[1].enabled);
+	assert_eq!(track_solo(&project, audio_track), Some(true));
+	assert_eq!(track_height(&project, audio_track), Some(123.0));
+
+	// Redo disable and remove.
+	quercus_undo::global::redo().unwrap();
+	assert!(!track_audio_effects(&project, audio_track).unwrap()[1].enabled);
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(track_audio_effects(&project, audio_track).unwrap().len(), 1);
+
+	// Validation: empty, overlong (>= 128 bytes), or NUL-containing type_id;
+	// empty input_id; non-finite value; out-of-range index.
+	assert!(add_track_audio_effect(&project, audio_track, "   ", 0).is_err());
+	let len_128 = "x".repeat(128);
+	assert!(add_track_audio_effect(&project, audio_track, &len_128, 0).is_err());
+	assert!(add_track_audio_effect(&project, audio_track, "bad\0id", 0).is_err());
+	assert!(remove_track_audio_effect(&project, audio_track, 5).is_err());
+	assert!(set_track_audio_effect_enabled(&project, audio_track, 5, true).is_err());
+	assert!(set_track_audio_effect_param(&project, audio_track, 5, "volume_in", 1.0).is_err());
+	assert!(set_track_audio_effect_param(&project, audio_track, 0, "  ", 1.0).is_err());
+	assert!(set_track_audio_effect_param(&project, audio_track, 0, "volume_in", f64::NAN).is_err());
+	assert!(
+		set_track_audio_effect_param(&project, audio_track, 0, "volume_in", f64::INFINITY).is_err()
+	);
+
+	// Trimmed input_id round-trip and 127-byte max type_id boundary.
+	let len_127 = "y".repeat(127);
+	add_track_audio_effect(&project, audio_track, &len_127, 0).unwrap();
+	set_track_audio_effect_param(&project, audio_track, 0, " volume_in ", 0.25).unwrap();
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, " volume_in "),
+		Some(0.25)
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.25)
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, "   "),
+		None
+	);
+
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+pub(crate) fn track_audio_effects_survive_track_remove_undo_redo_and_preserve_clean_modified() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+
+	let (project, seq, audio_track) = project_with_track(TrackType::Audio);
+	let media = std::env::temp_dir().join(format!(
+		"quercus_track_fx_remove_undo_{}.mp4",
+		std::process::id()
+	));
+	quercus_codec::testmedia::write_test_clip(&media, 64, 64, 10, 10).expect("generate test media");
+	let footage = import_footage(&project, &media).expect("import footage");
+	let audio_track_idx = {
+		let g = lock(&project);
+		track_ids(&g.graph, seq, TrackType::Audio)
+			.iter()
+			.position(|&id| id == audio_track)
+			.expect("audio track index")
+	};
+	let clip = place_footage_clip(
+		&project,
+		seq,
+		footage,
+		TrackType::Audio,
+		audio_track_idx,
+		0,
+		10,
+		0,
+	)
+	.expect("place audio clip");
+
+	set_track_muted(&project, audio_track, true).unwrap();
+	set_track_locked(&project, audio_track, true).unwrap();
+	set_track_solo(&project, audio_track, true).unwrap();
+	set_track_height(&project, audio_track, 145.0);
+	add_track_audio_effect(&project, audio_track, VOLUME_AUDIO_EFFECT, 0).unwrap();
+	set_track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT, 0.75)
+		.unwrap();
+
+	// Mark project clean and verify no-op effect calls do not flip `modified`.
+	{
+		let mut g = lock(&project);
+		g.modified = false;
+	}
+	set_track_audio_effect_enabled(&project, audio_track, 0, true).unwrap();
+	set_track_audio_effect_param(&project, audio_track, 0, " volume_in ", 0.75).unwrap();
+	assert!(
+		!lock(&project).modified,
+		"no-op track effect mutations must not mark a clean project modified"
+	);
+
+	// Real effect edit marks modified, then remove_track deletes the track.
+	set_track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT, 0.35)
+		.unwrap();
+	assert!(lock(&project).modified);
+	let expected_blocks = {
+		let g = lock(&project);
+		track_behavior(&g.graph, audio_track)
+			.unwrap()
+			.blocks
+			.clone()
+	};
+	assert!(expected_blocks.contains(&clip));
+
+	remove_track(&project, audio_track).expect("remove audio track");
+	assert!(!lock(&project).graph.is_valid(audio_track));
+
+	// Undo track delete -> original NodeId, effects, blocks, and flags restored.
+	quercus_undo::global::undo().expect("undo remove track");
+	{
+		let g = lock(&project);
+		assert!(g.graph.is_valid(audio_track));
+		let ids = track_ids(&g.graph, seq, TrackType::Audio);
+		assert!(ids.contains(&audio_track));
+		let behavior = track_behavior(&g.graph, audio_track).expect("restored track behavior");
+		assert_eq!(behavior.blocks, expected_blocks);
+		assert!(behavior.muted);
+		assert!(behavior.locked);
+		assert!(behavior.solo);
+		assert_eq!(behavior.height, 145.0);
+		assert_eq!(behavior.audio_effects.len(), 1);
+		assert_eq!(behavior.audio_effects[0].type_id, VOLUME_AUDIO_EFFECT);
+	}
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.35)
+	);
+
+	// Undo effect param edit -> param reverts to 0.75 while flags/blocks stay intact.
+	quercus_undo::global::undo().expect("undo effect param edit");
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.75)
+	);
+	assert_eq!(track_muted(&project, audio_track), Some(true));
+	assert_eq!(track_locked(&project, audio_track), Some(true));
+	assert_eq!(track_solo(&project, audio_track), Some(true));
+	assert_eq!(track_height(&project, audio_track), Some(145.0));
+
+	// Redo effect edit -> param returns to 0.35; redo remove_track -> track deleted again.
+	quercus_undo::global::redo().expect("redo effect param edit");
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.35)
+	);
+	assert!(lock(&project).modified);
+	quercus_undo::global::redo().expect("redo remove track");
+	assert!(!lock(&project).graph.is_valid(audio_track));
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(&media);
+}

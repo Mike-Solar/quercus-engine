@@ -13,7 +13,9 @@ use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
 use quercus_render::audio;
 use quercus_render::eval;
 use quercus_render::manager::RenderManager;
-use quercus_render::ticket::{AudioTicketParams, MontageAudio, MontageClip, TicketPayload};
+use quercus_render::ticket::{
+	AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, TicketPayload,
+};
 use std::ptr;
 use std::sync;
 
@@ -233,19 +235,26 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 ///
 /// # Returns
 ///
-/// One `MontageClip` per overlapping clip in track-list/track/block order,
-/// ready for the mixer in [`render_audio`]; empty when nothing is audible.
-fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<MontageClip> {
+/// `(clips, track_buses)` ready for the mixer in [`render_audio`]; empty when
+/// nothing is audible. A track bus is emitted only for audible tracks that
+/// contribute at least one overlapping clip and carry at least one enabled
+/// track-level audio effect.
+fn audio_montage(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 	let Some(sequence) = project
 		.graph
 		.get(sequence)
 		.and_then(|entry| entry.behavior.as_any())
 		.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
 	else {
-		return Vec::new();
+		return (Vec::new(), Vec::new());
 	};
 	let any_solo = quercus_node::track::any_audio_track_solo(&project.graph, &sequence.track_lists);
 	let mut clips = Vec::new();
+	let mut track_buses = Vec::new();
 	for list_id in &sequence.track_lists {
 		let Some(list) = project
 			.graph
@@ -270,6 +279,7 @@ fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<M
 			if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
 				continue;
 			}
+			let clip_start = clips.len();
 			for block_id in &track.blocks {
 				let Some(clip) = project
 					.graph
@@ -305,9 +315,15 @@ fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<M
 					audio_effects: audio.effects,
 				});
 			}
+			let clip_end = clips.len();
+			if let Some(bus) =
+				AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
+			{
+				track_buses.push(bus);
+			}
 		}
 	}
-	clips
+	(clips, track_buses)
 }
 
 /// Mixes one sequence or footage range. Existing render managers keep their
@@ -333,7 +349,7 @@ fn render_audio_with_clamp(
 	if range.out() <= range.in_() || sample_rate <= 0 || channel_layout == 0 {
 		return Err("invalid audio range or output layout".into());
 	}
-	let (montage, bus_effects) = {
+	let (montage, track_buses, bus_effects) = {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		if guard
 			.graph
@@ -342,8 +358,10 @@ fn render_audio_with_clamp(
 			.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
 			.is_some()
 		{
+			let (montage, track_buses) = audio_montage(&guard, viewer, range);
 			(
-				audio_montage(&guard, viewer, range),
+				montage,
+				track_buses,
 				audio::load_bus_effects(&guard.settings, viewer.identity()),
 			)
 		} else {
@@ -371,6 +389,7 @@ fn render_audio_with_clamp(
 						audio_effects: audio.effects,
 					}],
 					Vec::new(),
+					Vec::new(),
 				)
 			}
 		}
@@ -381,6 +400,7 @@ fn render_audio_with_clamp(
 		sample_rate,
 		channel_layout,
 		montage,
+		track_buses,
 		bus_effects,
 		unclipped,
 	};
@@ -547,6 +567,7 @@ pub(crate) fn render_clip_audio(
 			}],
 			bus_effects: Vec::new(),
 			unclipped: true,
+			..Default::default()
 		};
 		(params, effective_gain)
 	};
@@ -701,6 +722,7 @@ mod tests {
 		let names = || -> Vec<String> {
 			let p = project_ref.lock().unwrap();
 			audio_montage(&p, sequence, range)
+				.0
 				.into_iter()
 				.map(|c| c.filename)
 				.collect()
@@ -737,5 +759,128 @@ mod tests {
 		set_flags(track2, false, false);
 		set_flags(track1, true, true);
 		assert!(names().is_empty());
+	}
+
+	#[test]
+	fn audio_montage_collects_track_buses_and_omits_inactive_tracks() {
+		use quercus_node::block::{
+			AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT,
+			ClipAudioEffect,
+		};
+		use quercus_node::value::NodeValue;
+
+		let (project_ref, sequence, track1, track2) = setup_two_track_project();
+		let range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+
+		let mut vol = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+		vol.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.5));
+		let mut disabled_pan = ClipAudioEffect::new(AUDIO_EFFECT_PAN_TYPE_ID);
+		disabled_pan.enabled = false;
+
+		{
+			let mut p = project_ref.lock().unwrap();
+			let t1 = p
+				.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t1.audio_effects = vec![vol.clone()];
+
+			let t2 = p
+				.graph
+				.get_mut(track2)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t2.audio_effects = vec![disabled_pan];
+		}
+
+		// Both tracks audible: track1 produces a bus covering clip 0..1;
+		// track2 has only a disabled effect so it is omitted from track_buses.
+		{
+			let p = project_ref.lock().unwrap();
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 2);
+			assert_eq!(buses.len(), 1);
+			assert_eq!(buses[0].clip_start, 0);
+			assert_eq!(buses[0].clip_end, 1);
+			assert_eq!(buses[0].effects.len(), 1);
+			assert_eq!(buses[0].effects[0].type_id, AUDIO_EFFECT_VOLUME_TYPE_ID);
+			assert_eq!(
+				buses[0].effects[0].param(AUDIO_VOLUME_INPUT),
+				Some(&NodeValue::Float(0.5))
+			);
+		}
+
+		// Muting track1 drops both its clip and its track bus.
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.muted = true;
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 1);
+			assert_eq!(clips[0].filename, "track2.wav");
+			assert!(buses.is_empty());
+		}
+
+		// Unmute track1, solo track2: track1 is excluded by solo, track2 has
+		// disabled-only effect, so track_buses is empty.
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.muted = false;
+			p.graph
+				.get_mut(track2)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.solo = true;
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 1);
+			assert_eq!(clips[0].filename, "track2.wav");
+			assert!(buses.is_empty());
+		}
+
+		// Querying a range with no overlapping clips produces no track buses.
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track2)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.solo = false;
+			let empty_range = TimeRange::new(Rational::new(10, 1), Rational::new(12, 1));
+			let (clips, buses) = audio_montage(&p, sequence, empty_range);
+			assert!(clips.is_empty());
+			assert!(buses.is_empty());
+		}
 	}
 }

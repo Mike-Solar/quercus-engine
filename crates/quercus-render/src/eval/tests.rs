@@ -2727,6 +2727,482 @@ fn bus_limiter_applies_to_the_mixed_accumulator() {
 	assert_eq!(acc.iter().fold(0.0f32, |peak, x| peak.max(x.abs())), peak);
 }
 
+// ---- Track-level audio effect buses (Issue #49) ----------------------
+
+struct TempWav {
+	path: std::path::PathBuf,
+}
+
+impl TempWav {
+	fn write_mono_f32(tag: &str, rate: u32, samples: &[f32]) -> Self {
+		static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let path = std::env::temp_dir().join(format!(
+			"quercus_track_bus_{}_{}_{}.wav",
+			std::process::id(),
+			n,
+			tag
+		));
+		let channels: u16 = 1;
+		let bits_per_sample: u16 = 32;
+		let byte_rate = rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+		let block_align = channels * (bits_per_sample / 8);
+		let data_len = (samples.len() * 4) as u32;
+		let mut w = Vec::with_capacity(44 + data_len as usize);
+		w.extend_from_slice(b"RIFF");
+		w.extend_from_slice(&(36 + data_len).to_le_bytes());
+		w.extend_from_slice(b"WAVEfmt ");
+		w.extend_from_slice(&16u32.to_le_bytes());
+		w.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+		w.extend_from_slice(&channels.to_le_bytes());
+		w.extend_from_slice(&rate.to_le_bytes());
+		w.extend_from_slice(&byte_rate.to_le_bytes());
+		w.extend_from_slice(&block_align.to_le_bytes());
+		w.extend_from_slice(&bits_per_sample.to_le_bytes());
+		w.extend_from_slice(b"data");
+		w.extend_from_slice(&data_len.to_le_bytes());
+		for &s in samples {
+			w.extend_from_slice(&s.to_le_bytes());
+		}
+		std::fs::write(&path, &w).expect("write temp wav");
+		TempWav { path }
+	}
+
+	fn filename(&self) -> String {
+		self.path.to_string_lossy().into_owned()
+	}
+}
+
+impl Drop for TempWav {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+	}
+}
+
+fn wav_clip(
+	wav: &TempWav,
+	in_time: Rational,
+	out_time: Rational,
+	audio_effects: Vec<crate::ticket::MontageAudioEffect>,
+) -> crate::ticket::MontageClip {
+	crate::ticket::MontageClip {
+		filename: wav.filename(),
+		stream_index: 0,
+		in_time,
+		out_time,
+		media_in: Rational::new(0, 1),
+		gain: 1.0,
+		pan: 0.0,
+		fade_in: Rational::new(0, 1),
+		fade_out: Rational::new(0, 1),
+		effects: Vec::new(),
+		audio_effects,
+	}
+}
+
+#[test]
+fn track_bus_limiter_processes_summed_track_without_affecting_other_tracks() {
+	let rate = 48_000usize;
+	let frames = rate / 10; // 0.1 s = 4800 frames
+	let wav_a = TempWav::write_mono_f32("lim_a", rate as u32, &vec![0.6f32; frames]);
+	let wav_b = TempWav::write_mono_f32("lim_b", rate as u32, &vec![0.8f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 10));
+	let limiter = audio_param_effect(
+		quercus_node::block::AUDIO_EFFECT_LIMITER_TYPE_ID,
+		&[
+			(quercus_node::block::AUDIO_LIMITER_CEILING_INPUT, -6.0),
+			(quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT, 50.0),
+		],
+	);
+	let ceiling = 10f64.powf(-6.0 / 20.0) as f32; // ~0.501187
+
+	// Track 0 has two overlapping 0.6 clips (sum = 1.2) behind a -6 dB track limiter.
+	// Track 1 has one 0.8 clip with no track bus.
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![
+			wav_clip(&wav_a, range.in_(), range.out(), Vec::new()),
+			wav_clip(&wav_a, range.in_(), range.out(), Vec::new()),
+			wav_clip(&wav_b, range.in_(), range.out(), Vec::new()),
+		],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 2,
+			effects: vec![limiter.clone()],
+		}],
+		unclipped: true,
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+
+	// Track 0 summed 1.2 -> limited to ~0.5012. Track 1 stayed 0.8 -> total ~1.3012.
+	// Per-clip limiting would produce 2 * 0.5012 + 0.8 = ~1.8024;
+	// Master-bus limiting would cap the entire sum at ~0.5012.
+	let steady = acc[frames / 2];
+	let expected = ceiling + 0.8;
+	assert!(
+		(steady - expected).abs() < 1e-2,
+		"expected track-limited sum ~{expected}, got {steady}"
+	);
+}
+
+#[test]
+fn track_bus_three_stage_chain_ordering_clip_track_master() {
+	let rate = 48_000usize;
+	let frames = rate / 10;
+	let wav = TempWav::write_mono_f32("order", rate as u32, &vec![0.5f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 10));
+
+	// Stage 1 (Clip): Volume 2.0 -> 0.5 * 2.0 = 1.0
+	// Stage 2 (Track): Limiter at -6 dB (~0.5012) -> caps 1.0 down to ~0.5012
+	// Stage 3 (Master): Volume 0.5 -> ~0.2506
+	// If Track ran before Clip OR Master ran before Track, input to limiter would
+	// be <= 0.5 (< ceiling) and output would be 0.5 instead of ~0.2506.
+	let ceiling = 10f64.powf(-6.0 / 20.0) as f32;
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![wav_clip(
+			&wav,
+			range.in_(),
+			range.out(),
+			vec![volume_effect(2.0)],
+		)],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![audio_param_effect(
+				quercus_node::block::AUDIO_EFFECT_LIMITER_TYPE_ID,
+				&[
+					(quercus_node::block::AUDIO_LIMITER_CEILING_INPUT, -6.0),
+					(quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT, 50.0),
+				],
+			)],
+		}],
+		bus_effects: vec![volume_effect(0.5)],
+		unclipped: true,
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+
+	let steady = acc[frames / 2];
+	let expected = ceiling * 0.5;
+	assert!(
+		(steady - expected).abs() < 1e-2,
+		"expected Clip->Track->Master output ~{expected}, got {steady}"
+	);
+}
+
+#[test]
+fn track_bus_disabled_and_unknown_effects_are_bypassed() {
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let wav = TempWav::write_mono_f32("bypass", rate as u32, &vec![0.4f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	let mut disabled_vol = volume_effect(0.1);
+	disabled_vol.enabled = false;
+	let unknown = crate::ticket::MontageAudioEffect {
+		type_id: "com.example.unknown.trackfx".into(),
+		enabled: true,
+		params: Vec::new(),
+	};
+
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![wav_clip(&wav, range.in_(), range.out(), Vec::new())],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![disabled_vol, unknown],
+		}],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+	let steady = acc[frames / 2];
+	assert!(
+		(steady - 0.4).abs() < 1e-4,
+		"disabled + unknown track effects should bypass cleanly, got {steady}"
+	);
+}
+
+#[test]
+fn track_bus_ducking_uses_prior_tracks_in_acc_as_sidechain() {
+	let rate = 48_000usize;
+	let frames = rate / 2; // 0.5 s = 24000 frames
+	let mut dialogue_samples = vec![0.0f32; frames];
+	for s in &mut dialogue_samples[..frames / 2] {
+		*s = 0.5;
+	}
+	let dialogue = TempWav::write_mono_f32("duck_dlg", rate as u32, &dialogue_samples);
+	let music = TempWav::write_mono_f32("duck_mus", rate as u32, &vec![0.4f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 2));
+
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![
+			wav_clip(&dialogue, range.in_(), range.out(), Vec::new()),
+			wav_clip(&music, range.in_(), range.out(), Vec::new()),
+		],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 1,
+			clip_end: 2,
+			effects: vec![audio_param_effect(
+				quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID,
+				&[
+					(quercus_node::block::AUDIO_DUCKING_THRESHOLD_INPUT, -30.0),
+					(quercus_node::block::AUDIO_DUCKING_AMOUNT_INPUT, -12.0),
+					(quercus_node::block::AUDIO_DUCKING_ATTACK_INPUT, 1.0),
+					(quercus_node::block::AUDIO_DUCKING_RELEASE_INPUT, 20.0),
+				],
+			)],
+		}],
+		unclipped: true,
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+
+	// First half: dialogue (0.5) + ducked music (~0.10) => ~0.60 (well below 0.90).
+	let during_music = acc[frames / 4] - 0.5;
+	let after_music = acc[frames - 1];
+	assert!(
+		during_music < 0.16,
+		"track-level ducking must attenuate music during dialogue, got music={during_music}"
+	);
+	assert!(
+		after_music > 0.35,
+		"track-level ducking must recover after dialogue ends, got {after_music}"
+	);
+}
+
+#[test]
+fn track_bus_defensive_bounds_out_of_bounds_and_overlapping() {
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let wav = TempWav::write_mono_f32("bounds", rate as u32, &vec![0.2f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![
+			wav_clip(&wav, range.in_(), range.out(), Vec::new()),
+			wav_clip(&wav, range.in_(), range.out(), Vec::new()),
+		],
+		track_buses: vec![
+			// Out-of-bounds
+			crate::ticket::AudioTrackBus {
+				clip_start: 10,
+				clip_end: 20,
+				effects: vec![volume_effect(2.0)],
+			},
+			// Inverted / empty
+			crate::ticket::AudioTrackBus {
+				clip_start: 2,
+				clip_end: 0,
+				effects: vec![volume_effect(2.0)],
+			},
+			// Overlapping buses (0..2 and 1..5): clip 1 must never be mixed twice.
+			crate::ticket::AudioTrackBus {
+				clip_start: 1,
+				clip_end: 5,
+				effects: vec![volume_effect(0.5)],
+			},
+			crate::ticket::AudioTrackBus {
+				clip_start: 0,
+				clip_end: 2,
+				effects: vec![volume_effect(0.5)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+
+	// (0.2 + 0.2) * 0.5 = 0.2; if clip 1 were mixed twice it would be ~0.3.
+	let steady = acc[frames / 2];
+	assert!(
+		(steady - 0.2).abs() < 1e-4,
+		"overlapping/oob track_buses must not panic or double-mix, got {steady}"
+	);
+}
+
+#[test]
+fn track_bus_dual_active_non_overlapping_reuses_buffer_without_bleed() {
+	let rate = 48_000usize;
+	let total_frames = rate / 10; // 0.1 s
+	let half = total_frames / 2; // 0.05 s
+	let wav_a = TempWav::write_mono_f32("dual_a", rate as u32, &vec![0.4f32; half]);
+	let wav_b = TempWav::write_mono_f32("dual_b", rate as u32, &vec![0.2f32; half]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 10));
+
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![
+			wav_clip(
+				&wav_a,
+				Rational::new(0, 1),
+				Rational::new(1, 20),
+				Vec::new(),
+			),
+			wav_clip(
+				&wav_b,
+				Rational::new(1, 20),
+				Rational::new(1, 10),
+				Vec::new(),
+			),
+		],
+		track_buses: vec![
+			crate::ticket::AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![volume_effect(0.5)],
+			},
+			crate::ticket::AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![volume_effect(0.5)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; total_frames];
+	mix_audio_montage(&params, rate as i32, 1, total_frames, &mut acc).unwrap();
+
+	// Track 0 in [0, 0.05s): 0.4 * 0.5 = 0.2. Without `track_buf.fill(0.0)`,
+	// Track 1 would re-process Track 0's samples and bleed +0.1 into the first half.
+	let first_half = acc[half / 2];
+	let second_half = acc[half + half / 2];
+	assert!(
+		(first_half - 0.2).abs() < 1e-4,
+		"Track 0 must not bleed into Track 1 reuse, expected 0.2 got {first_half}"
+	);
+	assert!(
+		(second_half - 0.1).abs() < 1e-4,
+		"Track 1 must be 0.2 * 0.5 = 0.1, got {second_half}"
+	);
+}
+
+#[test]
+fn track_bus_clips_outside_range_produce_exact_silence() {
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let wav = TempWav::write_mono_f32("out_of_range", rate as u32, &vec![0.5f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	let params = crate::ticket::AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![wav_clip(
+			&wav,
+			Rational::new(1, 1),
+			Rational::new(2, 1),
+			Vec::new(),
+		)],
+		track_buses: vec![crate::ticket::AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![volume_effect(2.0)],
+		}],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+	assert!(
+		acc.iter().all(|&s| s == 0.0),
+		"active track bus with all clips outside range must stay exact 0.0"
+	);
+}
+
+#[test]
+fn mix_audio_montage_sanitizes_non_finite_extreme_gain_and_overflow_in_both_modes() {
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let wav = TempWav::write_mono_f32("extreme_gain", rate as u32, &vec![0.5f32; frames]);
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	for unclipped in [false, true] {
+		// Case 1: extreme finite gain (1e308) overflows f32 in the Volume kernel.
+		let extreme = crate::ticket::AudioTicketParams {
+			viewer: 1,
+			range,
+			sample_rate: rate as i32,
+			channel_layout: 0x4,
+			montage: vec![wav_clip(&wav, range.in_(), range.out(), Vec::new())],
+			track_buses: vec![crate::ticket::AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![volume_effect(1e308)],
+			}],
+			unclipped,
+			..Default::default()
+		};
+		let mut acc = vec![0.0f32; frames];
+		mix_audio_montage(&extreme, rate as i32, 1, frames, &mut acc).unwrap();
+		assert!(
+			acc.iter().all(|&s| s.is_finite() && s == 0.0),
+			"extreme finite gain must sanitize to finite 0.0 (unclipped={unclipped})"
+		);
+
+		// Case 2: opposite-sign tracks whose finite per-clip outputs sum to +inf
+		// and -inf in `acc`, producing NaN without final sanitization.
+		let overflow_nan = crate::ticket::AudioTicketParams {
+			viewer: 1,
+			range,
+			sample_rate: rate as i32,
+			channel_layout: 0x4,
+			montage: vec![
+				wav_clip(&wav, range.in_(), range.out(), vec![volume_effect(5e38)]),
+				wav_clip(&wav, range.in_(), range.out(), vec![volume_effect(5e38)]),
+				wav_clip(&wav, range.in_(), range.out(), vec![volume_effect(-5e38)]),
+				wav_clip(&wav, range.in_(), range.out(), vec![volume_effect(-5e38)]),
+			],
+			track_buses: vec![
+				crate::ticket::AudioTrackBus {
+					clip_start: 0,
+					clip_end: 2,
+					effects: vec![volume_effect(1.0)],
+				},
+				crate::ticket::AudioTrackBus {
+					clip_start: 2,
+					clip_end: 4,
+					effects: vec![volume_effect(1.0)],
+				},
+			],
+			unclipped,
+			..Default::default()
+		};
+		let mut acc = vec![0.0f32; frames];
+		mix_audio_montage(&overflow_nan, rate as i32, 1, frames, &mut acc).unwrap();
+		assert!(
+			acc.iter().all(|&s| s.is_finite() && s == 0.0),
+			"opposite-sign overflow must sanitize NaN to finite 0.0 (unclipped={unclipped})"
+		);
+	}
+}
+
 #[test]
 fn scale_rgba_f32_bilinear_scales_and_clamps_alpha() {
 	let src_w = 2i32;
