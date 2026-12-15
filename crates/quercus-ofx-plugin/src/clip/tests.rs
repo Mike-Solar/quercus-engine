@@ -186,6 +186,48 @@ fn fetch_image_rejects_region_and_unusable_input() {
 	));
 }
 
+#[test]
+fn fetch_image_uses_time_keyed_frames() {
+	let c = test_clip("Source");
+	c.set_input_frames(
+		[
+			(
+				1.0,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.25)),
+			),
+			(
+				1.25,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.5)),
+			),
+			(
+				1.5,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.75)),
+			),
+		],
+		24.0,
+		1.25,
+	);
+	let previous = c
+		.fetch_image(1.0, RenderScale { x: 1.0, y: 1.0 }, None)
+		.unwrap();
+	assert_eq!(samples(&previous)[0], 0.25);
+	let next = c
+		.fetch_image(1.5, RenderScale { x: 1.0, y: 1.0 }, None)
+		.unwrap();
+	assert_eq!(samples(&next)[0], 0.75);
+	assert!(matches!(
+		c.fetch_image(2.0, RenderScale { x: 1.0, y: 1.0 }, None),
+		Err(crate::error::Error::NotFound)
+	));
+	let range = c.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (24.0, 36.0));
+	c.clear_input_frames();
+	assert!(matches!(
+		c.frame_range(),
+		Err(crate::error::Error::NotFound)
+	));
+}
+
 /// fetch_image: all four input conversion paths U8/U16/F16/F32 plus NaN/Inf
 /// scrubbing.
 #[test]
@@ -443,13 +485,12 @@ fn store_output_image_gpu_upload() {
 	));
 }
 
-/// frame_range: explicitly unsupported in phase 1 (the renderer bridge is
-/// pending).
+/// frame_range: an empty clip has no available time domain.
 #[test]
-fn frame_range_is_unsupported() {
+fn frame_range_is_not_found_without_frames() {
 	let c = test_clip("Source");
 	assert!(matches!(
 		c.frame_range(),
-		Err(crate::error::Error::Failed(_))
+		Err(crate::error::Error::NotFound)
 	));
 }

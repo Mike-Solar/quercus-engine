@@ -87,6 +87,10 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Additional input textures keyed by clip name and OFX time in seconds.
+	pub temporal_inputs: Vec<(String, f64, Texture)>,
+	/// Project frame rate used by GetFramesNeeded and clip time domains.
+	pub frame_rate: f64,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
@@ -109,6 +113,8 @@ impl Default for RenderJob {
 			src: None,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+			frame_rate: 24.0,
 			values: Vec::new(),
 			animations: Vec::new(),
 			renderer: None,
@@ -163,6 +169,18 @@ impl<'a> AnimationSnapshotGuard<'a> {
 			saved.push((param, prev_override, prev_anim));
 		}
 		Self { saved }
+	}
+}
+
+struct InputFramesGuard<'a> {
+	clips: &'a [Box<crate::clip::ClipInstance>],
+}
+
+impl Drop for InputFramesGuard<'_> {
+	fn drop(&mut self) {
+		for clip in self.clips {
+			clip.clear_input_frames();
+		}
 	}
 }
 
@@ -351,6 +369,31 @@ pub fn render_frame(
 	render_frame_locked(inst, job)
 }
 
+/// Runs GetFramesNeeded with the same parameter snapshot used for rendering.
+pub(crate) fn frames_needed_for_job(
+	inst: &Instance,
+	values: &[(String, crate::node::Value)],
+	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
+	time: f64,
+	frame_rate: f64,
+) -> crate::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
+	apply_param_overrides(inst, values);
+	Ok(inst
+		.get_frames_needed(time, frame_rate)?
+		.into_iter()
+		.map(|(clip, ranges)| {
+			(
+				clip,
+				ranges
+					.into_iter()
+					.map(|range| (range.min, range.max))
+					.collect(),
+			)
+		})
+		.collect())
+}
+
 pub(crate) fn render_frame_locked(
 	inst: &Instance,
 	job: &RenderJob,
@@ -443,16 +486,60 @@ pub(crate) fn render_frame_locked(
 		if clip.name == "Output" {
 			continue;
 		}
-		if let Some(tex) = pick_input(&clip.name, job) {
-			if usable(&tex) {
-				clip.set_input_texture(Some(tex), job.time);
+		let current = pick_input(&clip.name, job).filter(|tex| usable(tex));
+		let mut frames = Vec::new();
+		if let Some(texture) = current {
+			frames.push((job.time, texture));
+		}
+		frames.extend(
+			job.temporal_inputs
+				.iter()
+				.filter(|(name, _, texture)| name == &clip.name && usable(texture))
+				.map(|(_, time, texture)| (*time, texture.clone())),
+		);
+		clip.set_input_frames(frames, job.frame_rate, job.time);
+	}
+	let _input_frames = InputFramesGuard { clips: &inst.clips };
+
+	// Install render-time keyframe snapshots before any plugin actions
+	// (getFramesNeeded, getClipPreferences, getRoI, isIdentity, render) and
+	// restore on drop.
+	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+	apply_param_overrides(inst, &job.values);
+
+	// Fetching an image outside the ranges requested here is an explicit error;
+	// missing frames in a requested range are a job construction error, never a
+	// silent substitution of the current frame.
+	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.frame_rate)? {
+		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
+			continue;
+		};
+		if !matches!(
+			clip.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+			Some(crate::property::Value::Int(1))
+		) {
+			continue;
+		}
+		let mut frame_count = 0_usize;
+		for range in ranges {
+			let first = range.min.ceil() as i64;
+			let last = range.max.floor() as i64;
+			for frame in first..=last {
+				frame_count += 1;
+				if frame_count > 256 {
+					return Err(Error::Failed(format!(
+						"GetFramesNeeded requested more than 256 frames for {clip_name}"
+					)));
+				}
+				let time = frame as f64 / job.frame_rate;
+				if !clip.has_input_time(time) {
+					return Err(Error::Failed(format!(
+						"missing input frame {frame} for clip {clip_name} (time {time})"
+					)));
+				}
 			}
 		}
 	}
-
-	// Install render-time keyframe snapshots before any plugin actions
-	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
-	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
@@ -525,9 +612,6 @@ pub(crate) fn render_frame_locked(
 		passthrough(inst, &clip_name, t, &mut dst)?;
 		return Ok((dst, zip_rois(inst, &rois)));
 	}
-
-	// 10. Parameter overrides (pluginrenderer.cpp:1729-1731 + 132-290).
-	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
 	let mut cuda_error = None;

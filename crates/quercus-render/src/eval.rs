@@ -162,6 +162,10 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
+		/// Additional clip input textures by OFX time in seconds.
+		temporal_inputs: Vec<(String, f64, Texture)>,
+		/// Project frame rate for GetFramesNeeded and clip time domains.
+		frame_rate: f64,
 		/// Param overrides: input id -> node value (the tagged values
 		/// captured at evaluation time).
 		values: Vec<(String, NodeValue)>,
@@ -172,6 +176,8 @@ pub enum JobSpec {
 
 /// The hooks implementation handed to the quercusnode traverser.
 pub struct RenderEvalHooks {
+	/// Project frame rate used when expanding temporal input ranges.
+	pub frame_rate: f64,
 	/// Cache usage toggle (C++ use_cache).
 	pub use_cache: bool,
 	/// Active ticket identity (for cancellation polling).
@@ -222,6 +228,34 @@ pub struct PluginJobRequest<'a> {
 /// texture. Implemented by the quercusplugin crate on top of its render
 /// driver.
 pub type PluginExecutor = dyn Fn(&PluginJobRequest<'_>) -> Result<Texture> + Send + Sync;
+
+/// Temporal planner installed by quercusplugin. It runs GetFramesNeeded and
+/// returns `(clip, [(first frame, last frame)])` in OFX frame units.
+pub type PluginFramesNeeded =
+	dyn Fn(&PluginJobPayload, f64) -> Result<Vec<(String, Vec<(f64, f64)>)>> + Send + Sync;
+
+static PLUGIN_FRAMES_NEEDED: std::sync::OnceLock<
+	std::sync::Mutex<Option<Arc<PluginFramesNeeded>>>,
+> = std::sync::OnceLock::new();
+
+fn frames_needed_slot() -> &'static std::sync::Mutex<Option<Arc<PluginFramesNeeded>>> {
+	PLUGIN_FRAMES_NEEDED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Installs the GetFramesNeeded planner used by graph evaluation.
+pub fn set_plugin_frames_needed(planner: Option<Arc<PluginFramesNeeded>>) {
+	*frames_needed_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = planner;
+}
+
+/// Returns the installed GetFramesNeeded planner.
+pub fn plugin_frames_needed() -> Option<Arc<PluginFramesNeeded>> {
+	frames_needed_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clone()
+}
 
 static PLUGIN_EXECUTOR: std::sync::OnceLock<std::sync::Mutex<Option<Arc<PluginExecutor>>>> =
 	std::sync::OnceLock::new();
@@ -382,18 +416,30 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 
 	fn resolve(
 		&mut self,
+		_node: quercus_node::id::NodeId,
+		_row: &NodeValueRow,
+		table: &mut NodeValueTable,
+	) {
+		let mut in_flight = HashSet::new();
+		for (_, value, _) in &mut table.rows {
+			self.resolve_value(value, 0, &mut in_flight);
+		}
+	}
+
+	fn resolve_in_graph(
+		&mut self,
+		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
 		_row: &NodeValueRow,
 		table: &mut NodeValueTable,
 	) {
-		let _ = node;
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
-			self.resolve_value(value, 0, &mut in_flight);
+			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node)));
 		}
 	}
 }
@@ -1890,7 +1936,7 @@ pub fn render_graph_frame(
 	// frame last), then each track's blocks. The plan holds plain ids so
 	// the evaluation pass below can borrow the graph mutably for an
 	// adjustment sweep's temporary source node.
-	let (steps, sequence_size) = {
+	let (steps, sequence_size, frame_rate) = {
 		let graph = &project_guard.graph;
 		let entry = graph.get(viewer).ok_or(Error::NotFound)?;
 		let sequence = entry
@@ -2041,11 +2087,18 @@ pub fn render_graph_frame(
 			.video_params
 			.first()
 			.map(|p| (p.width.max(1), p.height.max(1)));
-		(steps, sequence_size)
+		let frame_rate = sequence
+			.video_params
+			.first()
+			.map(|p| p.frame_rate.to_f64())
+			.filter(|rate| rate.is_finite() && *rate > 0.0)
+			.unwrap_or(24.0);
+		(steps, sequence_size, frame_rate)
 	};
 
 	let mut traverser = quercus_node::traverser::Traverser::new();
 	let mut hooks = RenderEvalHooks::new();
+	hooks.frame_rate = frame_rate;
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and
@@ -3118,6 +3171,8 @@ fn apply_montage_effect(
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: effect.params.clone(),
 		animations: Vec::new(),
 	};

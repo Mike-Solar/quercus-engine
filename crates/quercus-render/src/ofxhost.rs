@@ -164,7 +164,8 @@ struct HostJobFrames {
 	type_id: String,
 	time: f64,
 	effect_input_id: String,
-	inputs: Vec<(String, Frame)>,
+	inputs: Vec<(String, Option<f64>, Frame)>,
+	frame_rate: f64,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
 	src: Option<Frame>,
@@ -176,7 +177,7 @@ impl HostJobFrames {
 	fn max_bytes(&self) -> usize {
 		self.inputs
 			.iter()
-			.map(|(_, f)| f.data.len())
+			.map(|(_, _, f)| f.data.len())
 			.chain(self.src.iter().map(|f| f.data.len()))
 			.max()
 			.unwrap_or(0)
@@ -350,7 +351,7 @@ impl OfxHost {
 			.ok_or_else(|| SubmitError::Died("OFX host has no stdin".to_string()))?;
 
 		let mut inputs = Vec::with_capacity(frames.inputs.len());
-		for (name, frame) in &frames.inputs {
+		for (name, time, frame) in &frames.inputs {
 			let slot = match write_input_frame(&input, frame) {
 				Ok(slot) => slot,
 				Err(err) => return Err(SubmitError::Failed(err)),
@@ -358,6 +359,7 @@ impl OfxHost {
 			inputs.push(OfxInputRef {
 				name: name.clone(),
 				slot,
+				time: *time,
 			});
 		}
 		let src_slot = match &frames.src {
@@ -373,6 +375,7 @@ impl OfxHost {
 			time: frames.time,
 			effect_input_id: frames.effect_input_id.clone(),
 			inputs,
+			frame_rate: Some(frames.frame_rate),
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
 			src_slot,
@@ -406,6 +409,8 @@ impl OfxHost {
 			time,
 			effect_input_id,
 			inputs,
+			temporal_inputs,
+			frame_rate,
 			values,
 			animations,
 			..
@@ -415,7 +420,13 @@ impl OfxHost {
 		};
 		let frames = inputs
 			.iter()
-			.map(|(name, texture)| Ok((name.clone(), texture.to_frame()?)))
+			.map(|(name, texture)| (name, None, texture))
+			.chain(
+				temporal_inputs
+					.iter()
+					.map(|(name, time, texture)| (name, Some(*time), texture)),
+			)
+			.map(|(name, time, texture)| Ok((name.clone(), time, texture.to_frame()?)))
 			.collect::<Result<Vec<_>>>()?;
 		// A dummy source mirrors the in-process executor's rejection (the
 		// host receives no src and fails the job the same way).
@@ -442,6 +453,7 @@ impl OfxHost {
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
 			inputs: frames,
+			frame_rate: *frame_rate,
 			src,
 			values,
 			animations,
@@ -795,6 +807,8 @@ mod tests {
 			time: 0.0,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+			frame_rate: 24.0,
 			values: Vec::new(),
 			animations: Vec::new(),
 		}
@@ -853,6 +867,8 @@ mod tests {
 			time: 1.0,
 			effect_input_id: Some("Source".into()),
 			inputs: vec![("Source".to_string(), source.clone())],
+			temporal_inputs: vec![("Source".to_string(), 0.5, source.clone())],
+			frame_rate: 24.0,
 			values: vec![(
 				"gain".to_string(),
 				quercus_node::value::NodeValue::Float(0.5),
@@ -863,9 +879,10 @@ mod tests {
 		assert!(frames.src.is_some(), "a real source is sent separately");
 		assert_eq!(frames.src.as_ref().unwrap().data[0], 0x7F);
 		assert_eq!(frames.effect_input_id, "Source");
-		assert_eq!(frames.inputs.len(), 1);
-		assert_eq!(frames.inputs[0].1.data[0], 0x7F);
-		assert_eq!(frames.input_slots(), 2, "named clip + source");
+		assert_eq!(frames.inputs[1].1, Some(0.5));
+		assert_eq!(frames.inputs.len(), 2);
+		assert_eq!(frames.inputs[0].2.data[0], 0x7F);
+		assert_eq!(frames.input_slots(), 3, "named clips + source");
 		assert_eq!(
 			frames.values,
 			vec![WireEffectParam {

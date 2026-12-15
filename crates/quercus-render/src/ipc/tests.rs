@@ -81,12 +81,20 @@ fn ofx_job_wire_roundtrip() {
 			OfxInputRef {
 				name: "Source".into(),
 				slot: 3,
+				time: None,
 			},
 			OfxInputRef {
 				name: "Background".into(),
 				slot: 4,
+				time: None,
+			},
+			OfxInputRef {
+				name: "Source".into(),
+				slot: 5,
+				time: Some(23.0 / 24.0),
 			},
 		],
+		frame_rate: Some(24.0),
 		values: vec![WireEffectParam {
 			input: "gain".into(),
 			value: WireNodeValue::Float(0.25),
@@ -100,6 +108,8 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(value["type_id"], "org.quercus.test-plugin");
 	assert_eq!(value["inputs"][0]["name"], "Source");
 	assert_eq!(value["inputs"][0]["slot"], 3);
+	assert_eq!(value["inputs"][2]["time"], 23.0 / 24.0);
+	assert_eq!(value["frame_rate"], 24.0);
 	assert_eq!(value["values"][0]["input"], "gain");
 	assert_eq!(value["src_slot"], 3);
 
@@ -113,6 +123,7 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(bare.src_slot, None);
 	assert!(bare.inputs.is_empty());
 	assert!(bare.values.is_empty());
+	assert_eq!(bare.frame_rate, None);
 }
 
 #[test]
@@ -1174,6 +1185,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
+		frame_rate: Some(24.0),
 		src_slot: Some(0),
 	};
 	let val = msg.to_json();

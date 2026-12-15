@@ -387,9 +387,17 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	};
 
 	let mut inputs = Vec::with_capacity(job.inputs.len());
+	let mut temporal_inputs = Vec::new();
 	for input in &job.inputs {
 		match read_input_frame(&pools.input, input.slot) {
-			Ok(frame) => inputs.push((input.name.clone(), Texture::wrap_frame(frame))),
+			Ok(frame) => {
+				let texture = Texture::wrap_frame(frame);
+				if let Some(time) = input.time {
+					temporal_inputs.push((input.name.clone(), time, texture));
+				} else {
+					inputs.push((input.name.clone(), texture));
+				}
+			}
 			Err(err) => return fail(err),
 		}
 	}
@@ -432,6 +440,8 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			Some(job.effect_input_id.clone())
 		},
 		inputs,
+		temporal_inputs,
+		frame_rate: job.frame_rate.unwrap_or(24.0),
 		values: job
 			.values
 			.iter()

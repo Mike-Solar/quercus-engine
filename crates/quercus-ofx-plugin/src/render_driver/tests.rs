@@ -328,6 +328,8 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		src,
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: Vec::new(),
 		animations: Vec::new(),
 		renderer: None,
@@ -1223,15 +1225,15 @@ fn render_frame_propagates_render_failure() {
 	}
 }
 
-/// render_frame: isIdentity hit → passthrough the referenced input clip's
-/// frame; a reference to an unknown clip → explicit failure.
+/// render_frame: same-time isIdentity hit → passthrough the referenced input
+/// clip's frame; a reference to an unknown clip → explicit failure.
 #[test]
 fn render_frame_identity_passthrough() {
 	let inst = make_instance(
 		vec![],
 		vec![
 			("test.identity_clip", Value::String(cs("Source"))),
-			("test.identity_time", Value::Double(7.0)),
+			("test.identity_time", Value::Double(0.0)),
 		],
 		&["Source", "Output"],
 		vec![],

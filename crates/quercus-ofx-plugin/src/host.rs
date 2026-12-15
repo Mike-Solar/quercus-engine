@@ -637,6 +637,8 @@ pub(crate) const ACTION_DESTROY_INSTANCE: &str = "OfxActionDestroyInstance";
 pub(crate) const ACTION_DESCRIBE_IN_CONTEXT: &str = "OfxImageEffectActionDescribeInContext";
 /// kOfxImageEffectActionGetClipPreferences.
 pub(crate) const ACTION_GET_CLIP_PREFERENCES: &str = "OfxImageEffectActionGetClipPreferences";
+/// kOfxImageEffectActionGetFramesNeeded.
+pub(crate) const ACTION_GET_FRAMES_NEEDED: &str = "OfxImageEffectActionGetFramesNeeded";
 /// kOfxImageEffectActionGetRegionOfDefinition.
 pub(crate) const ACTION_GET_ROD: &str = "OfxImageEffectActionGetRegionOfDefinition";
 /// kOfxImageEffectActionGetRegionsOfInterest.
@@ -2045,10 +2047,7 @@ fn init_host_props(props: &PropertySet) {
 	props.set_one("OfxParamHostPropSupportsCustomAnimation", Value::Int(0));
 	// Host support for custom interacts (viewer overlays).
 	props.set_one("OfxParamHostPropSupportsCustomInteract", Value::Int(1));
-	// Capability declaration (ofxImageEffect.h host property set; the ofxs
-	// support library reads it into ImageEffectHostDescription at load time;
-	// with temporalClipAccess etc. at 0 a whole class of plugins —
-	// Retime/FrameHold/TimeOffset/SlitScan — refuses to load right there).
+	// Input frames are cached by time and GetFramesNeeded is honoured (#32).
 	props.set_one("OfxImageEffectPropTemporalClipAccess", Value::Int(1));
 	props.set_one("OfxImageEffectPropSupportsMultiResolution", Value::Int(1));
 	props.set_one("OfxImageEffectPropSupportsTiles", Value::Int(1));

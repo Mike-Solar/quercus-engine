@@ -227,6 +227,8 @@ fn plugin_spec() -> JobSpec {
 		time: 0.5,
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: Vec::new(),
 		animations: Vec::new(),
 	}

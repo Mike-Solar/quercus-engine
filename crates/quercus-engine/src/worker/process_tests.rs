@@ -125,6 +125,8 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		time: 0.0,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: Vec::new(),
 		animations: Vec::new(),
 	}
@@ -136,6 +138,56 @@ fn first_pixel(frame: &quercus_core::texture::Frame) -> [f32; 4] {
 		*value = f32::from_le_bytes(frame.data[i * 4..i * 4 + 4].try_into().unwrap());
 	}
 	out
+}
+
+#[test]
+fn host_honours_temporal_input_times() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("temporal").expect("the bundled test plugin must exist");
+	let client = host(bin, &dir, Vec::new(), 3);
+	let solid = |time: f64, level: f32| {
+		let mut frame =
+			generate_frame(Rational::from_double(time), (2, 2), PixelFormat::F32).unwrap();
+		for pixel in frame.data.chunks_exact_mut(16) {
+			for (channel, value) in pixel.chunks_exact_mut(4).zip([level, level, level, 1.0]) {
+				channel.copy_from_slice(&value.to_le_bytes());
+			}
+		}
+		Texture::wrap_frame(frame)
+	};
+	let current = solid(1.0, 0.5);
+	let spec = JobSpec::Plugin {
+		instance: 0,
+		type_id: "org.quercus.test-plugin.temporal".into(),
+		time: 1.0,
+		effect_input_id: Some("Source".into()),
+		inputs: vec![("Source".into(), current.clone())],
+		temporal_inputs: vec![
+			(
+				"Source".into(),
+				1.0 - 1.0 / 24.0,
+				solid(1.0 - 1.0 / 24.0, 0.25),
+			),
+			(
+				"Source".into(),
+				1.0 + 1.0 / 24.0,
+				solid(1.0 + 1.0 / 24.0, 0.75),
+			),
+		],
+		frame_rate: 24.0,
+		values: Vec::new(),
+		animations: Vec::new(),
+	};
+	let output = client
+		.submit(&spec, &current)
+		.expect("worker renders previous and next input frames");
+	assert_eq!(first_pixel(&output), [0.625, 0.625, 0.625, 1.0]);
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -237,6 +289,8 @@ fn host_cancels_an_in_flight_slow_render() {
 		time: 0.0,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: Vec::new(),
 		animations: Vec::new(),
 	};

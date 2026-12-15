@@ -215,6 +215,8 @@ fn render_real_plugin_smoke(identifier: &str) {
 		time: 0.0,
 		effect_input_id: Some("Source".to_string()),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+		frame_rate: 24.0,
 		values: Vec::new(),
 		animations: Vec::new(),
 	};
@@ -1322,6 +1324,8 @@ fn execute_plugin_job_spec_and_source_branches() {
 			time: 0.0,
 			effect_input_id: Some(SOURCE_CLIP.to_string()),
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+			frame_rate: 24.0,
 			values,
 			animations: Vec::new(),
 		}

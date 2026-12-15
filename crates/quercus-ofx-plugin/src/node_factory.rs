@@ -1085,6 +1085,33 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 /// * `Error::Failed`: the instance is not registered (already released), the
 ///   input is a dummy, output frame allocation fails, or the plugin render
 ///   fails.
+fn plugin_frames_needed(
+	payload: &quercus_node::nodes::plugin::PluginJobPayload,
+	frame_rate: f64,
+) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let inst = instance_from_id(payload.instance.0)
+		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
+	let mut values = Vec::new();
+	for (key, value) in payload.values.iter() {
+		if let Some(value) = crate::node::Value::from_node_value(value) {
+			values.push((key.clone(), value));
+		}
+	}
+	let _sequence_lock = inst
+		.value
+		.render_lock
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	crate::render_driver::frames_needed_for_job(
+		&inst.value,
+		&values,
+		&payload.animations,
+		payload.time.to_f64(),
+		frame_rate,
+	)
+	.map_err(|error| quercus_render::error::Error::Failed(error.to_string()))
+}
+
 fn execute_plugin_job(
 	req: &quercus_render::eval::PluginJobRequest<'_>,
 ) -> quercus_render::error::Result<quercus_core::texture::Texture> {
@@ -1096,6 +1123,8 @@ fn execute_plugin_job(
 		time,
 		effect_input_id,
 		inputs,
+		temporal_inputs,
+		frame_rate,
 		values,
 		animations,
 	} = req.spec
@@ -1191,6 +1220,8 @@ fn execute_plugin_job(
 		src: Some(req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
+		temporal_inputs: temporal_inputs.clone(),
+		frame_rate: *frame_rate,
 		values: pod_values,
 		animations: animations.clone(),
 		// GL render path: OpenGL-only plugins (CImg suite) return
@@ -1287,6 +1318,7 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
+		quercus_render::eval::set_plugin_frames_needed(Some(Arc::new(plugin_frames_needed)));
 		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {
