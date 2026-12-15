@@ -506,8 +506,8 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 					.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 				{
 					use quercus_core::backend::{
-						PackParams, PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-						PACK_TRANSFER_SRGB,
+						PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
+						PACK_TRANSFER_SRGB, PackParams,
 					};
 					let params = PackParams {
 						matrix: quercus_core::colormath::rgb_to_rgb_matrix(

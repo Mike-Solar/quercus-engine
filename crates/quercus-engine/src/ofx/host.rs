@@ -9,7 +9,7 @@ use quercus_node::project::Project;
 use quercus_ofx_plugin::property;
 use quercus_render::procpool;
 use std::collections::HashSet;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -4005,9 +4005,11 @@ mod persist_tests {
 		let (p, pl) = arg(&path_string);
 		assert!(unsafe { quercus_project_save(project, p, pl) });
 		assert_eq!(sync_count(), 1, "path save must sync exactly once");
-		assert!(std::fs::read_to_string(&path)
-			.unwrap()
-			.contains("synced-private-data"));
+		assert!(
+			std::fs::read_to_string(&path)
+				.unwrap()
+				.contains("synced-private-data")
+		);
 
 		let len = unsafe { quercus_project_save_to_bytes(project, std::ptr::null_mut(), 0) };
 		assert!(len > 0);
@@ -4018,16 +4020,20 @@ mod persist_tests {
 			len
 		);
 		assert_eq!(sync_count(), 3, "each bytes serialization syncs once");
-		assert!(String::from_utf8(bytes)
-			.unwrap()
-			.contains("synced-private-data"));
+		assert!(
+			String::from_utf8(bytes)
+				.unwrap()
+				.contains("synced-private-data")
+		);
 
 		let editor_path = root.join("editor-save.ove");
 		crate::editor_commands::save_ove(&project_ref, &editor_path).expect("editor save");
 		assert_eq!(sync_count(), 4, "editor save must sync exactly once");
-		assert!(std::fs::read_to_string(&editor_path)
-			.unwrap()
-			.contains("synced-private-data"));
+		assert!(
+			std::fs::read_to_string(&editor_path)
+				.unwrap()
+				.contains("synced-private-data")
+		);
 
 		let storage_path = root.join("storage-save.ove");
 		let storage_string = storage_path.to_string_lossy().into_owned();
@@ -4037,9 +4043,11 @@ mod persist_tests {
 			QUERCUSSTORAGE_OK
 		);
 		assert_eq!(sync_count(), 5, "storage save must sync exactly once");
-		assert!(std::fs::read_to_string(&storage_path)
-			.unwrap()
-			.contains("synced-private-data"));
+		assert!(
+			std::fs::read_to_string(&storage_path)
+				.unwrap()
+				.contains("synced-private-data")
+		);
 
 		quercus_ofx_plugin::node_factory::unregister_instance(instance_id);
 		quercus_ofx_plugin::node_factory::unregister_instance(other_instance_id);
@@ -4205,69 +4213,76 @@ mod persist_tests {
 
 			// Newer document: null handle, TOO_NEW, no error.
 			let too_new = b"<olive version=\"999999\"></olive>";
-			assert!(quercus_project_load_from_bytes(
-				too_new.as_ptr(),
-				too_new.len(),
-				&mut version_info,
-				&mut error,
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(
+					too_new.as_ptr(),
+					too_new.len(),
+					&mut version_info,
+					&mut error,
+				)
+				.is_null()
+			);
 			assert_eq!(version_info, QUERCUSSTORAGE_TOO_NEW);
 			assert_eq!(error, 0);
 
 			// Unrecognized root: null handle, UNKNOWN_VERSION, no error.
 			let unknown = b"<thirdparty></thirdparty>";
-			assert!(quercus_project_load_from_bytes(
-				unknown.as_ptr(),
-				unknown.len(),
-				&mut version_info,
-				&mut error,
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(
+					unknown.as_ptr(),
+					unknown.len(),
+					&mut version_info,
+					&mut error,
+				)
+				.is_null()
+			);
 			assert_eq!(version_info, QUERCUSSTORAGE_UNKNOWN_VERSION);
 			assert_eq!(error, 0);
 
 			// Not XML: format error.
 			let not_xml = b"not xml";
-			assert!(quercus_project_load_from_bytes(
-				not_xml.as_ptr(),
-				not_xml.len(),
-				&mut version_info,
-				&mut error,
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(
+					not_xml.as_ptr(),
+					not_xml.len(),
+					&mut version_info,
+					&mut error,
+				)
+				.is_null()
+			);
 			assert_eq!(error, QUERCUSSTORAGE_E_FORMAT);
 
 			// Non-UTF-8 bytes: format error.
 			let non_utf8 = [0xFFu8, 0xFE, 0x00];
-			assert!(quercus_project_load_from_bytes(
-				non_utf8.as_ptr(),
-				non_utf8.len(),
-				&mut version_info,
-				&mut error,
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(
+					non_utf8.as_ptr(),
+					non_utf8.len(),
+					&mut version_info,
+					&mut error,
+				)
+				.is_null()
+			);
 			assert_eq!(error, QUERCUSSTORAGE_E_FORMAT);
 
 			// Null input pointer: invalid argument.
-			assert!(quercus_project_load_from_bytes(
-				std::ptr::null(),
-				0,
-				&mut version_info,
-				&mut error
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(std::ptr::null(), 0, &mut version_info, &mut error)
+					.is_null()
+			);
 			assert_eq!(error, QUERCUSSTORAGE_E_INVALID);
 
 			// Null version-info pointer: invalid argument, reported
 			// through the error slot.
-			assert!(quercus_project_load_from_bytes(
-				not_xml.as_ptr(),
-				not_xml.len(),
-				std::ptr::null_mut(),
-				&mut error,
-			)
-			.is_null());
+			assert!(
+				quercus_project_load_from_bytes(
+					not_xml.as_ptr(),
+					not_xml.len(),
+					std::ptr::null_mut(),
+					&mut error,
+				)
+				.is_null()
+			);
 			assert_eq!(error, QUERCUSSTORAGE_E_INVALID);
 		}
 	}
