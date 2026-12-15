@@ -59,9 +59,9 @@ use quercus_core::PixelFormat;
 use crate::error::{Error, Result};
 use crate::eval::JobSpec;
 use crate::ipc::{
-	plugin_cancel_json, write_message, HandshakeMsg, OfxInputRef, OfxJobMsg, OfxResultMsg,
-	PluginProgressMsg, WireEffectAnimation, WireEffectParam, WireNodeValue, TYPE_ERROR,
-	TYPE_OFX_RESULT, TYPE_PLUGIN_PROGRESS, TYPE_SHUTDOWN,
+	plugin_cancel_json, plugin_purge_caches_json, write_message, HandshakeMsg, OfxInputRef,
+	OfxJobMsg, OfxResultMsg, PluginProgressMsg, WireEffectAnimation, WireEffectParam,
+	WireNodeValue, TYPE_ERROR, TYPE_OFX_RESULT, TYPE_PLUGIN_PROGRESS, TYPE_SHUTDOWN,
 };
 use crate::procpool::{plugin_progress_cb, ShmRegionView};
 
@@ -288,6 +288,16 @@ impl OfxHost {
 		let mut inner = lock(&self.inner);
 		if let Some(stdin) = inner.stdin.as_mut() {
 			let _ = write_message(stdin, &plugin_cancel_json());
+			let _ = stdin.flush();
+		}
+	}
+
+	/// Ask the isolated host to purge every live instance's caches. This is a
+	/// best-effort control message and deliberately does not start an idle host.
+	pub fn purge_caches(&self) {
+		let mut inner = lock(&self.inner);
+		if let Some(stdin) = inner.stdin.as_mut() {
+			let _ = write_message(stdin, &plugin_purge_caches_json());
 			let _ = stdin.flush();
 		}
 	}
@@ -589,6 +599,13 @@ pub fn client() -> Option<Arc<OfxHost>> {
 pub fn request_cancel_all() {
 	if let Some(host) = client() {
 		host.cancel();
+	}
+}
+
+/// Broadcast a cache-purge request to the isolated OFX host, if installed.
+pub fn request_purge_caches_all() {
+	if let Some(host) = client() {
+		host.purge_caches();
 	}
 }
 

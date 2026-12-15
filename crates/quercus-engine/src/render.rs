@@ -506,8 +506,8 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 					.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 				{
 					use quercus_core::backend::{
-						PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-						PACK_TRANSFER_SRGB, PackParams,
+						PackParams, PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
+						PACK_TRANSFER_SRGB,
 					};
 					let params = PackParams {
 						matrix: quercus_core::colormath::rgb_to_rgb_matrix(
@@ -579,12 +579,20 @@ pub extern "C" fn quercus_render_disk_cache_size() -> i64 {
 	quercus_render::manager::disk_cache_size().unwrap_or(-1)
 }
 
+fn purge_ofx_caches() {
+	if let Err(error) = quercus_ofx_plugin::host::Host::global().purge_caches() {
+		eprintln!("PurgeCaches during disk-cache eviction failed: {error}");
+	}
+	quercus_render::ofxhost::request_purge_caches_all();
+}
+
 /// Clears the disk cache. False on failure.
 #[unsafe(no_mangle)]
 /// Clears the disk cache, deleting every cached file rather than only entries over
 /// budget. Returns false when the backend reports a failure, including an
 /// uninitialized cache manager.
 pub extern "C" fn quercus_render_disk_cache_clear() -> bool {
+	purge_ofx_caches();
 	quercus_render::manager::disk_cache_clear().is_ok()
 }
 
@@ -598,6 +606,9 @@ pub extern "C" fn quercus_render_disk_cache_max_bytes() -> i64 {
 /// and prunes immediately. False on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_render_disk_cache_set_max_bytes(max_bytes: i64) -> bool {
+	if max_bytes > 0 {
+		purge_ofx_caches();
+	}
 	quercus_render::manager::set_disk_cache_max_bytes(max_bytes).is_ok()
 }
 
@@ -628,6 +639,9 @@ pub unsafe extern "C" fn quercus_render_disk_cache_set_path(
 /// freed, or -1 on failure. A no-op when the budget is unlimited.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_render_disk_cache_prune() -> i64 {
+	if quercus_render::manager::disk_cache_max_bytes() > 0 {
+		purge_ofx_caches();
+	}
 	quercus_render::manager::prune_disk_cache_to(quercus_render::manager::disk_cache_max_bytes())
 		.unwrap_or(-1)
 }
@@ -635,6 +649,60 @@ pub extern "C" fn quercus_render_disk_cache_prune() -> i64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn disk_cache_clear_purges_live_ofx_instances() {
+		let _guard = quercus_core::commonutil::ENV_TEST_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let Some(lib) = quercus_ofx_plugin::bundled_test_plugin() else {
+			eprintln!("SKIP: test plugin not built");
+			return;
+		};
+		let root =
+			std::env::temp_dir().join(format!("quercus-engine-cache-purge-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let platform = if cfg!(target_os = "macos") {
+			"MacOS"
+		} else if cfg!(target_os = "windows") {
+			"Win64"
+		} else if cfg!(target_arch = "aarch64") {
+			"Linux-aarch64"
+		} else {
+			"Linux-x86-64"
+		};
+		let dest = root
+			.join("QuercusTest.ofx.bundle")
+			.join("Contents")
+			.join(platform);
+		std::fs::create_dir_all(&dest).unwrap();
+		let name = lib.file_name().unwrap();
+		std::fs::copy(&lib, dest.join(name)).unwrap();
+		let config = root.join("config");
+		unsafe { std::env::set_var("QUERCUS_CONFIG_DIR", &config) };
+		let marker = root.join("lifecycle.log");
+		unsafe { std::env::set_var("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER", &marker) };
+
+		let host = quercus_ofx_plugin::host::Host::global();
+		host.cache.scan_path(&root).expect("scan test plugin");
+		let instance = host
+			.create_instance("org.quercus.test-plugin", None)
+			.expect("test plugin instance");
+		assert!(quercus_render_disk_cache_clear());
+		let log = std::fs::read_to_string(&marker).expect("lifecycle marker");
+		assert!(
+			log.lines().any(|event| event == "purge"),
+			"disk-cache clear did not dispatch PurgeCaches: {log}"
+		);
+
+		drop(instance);
+		host.shutdown();
+		unsafe {
+			std::env::remove_var("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER");
+			std::env::remove_var("QUERCUS_CONFIG_DIR");
+		}
+		let _ = std::fs::remove_dir_all(root);
+	}
 
 	/// A fresh sequence renders to transparent black through the C ABI.
 	#[test]

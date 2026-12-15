@@ -77,6 +77,18 @@ static void sequence_record(const char *name)
     fclose(f);
 }
 
+static void lifecycle_record(const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
 #include "ofxCore.h"
 #include "ofxColour.h"
 #include "ofxDrawSuite.h"
@@ -920,7 +932,16 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
     if (strcmp(action, kOfxActionLoad) == 0) {
         if (handle || inArgs || outArgs)
             return kOfxStatFailed;
+        lifecycle_record("load");
         return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionUnload) == 0) {
+        lifecycle_record("unload");
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionPurgeCaches) == 0) {
+        lifecycle_record("purge");
+        return kOfxStatOK;
     }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {
         OfxStatus st = checkAbiCreateInstance(handle);
@@ -949,7 +970,6 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
-        strcmp(action, kOfxActionUnload) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }
