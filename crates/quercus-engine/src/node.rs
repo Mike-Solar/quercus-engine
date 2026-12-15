@@ -4205,76 +4205,69 @@ mod persist_tests {
 
 			// Newer document: null handle, TOO_NEW, no error.
 			let too_new = b"<olive version=\"999999\"></olive>";
-			assert!(
-				quercus_project_load_from_bytes(
-					too_new.as_ptr(),
-					too_new.len(),
-					&mut version_info,
-					&mut error,
-				)
-				.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				too_new.as_ptr(),
+				too_new.len(),
+				&mut version_info,
+				&mut error,
+			)
+			.is_null());
 			assert_eq!(version_info, QUERCUSSTORAGE_TOO_NEW);
 			assert_eq!(error, 0);
 
 			// Unrecognized root: null handle, UNKNOWN_VERSION, no error.
 			let unknown = b"<thirdparty></thirdparty>";
-			assert!(
-				quercus_project_load_from_bytes(
-					unknown.as_ptr(),
-					unknown.len(),
-					&mut version_info,
-					&mut error,
-				)
-				.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				unknown.as_ptr(),
+				unknown.len(),
+				&mut version_info,
+				&mut error,
+			)
+			.is_null());
 			assert_eq!(version_info, QUERCUSSTORAGE_UNKNOWN_VERSION);
 			assert_eq!(error, 0);
 
 			// Not XML: format error.
 			let not_xml = b"not xml";
-			assert!(
-				quercus_project_load_from_bytes(
-					not_xml.as_ptr(),
-					not_xml.len(),
-					&mut version_info,
-					&mut error,
-				)
-				.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				not_xml.as_ptr(),
+				not_xml.len(),
+				&mut version_info,
+				&mut error,
+			)
+			.is_null());
 			assert_eq!(error, QUERCUSSTORAGE_E_FORMAT);
 
 			// Non-UTF-8 bytes: format error.
 			let non_utf8 = [0xFFu8, 0xFE, 0x00];
-			assert!(
-				quercus_project_load_from_bytes(
-					non_utf8.as_ptr(),
-					non_utf8.len(),
-					&mut version_info,
-					&mut error,
-				)
-				.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				non_utf8.as_ptr(),
+				non_utf8.len(),
+				&mut version_info,
+				&mut error,
+			)
+			.is_null());
 			assert_eq!(error, QUERCUSSTORAGE_E_FORMAT);
 
 			// Null input pointer: invalid argument.
-			assert!(
-				quercus_project_load_from_bytes(std::ptr::null(), 0, &mut version_info, &mut error)
-					.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				std::ptr::null(),
+				0,
+				&mut version_info,
+				&mut error
+			)
+			.is_null());
 			assert_eq!(error, QUERCUSSTORAGE_E_INVALID);
 
 			// Null version-info pointer: invalid argument, reported
 			// through the error slot.
-			assert!(
-				quercus_project_load_from_bytes(
-					not_xml.as_ptr(),
-					not_xml.len(),
-					std::ptr::null_mut(),
-					&mut error,
-				)
-				.is_null()
-			);
+			assert!(quercus_project_load_from_bytes(
+				not_xml.as_ptr(),
+				not_xml.len(),
+				std::ptr::null_mut(),
+				&mut error,
+			)
+			.is_null());
 			assert_eq!(error, QUERCUSSTORAGE_E_INVALID);
 		}
 	}
