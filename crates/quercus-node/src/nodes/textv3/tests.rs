@@ -152,6 +152,17 @@ fn format_string_percent_escapes() {
 }
 
 #[test]
+fn format_string_preserves_unicode() {
+	let args = vec!["测试".to_string()];
+	assert_eq!(TextGeneratorV3::format_string("aaa哈", &args), "aaa哈");
+	assert_eq!(
+		TextGeneratorV3::format_string("中文 %1", &args),
+		"中文 测试"
+	);
+	assert_eq!(TextGeneratorV3::format_string("%哈", &args), "%哈");
+}
+
+#[test]
 fn format_string_out_of_int_range_fails_to_zero() {
 	let args = vec!["foo".to_string()];
 	assert_eq!(

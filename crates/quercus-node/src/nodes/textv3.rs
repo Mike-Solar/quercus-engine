@@ -384,28 +384,23 @@ impl TextGeneratorV3 {
 	/// to nothing; a lone `%` before a non-digit/non-`%` is copied
 	/// verbatim.
 	pub fn format_string(input: &str, args: &[String]) -> String {
-		let bytes = input.as_bytes();
 		let mut output = String::new();
-		let mut i = 0;
-		while i < bytes.len() {
-			let c = bytes[i] as char;
-			if i + 1 < bytes.len() && c == '%' {
-				let next = bytes[i + 1] as char;
-				if next == '%' {
-					// Double percent, append a single percent.
-					output.push('%');
-					i += 1;
-				} else if next.is_ascii_digit() {
+		let mut chars = input.chars().peekable();
+		while let Some(c) = chars.next() {
+			if c != '%' {
+				output.push(c);
+				continue;
+			}
+			match chars.next() {
+				Some('%') => output.push('%'),
+				Some(first) if first.is_ascii_digit() => {
 					// Find the length of the number (QString::toInt()
 					// semantics: out-of-int-range parses fail and yield 0,
 					// making the index -1).
-					let mut num = String::new();
-					i += 1;
-					while i < bytes.len() && bytes[i].is_ascii_digit() {
-						num.push(bytes[i] as char);
-						i += 1;
+					let mut num = first.to_string();
+					while let Some(next) = chars.next_if(|c| c.is_ascii_digit()) {
+						num.push(next);
 					}
-					i -= 1;
 					let n: i64 = num.parse().unwrap_or(0);
 					let index = if n > i32::MAX as i64 || n < i32::MIN as i64 {
 						-1
@@ -415,13 +410,13 @@ impl TextGeneratorV3 {
 					if index >= 0 && (index as usize) < args.len() {
 						output.push_str(&args[index as usize]);
 					}
-				} else {
-					output.push(c);
 				}
-			} else {
-				output.push(c);
+				Some(next) => {
+					output.push('%');
+					output.push(next);
+				}
+				None => output.push('%'),
 			}
-			i += 1;
 		}
 		output
 	}
