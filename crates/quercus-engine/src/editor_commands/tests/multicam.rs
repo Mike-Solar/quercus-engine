@@ -537,3 +537,73 @@ pub(crate) fn clip_pan_fade_and_audio_effects_are_undoable() {
 	assert!(set_clip_audio_effect_param(&project, clip, 9, "volume_in", 1.0).is_err());
 	assert!(set_clip_audio_effect_param(&project, clip, 0, "volume_in", f64::INFINITY).is_err());
 }
+
+#[test]
+pub(crate) fn apply_audio_bus_gain_updates_trailing_volume_and_is_undoable() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let sequence = create_sequence(&project, "Loudness Bus");
+
+	assert!(apply_audio_bus_gain(&project, sequence, f64::NAN).is_err());
+	assert!(apply_audio_bus_gain(&project, sequence, 0.0).is_err());
+	assert!(apply_audio_bus_gain(&project, sequence, -1.0).is_err());
+	// f32 underflow / overflow rejected.
+	assert!(apply_audio_bus_gain(&project, sequence, 1e-50).is_err());
+	assert!(apply_audio_bus_gain(&project, sequence, 1e50).is_err());
+	assert!(audio_bus_effects(&project, sequence).is_empty());
+
+	// Unity multiplier is a no-op, returns Ok(false), and pushes nothing.
+	assert_eq!(apply_audio_bus_gain(&project, sequence, 1.0), Ok(false));
+	assert!(audio_bus_effects(&project, sequence).is_empty());
+	assert!(!quercus_undo::global::can_undo());
+
+	// First gain appends a master-bus Volume effect.
+	assert_eq!(apply_audio_bus_gain(&project, sequence, 2.0), Ok(true));
+	assert_eq!(audio_bus_effects(&project, sequence).len(), 1);
+	assert_eq!(
+		audio_bus_effect_param(
+			&project,
+			sequence,
+			0,
+			quercus_node::block::AUDIO_VOLUME_INPUT
+		),
+		Some(2.0)
+	);
+
+	// Second gain scales the trailing enabled Volume in place.
+	assert_eq!(apply_audio_bus_gain(&project, sequence, 0.5), Ok(true));
+	assert_eq!(audio_bus_effects(&project, sequence).len(), 1);
+	let scaled = audio_bus_effect_param(
+		&project,
+		sequence,
+		0,
+		quercus_node::block::AUDIO_VOLUME_INPUT,
+	)
+	.unwrap();
+	assert!((scaled - 1.0).abs() < 1e-12);
+
+	// Undo/redo round-trip.
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(
+		audio_bus_effect_param(
+			&project,
+			sequence,
+			0,
+			quercus_node::block::AUDIO_VOLUME_INPUT
+		),
+		Some(2.0)
+	);
+	quercus_undo::global::undo().unwrap();
+	assert!(audio_bus_effects(&project, sequence).is_empty());
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(
+		audio_bus_effect_param(
+			&project,
+			sequence,
+			0,
+			quercus_node::block::AUDIO_VOLUME_INPUT
+		),
+		Some(2.0)
+	);
+}

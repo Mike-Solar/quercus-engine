@@ -436,6 +436,7 @@ fn audio_params(range: TimeRange) -> crate::ticket::AudioTicketParams {
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	}
 }
 

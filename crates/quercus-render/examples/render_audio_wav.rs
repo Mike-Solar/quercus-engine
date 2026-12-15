@@ -63,6 +63,7 @@ fn main() {
 			channel_layout,
 			montage: montage.clone(),
 			bus_effects: Vec::new(),
+			..Default::default()
 		};
 		match render_audio_samples(&params) {
 			Ok(TicketPayload::Audio(samples)) => {

@@ -276,6 +276,8 @@ pub struct HelloCapsMsg {
 	pub formats: Vec<i32>,
 	/// Largest slot data block the worker will render into (bytes).
 	pub max_slot_bytes: i64,
+	/// Whether the worker honors `AudioTicketSpec::unclipped` (additive v2 cap).
+	pub unclipped_audio: bool,
 }
 
 /// A node value on the wire (protocol v2, montage effect parameters).
@@ -838,6 +840,10 @@ pub struct AudioTicketSpec {
 	/// Sequence master-bus chain (protocol v2 additive: older peers omit
 	/// the field and it defaults to no bus processing).
 	pub bus_effects: Vec<WireMontageAudioEffect>,
+	/// Skip the final `[-1, 1]` delivery clamp when `true` (protocol v2
+	/// additive: defaults to `false`, i.e. clamped).
+	#[serde(default)]
+	pub unclipped: bool,
 }
 
 /// `render_audio_batch` (main->worker, M15 S3) — a batch of audio range

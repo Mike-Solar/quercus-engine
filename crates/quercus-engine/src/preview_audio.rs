@@ -319,6 +319,17 @@ pub(crate) fn render_audio(
 	sample_rate: i32,
 	channel_layout: u64,
 ) -> Result<AudioBufferData, String> {
+	render_audio_with_clamp(project, viewer, range, sample_rate, channel_layout, false)
+}
+
+fn render_audio_with_clamp(
+	project: sync::Arc<sync::Mutex<Project>>,
+	viewer: NodeId,
+	range: TimeRange,
+	sample_rate: i32,
+	channel_layout: u64,
+	unclipped: bool,
+) -> Result<AudioBufferData, String> {
 	if range.out() <= range.in_() || sample_rate <= 0 || channel_layout == 0 {
 		return Err("invalid audio range or output layout".into());
 	}
@@ -371,7 +382,15 @@ pub(crate) fn render_audio(
 		channel_layout,
 		montage,
 		bus_effects,
+		unclipped,
 	};
+	execute_audio_ticket(params)
+}
+
+/// Submit an audio render ticket through `RenderManager` (or inline fallback)
+/// and wrap the resulting interleaved samples into [`AudioBufferData`].
+fn execute_audio_ticket(params: AudioTicketParams) -> Result<AudioBufferData, String> {
+	let range = params.range;
 	let samples = if let Some(manager) = RenderManager::global() {
 		let id = manager.tickets.next_id();
 		manager
@@ -406,6 +425,135 @@ pub(crate) fn render_audio(
 	})
 }
 
+/// Whether a built-in clip audio effect scales output linearly with pre-effect
+/// `audio_gain`. Non-linear dynamics effects (`Compressor`, `Limiter`, `Gate`,
+/// `Ducking`) and unknown effects return `false`.
+fn is_linear_clip_audio_effect(type_id: &str) -> bool {
+	matches!(
+		type_id,
+		quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID
+			| quercus_node::block::AUDIO_EFFECT_PAN_TYPE_ID
+			| quercus_node::block::AUDIO_EFFECT_EQ_TYPE_ID
+	)
+}
+
+/// Find the sequence whose track lists contain `clip`, if any.
+fn owning_sequence_of(project: &Project, clip: NodeId) -> Option<NodeId> {
+	for id in project.graph.node_ids() {
+		let Some(seq) = project
+			.graph
+			.get(id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
+		else {
+			continue;
+		};
+		for list_id in &seq.track_lists {
+			let Some(list) = project
+				.graph
+				.get(*list_id)
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|behavior| behavior.downcast_ref::<TrackListBehavior>())
+			else {
+				continue;
+			};
+			for track_id in &list.tracks {
+				let Some(track) = project
+					.graph
+					.get(*track_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|behavior| behavior.downcast_ref::<TrackBehavior>())
+				else {
+					continue;
+				};
+				if track.blocks.contains(&clip) {
+					return Some(id);
+				}
+			}
+		}
+	}
+	None
+}
+
+/// Render a single clip's audio over its own timeline span without master-bus
+/// effects and without the final `[-1, 1]` delivery clamp.
+///
+/// Resolves audio parameters from the sequence that owns `clip` (falling back
+/// to `fallback_sequence`, then 48 kHz stereo for standalone clips), ignoring
+/// track mute/solo. Rejects disabled clips and clips with any enabled
+/// non-linear audio effect (such as Compressor, Limiter, Gate, or Ducking).
+/// Returns the rendered unclipped buffer and the clip's effective pre-render
+/// gain (`0..=4`) so loudness normalization can scale it consistently.
+pub(crate) fn render_clip_audio(
+	project: sync::Arc<sync::Mutex<Project>>,
+	fallback_sequence: Option<NodeId>,
+	clip: NodeId,
+) -> Result<(AudioBufferData, f64), String> {
+	let (params, effective_gain) = {
+		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		let clip_behavior = guard
+			.graph
+			.get(clip)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+			.ok_or_else(|| "the node is not a clip".to_string())?;
+		if !clip_behavior.core.enabled {
+			return Err("clip is disabled".into());
+		}
+		if clip_behavior
+			.core
+			.audio_effects
+			.iter()
+			.any(|effect| effect.enabled && !is_linear_clip_audio_effect(&effect.type_id))
+		{
+			return Err(
+				"clip has enabled non-linear audio effects; normalize the sequence master bus instead"
+					.into(),
+			);
+		}
+		let in_time = clip_behavior.core.in_();
+		let out_time = clip_behavior.core.out();
+		if out_time <= in_time {
+			return Err("clip has empty time range".into());
+		}
+		let footage =
+			footage_of(&guard, clip).ok_or_else(|| "clip has no input footage".to_string())?;
+		let (filename, stream_index) =
+			preview_media(footage).ok_or_else(|| "clip footage has no audio".to_string())?;
+		let (sample_rate, channel_layout) = owning_sequence_of(&guard, clip)
+			.or(fallback_sequence)
+			.map(|seq| sequence_audio_params(&guard, seq))
+			.unwrap_or((48_000, 0x3));
+		let audio = MontageAudio::from_block_core(&clip_behavior.core);
+		let effective_gain = f64::from(audio.gain);
+		let range = TimeRange::new(in_time, out_time);
+		let params = AudioTicketParams {
+			viewer: clip.identity(),
+			range,
+			sample_rate,
+			channel_layout,
+			montage: vec![MontageClip {
+				filename,
+				stream_index,
+				in_time,
+				out_time,
+				media_in: clip_behavior.core.media_in,
+				gain: audio.gain,
+				pan: audio.pan,
+				fade_in: audio.fade_in,
+				fade_out: audio.fade_out,
+				effects: Vec::new(),
+				audio_effects: audio.effects,
+			}],
+			bus_effects: Vec::new(),
+			unclipped: true,
+		};
+		(params, effective_gain)
+	};
+	let data = execute_audio_ticket(params)?;
+	Ok((data, effective_gain))
+}
+
 /// The sequence's audio output `(sample_rate, channel_layout)`, defaulting
 /// to the sequence defaults for a stale/non-sequence viewer.
 pub(crate) fn sequence_audio_params(project: &Project, sequence: NodeId) -> (i32, u64) {
@@ -433,7 +581,21 @@ pub(crate) fn render_sequence_audio(
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		sequence_audio_params(&guard, sequence)
 	};
-	render_audio(project, sequence, range, sample_rate, channel_layout)
+	render_audio_with_clamp(project, sequence, range, sample_rate, channel_layout, false)
+}
+
+/// Mix one sequence range without the final `[-1, 1]` delivery clamp so
+/// loudness normalization measures true peak on unclipped post-bus floats.
+pub(crate) fn render_sequence_audio_unclipped(
+	project: sync::Arc<sync::Mutex<Project>>,
+	sequence: NodeId,
+	range: TimeRange,
+) -> Result<AudioBufferData, String> {
+	let (sample_rate, channel_layout) = {
+		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		sequence_audio_params(&guard, sequence)
+	};
+	render_audio_with_clamp(project, sequence, range, sample_rate, channel_layout, true)
 }
 
 #[cfg(test)]

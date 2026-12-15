@@ -80,7 +80,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 音频 | 音频效果节点 | `Volume`、`Pan`、`EQ`、`Compressor`、`Limiter`、`Gate`、`Ducking` 节点与共享混音内核 | 已注册节点工厂并接入预览、离线和 worker 混音 |
 | 音频 | 片段效果链 | `add_clip_audio_effect`、`remove_clip_audio_effect`、`set_clip_audio_effect_{enabled,param}` | Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking；静态参数、有序执行、可撤销 |
 | 音频 | 主总线效果 | `audio_bus_effects`、`add_audio_bus_effect`、`remove_audio_bus_effect`、`set_audio_bus_effect_{enabled,param}` | 总线 Volume/Pan/EQ/Compressor/Limiter/Gate；随工程设置保存 |
-| 音频 | 响度测量 | `EditorSession::measure_loudness` | 近似 EBU R128 integrated LUFS 与 4x 插值峰值；不包含自动归一化 |
+| 音频 | 响度测量与归一化 | `EditorSession::{measure_loudness,normalize_loudness,normalize_clip_loudness}` | 近似 EBU R128 integrated LUFS 与 4x 插值峰值；支持目标 LUFS + 真峰值上限可撤销归一化（序列主总线 / 单片段） |
 | 音频 | 音频导出 | `EncodingParams`（AAC/PCM/MP3/FLAC/Opus/Vorbis 等） | 随容器而定 |
 | 预览 | 实时预览 | `PreviewSession::{source,program}`、`seek/play/pause`、`invalidate`、`start/stop_audio_output`、`audio_output_levels` | Source / Program 两种 |
 | 预览 | 预览帧/音频请求 | `request_frame`、`request_audio`、`PreviewFrameRequest/PreviewAudioRequest`、`generation` | 异步、可丢弃过期结果 |
@@ -153,7 +153,7 @@ export.wait();
 - `Merge` 目前是 alpha-over，没有 multiply/screen 等混合模式。
 - 调色缺 **Curves / HSL 二级校色 / qualifier**；一级调色与 OCIO/LUT 完整。
 - 字幕目前以 **Text3 片段**实现，不是独立字幕块；样式部分字段受限。
-- 音频效果参数目前为静态值；音量/效果关键帧包络、轨道 solo、响度归一化、轨道级效果、
+- 音频效果参数目前为静态值；音量/效果关键帧包络、轨道级效果、
   子混音/路由、环绕声和音频 OFX 尚未提供。
 - `render_frame_f32` 返回工作色彩空间像素，调用方需做显示变换（`utils::working_to_display_target`）。
 - 撤销栈是进程级全局的。

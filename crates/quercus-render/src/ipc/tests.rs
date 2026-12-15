@@ -200,6 +200,7 @@ fn hello_caps_wire_roundtrip() {
 		protocol_version: 1,
 		formats: vec![4, SLOT_FORMAT_BGRA8],
 		max_slot_bytes: 8_294_400,
+		..Default::default()
 	};
 	let line = json!({
 		"type": TYPE_HELLO_CAPS,
@@ -539,6 +540,7 @@ fn render_audio_batch_wire_roundtrip() {
 					value: WireNodeValue::Float(-1.0),
 				}],
 			}],
+			..Default::default()
 		}],
 	};
 	let value = serde_json::to_value(&batch).unwrap();

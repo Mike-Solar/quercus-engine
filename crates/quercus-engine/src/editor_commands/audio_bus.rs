@@ -76,6 +76,17 @@ fn update_bus_effects(
 	label: &'static str,
 	update: impl FnOnce(&mut Vec<MontageAudioEffect>) -> Result<bool, String>,
 ) -> Result<(), String> {
+	update_bus_effects_changed(project, sequence, label, update).map(|_| ())
+}
+
+/// Like [`update_bus_effects`], returning `Ok(true)` when an undo entry was
+/// pushed and `Ok(false)` for a no-op.
+fn update_bus_effects_changed(
+	project: &ProjectRef,
+	sequence: NodeId,
+	label: &'static str,
+	update: impl FnOnce(&mut Vec<MontageAudioEffect>) -> Result<bool, String>,
+) -> Result<bool, String> {
 	if !sequence.valid() {
 		return Err("the session has no current sequence".into());
 	}
@@ -93,14 +104,14 @@ fn update_bus_effects(
 		let old_value = guard.settings.get(AUDIO_BUS_EFFECTS_SETTING).cloned();
 		let mut effects = load_bus_effects(&guard.settings, sequence.identity());
 		if !update(&mut effects)? {
-			return Ok(());
+			return Ok(false);
 		}
 		let mut settings = guard.settings.clone();
 		store_bus_effects(&mut settings, sequence.identity(), &effects)?;
 		(old_value, settings.get(AUDIO_BUS_EFFECTS_SETTING).cloned())
 	};
 	if old_value == new_value {
-		return Ok(());
+		return Ok(false);
 	}
 	let redo_project = project.clone();
 	let undo_project = project.clone();
@@ -110,7 +121,8 @@ fn update_bus_effects(
 			move || set_bus_setting(&undo_project, old_value.clone()),
 		),
 		label,
-	)
+	)?;
+	Ok(true)
 }
 
 /// Append a bus effect at `index` (clamped to the chain length) as one
@@ -262,4 +274,64 @@ pub fn audio_bus_effect_param(
 		.get(index)
 		.and_then(|effect| effect.param(input_id))
 		.map(|value| value.to_double())
+}
+
+/// Apply a linear loudness-normalization gain multiplier to the sequence's
+/// master bus as one undo row.
+///
+/// When the master-bus chain already ends with an enabled built-in `Volume`
+/// effect, its `volume_in` parameter is multiplied in place so repeated
+/// normalizations do not stack redundant volume stages; otherwise a new
+/// `Volume` effect is appended. A unity multiplier (`|linear_gain - 1.0| < 1e-9`)
+/// is a no-op and returns `Ok(false)` without pushing an undo row. Returns
+/// `Ok(true)` when a change was pushed.
+pub fn apply_audio_bus_gain(
+	project: &ProjectRef,
+	sequence: NodeId,
+	linear_gain: f64,
+) -> Result<bool, String> {
+	let gain_f32 = linear_gain as f32;
+	if !linear_gain.is_finite() || linear_gain <= 0.0 || !gain_f32.is_finite() || gain_f32 <= 0.0 {
+		return Err("normalization linear gain must be finite and positive in f32".into());
+	}
+	if (linear_gain - 1.0).abs() < 1e-9 {
+		return Ok(false);
+	}
+	let volume_type = quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID;
+	let volume_input = quercus_node::block::AUDIO_VOLUME_INPUT;
+	update_bus_effects_changed(
+		project,
+		sequence,
+		"Normalize Sequence Loudness",
+		|effects| {
+			if let Some(last) = effects.last_mut() {
+				if last.enabled && last.type_id == volume_type {
+					let existing = last
+						.param(volume_input)
+						.map(|value| value.to_double())
+						.filter(|value| value.is_finite())
+						.unwrap_or(1.0);
+					let updated = existing * linear_gain;
+					let updated_f32 = updated as f32;
+					let valid_f64 = updated.is_finite() && updated != 0.0;
+					let valid_f32 = updated_f32.is_finite() && updated_f32 != 0.0;
+					if !valid_f64 || !valid_f32 {
+						return Err(
+							"normalized master-bus gain overflowed or underflowed f32".into()
+						);
+					}
+					last.params.retain(|(input, _)| input != volume_input);
+					last.params
+						.push((volume_input.to_string(), NodeValue::Float(updated)));
+					return Ok(true);
+				}
+			}
+			effects.push(MontageAudioEffect {
+				type_id: volume_type.to_string(),
+				enabled: true,
+				params: vec![(volume_input.to_string(), NodeValue::Float(linear_gain))],
+			});
+			Ok(true)
+		},
+	)
 }

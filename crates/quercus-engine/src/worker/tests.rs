@@ -221,6 +221,7 @@ fn handshake_attaches_real_output_pool() {
 	// with the capability announcement.
 	assert_eq!(resp["type"], crate::worker::ipc::TYPE_HELLO_CAPS);
 	assert_eq!(resp["protocol_version"], PROTOCOL_VERSION);
+	assert_eq!(resp["unclipped_audio"], true);
 	let formats: Vec<i64> = resp["formats"]
 		.as_array()
 		.unwrap()
@@ -1386,6 +1387,7 @@ fn render_audio_ticket_without_pool_wrong_slot_and_full_ring() {
 		channels: 2,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	};
 	assert_eq!(
 		s.render_audio_ticket_to_slot(&spec).unwrap_err(),
@@ -1433,8 +1435,10 @@ fn audio_ticket_params_maps_montage_and_effects() {
 			}],
 		}],
 		bus_effects: Vec::new(),
+		unclipped: true,
 	};
 	let params = s.audio_ticket_params(&spec).expect("valid geometry");
+	assert!(params.unclipped);
 	assert_eq!(params.viewer, 0);
 	assert_eq!(params.range.in_(), Rational::new(3, 2));
 	assert_eq!(params.range.out(), Rational::new(7, 4));
@@ -1894,6 +1898,7 @@ fn render_audio_ticket_to_slot_reports_shutdown() {
 		channels: 2,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	};
 	assert_eq!(
 		s.render_audio_ticket_to_slot(&spec).unwrap_err(),
