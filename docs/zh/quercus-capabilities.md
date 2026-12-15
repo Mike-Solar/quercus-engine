@@ -20,7 +20,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 公开 Rust SDK 模块 | 26 |
 | C ABI 导出符号（`quercus_engine.h`） | 748 |
 | 语义编辑命令（`EditCommand`） | 74 |
-| 内置效果节点 | 68 |
+| 内置效果节点 | 73 |
 | 转场类型 | 4（Cross Dissolve / Fade / Wipe / Slide） |
 | 导出容器格式 / 编码器 / 像素格式 | 15 / 19 / 5 |
 | 渲染后端 / GPU 后端 | 4 / 4 |
@@ -61,7 +61,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 媒体 | 多机位 | `SetMulticamEnabled/SwitchMulticam/CreateMulticamSequence`、`EditorSession::multicam_*` | 角度/源/向导 |
 | 媒体 | 自定义媒体 I/O | `mediaio::register_media_io` | 替换解码/探测实现 |
 | 媒体 | 缩略图 / 波形 | `task::render_thumbnail`、`extract_waveform`、`Thumbnail`、`Waveform` | 异步任务 |
-| 效果 | 68 个内置效果节点 | `effect::{factory_entries,factory_name,dynamic_factory_entries}` | 13 调色 / 11 变形 / 12 滤镜 / 13 生成器 / 3 键控 / 7 数学 / 转场 / 时间 / Group |
+| 效果 | 73 个内置效果节点 | `effect::{factory_entries,factory_name,dynamic_factory_entries}` | 13 调色 / 11 变形 / 17 滤镜 / 13 生成器 / 3 键控 / 7 数学 / 转场 / 时间 / Group |
 | 效果 | 效果链 | `Project::{effect_chain,effect_chain_insert,effect_chain_remove,effect_chain_move,effect_set_enabled,effect_is_enabled,effect_input_id,plugin_instance_handle}` | closest-to-source 顺序 |
 | 效果 | 参数 / 关键帧 | `SetNodeStandardValue`、`UpsertNodeKeyframe`、`RemoveNodeKeyframe`、`SetNodeValueAtTime`、`SetNodeTextValue`、`PushNodeButton` | 支持 Hold/Linear/Bezier |
 | 调色 | 一级/风格化节点 | `Color Correct`、`Grade`、`Three-Way Color`、`White Balance`、`Saturation`、`Gamma`、`Color Matrix`、`Invert`、`Clamp` | 饱和度/对比/增益/黑点白点/色温/三通道 |
@@ -77,7 +77,7 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 音频 | 设备输出 | `audio::{create_instance,destroy_instance,output_device_names,set_output_device,output_levels,seconds,push_to_output,...}` | 电平/时钟/缓冲/underflow |
 | 音频 | 音频渲染 | `task::render_audio`、`AudioBlock`、`LevelStats` | 48k/立体声等 |
 | 音频 | 波形分析 | `extract_waveform`、`Waveform::{peaks,point}`、`audio_analysis::{place_by_source_time,place_by_waveform_offset,estimate_envelope_offset,estimate_stretch_offset}` | 对齐/包络/拉伸估计 |
-| 音频 | 音量/声像 | `Volume`、`Pan` 节点与混音内核 | 已接入预览、离线和 worker 混音 |
+| 音频 | 音频效果节点 | `Volume`、`Pan`、`EQ`、`Compressor`、`Limiter`、`Gate`、`Ducking` 节点与共享混音内核 | 已注册节点工厂并接入预览、离线和 worker 混音 |
 | 音频 | 片段效果链 | `add_clip_audio_effect`、`remove_clip_audio_effect`、`set_clip_audio_effect_{enabled,param}` | Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking；静态参数、有序执行、可撤销 |
 | 音频 | 主总线效果 | `audio_bus_effects`、`add_audio_bus_effect`、`remove_audio_bus_effect`、`set_audio_bus_effect_{enabled,param}` | 总线 Volume/Pan/EQ/Compressor/Limiter/Gate；随工程设置保存 |
 | 音频 | 响度测量 | `EditorSession::measure_loudness` | 近似 EBU R128 integrated LUFS 与 4x 插值峰值；不包含自动归一化 |
@@ -154,7 +154,7 @@ export.wait();
 - 调色缺 **Curves / HSL 二级校色 / qualifier**；一级调色与 OCIO/LUT 完整。
 - 字幕目前以 **Text3 片段**实现，不是独立字幕块；样式部分字段受限。
 - 音频效果参数目前为静态值；音量/效果关键帧包络、轨道 solo、响度归一化、轨道级效果、
-  子混音/路由、环绕声和音频 OFX 尚未提供。EQ 等高级效果是混音内核，尚未注册为独立节点。
+  子混音/路由、环绕声和音频 OFX 尚未提供。
 - `render_frame_f32` 返回工作色彩空间像素，调用方需做显示变换（`utils::working_to_display_target`）。
 - 撤销栈是进程级全局的。
 
