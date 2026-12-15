@@ -3216,8 +3216,7 @@ pub unsafe extern "C" fn quercus_project_save_to_bytes(
 	let Some(project) = (unsafe { project.as_ref() }) else {
 		return QUERCUSSTORAGE_E_INVALID;
 	};
-	let guard = project.inner.lock().unwrap_or_else(|e| e.into_inner());
-	let xml = match quercus_node::serializer::save(&guard) {
+	let xml = match crate::ofx::host::serialize_project_with_ofx_sync(&project.inner) {
 		Ok(xml) => xml,
 		Err(_) => return QUERCUSSTORAGE_E_FORMAT,
 	};
@@ -3323,7 +3322,7 @@ pub unsafe extern "C" fn quercus_project_save(
 		}
 	};
 	// Resolve the target path under the lock (save-as semantics), then
-	// serialize through the byte primitive (which takes the lock itself).
+	// synchronize and serialize once through the shared byte-document helper.
 	let target = {
 		let guard = unsafe { &*project }
 			.inner
@@ -3339,18 +3338,11 @@ pub unsafe extern "C" fn quercus_project_save(
 			}
 		}
 	};
-	let len = unsafe { quercus_project_save_to_bytes(project, std::ptr::null_mut(), 0) };
-	if len < 0 {
-		return false;
-	}
-	let mut bytes = vec![0u8; len as usize + 1];
-	let written =
-		unsafe { quercus_project_save_to_bytes(project, bytes.as_mut_ptr(), bytes.len()) };
-	if written != len {
-		// The project changed between the size query and the write.
-		return false;
-	}
-	if std::fs::write(&target, &bytes[..len as usize]).is_err() {
+	let xml = match crate::ofx::host::serialize_project_with_ofx_sync(&unsafe { &*project }.inner) {
+		Ok(xml) => xml,
+		Err(_) => return false,
+	};
+	if std::fs::write(&target, xml.as_bytes()).is_err() {
 		return false;
 	}
 	let mut guard = unsafe { &*project }
@@ -3911,6 +3903,161 @@ mod persist_tests {
 
 	fn arg(s: &str) -> (*const u8, usize) {
 		(s.as_ptr(), s.len())
+	}
+
+	#[test]
+	fn save_paths_sync_ofx_private_data_once_before_serialization() {
+		let _guard = super::UNDO_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+		let _env_guard = quercus_core::commonutil::ENV_TEST_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let Some(lib) = quercus_ofx_plugin::bundled_test_plugin() else {
+			eprintln!("SKIP: test plugin not built");
+			return;
+		};
+		let root =
+			std::env::temp_dir().join(format!("quercus-engine-save-sync-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let platform = if cfg!(target_os = "macos") {
+			"MacOS"
+		} else if cfg!(target_os = "windows") {
+			"Win64"
+		} else if cfg!(target_arch = "aarch64") {
+			"Linux-aarch64"
+		} else {
+			"Linux-x86-64"
+		};
+		let dest = root
+			.join("QuercusTest.ofx.bundle")
+			.join("Contents")
+			.join(platform);
+		std::fs::create_dir_all(&dest).unwrap();
+		let name = lib.file_name().unwrap();
+		std::fs::copy(&lib, dest.join(name)).unwrap();
+		let marker = root.join("lifecycle.log");
+		unsafe { std::env::set_var("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER", &marker) };
+
+		let host = quercus_ofx_plugin::host::Host::global();
+		host.cache.scan_path(&root).expect("scan test plugin");
+		let instance = host
+			.create_instance("org.quercus.test-plugin", None)
+			.expect("test plugin instance");
+		let instance_id = quercus_ofx_plugin::node_factory::register_instance(instance.clone());
+		let other_instance = host
+			.create_instance("org.quercus.test-plugin", None)
+			.expect("unrelated test plugin instance");
+		let other_instance_id =
+			quercus_ofx_plugin::node_factory::register_instance(other_instance.clone());
+		let project = quercus_project_new();
+		assert!(!project.is_null());
+		let project_ref = unsafe { &*project }.inner.clone();
+		let node_id = {
+			use quercus_node::input::Input;
+			use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
+			use quercus_node::value::{NodeValue, ValueType};
+			let mut core = quercus_node::node::NodeCore::empty();
+			core.add_input(Input::new(
+				"label",
+				ValueType::Text,
+				NodeValue::Text(String::new()),
+			));
+			let behavior = PluginNode::new(
+				PluginInstanceHandle(instance_id),
+				"Test".into(),
+				"org.quercus.test-plugin".into(),
+				String::new(),
+				"Filter".into(),
+			);
+			project_ref
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.graph
+				.add_node(core, Box::new(behavior))
+		};
+		// A second graph node referencing the same instance must not duplicate
+		// SyncPrivateData in this serialization.
+		project_ref
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.add_node(
+				quercus_node::node::NodeCore::empty(),
+				Box::new(quercus_node::nodes::plugin::PluginNode::new(
+					quercus_node::nodes::plugin::PluginInstanceHandle(instance_id),
+					"Test duplicate handle".into(),
+					"org.quercus.test-plugin".into(),
+					String::new(),
+					"Filter".into(),
+				)),
+			);
+		let identity = quercus_ofx_plugin::node::register_node(project_ref.clone(), node_id);
+		instance.value.bind_node(identity as usize);
+
+		let sync_count = || {
+			std::fs::read_to_string(&marker)
+				.unwrap_or_default()
+				.lines()
+				.filter(|event| *event == "sync")
+				.count()
+		};
+		let path = root.join("path-save.ove");
+		let path_string = path.to_string_lossy().into_owned();
+		let (p, pl) = arg(&path_string);
+		assert!(unsafe { quercus_project_save(project, p, pl) });
+		assert_eq!(sync_count(), 1, "path save must sync exactly once");
+		assert!(std::fs::read_to_string(&path)
+			.unwrap()
+			.contains("synced-private-data"));
+
+		let len = unsafe { quercus_project_save_to_bytes(project, std::ptr::null_mut(), 0) };
+		assert!(len > 0);
+		assert_eq!(sync_count(), 2, "bytes save must sync exactly once");
+		let mut bytes = vec![0u8; len as usize + 1];
+		assert_eq!(
+			unsafe { quercus_project_save_to_bytes(project, bytes.as_mut_ptr(), bytes.len()) },
+			len
+		);
+		assert_eq!(sync_count(), 3, "each bytes serialization syncs once");
+		assert!(String::from_utf8(bytes)
+			.unwrap()
+			.contains("synced-private-data"));
+
+		let editor_path = root.join("editor-save.ove");
+		crate::editor_commands::save_ove(&project_ref, &editor_path).expect("editor save");
+		assert_eq!(sync_count(), 4, "editor save must sync exactly once");
+		assert!(std::fs::read_to_string(&editor_path)
+			.unwrap()
+			.contains("synced-private-data"));
+
+		let storage_path = root.join("storage-save.ove");
+		let storage_string = storage_path.to_string_lossy().into_owned();
+		let (storage_ptr, storage_len) = arg(&storage_string);
+		assert_eq!(
+			unsafe { crate::storage::quercus_storage_save(project, storage_ptr, storage_len, 0) },
+			QUERCUSSTORAGE_OK
+		);
+		assert_eq!(sync_count(), 5, "storage save must sync exactly once");
+		assert!(std::fs::read_to_string(&storage_path)
+			.unwrap()
+			.contains("synced-private-data"));
+
+		quercus_ofx_plugin::node_factory::unregister_instance(instance_id);
+		quercus_ofx_plugin::node_factory::unregister_instance(other_instance_id);
+		let failed_path = root.join("must-not-save.ove");
+		assert!(crate::editor_commands::save_ove(&project_ref, &failed_path).is_err());
+		assert!(!failed_path.exists());
+		assert_eq!(sync_count(), 5, "failed sync cannot reach serialization");
+		assert_eq!(
+			unsafe { quercus_project_save_to_bytes(project, std::ptr::null_mut(), 0) },
+			QUERCUSSTORAGE_E_FORMAT
+		);
+		quercus_ofx_plugin::node::unregister_node(identity);
+		drop(instance);
+		drop(other_instance);
+		unsafe { quercus_project_release(project) };
+		host.shutdown();
+		unsafe { std::env::remove_var("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER") };
+		let _ = std::fs::remove_dir_all(root);
 	}
 
 	#[test]

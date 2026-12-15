@@ -148,10 +148,7 @@ pub fn load_ove(path: &Path) -> Result<ProjectRef, String> {
 /// `quercusengine_project_save` semantics: the target filename is recorded and
 /// the modified flag cleared on success).
 pub fn save_ove(project: &ProjectRef, path: &Path) -> Result<(), String> {
-	let xml = {
-		let guard = lock(project);
-		quercus_node::serializer::save(&guard).map_err(|e| format!("failed to serialize: {e}"))?
-	};
+	let xml = crate::ofx::host::serialize_project_with_ofx_sync(project)?;
 	std::fs::write(path, &xml)
 		.map_err(|e| format!("failed to write \"{}\": {e}", path.display()))?;
 	let mut guard = lock(project);

@@ -943,6 +943,16 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         lifecycle_record("purge");
         return kOfxStatOK;
     }
+    if (strcmp(action, kOfxActionSyncPrivateData) == 0) {
+        lifecycle_record("sync");
+        if (!g_paramSuite)
+            return kOfxStatFailed;
+        OfxParamHandle label = NULL;
+        OfxStatus st = g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "label", &label, NULL);
+        if (st != kOfxStatOK || !label)
+            return st != kOfxStatOK ? st : kOfxStatFailed;
+        return g_paramSuite->paramSetValue(label, "synced-private-data");
+    }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {
         OfxStatus st = checkAbiCreateInstance(handle);
         if (st != kOfxStatOK)
