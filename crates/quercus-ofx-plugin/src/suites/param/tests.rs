@@ -336,6 +336,8 @@ unsafe extern "C" fn entry_record_param_actions(
 		crate::host::ACTION_BEGIN_INSTANCE_CHANGED
 			| crate::host::ACTION_INSTANCE_CHANGED
 			| crate::host::ACTION_END_INSTANCE_CHANGED
+			| crate::host::ACTION_BEGIN_INSTANCE_EDIT
+			| crate::host::ACTION_END_INSTANCE_EDIT
 	) {
 		PARAM_ACTIONS
 			.lock()
@@ -470,7 +472,7 @@ fn set_value_writes_back_to_bound_node() {
 	static UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	quercus_undo::global::clear().unwrap();
-	let (inst, ih) = make_instance();
+	let (inst, ih) = make_instance_with_entry(entry_record_param_actions);
 	let s = suite_v1();
 	let mut gain: *mut c_void = std::ptr::null_mut();
 	unsafe {
@@ -506,6 +508,7 @@ fn set_value_writes_back_to_bound_node() {
 	let param_addr = tag::strip(gain) as usize;
 	register_param_owner(param_addr, &inst.props as *const PropertySet as usize);
 
+	take_param_actions();
 	let base_undo = quercus_undo::global::count().unwrap();
 	let edit_session = inst.instance_edit_scope().expect("interactive edit");
 	unsafe {
@@ -515,6 +518,19 @@ fn set_value_writes_back_to_bound_node() {
 		assert_eq!((s.param_edit_end)(ih), 0);
 	}
 	edit_session.finish().expect("interactive edit closes");
+	assert_eq!(
+		take_param_actions(),
+		vec![
+			crate::host::ACTION_BEGIN_INSTANCE_EDIT,
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_EDIT,
+		]
+	);
 	assert_eq!(quercus_undo::global::count().unwrap(), base_undo + 1);
 	let stored = project
 		.lock()

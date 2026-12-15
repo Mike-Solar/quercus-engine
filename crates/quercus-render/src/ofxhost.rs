@@ -310,6 +310,21 @@ impl OfxHost {
 			let _ = write_message(stdin, &serde_json::json!({ "type": TYPE_SHUTDOWN }));
 			let _ = stdin.flush();
 		}
+		// Give the worker a bounded grace period to run DestroyInstance/Unload.
+		// The previous immediate reap could kill it before it even read the
+		// shutdown message. A wedged plug-in still falls back to forced kill.
+		if let Some(child) = inner.child.as_mut() {
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			loop {
+				match child.try_wait() {
+					Ok(Some(_)) | Err(_) => break,
+					Ok(None) if std::time::Instant::now() < deadline => {
+						std::thread::sleep(std::time::Duration::from_millis(10));
+					}
+					Ok(None) => break,
+				}
+			}
+		}
 		Self::reap(&mut inner);
 		inner.permanently_dead = true;
 	}
