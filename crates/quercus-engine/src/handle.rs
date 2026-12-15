@@ -322,6 +322,7 @@ mod tests {
 				pixel_format: 4,
 				channels: 4,
 				interlaced: true,
+				..Default::default()
 			},
 		);
 		assert_roundtrip::<crate::node::QuercusStreamAudioParams>(

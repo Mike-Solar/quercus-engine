@@ -6,7 +6,7 @@
 use crate::ofx;
 use quercus_ofx_plugin::property;
 use quercus_render::procpool;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -497,7 +497,45 @@ pub extern "C" fn quercus_ofx_install_render_executor() {
 /// normalised-coordinate default conversion uses.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_set_project_extent(width: f64, height: f64) {
-	node_factory::set_project_extent(width.max(1.0), height.max(1.0));
+	let width = width.max(1.0);
+	let height = height.max(1.0);
+	node_factory::set_project_extent(width, height);
+	let mut metadata = quercus_ofx_plugin::host::current_project_metadata();
+	metadata.width = width;
+	metadata.height = height;
+	metadata.extent_width = width;
+	metadata.extent_height = height;
+	quercus_ofx_plugin::host::set_project_metadata(metadata);
+}
+
+/// Sets the project/composition metadata used when creating OFX instances
+/// outside a render job. Render jobs carry an independent per-project snapshot.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn quercus_ofx_set_project_metadata(
+	width: f64,
+	height: f64,
+	offset_x: f64,
+	offset_y: f64,
+	extent_width: f64,
+	extent_height: f64,
+	pixel_aspect_ratio: f64,
+	frame_rate: f64,
+	effect_duration: f64,
+	interactive: bool,
+) {
+	quercus_ofx_plugin::host::set_project_metadata(quercus_render::eval::ProjectMetadata {
+		width,
+		height,
+		offset_x,
+		offset_y,
+		extent_width,
+		extent_height,
+		pixel_aspect_ratio,
+		frame_rate,
+		effect_duration,
+		interactive,
+	});
 }
 
 // ---------------------------------------------------------------------------

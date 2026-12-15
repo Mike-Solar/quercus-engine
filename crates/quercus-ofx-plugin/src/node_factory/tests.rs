@@ -217,6 +217,7 @@ fn render_real_plugin_smoke(identifier: &str) {
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	};
 	let out = execute_plugin_job(&quercus_render::eval::PluginJobRequest {
 		spec: &spec,
@@ -1324,6 +1325,7 @@ fn execute_plugin_job_spec_and_source_branches() {
 			inputs: Vec::new(),
 			values,
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 		}
 	}
 

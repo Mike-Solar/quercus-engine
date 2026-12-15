@@ -4,6 +4,7 @@ impl RenderEvalHooks {
 	/// A hook set with every optional hook unset (`use_cache` off).
 	pub fn new() -> Self {
 		Self {
+			project: ProjectMetadata::default(),
 			use_cache: false,
 			ticket: None,
 			frame_size: None,
@@ -125,6 +126,11 @@ impl RenderEvalHooks {
 	/// Only a non-plugin spec is an `Err`; plugin render failures are
 	/// logged and reported as [`purple_frame`] so the graph continues.
 	pub(crate) fn process_plugin_job(&mut self, src: Texture, spec: &JobSpec) -> Result<Texture> {
+		let mut spec = spec.clone();
+		let JobSpec::Plugin { project, .. } = &mut spec else {
+			return Err(Error::Invalid);
+		};
+		*project = self.project.sanitized();
 		let JobSpec::Plugin {
 			instance,
 			type_id,
@@ -133,13 +139,14 @@ impl RenderEvalHooks {
 			inputs,
 			values,
 			animations: _,
-		} = spec
+			project: _,
+		} = &spec
 		else {
 			return Err(Error::Invalid);
 		};
 		let size = src.size();
 		if let Some(host) = crate::ofxhost::client() {
-			return match host.submit(spec, &src) {
+			return match host.submit(&spec, &src) {
 				Ok(frame) => Ok(Texture::wrap_frame(frame)),
 				Err(err) => {
 					eprintln!(
@@ -153,7 +160,7 @@ impl RenderEvalHooks {
 			return Ok(purple_frame(Rational::from_double(*time), size));
 		};
 		let _ = (instance, type_id, effect_input_id, inputs, values);
-		match executor(&PluginJobRequest { spec, src }) {
+		match executor(&PluginJobRequest { spec: &spec, src }) {
 			Ok(texture) => Ok(texture),
 			Err(err) => {
 				eprintln!("plugin instance {instance} render at t={time}s failed: {err:#}");
@@ -352,6 +359,7 @@ impl RenderEvalHooks {
 			inputs,
 			values,
 			animations: payload.animations.clone(),
+			project: self.project,
 		};
 		match self.process_plugin_job(src, &spec) {
 			Ok(texture) => Some(texture_value(texture)),

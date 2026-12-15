@@ -637,6 +637,8 @@ pub(crate) const ACTION_DESTROY_INSTANCE: &str = "OfxActionDestroyInstance";
 pub(crate) const ACTION_DESCRIBE_IN_CONTEXT: &str = "OfxImageEffectActionDescribeInContext";
 /// kOfxImageEffectActionGetClipPreferences.
 pub(crate) const ACTION_GET_CLIP_PREFERENCES: &str = "OfxImageEffectActionGetClipPreferences";
+/// kOfxImageEffectActionGetTimeDomain.
+pub(crate) const ACTION_GET_TIME_DOMAIN: &str = "OfxImageEffectActionGetTimeDomain";
 /// kOfxImageEffectActionGetRegionOfDefinition.
 pub(crate) const ACTION_GET_ROD: &str = "OfxImageEffectActionGetRegionOfDefinition";
 /// kOfxImageEffectActionGetRegionsOfInterest.
@@ -2109,11 +2111,10 @@ fn init_host_props(props: &PropertySet) {
 ///
 /// `props` is the new instance's property set; `instance` supplies the context name
 /// (OfxPropContext) and the plugin handle (OfxImageEffectPropPluginHandle). Project
-/// size/offset/extent are written as 1920×1080, PAR 1.0, frame rate 24, duration
-/// 1.0—currently fixed placeholder values; the code tree has no path that
-/// overwrites them from the actual project. Colour management is fixed to OCIO mode
-/// + the native config (ofxColour.h: style/config/OCIOConfig must be set on the
-/// instance by the host).
+/// size/offset/extent come from the current project snapshot (legacy defaults
+/// are 1920×1080, PAR 1.0, frame rate 24, duration 1.0). Render jobs overwrite
+/// them again with their own project metadata. Colour management is fixed to
+/// OCIO mode + the native config.
 fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &PropertySet) {
 	props.set_one(PROP_TYPE, Value::String(cs("OfxTypeImageEffectInstance")));
 	for name in [
@@ -2153,6 +2154,29 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));
 	props.set_one(PROP_COLOUR_CONFIG, Value::String(cs(NATIVE_CONFIG_ID)));
 	props.set_one(PROP_OCIO_CONFIG, Value::String(cs(OCIO_CONFIG_URI)));
+	instance.set_project_metadata(current_project_metadata());
+}
+
+static PROJECT_METADATA: OnceLock<Mutex<quercus_render::eval::ProjectMetadata>> = OnceLock::new();
+
+fn project_metadata_slot() -> &'static Mutex<quercus_render::eval::ProjectMetadata> {
+	PROJECT_METADATA.get_or_init(|| Mutex::new(quercus_render::eval::ProjectMetadata::default()))
+}
+
+/// Sets the metadata used for instances created outside a render job (for
+/// example inspector instances). Render jobs carry their own snapshot and do
+/// not rely on this process-global fallback.
+pub fn set_project_metadata(metadata: quercus_render::eval::ProjectMetadata) {
+	*project_metadata_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = metadata.sanitized();
+}
+
+/// Returns the metadata used for the next non-render instance creation.
+pub fn current_project_metadata() -> quercus_render::eval::ProjectMetadata {
+	*project_metadata_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

@@ -1354,6 +1354,182 @@ static OfxStatus mainEntryMask(const char *action, const void *handle,
     return mainEntry(action, handle, inArgs, outArgs);
 }
 
+/* ---------- project metadata / GetTimeDomain fixtures ---------- */
+
+static void metadata_record(const char *stage, const void *handle)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_METADATA_MARKER");
+    if (!marker)
+        return;
+    double size[2] = { 0, 0 }, offset[2] = { 0, 0 }, extent[2] = { 0, 0 };
+    double par = 0.0, fps = 0.0, duration = 0.0;
+    int interactive = 0;
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectSize, 2, size);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectOffset, 2, offset);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectExtent, 2, extent);
+    propGetDouble(handle, kOfxImageEffectPropProjectPixelAspectRatio, 0, &par);
+    propGetDouble(handle, kOfxImageEffectPropFrameRate, 0, &fps);
+    propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &duration);
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f,
+            "%s size=%g,%g offset=%g,%g extent=%g,%g par=%g fps=%g duration=%g interactive=%d\n",
+            stage, size[0], size[1], offset[0], offset[1], extent[0], extent[1], par, fps,
+            duration, interactive);
+    fclose(f);
+}
+
+static OfxStatus actionDescribeMetadata(const void *handle, int transition)
+{
+    const char *comps[] = { kOfxImageComponentRGBA };
+    const char *context = transition ? kOfxImageEffectContextTransition : kOfxImageEffectContextGenerator;
+    propSetString(handle, kOfxPropLabel, 0, transition ? "Metadata Transition" : "Metadata Generator");
+    propSetStringN(handle, kOfxImageEffectPropSupportedContexts, 1, &context);
+    OfxPropertySetHandle source = NULL;
+    OfxStatus st = g_imageEffectSuite->clipDefine((OfxImageEffectHandle)handle, "Source", &source);
+    if (st != kOfxStatOK)
+        return st;
+    propSetStringN(source, kOfxImageEffectPropSupportedComponents, 1, comps);
+    g_propSuite->propSetInt(source, kOfxImageClipPropOptional, 0, 1);
+    OfxPropertySetHandle output = NULL;
+    st = g_imageEffectSuite->clipDefine((OfxImageEffectHandle)handle, "Output", &output);
+    if (st != kOfxStatOK)
+        return st;
+    propSetStringN(output, kOfxImageEffectPropSupportedComponents, 1, comps);
+    return kOfxStatOK;
+}
+
+static OfxStatus actionMetadataTimeDomain(const void *handle, OfxPropertySetHandle outArgs,
+                                          int transition)
+{
+    (void)handle;
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_METADATA_MARKER");
+    if (marker) {
+        FILE *f = fopen(marker, "a");
+        if (f) {
+            fprintf(f, "timeDomain\n");
+            fclose(f);
+        }
+    }
+    /* The transition fixture deliberately leaves the host default in place so
+     * tests can distinguish the real project/clip duration from a domain that
+     * was overridden by the effect. The generator returns an explicit domain. */
+    if (transition)
+        return kOfxStatReplyDefault;
+    const double range[2] = { 2.0, 6.0 };
+    propSetDoubleN(outArgs, kOfxImageEffectPropFrameRange, 2, range);
+    return kOfxStatOK;
+}
+
+static OfxStatus actionMetadataRender(const void *handle)
+{
+    metadata_record("render", handle);
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle clipProps = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetHandle(handle, "Output", &clip, &clipProps);
+    if (st != kOfxStatOK)
+        return st;
+    double time = 0.0;
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(clip, time, NULL, &image);
+    if (st != kOfxStatOK)
+        return st;
+    void *data = NULL;
+    int rowBytes = 0, bounds[4] = { 0, 0, 0, 0 };
+    propGetPointer(image, kOfxImagePropData, 0, &data);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &rowBytes);
+    propGetIntN(image, kOfxImagePropBounds, 4, bounds);
+    double size[2] = { 0, 0 }, par = 1.0, fps = 24.0, duration = 1.0, offset[2] = { 0, 0 };
+    int interactive = 0;
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectSize, 2, size);
+    propGetDouble(handle, kOfxImageEffectPropProjectPixelAspectRatio, 0, &par);
+    propGetDouble(handle, kOfxImageEffectPropFrameRate, 0, &fps);
+    propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &duration);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectOffset, 2, offset);
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    const float rgba[4] = {
+        (float)(size[0] / 3840.0),
+        (float)(size[1] / 2160.0),
+        (float)(fps / 25.0),
+        (float)(par / 1.5),
+    };
+    const float second[4] = {
+        (float)(duration / 8.0),
+        interactive ? 1.0f : 0.0f,
+        (float)(offset[0] / 10.0),
+        (float)(offset[1] / 20.0),
+    };
+    int w = bounds[2] - bounds[0], h = bounds[3] - bounds[1];
+    if (data && w > 0 && h > 0) {
+        for (int y = 0; y < h; y++) {
+            float *row = (float *)((char *)data + (size_t)y * (size_t)rowBytes);
+            for (int x = 0; x < w; x++) {
+                for (int c = 0; c < 4; c++)
+                    row[x * 4 + c] = rgba[c];
+            }
+            if (y == 0 && w > 1) {
+                for (int c = 0; c < 4; c++)
+                    row[4 + c] = second[c];
+            }
+        }
+    }
+    g_imageEffectSuite->clipReleaseImage(image);
+    return kOfxStatOK;
+}
+
+static OfxStatus mainEntryMetadata(const char *action, const void *handle,
+                                   OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs,
+                                   int transition)
+{
+    (void)inArgs;
+    if (strcmp(action, kOfxActionDescribe) == 0 ||
+        strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        return actionDescribeMetadata(handle, transition);
+    }
+    if (strcmp(action, kOfxActionCreateInstance) == 0) {
+        metadata_record("create", handle);
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionGetTimeDomain) == 0) {
+        return actionMetadataTimeDomain(handle, outArgs, transition);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0) {
+        metadata_record("preferences", handle);
+        return actionGetClipPreferences(outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+        return actionGetRoD(outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) {
+        return actionGetRoI((OfxImageEffectHandle)handle, inArgs, outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionRender) == 0) {
+        return actionMetadataRender(handle);
+    }
+    if (strcmp(action, kOfxActionLoad) == 0) {
+        return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
+        strcmp(action, kOfxActionUnload) == 0) {
+        return kOfxStatOK;
+    }
+    return kOfxStatReplyDefault;
+}
+
+static OfxStatus mainEntryMetadataGenerator(const char *action, const void *handle,
+                                            OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 0);
+}
+
+static OfxStatus mainEntryMetadataTransition(const char *action, const void *handle,
+                                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 1);
+}
+
 /* ---------- exports ---------- */
 
 OfxExport OfxStatus OfxSetHost(const OfxHost *host)
@@ -1435,11 +1611,31 @@ static const OfxPlugin test_plugin_cuda = {
     /* mainEntry */ mainEntryCuda,
 };
 
+static const OfxPlugin test_plugin_metadata_generator = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.metadata.generator",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryMetadataGenerator,
+};
+
+static const OfxPlugin test_plugin_metadata_transition = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.metadata.transition",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryMetadataTransition,
+};
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 7 : 0;
+    return g_binary_host_seen ? 9 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -1458,5 +1654,9 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_mask;
     if (nth == 6)
         return (OfxPlugin *)&test_plugin_cuda;
+    if (nth == 7)
+        return (OfxPlugin *)&test_plugin_metadata_generator;
+    if (nth == 8)
+        return (OfxPlugin *)&test_plugin_metadata_transition;
     return NULL;
 }

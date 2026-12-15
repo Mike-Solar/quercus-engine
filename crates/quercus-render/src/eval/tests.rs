@@ -18,6 +18,24 @@ fn generated_frame_rejects_bad_size() {
 }
 
 #[test]
+fn transition_block_duration_is_the_ofx_effect_duration() {
+	let mut graph = quercus_node::graph::Graph::new();
+	let (core, behavior) = quercus_node::block::transition_create();
+	let block = graph.add_node(core, behavior);
+	graph
+		.get_mut(block)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<quercus_node::block::TransitionBlockBehavior>()
+		.unwrap()
+		.core
+		.range = quercus_core::TimeRange::new(Rational::new(2, 1), Rational::new(6, 1));
+	assert_eq!(block_effect_duration(&graph, block, 1.0), 4.0);
+}
+
+#[test]
 fn produced_frame_honors_ticket_params() {
 	let params = crate::ticket::VideoTicketParams {
 		viewer: 1,
@@ -229,6 +247,7 @@ fn plugin_spec() -> JobSpec {
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: Vec::new(),
+		project: ProjectMetadata::default(),
 	}
 }
 

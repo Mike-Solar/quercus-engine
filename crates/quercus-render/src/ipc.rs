@@ -945,6 +945,9 @@ pub struct OfxJobMsg {
 	/// Keyframe tracks for animated inputs (empty for static jobs).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub animations: Vec<WireEffectAnimation>,
+	/// Project/composition metadata for this render.
+	#[serde(default)]
+	pub project: crate::eval::ProjectMetadata,
 	/// Input-pool slot of the main source frame.
 	pub src_slot: Option<u32>,
 }
@@ -961,6 +964,7 @@ impl OfxJobMsg {
 			"inputs": self.inputs,
 			"values": self.values,
 			"animations": self.animations,
+			"project": self.project,
 			"src_slot": self.src_slot,
 		})
 	}

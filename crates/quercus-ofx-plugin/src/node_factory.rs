@@ -1098,6 +1098,7 @@ fn execute_plugin_job(
 		inputs,
 		values,
 		animations,
+		project,
 	} = req.spec
 	else {
 		return Err(Error::Invalid);
@@ -1193,6 +1194,7 @@ fn execute_plugin_job(
 		inputs: inputs.clone(),
 		values: pod_values,
 		animations: animations.clone(),
+		project: *project,
 		// GL render path: OpenGL-only plugins (CImg suite) return
 		// kOfxStatErrMissingHostFeature directly in isIdentity on the CPU path
 		// (the purple-frame root cause). The marker context only serves
@@ -1201,7 +1203,7 @@ fn execute_plugin_job(
 		// quercus-worker process).
 		renderer: Some(std::sync::Arc::new(crate::render::GlKindMarker)),
 		clear_destination: false,
-		interactive: false,
+		interactive: project.interactive,
 	};
 	let range = crate::instance::OfxRangeD {
 		min: *time,

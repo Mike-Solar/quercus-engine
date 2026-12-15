@@ -327,6 +327,7 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		dst,
 		src,
 		effect_input_id: Some("Source".into()),
+		project: quercus_render::eval::ProjectMetadata::default(),
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: Vec::new(),

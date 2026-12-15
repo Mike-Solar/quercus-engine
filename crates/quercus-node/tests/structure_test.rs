@@ -354,6 +354,7 @@ fn footage_probe() {
 				pixel_format: 4,
 				channels: 4,
 				interlaced: false,
+				..Default::default()
 			}),
 			audio: None,
 			duration: Rational::new(600, 1),

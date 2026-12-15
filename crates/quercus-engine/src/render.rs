@@ -370,12 +370,13 @@ fn render_viewer_texture(
 			}
 		};
 	match viewer_kind {
-		Viewer::Sequence => quercus_render::eval::render_graph_frame(
+		Viewer::Sequence => quercus_render::eval::render_graph_frame_with_interactive(
 			project,
 			viewer,
 			time,
 			(width, height),
 			PixelFormat::F32,
+			true,
 		),
 		Viewer::Footage(filename, stream) => quercus_render::eval::render_footage_frame(
 			&filename,

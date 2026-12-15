@@ -165,6 +165,7 @@ struct HostJobFrames {
 	time: f64,
 	effect_input_id: String,
 	inputs: Vec<(String, Frame)>,
+	project: crate::eval::ProjectMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
 	src: Option<Frame>,
@@ -375,6 +376,7 @@ impl OfxHost {
 			inputs,
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
+			project: frames.project,
 			src_slot,
 		};
 		if let Err(err) = write_message(stdin, &msg.to_json()).and_then(|_| stdin.flush()) {
@@ -408,6 +410,7 @@ impl OfxHost {
 			inputs,
 			values,
 			animations,
+			project,
 			..
 		} = spec
 		else {
@@ -441,6 +444,7 @@ impl OfxHost {
 			type_id: type_id.clone(),
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
+			project: *project,
 			inputs: frames,
 			src,
 			values,
@@ -786,6 +790,7 @@ fn spawn_reader(
 mod tests {
 	use super::*;
 	use crate::eval::generate_frame;
+	use crate::eval::ProjectMetadata;
 	use quercus_core::Rational;
 
 	fn plugin_spec(type_id: &str) -> JobSpec {
@@ -797,6 +802,7 @@ mod tests {
 			inputs: Vec::new(),
 			values: Vec::new(),
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		}
 	}
 
@@ -858,6 +864,7 @@ mod tests {
 				quercus_node::value::NodeValue::Float(0.5),
 			)],
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		};
 		let frames = OfxHost::read_job_frames(&spec, &source).unwrap();
 		assert!(frames.src.is_some(), "a real source is sent separately");

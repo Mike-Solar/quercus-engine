@@ -91,6 +91,8 @@ pub struct RenderJob {
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
 	pub animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+	/// Project/composition metadata for this render.
+	pub project: quercus_render::eval::ProjectMetadata,
 	/// GL renderer (`None` → CPU path; `Some` → subject to the use_opengl decision).
 	pub renderer: Option<Renderer>,
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
@@ -111,6 +113,7 @@ impl Default for RenderJob {
 			inputs: Vec::new(),
 			values: Vec::new(),
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 			renderer: None,
 			clear_destination: false,
 			interactive: false,
@@ -438,6 +441,17 @@ pub(crate) fn render_frame_locked(
 		y2: h,
 	};
 
+	// Install render-time keyframe snapshots before any plugin actions
+	// (getTimeDomain, getClipPreferences, getRoI, isIdentity, render) and
+	// restore on drop.
+	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+
+	// Apply this job's metadata before any plugin action or input fetch. The
+	// same instance may be reused by another project on a shared worker.
+	inst.set_project_metadata(job.project);
+	inst.set_interactive(job.interactive);
+	let _time_domain = inst.get_time_domain()?;
+
 	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
 	for clip in &inst.clips {
 		if clip.name == "Output" {
@@ -449,10 +463,6 @@ pub(crate) fn render_frame_locked(
 			}
 		}
 	}
-
-	// Install render-time keyframe snapshots before any plugin actions
-	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
-	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;

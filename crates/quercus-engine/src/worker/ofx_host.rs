@@ -413,6 +413,9 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	let Some(factory) = eval::plugin_instance_factory() else {
 		return fail("no plugin instance factory installed in the OFX host".to_string());
 	};
+	// A worker may lazily create the instance in this factory. Publish the
+	// job snapshot first so createInstance sees the same metadata as render.
+	quercus_ofx_plugin::host::set_project_metadata(job.project);
 	let Some(instance) = factory(&job.type_id) else {
 		return fail(format!(
 			"unknown or unavailable OFX plugin: {}",
@@ -442,6 +445,7 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			.iter()
 			.map(crate::worker::ipc::WireEffectAnimation::to_track)
 			.collect(),
+		project: job.project,
 	};
 	match executor(&PluginJobRequest { spec: &spec, src }) {
 		Ok(texture) => match texture.to_frame() {

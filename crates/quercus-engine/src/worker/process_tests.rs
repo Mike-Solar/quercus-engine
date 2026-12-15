@@ -127,6 +127,7 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		inputs: vec![("Source".to_string(), src.clone())],
 		values: Vec::new(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	}
 }
 
@@ -239,6 +240,7 @@ fn host_cancels_an_in_flight_slow_render() {
 		inputs: vec![("Source".to_string(), src.clone())],
 		values: Vec::new(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	};
 	let submitter = client.clone();
 	let src_for_job = src.clone();

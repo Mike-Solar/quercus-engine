@@ -271,6 +271,7 @@ fn build_full_project() -> std::sync::Arc<std::sync::Mutex<quercus_node::project
 					pixel_format: 4,
 					channels: 4,
 					interlaced: false,
+					..Default::default()
 				}),
 				audio: None,
 				duration: Rational::new(217600, 12800),
@@ -985,6 +986,7 @@ fn sequence_parameter_streams_roundtrip() {
 			pixel_format: 4,
 			channels: 4,
 			interlaced: false,
+			..Default::default()
 		}];
 		seq.audio_params = vec![AudioParams {
 			sample_rate: 48000,
