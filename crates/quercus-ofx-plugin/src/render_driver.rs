@@ -606,7 +606,7 @@ fn render_pixels_locked(
 	// texture for the destination frame ⟺ offscreen context available, [`crate::gl_bridge`]).
 	// Any unmet condition → fall back to CPU path (GL branch does the actual render below).
 	let mut use_opengl = !spatial && should_use_opengl(inst, &job.renderer);
-	let gl_available_for_fallback = use_opengl;
+	let mut gl_available_for_fallback = use_opengl;
 	// `Host::global()` initializes and probes CUDA only once. These operations
 	// merely read the cached host property set on subsequent frames.
 	let host_cuda = crate::host::Host::global().cuda_capabilities();
@@ -745,6 +745,28 @@ fn render_pixels_locked(
 		"OfxImageComponentAlpha" => crate::image::Components::Alpha,
 		_ => return Err(Error::Failed("unknown negotiated components".into())),
 	};
+	// Both the imported and uploaded GL input paths require RGBA. Never
+	// hand a packed plane to an RGBA texture or retry CUDA through GL with it.
+	if (use_opengl || gl_available_for_fallback)
+		&& inst.clips.iter().any(|clip| {
+			clip.name != "Output"
+				&& clip.negotiated_channels() != 4
+				&& matches!(
+					clip.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+					Some(Value::Int(1))
+				)
+		}) {
+		gl_available_for_fallback = false;
+		if use_opengl {
+			if !allow_cpu_render || inst.ordered_sequence() {
+				return Err(Error::Failed(
+					"OpenGL requires RGBA inputs and cannot switch to CPU".into(),
+				));
+			}
+			transition_gl_to_cpu(inst)?;
+			use_opengl = false;
+		}
+	}
 	// Bit-depth negotiation (design constraint: pipeline is ACEScg + F32 end-to-end;
 	// when the plugin does not support F32, render at the depth the plugin negotiated — inputs
 	// converted down, outputs converted back to F32, instead of failing outright). GL path forces
@@ -834,7 +856,7 @@ fn render_pixels_locked(
 				},
 				job.time,
 			);
-			clip.set_video_params(depth_format, 4);
+			clip.set_video_params(depth_format, clip.negotiated_channels());
 		}
 	}
 
@@ -850,7 +872,7 @@ fn render_pixels_locked(
 
 	// Ordered effects need every action, and spatial requests need the requested window.
 	if !spatial && !inst.ordered_sequence() && !inst.requires_order() {
-		if let Some((t, clip_name)) = inst.is_identity(job.time)? {
+		if let Some((t, clip_name)) = inst.identity_in_window(job.time, scale, render_window)? {
 			passthrough(inst, &clip_name, t, &mut dst)?;
 			return Ok((dst, zip_rois(inst, &rois)));
 		}
@@ -1121,7 +1143,7 @@ fn set_backend_formats(
 		let components = if clip.name == "Output" {
 			output_components.channel_count() as i32
 		} else {
-			4
+			clip.negotiated_channels()
 		};
 		clip.set_video_params(depth_format, components);
 	}

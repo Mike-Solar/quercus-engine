@@ -535,9 +535,8 @@ fn save_input(writer: &mut dyn XmlWrite, core: &NodeCore, id: &str) {
 /// immediate); `core` supplies the declared type, the keyframable flag and
 /// the stored values/keys. Emits `<keyframing>` for keyframable inputs, one
 /// `<track>` per component under `<standard>`, and the `<keyframes>` block
-/// only when the track has keys. Values are encoded with the key-track form
-/// (`key_track = true`), so standard and keyframe payloads share one string
-/// syntax; the enclosing `<primary>`/`<element>` wrapper is written by
+/// only when the track has keys. Standard values use scalar component tracks.
+/// Each key stores the whole typed value in a single track. The enclosing `<primary>`/`<element>` wrapper is written by
 /// [`save_input`].
 fn save_immediate(writer: &mut dyn XmlWrite, core: &NodeCore, id: &str, element: i32) {
 	let keyframable = core.input_flags(id) & crate::input::flags::NOT_KEYFRAMABLE == 0;
@@ -591,7 +590,7 @@ fn save_immediate(writer: &mut dyn XmlWrite, core: &NodeCore, id: &str, element:
 				writer.attribute("inhandley", &format!("{}", key.bezier_in.1));
 				writer.attribute("outhandlex", &format!("{}", key.bezier_out.0));
 				writer.attribute("outhandley", &format!("{}", key.bezier_out.1));
-				writer_text_chars(writer, &value_to_string(declared, &key.value, true));
+				writer_text_chars(writer, &value_to_string(declared, &key.value, false));
 				writer.end_element(); // key
 			}
 			writer.end_element(); // track
@@ -1045,7 +1044,12 @@ fn load_immediate(
 				while reader.next_start_element() {
 					if reader.name() == "track" {
 						let text = reader.read_element_text();
-						standard_tracks.push(string_to_value(declared, &text));
+						let component = if declared.keyframe_track_count() > 1 {
+							ValueType::Float
+						} else {
+							declared
+						};
+						standard_tracks.push(string_to_value(component, &text));
 					} else {
 						reader.skip_current_element();
 					}
@@ -1426,6 +1430,40 @@ mod tests {
 		// No parseable root => format error, not a version code.
 		assert_eq!(probe_version("not xml"), None);
 		assert_eq!(probe_version(""), None);
+	}
+
+	#[test]
+	fn preserves_vector_and_color_components_on_reopen() {
+		for (ty, v) in [
+			(ValueType::Vec2, NodeValue::Vec2([2., -1.])),
+			(ValueType::Vec3, NodeValue::Vec3([2., -1., 0.25])),
+			(ValueType::Vec4, NodeValue::Vec4([2., -1., 0.25, 0.75])),
+			(ValueType::Color, NodeValue::Color([0.1, 0.2, 0.3, 1.])),
+		] {
+			let new_core = || {
+				let mut core = NodeCore::new();
+				core.add_input(crate::input::Input::new("p", ty, v.clone()));
+				core
+			};
+			let mut core = new_core();
+			core.keyframe_track_mut("p", -1).set_key(Keyframe {
+				time: Rational::new(1, 2),
+				value: v.clone(),
+				interpolation: Interpolation::Linear,
+				bezier_in: (0., 0.),
+				bezier_out: (0., 0.),
+			});
+			let mut writer = XmlWriterBridge::new().unwrap();
+			writer.start_element("primary");
+			save_immediate(&mut writer, &core, "p", -1);
+			writer.end_element();
+			let mut reader = XmlReaderBridge::new(&writer.output()).unwrap();
+			assert!(reader.next_start_element());
+			let mut loaded = new_core();
+			load_immediate(&mut reader, &mut loaded, "p", -1, ty);
+			assert_eq!(loaded.standard_value("p", -1), v);
+			assert_eq!(loaded.keyframe_track("p", -1).unwrap().keys()[0].value, v);
+		}
 	}
 
 	#[test]

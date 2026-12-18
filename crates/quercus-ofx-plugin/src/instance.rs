@@ -832,11 +832,20 @@ impl Instance {
 		out.set_one(PROP_CONTINUOUS_SAMPLES, continuous);
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
 
-		// 2. per-clip presets (HS:1717-1727; phase 1 is F32+RGBA end to end).
+		// Keep in-band RGBA when available. Alpha-only inputs need a packed plane.
 		for clip in &self.clips {
+			let property = crate::descriptor::CLIP_SUPPORTED_COMPONENTS;
+			let components = if clip.name != "Output"
+				&& clip.props.dimension(property) == 1
+				&& matches!(clip.props.get(property,0),Some(Value::String(v)) if v.as_bytes()==b"OfxImageComponentAlpha")
+			{
+				"OfxImageComponentAlpha"
+			} else {
+				"OfxImageComponentRGBA"
+			};
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_COMPONENTS, &clip.name),
-				Value::String(CString::new("OfxImageComponentRGBA").unwrap()),
+				Value::String(CString::new(components).unwrap()),
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_DEPTH, &clip.name),
@@ -1111,6 +1120,25 @@ impl Instance {
 	/// renderWindow + fieldToRender; out args = kOfxPropName (the input clip
 	/// name) + kOfxPropTime (the pass-through time, which may be changed).
 	pub fn is_identity(&self, time: f64) -> crate::error::Result<Option<(f64, String)>> {
+		let project = self.creation_project;
+		self.identity_in_window(
+			time,
+			RenderScale { x: 1., y: 1. },
+			OfxRectD {
+				x1: 0.,
+				y1: 0.,
+				x2: project.width / project.pixel_aspect_ratio,
+				y2: project.height,
+			},
+		)
+	}
+
+	pub(crate) fn identity_in_window(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+	) -> crate::error::Result<Option<(f64, String)>> {
 		use crate::host::{
 			ACTION_IS_IDENTITY, PROP_FIELD_TO_RENDER, PROP_RENDER_SCALE, PROP_RENDER_WINDOW,
 			PROP_TIME,
@@ -1122,11 +1150,19 @@ impl Instance {
 		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
-			vec![Value::Double(1.0), Value::Double(1.0)],
+			vec![Value::Double(scale.x), Value::Double(scale.y)],
 		);
+		// RenderWindow must be Int x4 (the type the support library's
+		// ofxsPropertyValidation enforces on render in-args; pixel coordinates
+		// are integral anyway — a Double fails validation as kOfxStatFailed).
 		in_args.define(
 			PROP_RENDER_WINDOW,
-			vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)],
+			vec![
+				Value::Int(window.x1.round() as i32),
+				Value::Int(window.y1.round() as i32),
+				Value::Int(window.x2.round() as i32),
+				Value::Int(window.y2.round() as i32),
+			],
 		);
 		in_args.set_one(
 			PROP_FIELD_TO_RENDER,

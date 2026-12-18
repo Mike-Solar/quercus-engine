@@ -562,7 +562,7 @@ fn is_normalised_coord_system(def: &ParamDef) -> bool {
 ///
 /// * `def` - Parameter description (type, property set, describe-time default
 ///   value).
-fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
+pub(crate) fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 	let props = &def.props;
 	match def.ofx_type.as_str() {
 		ofx::TYPE_INTEGER => Some(NodeValue::Int(prop_int(props, ofx::P_DEFAULT, 0) as i64)),

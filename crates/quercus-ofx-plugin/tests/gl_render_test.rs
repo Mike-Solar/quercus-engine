@@ -290,12 +290,15 @@ fn gl_plugin_renders_zero_copy() {
 
 		let mut captured: Vec<(String, String)> = Vec::new();
 		suites::message::set_handler(Some(capture_msg), &mut captured as *mut _ as *mut c_void);
+		// The first EGL/Vulkan import opens persistent device descriptors.
+		// Include it in the transfer assertions, then measure steady-state ownership.
+		let before = quercus_core::backend::gpu_transfer_counters();
+		let readbacks_before = gl_bridge::gl_readback_count();
+		drop(render_driver::render_frame(&inst.value, &job).expect("first zero-copy frame"));
 		#[cfg(target_os = "linux")]
 		let fds_before = fs::read_dir("/proc/self/fd")
 			.map(|d| d.count())
 			.unwrap_or(0);
-		let before = quercus_core::backend::gpu_transfer_counters();
-		let readbacks_before = gl_bridge::gl_readback_count();
 		let mut out = None;
 		for _ in 0..25 {
 			let (rendered, _rois) =

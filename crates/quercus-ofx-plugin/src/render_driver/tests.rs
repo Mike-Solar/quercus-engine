@@ -1609,7 +1609,7 @@ fn apply_param_overrides_scrubs_and_clamps() {
 			("gain".into(), crate::node::Value::int(3)),
 		],
 	);
-	assert_eq!(gain(), ParamValue::Double([0.0, 0.0, 0.0], 1));
+	assert_eq!(gain(), ParamValue::Double([0.25, 0.0, 0.0], 1));
 
 	// Above max → clamp to max.
 	apply_param_overrides(&inst, &[("gain".into(), crate::node::Value::float(5.0))]);
@@ -2192,4 +2192,32 @@ fn temporal_region_samples_the_selected_frame_at_proxy_scale() {
 	}
 	clip.clear_input_frames();
 	assert!(!clip.has_input_time(0.));
+}
+
+#[test]
+fn packed_mask_prevents_rgba_gl_dispatch() {
+	let _gl = GlAcquireTestGuard::new(false);
+	let inst = make_instance(
+		vec![],
+		vec![("test.record_actions", Value::Int(1))],
+		&["Source", "Output", "Mask"],
+		vec![],
+	);
+	inst.clips[2].props.define(
+		crate::descriptor::CLIP_SUPPORTED_COMPONENTS,
+		vec![Value::String(cs("OfxImageComponentAlpha"))],
+	);
+	let range = OfxRangeD { min: 0., max: 1. };
+	inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
+		.unwrap();
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.5)));
+	j.renderer = Some(std::sync::Arc::new(crate::render::GlKindMarker));
+	j.inputs.push(("Mask".into(), f32_texture(2, 2, 0.25)));
+	render_frame(&inst, &j).unwrap();
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert_eq!(inst.clips[2].negotiated_channels(), 1);
+	assert!(
+		matches!(inst.props.get("test.action_log",0),Some(Value::String(log)) if log.to_string_lossy()=="begin.gl;end.gl;begin.cpu;render.cpu;")
+	);
+	end_sequence(&inst, range, None).unwrap();
 }

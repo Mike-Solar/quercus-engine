@@ -612,9 +612,16 @@ impl ParamInstance {
 	/// copy of the definition props (HS: SetInstance::makeParam's descriptor-property
 	/// copy semantics — plugins read label/min/max etc. at instance time).
 	pub fn from_def(def: ParamDef) -> Self {
+		// DescribeInContext writes defaults through the property suite after
+		// paramDefine. The type placeholder is only a fallback for absent slots.
 		let value = match (def.ofx_type.as_str(), def.props.get(P_DEFAULT, 0)) {
-			(TYPE_CUSTOM, Some(Value::String(text))) => ParamValue::Bytes(text.as_bytes().to_vec()),
-			_ => def.default.clone(),
+			(TYPE_CUSTOM, Some(Value::String(text))) => ParamValue::Bytes(text.into_bytes()),
+			(TYPE_STRING, Some(Value::String(text))) => ParamValue::String(text),
+			(TYPE_STRCHOICE, Some(Value::String(text))) => ParamValue::StrChoice(text),
+			_ => crate::node_factory::default_value_for_param(&def)
+				.and_then(|v| crate::node::Value::from_node_value(&v))
+				.and_then(|v| param_value_from_node(&v, &def.ofx_type))
+				.unwrap_or_else(|| def.default.clone()),
 		};
 		let props = def.props.clone();
 		Self {
@@ -1114,6 +1121,51 @@ mod tests {
 
 	fn param(ofx_type: &str) -> ParamInstance {
 		ParamInstance::from_def(ParamDef::new("p", ofx_type))
+	}
+
+	#[test]
+	fn instance_starts_with_descriptor_values() {
+		let center = ParamDef::new("center", TYPE_DOUBLE2D);
+		center
+			.props
+			.set_one(P_DEFAULT_COORD_SYS, Value::String(cs(V_COORD_NORMALISED)));
+		center.props.define(P_DEFAULT, vec![Value::Double(0.5); 2]);
+		let project = quercus_render::eval::ProjectMetadata {
+			extent_width: 800.,
+			extent_height: 600.,
+			..Default::default()
+		};
+		let initial =
+			crate::host::with_project_metadata(project, || ParamInstance::from_def(center).get());
+		assert_eq!(initial, ParamValue::Double([400., 300., 0.], 2));
+		let make = |ty, values| {
+			let d = ParamDef::new("field", ty);
+			d.props.define(P_DEFAULT, values);
+			ParamInstance::from_def(d).get()
+		};
+		assert!(matches!(
+			make(TYPE_BOOLEAN, vec![Value::Int(1)]),
+			ParamValue::Bool(true)
+		));
+		assert!(matches!(
+			make(TYPE_CHOICE, vec![Value::Int(3)]),
+			ParamValue::Choice(3)
+		));
+		assert!(matches!(
+			make(TYPE_INTEGER2D, vec![Value::Int(-1), Value::Int(3)]),
+			ParamValue::Int([-1, 3, 0], 2)
+		));
+		assert!(matches!(
+			make(TYPE_DOUBLE, vec![Value::Double(0.25)]),
+			ParamValue::Double([0.25, 0., 0.], 1)
+		));
+		assert!(matches!(
+			make(TYPE_RGBA, vec![Value::Double(1.); 4]),
+			ParamValue::Color([1., 1., 1., 1.], 4)
+		));
+		assert!(
+			matches!(make(TYPE_STRING,vec![Value::String(cs("text"))]),ParamValue::String(v) if v.as_bytes()==b"text")
+		);
 	}
 
 	/// The ParamValue → quercusnode Value type mapping table (mirrors C++

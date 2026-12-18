@@ -1892,3 +1892,18 @@ fn trace_probe_branches() {
 		"a failed isIdentity falls back to render"
 	);
 }
+
+#[test]
+fn alpha_only_inputs_negotiate_one_channel() {
+	let mask = clip("Mask");
+	mask.props.define(
+		crate::descriptor::CLIP_SUPPORTED_COMPONENTS,
+		vec![PropValue::String(
+			CString::new("OfxImageComponentAlpha").unwrap(),
+		)],
+	);
+	let inst = make_instance(entry_ok, vec![mask, clip("Output")]);
+	inst.get_clip_preferences().unwrap();
+	assert_eq!(inst.clips[0].negotiated_channels(), 1);
+	assert_eq!(inst.clips[1].negotiated_channels(), 4);
+}

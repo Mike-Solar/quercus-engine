@@ -1023,3 +1023,6 @@ fn host_reconstructs_interactive_operations() {
 		let _ = fs::remove_dir_all(dir);
 	}
 }
+
+#[cfg(target_os = "linux")]
+mod real_ofx;

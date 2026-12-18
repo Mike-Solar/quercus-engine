@@ -883,7 +883,10 @@ static OfxStatus actionGetOutputColourspace(OfxPropertySetHandle inArgs,
 
 static OfxStatus actionIsIdentity(OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
 {
-    (void)inArgs;
+    int window[4];
+    if (g_propSuite->propGetIntN(inArgs, kOfxImageEffectPropRenderWindow, 4, window) ||
+        window[2] <= window[0] || window[3] <= window[1])
+        return kOfxStatFailed;
     /* Always pass through Source (time-invariant) — the host should
      * short-circuit render and copy the Source frame directly. */
     char *identity = NULL;

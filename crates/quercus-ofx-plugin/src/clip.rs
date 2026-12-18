@@ -255,6 +255,12 @@ impl ClipInstance {
 			.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(continuous));
 	}
 
+	pub(crate) fn negotiated_channels(&self) -> i32 {
+		components_from_props(&self.props)
+			.unwrap_or(crate::image::Components::Rgba)
+			.channel_count() as i32
+	}
+
 	/// Write the negotiated pixel format (the props side of C++
 	/// `OliveClipInstance::setParams`: setPixelDepth/setComponents,
 	/// oliveclip.cpp:700-709). `format` is olive::PixelFormat::Format
