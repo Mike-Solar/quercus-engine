@@ -2342,6 +2342,7 @@ fn volume_effect(value: f64) -> crate::ticket::MontageAudioEffect {
 			quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
 			NodeValue::Float(value),
 		)],
+		..Default::default()
 	}
 }
 
@@ -2353,6 +2354,7 @@ fn pan_effect(value: f64) -> crate::ticket::MontageAudioEffect {
 			quercus_node::block::AUDIO_PAN_INPUT.to_string(),
 			NodeValue::Float(value),
 		)],
+		..Default::default()
 	}
 }
 
@@ -2364,7 +2366,8 @@ fn run_clip_audio(
 	rate: i32,
 ) {
 	let frames = buf.len() / channels;
-	process_clip_audio(buf, frames, channels, clip, first_time, rate, None);
+	let first_sample = (first_time * f64::from(rate.max(1))).round() as i64;
+	process_clip_audio(buf, frames, channels, clip, first_sample, rate, None);
 }
 
 /// Gain 1.0 at pan centre is unity on both stereo channels; the
@@ -2494,6 +2497,7 @@ fn audio_param_effect(type_id: &str, params: &[(&str, f64)]) -> crate::ticket::M
 			.iter()
 			.map(|(input, value)| (input.to_string(), NodeValue::Float(*value)))
 			.collect(),
+		..Default::default()
 	}
 }
 
@@ -2598,7 +2602,7 @@ fn clip_audio_effects_bypass_disabled_and_unknown() {
 	let unknown = crate::ticket::MontageAudioEffect {
 		type_id: unknown_id.into(),
 		enabled: true,
-		params: Vec::new(),
+		..Default::default()
 	};
 	let clip = audio_test_clip(
 		1.0,
@@ -2636,12 +2640,12 @@ fn clip_audio_effect_defaults_when_params_are_missing() {
 			crate::ticket::MontageAudioEffect {
 				type_id: quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID.into(),
 				enabled: true,
-				params: Vec::new(),
+				..Default::default()
 			},
 			crate::ticket::MontageAudioEffect {
 				type_id: quercus_node::block::AUDIO_EFFECT_PAN_TYPE_ID.into(),
 				enabled: true,
-				params: Vec::new(),
+				..Default::default()
 			},
 		],
 	);
@@ -2750,7 +2754,7 @@ fn ducking_reduces_music_after_dialogue_in_the_accumulator() {
 			],
 		)],
 	);
-	process_clip_audio(&mut music, frames, 1, &clip, 0.0, 48_000, Some(&sidechain));
+	process_clip_audio(&mut music, frames, 1, &clip, 0, 48_000, Some(&sidechain));
 	let during = music[frames / 4];
 	let after = music[frames - 1];
 	assert!(
@@ -2788,6 +2792,1079 @@ fn bus_limiter_applies_to_the_mixed_accumulator() {
 		*sample = sample.clamp(-1.0, 1.0);
 	}
 	assert_eq!(acc.iter().fold(0.0f32, |peak, x| peak.max(x.abs())), peak);
+}
+
+// ---- Clip audio keyframe evaluation (Issue #19 / #23) ----------------
+
+fn float_keyframe(
+	time: Rational,
+	value: f64,
+	interpolation: quercus_node::keyframe::Interpolation,
+) -> quercus_node::keyframe::Keyframe {
+	quercus_node::keyframe::Keyframe {
+		time,
+		value: NodeValue::Float(value),
+		interpolation,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	}
+}
+
+fn write_pcm_f32_wav(path: &std::path::Path, sample_rate: u32, channels: u16, samples: &[f32]) {
+	let bits_per_sample: u16 = 32;
+	let block_align = channels * (bits_per_sample / 8);
+	let byte_rate = sample_rate * u32::from(block_align);
+	let data_bytes = (samples.len() * 4) as u32;
+	let riff_size = 36u32 + data_bytes;
+
+	let mut out = Vec::with_capacity(44 + data_bytes as usize);
+	out.extend_from_slice(b"RIFF");
+	out.extend_from_slice(&riff_size.to_le_bytes());
+	out.extend_from_slice(b"WAVE");
+	out.extend_from_slice(b"fmt ");
+	out.extend_from_slice(&16u32.to_le_bytes()); // PCM/IEEE-float fmt chunk size
+	out.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+	out.extend_from_slice(&channels.to_le_bytes());
+	out.extend_from_slice(&sample_rate.to_le_bytes());
+	out.extend_from_slice(&byte_rate.to_le_bytes());
+	out.extend_from_slice(&block_align.to_le_bytes());
+	out.extend_from_slice(&bits_per_sample.to_le_bytes());
+	out.extend_from_slice(b"data");
+	out.extend_from_slice(&data_bytes.to_le_bytes());
+	for &sample in samples {
+		out.extend_from_slice(&sample.to_le_bytes());
+	}
+	std::fs::write(path, out).expect("write test PCM WAV");
+}
+
+#[test]
+fn clip_base_gain_keyframes_linear_ramp_hits_start_mid_end() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	let mut track = KeyframeTrack::new();
+	track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		1.0,
+		Interpolation::Linear,
+	));
+	track.set_key(float_keyframe(
+		Rational::new(1, 1),
+		0.0,
+		Interpolation::Linear,
+	));
+
+	let mut clip = audio_test_clip(
+		0.75,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	clip.gain_keyframes = track;
+
+	// 101 stereo frames at 100 Hz cover t = 0.00, 0.01, ..., 1.00 inclusive.
+	let frames = 101;
+	let mut buf = vec![1.0f32; frames * 2];
+	process_clip_audio(&mut buf, frames, 2, &clip, 0, 100, None);
+
+	assert!((buf[0] - 1.0).abs() < 1e-6, "start L = 1.0, got {}", buf[0]);
+	assert!((buf[1] - 1.0).abs() < 1e-6, "start R = 1.0, got {}", buf[1]);
+	assert!(
+		(buf[50 * 2] - 0.5).abs() < 1e-6,
+		"mid L = 0.5, got {}",
+		buf[50 * 2]
+	);
+	assert!(
+		(buf[50 * 2 + 1] - 0.5).abs() < 1e-6,
+		"mid R = 0.5, got {}",
+		buf[50 * 2 + 1]
+	);
+	assert!(
+		buf[100 * 2].abs() < 1e-6,
+		"end L = 0.0, got {}",
+		buf[100 * 2]
+	);
+	assert!(
+		buf[100 * 2 + 1].abs() < 1e-6,
+		"end R = 0.0, got {}",
+		buf[100 * 2 + 1]
+	);
+
+	// Out-of-range values clamp to [0.0, 4.0], and non-finite samples fall back
+	// to static clip gain.
+	let mut edge_track = KeyframeTrack::new();
+	edge_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		-2.0,
+		Interpolation::Hold,
+	));
+	edge_track.set_key(float_keyframe(
+		Rational::new(1, 4),
+		9.0,
+		Interpolation::Hold,
+	));
+	edge_track.set_key(float_keyframe(
+		Rational::new(2, 4),
+		f64::NAN,
+		Interpolation::Hold,
+	));
+	clip.gain = 0.6;
+	clip.gain_keyframes = edge_track;
+	let mut edge_buf = vec![1.0f32; 3];
+	process_clip_audio(&mut edge_buf, 3, 1, &clip, 0, 4, None);
+	assert!(edge_buf[0].abs() < 1e-6, "negative gain clamps to 0");
+	assert!(
+		(edge_buf[1] - 4.0).abs() < 1e-6,
+		"excessive gain clamps to 4"
+	);
+	assert!(
+		(edge_buf[2] - 0.6).abs() < 1e-6,
+		"NaN gain falls back to static clip.gain"
+	);
+}
+
+#[test]
+fn clip_animated_volume_and_pan_effects_ramp_channels() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	let mut vol_track = KeyframeTrack::new();
+	vol_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.0,
+		Interpolation::Linear,
+	));
+	vol_track.set_key(float_keyframe(
+		Rational::new(1, 1),
+		2.0,
+		Interpolation::Linear,
+	));
+	let mut vol = volume_effect(0.5);
+	vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		vol_track,
+	));
+
+	let clip_vol = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![vol],
+	);
+	let mut buf = vec![0.5f32; 5 * 2];
+	process_clip_audio(&mut buf, 5, 2, &clip_vol, 0, 4, None);
+	for (frame, expected_vol) in [0.0f32, 0.5, 1.0, 1.5, 2.0].into_iter().enumerate() {
+		let want = 0.5 * expected_vol;
+		assert!(
+			(buf[frame * 2] - want).abs() < 1e-6 && (buf[frame * 2 + 1] - want).abs() < 1e-6,
+			"volume ramp frame {frame}: got ({}, {}), want {want}",
+			buf[frame * 2],
+			buf[frame * 2 + 1]
+		);
+	}
+
+	// Pan ramp -1 -> +1 on 4-channel audio: only channels 0/1 attenuate matching
+	// `pan.rs::process_samples`, while channels 2/3 stay untouched.
+	let mut pan_track = KeyframeTrack::new();
+	pan_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		-1.0,
+		Interpolation::Linear,
+	));
+	pan_track.set_key(float_keyframe(
+		Rational::new(1, 1),
+		1.0,
+		Interpolation::Linear,
+	));
+	let mut pan = pan_effect(0.0);
+	pan.keyframes
+		.push((quercus_node::block::AUDIO_PAN_INPUT.to_string(), pan_track));
+
+	let clip_pan = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![pan.clone()],
+	);
+	let mut quad = vec![1.0f32; 5 * 4];
+	process_clip_audio(&mut quad, 5, 4, &clip_pan, 0, 4, None);
+	let expected_lr = [
+		(1.0f32, 0.0f32),
+		(1.0, 0.5),
+		(1.0, 1.0),
+		(0.5, 1.0),
+		(0.0, 1.0),
+	];
+	for (frame, (want_l, want_r)) in expected_lr.into_iter().enumerate() {
+		let base = frame * 4;
+		assert!(
+			(quad[base] - want_l).abs() < 1e-6,
+			"pan frame {frame} L: got {}, want {want_l}",
+			quad[base]
+		);
+		assert!(
+			(quad[base + 1] - want_r).abs() < 1e-6,
+			"pan frame {frame} R: got {}, want {want_r}",
+			quad[base + 1]
+		);
+		assert!((quad[base + 2] - 1.0).abs() < 1e-6, "ch2 untouched");
+		assert!((quad[base + 3] - 1.0).abs() < 1e-6, "ch3 untouched");
+	}
+
+	// Mono audio: negative pan is a no-op (no channel 1), positive pan attenuates
+	// channel 0 identically to `pan.rs::process_samples`.
+	let mut mono = vec![1.0f32; 5];
+	process_clip_audio(&mut mono, 5, 1, &clip_pan, 0, 4, None);
+	for (frame, want) in [1.0f32, 1.0, 1.0, 0.5, 0.0].into_iter().enumerate() {
+		assert!(
+			(mono[frame] - want).abs() < 1e-6,
+			"mono pan frame {frame}: got {}, want {want}",
+			mono[frame]
+		);
+	}
+}
+
+#[test]
+fn clip_audio_keyframes_hold_step_across_chunks_and_bezier_matches_envelope() {
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+
+	// Hold step at t = 1/2 (sample 50 at 100 Hz).
+	let mut hold_track = KeyframeTrack::new();
+	hold_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.25,
+		Interpolation::Hold,
+	));
+	hold_track.set_key(float_keyframe(
+		Rational::new(1, 2),
+		0.75,
+		Interpolation::Hold,
+	));
+
+	let mut clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	clip.gain_keyframes = hold_track;
+
+	let mut whole = vec![1.0f32; 100];
+	process_clip_audio(&mut whole, 100, 1, &clip, 0, 100, None);
+	let mut chunk_a = vec![1.0f32; 50];
+	let mut chunk_b = vec![1.0f32; 50];
+	process_clip_audio(&mut chunk_a, 50, 1, &clip, 0, 100, None);
+	process_clip_audio(&mut chunk_b, 50, 1, &clip, 50, 100, None);
+
+	assert!((chunk_a[49] - 0.25).abs() < 1e-6);
+	assert!((chunk_b[0] - 0.75).abs() < 1e-6);
+	let stitched: Vec<f32> = chunk_a.into_iter().chain(chunk_b).collect();
+	assert_eq!(stitched, whole);
+
+	// Bezier curve matches `audio_envelope_at` sample-for-sample.
+	let mut bezier = KeyframeTrack::new();
+	bezier.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.2),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.3, 0.4),
+	});
+	bezier.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(0.9),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.25, -0.35),
+		bezier_out: (0.0, 0.0),
+	});
+	clip.gain_keyframes = bezier.clone();
+	let mut bezier_buf = vec![1.0f32; 64];
+	process_clip_audio(&mut bezier_buf, 64, 1, &clip, 0, 64, None);
+	for (frame, &sample) in bezier_buf.iter().enumerate() {
+		let want =
+			crate::audio::audio_envelope_at(Some(&bezier), 1.0, Rational::new(frame as i64, 64))
+				as f32;
+		assert!(
+			(sample - want).abs() < 1e-6,
+			"bezier frame {frame}: got {sample}, want {want}"
+		);
+	}
+}
+
+#[test]
+fn clip_audio_keyframes_use_sequence_time_with_nonzero_in_and_media_in() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	let path = std::env::temp_dir().join(format!(
+		"quercus_render_kf_seq_time_{}.wav",
+		std::process::id()
+	));
+	let rate = 48_000u32;
+	// 2 seconds of constant 0.5 stereo PCM so any media_in offset decodes cleanly.
+	let samples = vec![0.5f32; rate as usize * 2 * 2];
+	write_pcm_f32_wav(&path, rate, 2, &samples);
+
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(float_keyframe(
+		Rational::new(2, 1),
+		0.2,
+		Interpolation::Linear,
+	));
+	gain_track.set_key(float_keyframe(
+		Rational::new(3, 1),
+		1.0,
+		Interpolation::Linear,
+	));
+
+	let mut clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	clip.filename = path.to_string_lossy().into_owned();
+	clip.in_time = Rational::new(2, 1);
+	clip.out_time = Rational::new(3, 1);
+	clip.media_in = Rational::new(1, 2);
+	clip.gain_keyframes = gain_track;
+
+	let mut params = audio_params(TimeRange::new(Rational::new(2, 1), Rational::new(3, 1)));
+	params.montage.push(clip);
+
+	let rendered = match render_audio_samples(&params).expect("render animated clip") {
+		crate::ticket::TicketPayload::Audio(a) => a,
+		other => panic!("expected Audio payload, got {other:?}"),
+	};
+	let _ = std::fs::remove_file(&path);
+
+	assert_eq!(rendered.samples.len(), rate as usize * 2);
+	// Frame 0 sits at sequence t = 2.0 s -> gain 0.2 -> 0.5 * 0.2 = 0.1.
+	assert!(
+		(rendered.samples[0] - 0.1).abs() < 1e-4,
+		"t=2.0 L expected 0.1, got {}",
+		rendered.samples[0]
+	);
+	// Midpoint frame 24000 sits at sequence t = 2.5 s -> gain 0.6 -> 0.5 * 0.6 = 0.3.
+	let mid = 24_000 * 2;
+	assert!(
+		(rendered.samples[mid] - 0.3).abs() < 1e-4,
+		"t=2.5 L expected 0.3, got {}",
+		rendered.samples[mid]
+	);
+	// Final frame 47999 sits at sequence t = 2 + 47999/48000 -> gain ≈ 1.0 -> ≈ 0.5.
+	let last = (rate as usize - 1) * 2;
+	assert!(
+		(rendered.samples[last] - 0.5).abs() < 1e-3,
+		"t≈3.0 L expected ≈0.5, got {}",
+		rendered.samples[last]
+	);
+}
+
+#[test]
+fn clip_audio_keyframes_fractional_ntsc_chunks_stitch_seamlessly() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	let path = std::env::temp_dir().join(format!(
+		"quercus_render_kf_ntsc_chunks_{}.wav",
+		std::process::id()
+	));
+	let rate = 48_000u32;
+	let samples = vec![0.5f32; rate as usize * 2];
+	write_pcm_f32_wav(&path, rate, 2, &samples);
+
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.2,
+		Interpolation::Linear,
+	));
+	gain_track.set_key(float_keyframe(
+		Rational::new(1, 2),
+		1.4,
+		Interpolation::Linear,
+	));
+
+	let mut vol_track = KeyframeTrack::new();
+	vol_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		1.2,
+		Interpolation::Linear,
+	));
+	vol_track.set_key(float_keyframe(
+		Rational::new(1, 2),
+		0.4,
+		Interpolation::Linear,
+	));
+	let mut vol = volume_effect(1.0);
+	vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		vol_track,
+	));
+
+	let mut pan_track = KeyframeTrack::new();
+	pan_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		-0.8,
+		Interpolation::Linear,
+	));
+	pan_track.set_key(float_keyframe(
+		Rational::new(1, 2),
+		0.8,
+		Interpolation::Linear,
+	));
+	let mut pan = pan_effect(0.0);
+	pan.keyframes
+		.push((quercus_node::block::AUDIO_PAN_INPUT.to_string(), pan_track));
+
+	let mut clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![vol, pan],
+	);
+	clip.filename = path.to_string_lossy().into_owned();
+	clip.in_time = Rational::new(0, 1);
+	clip.out_time = Rational::new(1, 1);
+	clip.gain_keyframes = gain_track;
+
+	let ntsc_chunks = 5i64;
+	let total_range = TimeRange::new(
+		Rational::new(0, 1),
+		Rational::new(ntsc_chunks * 1001, 30_000),
+	);
+	let mut whole_params = audio_params(total_range);
+	whole_params.montage.push(clip.clone());
+	let whole = match render_audio_samples(&whole_params).expect("single render") {
+		crate::ticket::TicketPayload::Audio(a) => a.samples,
+		other => panic!("expected Audio payload, got {other:?}"),
+	};
+
+	let mut stitched = Vec::with_capacity(whole.len());
+	for k in 0..ntsc_chunks {
+		let range = TimeRange::new(
+			Rational::new(k * 1001, 30_000),
+			Rational::new((k + 1) * 1001, 30_000),
+		);
+		let mut chunk_params = audio_params(range);
+		chunk_params.montage.push(clip.clone());
+		let chunk = match render_audio_samples(&chunk_params).expect("chunk render") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+		stitched.extend_from_slice(&chunk);
+	}
+	let _ = std::fs::remove_file(&path);
+
+	assert_eq!(
+		stitched.len(),
+		whole.len(),
+		"fractional NTSC chunks must sum to the exact same frame count"
+	);
+	let expected_frames =
+		super::audio::round_sample(Rational::new(ntsc_chunks * 1001, 30_000), rate) as usize;
+	assert_eq!(whole.len(), expected_frames * 2);
+	for (idx, (&a, &b)) in stitched.iter().zip(&whole).enumerate() {
+		assert!(
+			(a - b).abs() < 1e-6,
+			"NTSC chunk stitch mismatch at sample {idx}: {a} vs {b}"
+		);
+	}
+}
+
+#[test]
+fn clip_audio_keyframes_static_parity_fades_disabled_and_noncommutative_limiter() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	// 1. Static-only clip matches independent analytical expectations
+	//    (base gain 0.5, base pan +0.25 cosine taper on L, linear fades 0.25 s,
+	//    static Volume 0.8, static Pan +0.5 attenuating L by 0.5).
+	let static_clip = audio_test_clip(
+		0.5,
+		0.25,
+		Rational::new(1, 4),
+		Rational::new(1, 4),
+		vec![volume_effect(0.8), pan_effect(0.5)],
+	);
+	let mut buf_a = vec![1.0f32; 8 * 2];
+	process_clip_audio(&mut buf_a, 8, 2, &static_clip, 0, 8, None);
+	let left_base_pan = (0.25 * std::f64::consts::FRAC_PI_2).cos();
+	for frame in 0..8 {
+		let t = frame as f64 / 8.0;
+		let fade_in = (t / 0.25).clamp(0.0, 1.0);
+		let fade_out = ((1.0 - t) / 0.25).clamp(0.0, 1.0);
+		let base = 0.5 * fade_in * fade_out;
+		let want_l = (base * left_base_pan * 0.8 * 0.5) as f32;
+		let want_r = (base * 0.8) as f32;
+		assert!(
+			(buf_a[frame * 2] - want_l).abs() < 1e-6,
+			"static parity frame {frame} L: got {}, want {want_l}",
+			buf_a[frame * 2]
+		);
+		assert!(
+			(buf_a[frame * 2 + 1] - want_r).abs() < 1e-6,
+			"static parity frame {frame} R: got {}, want {want_r}",
+			buf_a[frame * 2 + 1]
+		);
+	}
+
+	// 2. Fade-in and fade-out multiply on top of animated base gain.
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.5,
+		Interpolation::Linear,
+	));
+	gain_track.set_key(float_keyframe(
+		Rational::new(1, 1),
+		1.5,
+		Interpolation::Linear,
+	));
+	let mut faded = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(1, 2),
+		Rational::new(1, 2),
+		Vec::new(),
+	);
+	faded.gain_keyframes = gain_track;
+	let mut faded_buf = vec![1.0f32; 5];
+	process_clip_audio(&mut faded_buf, 5, 1, &faded, 0, 4, None);
+	// Frame 0 (t=0.0): gain=0.5, fade_in=0.0 -> 0.0
+	// Frame 1 (t=0.25): gain=0.75, fade_in=0.5, fade_out=1.0 -> 0.375
+	// Frame 2 (t=0.5): gain=1.0, fade_in=1.0, fade_out=1.0 -> 1.0
+	// Frame 3 (t=0.75): gain=1.25, fade_in=1.0, fade_out=0.5 -> 0.625
+	// Frame 4 (t=1.0): gain=1.5, fade_out=0.0 -> 0.0
+	for (frame, want) in [0.0f32, 0.375, 1.0, 0.625, 0.0].into_iter().enumerate() {
+		assert!(
+			(faded_buf[frame] - want).abs() < 1e-6,
+			"fade*gain frame {frame}: got {}, want {want}",
+			faded_buf[frame]
+		);
+	}
+
+	// 3. Disabled effects ignore their animation tracks completely.
+	let mut disabled_vol = volume_effect(0.1);
+	disabled_vol.enabled = false;
+	let mut dv_track = KeyframeTrack::new();
+	dv_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.0,
+		Interpolation::Linear,
+	));
+	dv_track.set_key(float_keyframe(
+		Rational::new(1, 1),
+		0.0,
+		Interpolation::Linear,
+	));
+	disabled_vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		dv_track,
+	));
+	let mut disabled_pan = pan_effect(1.0);
+	disabled_pan.enabled = false;
+	let mut dp_track = KeyframeTrack::new();
+	dp_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		1.0,
+		Interpolation::Hold,
+	));
+	disabled_pan
+		.keyframes
+		.push((quercus_node::block::AUDIO_PAN_INPUT.to_string(), dp_track));
+	let disabled_clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![disabled_vol, disabled_pan],
+	);
+	let mut disabled_buf = vec![0.75f32; 8 * 2];
+	process_clip_audio(&mut disabled_buf, 8, 2, &disabled_clip, 0, 8, None);
+	assert!(disabled_buf.iter().all(|&s| (s - 0.75).abs() < 1e-6));
+
+	// 4. Non-commutative ordering: animated Volume -> Limiter differs from
+	// Limiter -> animated Volume (proving the chain is never pre-multiplied).
+	let mut boost_track = KeyframeTrack::new();
+	boost_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		0.5,
+		Interpolation::Linear,
+	));
+	boost_track.set_key(float_keyframe(
+		Rational::new(1, 2),
+		2.0,
+		Interpolation::Linear,
+	));
+	let mut animated_vol = volume_effect(1.0);
+	animated_vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		boost_track,
+	));
+	let limiter = audio_param_effect(
+		quercus_node::block::AUDIO_EFFECT_LIMITER_TYPE_ID,
+		&[
+			(quercus_node::block::AUDIO_LIMITER_CEILING_INPUT, -6.0),
+			(quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT, 20.0),
+		],
+	);
+	let ceiling = 10f64.powf(-6.0 / 20.0) as f32; // ~0.501187
+
+	let frames = 24_000; // 0.5 s at 48 kHz
+	let clip_vol_then_lim = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![animated_vol.clone(), limiter.clone()],
+	);
+	let mut vol_then_lim = vec![0.8f32; frames];
+	process_clip_audio(
+		&mut vol_then_lim,
+		frames,
+		1,
+		&clip_vol_then_lim,
+		0,
+		48_000,
+		None,
+	);
+
+	let clip_lim_then_vol = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![limiter, animated_vol],
+	);
+	let mut lim_then_vol = vec![0.8f32; frames];
+	process_clip_audio(
+		&mut lim_then_vol,
+		frames,
+		1,
+		&clip_lim_then_vol,
+		0,
+		48_000,
+		None,
+	);
+
+	let tail_vol_then_lim = vol_then_lim[frames - 1];
+	let tail_lim_then_vol = lim_then_vol[frames - 1];
+	assert!(
+		tail_vol_then_lim <= ceiling + 1e-4,
+		"Volume -> Limiter must remain under limiter ceiling {ceiling}, got {tail_vol_then_lim}"
+	);
+	assert!(
+		tail_lim_then_vol > ceiling * 1.8,
+		"Limiter -> Volume must boost post-limiter output (~2x ceiling), got {tail_lim_then_vol}"
+	);
+}
+
+#[test]
+fn clip_audio_nonzero_ntsc_start_nonconstant_pcm_chunk_matches_whole() {
+	use quercus_node::keyframe::{Interpolation, KeyframeTrack};
+
+	let path = std::env::temp_dir().join(format!(
+		"quercus_render_ntsc_nonzero_pcm_{}.wav",
+		std::process::id()
+	));
+	let rate = 48_000u32;
+	// Non-constant stereo PCM: L = distinct linear ramp, R = 440 Hz sine wave.
+	// Any 1-sample source skip or shift immediately shows up in per-sample diff.
+	let total_src_frames = rate as usize;
+	let mut samples = Vec::with_capacity(total_src_frames * 2);
+	for i in 0..total_src_frames {
+		let ramp = -0.8 + 1.6 * (i as f32 / total_src_frames as f32);
+		let sine = 0.6 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin();
+		samples.push(ramp);
+		samples.push(sine);
+	}
+	write_pcm_f32_wav(&path, rate, 2, &samples);
+
+	let in_t = Rational::new(1001, 30_000);
+	let split_t = Rational::new(2002, 30_000);
+	let out_t = Rational::new(3003, 30_000);
+
+	let mut static_clip = audio_test_clip(
+		0.85,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	static_clip.filename = path.to_string_lossy().into_owned();
+	static_clip.in_time = in_t;
+	static_clip.out_time = out_t;
+	static_clip.media_in = Rational::new(0, 1);
+
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(float_keyframe(in_t, 0.3, Interpolation::Linear));
+	gain_track.set_key(float_keyframe(out_t, 1.2, Interpolation::Linear));
+	let mut vol_track = KeyframeTrack::new();
+	vol_track.set_key(float_keyframe(in_t, 1.1, Interpolation::Linear));
+	vol_track.set_key(float_keyframe(out_t, 0.5, Interpolation::Linear));
+	let mut vol = volume_effect(1.0);
+	vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		vol_track,
+	));
+	let mut pan_track = KeyframeTrack::new();
+	pan_track.set_key(float_keyframe(in_t, -0.75, Interpolation::Linear));
+	pan_track.set_key(float_keyframe(out_t, 0.75, Interpolation::Linear));
+	let mut pan = pan_effect(0.0);
+	pan.keyframes
+		.push((quercus_node::block::AUDIO_PAN_INPUT.to_string(), pan_track));
+
+	let mut animated_clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![vol, pan],
+	);
+	animated_clip.filename = path.to_string_lossy().into_owned();
+	animated_clip.in_time = in_t;
+	animated_clip.out_time = out_t;
+	animated_clip.media_in = Rational::new(1001, 30_000);
+	animated_clip.gain_keyframes = gain_track;
+
+	for (label, clip) in [("static", static_clip), ("animated", animated_clip)] {
+		let mut whole_params = audio_params(TimeRange::new(in_t, out_t));
+		whole_params.montage.push(clip.clone());
+		let whole = match render_audio_samples(&whole_params).expect("whole render") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+
+		let mut chunk1_params = audio_params(TimeRange::new(in_t, split_t));
+		chunk1_params.montage.push(clip.clone());
+		let chunk1 = match render_audio_samples(&chunk1_params).expect("chunk 1 render") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+
+		let mut chunk2_params = audio_params(TimeRange::new(split_t, out_t));
+		chunk2_params.montage.push(clip);
+		let chunk2 = match render_audio_samples(&chunk2_params).expect("chunk 2 render") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+
+		let stitched: Vec<f32> = chunk1.into_iter().chain(chunk2).collect();
+		assert_eq!(stitched.len(), whole.len(), "{label}: frame count mismatch");
+		for (idx, (&a, &b)) in stitched.iter().zip(&whole).enumerate() {
+			assert!(
+				a.is_finite() && b.is_finite(),
+				"{label}: non-finite sample at {idx}"
+			);
+			assert!(
+				(a - b).abs() < 1e-6,
+				"{label}: non-constant NTSC chunk mismatch at sample {idx}: {a} vs {b}"
+			);
+		}
+	}
+	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn clip_audio_negative_media_in_chunk_matches_whole_with_leading_silence() {
+	let path = std::env::temp_dir().join(format!(
+		"quercus_render_neg_media_in_pcm_{}.wav",
+		std::process::id()
+	));
+	let rate = 48_000u32;
+	let total_src_frames = rate as usize / 2; // 0.5 s
+	let mut samples = Vec::with_capacity(total_src_frames * 2);
+	for i in 0..total_src_frames {
+		// Distinct non-constant L/R signals so any repeated or shifted source
+		// region fails immediately.
+		let ramp = 0.2 + 0.7 * (i as f32 / total_src_frames as f32);
+		let sine = 0.5 * (i as f32 * 523.25 * std::f32::consts::TAU / rate as f32).sin();
+		samples.push(ramp);
+		samples.push(sine);
+	}
+	write_pcm_f32_wav(&path, rate, 2, &samples);
+
+	// Clip starts at 0 with media_in = -1/25 s (-1920 frames leading silence).
+	let mut clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	clip.filename = path.to_string_lossy().into_owned();
+	clip.in_time = Rational::new(0, 1);
+	clip.out_time = Rational::new(1, 5); // 200 ms (9600 frames)
+	clip.media_in = Rational::new(-1, 25); // -40 ms (-1920 frames)
+
+	let mut whole_params = audio_params(TimeRange::new(Rational::new(0, 1), Rational::new(1, 5)));
+	whole_params.montage.push(clip.clone());
+	let whole = match render_audio_samples(&whole_params).expect("whole render") {
+		crate::ticket::TicketPayload::Audio(a) => a.samples,
+		other => panic!("expected Audio payload, got {other:?}"),
+	};
+	assert_eq!(whole.len(), 9600 * 2);
+
+	// First 1920 frames (40 ms) must be exact leading silence, followed by
+	// real non-zero source audio starting at media sample 0.
+	assert!(
+		whole[..1920 * 2].iter().all(|&s| s == 0.0),
+		"expected 1920 frames of leading silence for media_in = -1/25"
+	);
+	assert!(
+		(whole[1920 * 2] - samples[0]).abs() < 1e-5,
+		"first active sample should match source sample 0: got {}, want {}",
+		whole[1920 * 2],
+		samples[0]
+	);
+
+	// Split across three tricky boundaries: inside negative pre-roll (1/50),
+	// right at media sample 0 (1/25), and inside active audio (1/10).
+	let boundaries = [
+		Rational::new(0, 1),
+		Rational::new(1, 50),
+		Rational::new(1, 25),
+		Rational::new(1, 10),
+		Rational::new(1, 5),
+	];
+	let mut stitched = Vec::with_capacity(whole.len());
+	for pair in boundaries.windows(2) {
+		let mut chunk_params = audio_params(TimeRange::new(pair[0], pair[1]));
+		chunk_params.montage.push(clip.clone());
+		let chunk = match render_audio_samples(&chunk_params).expect("chunk render") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+		stitched.extend(chunk);
+	}
+
+	assert_eq!(stitched.len(), whole.len(), "stitched frame count mismatch");
+	for (idx, (&a, &b)) in stitched.iter().zip(&whole).enumerate() {
+		assert!(a.is_finite() && b.is_finite(), "non-finite sample at {idx}");
+		assert!(
+			(a - b).abs() < 1e-6,
+			"negative media_in chunk mismatch at sample {idx}: {a} vs {b}"
+		);
+	}
+	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn clip_audio_keyframes_linear_to_bezier_analytical_and_extreme_handles() {
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+
+	// Independent analytical check for Linear -> Bezier:
+	// (0, 0) Linear -> (1, 1) Bezier with bezier_in = (-0.5, -0.25) gives
+	// x(t) = t and y(t) = 2(1 - t)t * 0.75 + t^2 => y(0.5) == 0.625.
+	let mut l2b = KeyframeTrack::new();
+	l2b.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	l2b.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.5, -0.25),
+		bezier_out: (0.0, 0.0),
+	});
+	let mut clip = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		Vec::new(),
+	);
+	clip.gain_keyframes = l2b;
+	let mut buf = vec![1.0f32; 5];
+	process_clip_audio(&mut buf, 5, 1, &clip, 0, 4, None);
+	for (frame, want) in [0.0f32, 0.34375, 0.625, 0.84375, 1.0]
+		.into_iter()
+		.enumerate()
+	{
+		assert!(
+			(buf[frame] - want).abs() < 1e-6,
+			"Linear->Bezier audio frame {frame}: got {}, want {want}",
+			buf[frame]
+		);
+	}
+
+	// Extreme finite Bezier handle must terminate quickly with finite output.
+	let mut extreme = KeyframeTrack::new();
+	extreme.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (-1e20, 0.0),
+	});
+	extreme.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	clip.gain_keyframes = extreme;
+	let mut extreme_buf = vec![0.5f32; 8];
+	process_clip_audio(&mut extreme_buf, 8, 1, &clip, 0, 48_000, None);
+	assert!(
+		extreme_buf.iter().all(|s| s.is_finite()),
+		"extreme Bezier handle produced non-finite sample: {extreme_buf:?}"
+	);
+}
+
+#[test]
+fn clip_audio_extreme_volume_cascade_and_bezier_overshoot_with_hard_pan_stays_finite() {
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+
+	// 1. Cascaded animated Volumes (1e25 * 1e25 -> f32 overflow) followed by
+	//    animated hard-right Pan (1.0 -> L multiplied by 0.0) must never produce NaN.
+	let make_const_vol_track = |v: f64| {
+		let mut track = KeyframeTrack::new();
+		track.set_key(float_keyframe(Rational::new(0, 1), v, Interpolation::Hold));
+		track
+	};
+	let mut vol1 = volume_effect(1.0);
+	vol1.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		make_const_vol_track(1e25),
+	));
+	let mut vol2 = volume_effect(1.0);
+	vol2.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		make_const_vol_track(1e25),
+	));
+	let mut pan_track = KeyframeTrack::new();
+	pan_track.set_key(float_keyframe(
+		Rational::new(0, 1),
+		1.0,
+		Interpolation::Hold,
+	));
+	let mut hard_right_pan = pan_effect(0.0);
+	hard_right_pan
+		.keyframes
+		.push((quercus_node::block::AUDIO_PAN_INPUT.to_string(), pan_track));
+
+	let clip_animated = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![vol1, vol2, hard_right_pan.clone()],
+	);
+	let mut buf_anim = vec![0.5f32; 4 * 2];
+	process_clip_audio(&mut buf_anim, 4, 2, &clip_animated, 0, 48_000, None);
+	assert!(
+		buf_anim.iter().all(|s| s.is_finite()),
+		"animated cascade + hard pan produced non-finite sample: {buf_anim:?}"
+	);
+	for frame in 0..4 {
+		assert_eq!(buf_anim[frame * 2], 0.0, "hard-right L channel must be 0.0");
+		assert!(buf_anim[frame * 2 + 1] > 0.0 && buf_anim[frame * 2 + 1].is_finite());
+	}
+
+	// 2. Static Volume cascade + static hard-right Pan also stays finite.
+	let clip_static = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![volume_effect(1e25), volume_effect(1e25), pan_effect(1.0)],
+	);
+	let mut buf_static = vec![0.5f32; 4 * 2];
+	process_clip_audio(&mut buf_static, 4, 2, &clip_static, 0, 48_000, None);
+	assert!(
+		buf_static.iter().all(|s| s.is_finite()),
+		"static cascade + hard pan produced non-finite sample: {buf_static:?}"
+	);
+	for frame in 0..4 {
+		assert_eq!(buf_static[frame * 2], 0.0);
+		assert!(buf_static[frame * 2 + 1] > 0.0 && buf_static[frame * 2 + 1].is_finite());
+	}
+
+	// 3. Bezier overshoot on Volume exceeding f32::MAX followed by hard-right Pan.
+	let mut overshoot_track = KeyframeTrack::new();
+	overshoot_track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.5, 1e40),
+	});
+	overshoot_track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	let mut overshoot_vol = volume_effect(1.0);
+	overshoot_vol.keyframes.push((
+		quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
+		overshoot_track,
+	));
+	let clip_overshoot = audio_test_clip(
+		1.0,
+		0.0,
+		Rational::new(0, 1),
+		Rational::new(0, 1),
+		vec![overshoot_vol, hard_right_pan],
+	);
+	let mut buf_over = vec![0.5f32; 5 * 2];
+	process_clip_audio(&mut buf_over, 5, 2, &clip_overshoot, 0, 4, None);
+	assert!(
+		buf_over.iter().all(|s| s.is_finite()),
+		"Bezier overshoot + hard pan produced non-finite sample: {buf_over:?}"
+	);
+	for frame in 0..5 {
+		assert_eq!(buf_over[frame * 2], 0.0);
+	}
+
+	// 4. Full render_audio_samples path (both clipped delivery and unclipped loudness pass).
+	let path = std::env::temp_dir().join(format!(
+		"quercus_render_extreme_vol_pan_{}.wav",
+		std::process::id()
+	));
+	let samples = vec![0.5f32; 4_800 * 2];
+	write_pcm_f32_wav(&path, 48_000, 2, &samples);
+	let mut montage_clip = clip_overshoot;
+	montage_clip.filename = path.to_string_lossy().into_owned();
+	montage_clip.in_time = Rational::new(0, 1);
+	montage_clip.out_time = Rational::new(1, 10);
+	for unclipped in [false, true] {
+		let mut params = audio_params(TimeRange::new(Rational::new(0, 1), Rational::new(1, 10)));
+		params.unclipped = unclipped;
+		params.montage.push(montage_clip.clone());
+		let rendered = match render_audio_samples(&params).expect("render extreme clip") {
+			crate::ticket::TicketPayload::Audio(a) => a.samples,
+			other => panic!("expected Audio payload, got {other:?}"),
+		};
+		assert!(
+			rendered.iter().all(|s| s.is_finite()),
+			"unclipped={unclipped}: non-finite sample in rendered mix"
+		);
+		if !unclipped {
+			assert!(
+				rendered.iter().all(|s| (-1.0..=1.0).contains(s)),
+				"clipped delivery must stay within [-1, 1]"
+			);
+		}
+		for frame in 0..(rendered.len() / 2) {
+			assert_eq!(
+				rendered[frame * 2],
+				0.0,
+				"unclipped={unclipped}: hard-right L must be 0.0"
+			);
+		}
+	}
+	let _ = std::fs::remove_file(&path);
 }
 
 #[test]

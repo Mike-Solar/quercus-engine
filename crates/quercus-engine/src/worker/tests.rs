@@ -222,6 +222,7 @@ fn handshake_attaches_real_output_pool() {
 	assert_eq!(resp["type"], crate::worker::ipc::TYPE_HELLO_CAPS);
 	assert_eq!(resp["protocol_version"], PROTOCOL_VERSION);
 	assert_eq!(resp["unclipped_audio"], true);
+	assert_eq!(resp["clip_audio_keyframes"], true);
 	let formats: Vec<i64> = resp["formats"]
 		.as_array()
 		.unwrap()
@@ -2043,4 +2044,231 @@ fn render_audio_ticket_to_slot_reports_shutdown() {
 		s.render_audio_ticket_to_slot(&spec).unwrap_err(),
 		"no free shm slot (shutdown or timeout)"
 	);
+}
+
+fn write_test_pcm_f32_wav(
+	path: &std::path::Path,
+	sample_rate: u32,
+	channels: u16,
+	samples: &[f32],
+) {
+	let bits_per_sample: u16 = 32;
+	let block_align = channels * (bits_per_sample / 8);
+	let byte_rate = sample_rate * u32::from(block_align);
+	let data_bytes = (samples.len() * 4) as u32;
+	let riff_size = 36u32 + data_bytes;
+
+	let mut out = Vec::with_capacity(44 + data_bytes as usize);
+	out.extend_from_slice(b"RIFF");
+	out.extend_from_slice(&riff_size.to_le_bytes());
+	out.extend_from_slice(b"WAVE");
+	out.extend_from_slice(b"fmt ");
+	out.extend_from_slice(&16u32.to_le_bytes());
+	out.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+	out.extend_from_slice(&channels.to_le_bytes());
+	out.extend_from_slice(&sample_rate.to_le_bytes());
+	out.extend_from_slice(&byte_rate.to_le_bytes());
+	out.extend_from_slice(&block_align.to_le_bytes());
+	out.extend_from_slice(&bits_per_sample.to_le_bytes());
+	out.extend_from_slice(b"data");
+	out.extend_from_slice(&data_bytes.to_le_bytes());
+	for &sample in samples {
+		out.extend_from_slice(&sample.to_le_bytes());
+	}
+	std::fs::write(path, out).expect("write test PCM WAV");
+}
+
+#[test]
+fn render_audio_batch_animated_keyframes_matches_inline_render() {
+	use quercus_node::block::{
+		AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_PAN_INPUT, AUDIO_VOLUME_INPUT,
+	};
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_node::value::NodeValue;
+	use quercus_render::ticket::{MontageAudioEffect, TicketPayload};
+
+	let _guard = GLOBAL_FACTORY_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+
+	let path = std::env::temp_dir().join(format!(
+		"quercus_worker_audio_kf_parity_{}.wav",
+		std::process::id()
+	));
+	let rate = 48_000u32;
+	// 1 second of stereo PCM with distinct L/R levels so both Volume and Pan
+	// ramps are observable on every channel.
+	let mut wav_samples = Vec::with_capacity(rate as usize * 2);
+	for i in 0..rate as usize {
+		let t = i as f64 / f64::from(rate);
+		let left = (0.4 + 0.1 * (std::f64::consts::TAU * 220.0 * t).sin()) as f32;
+		let right = (0.3 + 0.1 * (std::f64::consts::TAU * 330.0 * t).cos()) as f32;
+		wav_samples.push(left);
+		wav_samples.push(right);
+	}
+	write_test_pcm_f32_wav(&path, rate, 2, &wav_samples);
+
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(Keyframe {
+		time: Rational::new(1, 4),
+		value: NodeValue::Float(0.3),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.1, 0.25),
+	});
+	gain_track.set_key(Keyframe {
+		time: Rational::new(3, 4),
+		value: NodeValue::Float(1.1),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.1, -0.2),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let mut vol_track = KeyframeTrack::new();
+	vol_track.set_key(Keyframe {
+		time: Rational::new(1, 4),
+		value: NodeValue::Float(1.2),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	vol_track.set_key(Keyframe {
+		time: Rational::new(3, 4),
+		value: NodeValue::Float(0.4),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let mut pan_track = KeyframeTrack::new();
+	pan_track.set_key(Keyframe {
+		time: Rational::new(1, 4),
+		value: NodeValue::Float(-0.75),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	pan_track.set_key(Keyframe {
+		time: Rational::new(3, 4),
+		value: NodeValue::Float(0.75),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let clip = MontageClip {
+		filename: path.to_string_lossy().into_owned(),
+		stream_index: 0,
+		in_time: Rational::new(1, 4),
+		out_time: Rational::new(3, 4),
+		media_in: Rational::new(1, 8),
+		gain: 0.9,
+		pan: 0.0,
+		fade_in: Rational::new(1, 16),
+		fade_out: Rational::new(1, 16),
+		gain_keyframes: gain_track,
+		effects: Vec::new(),
+		audio_effects: vec![
+			MontageAudioEffect {
+				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![(AUDIO_VOLUME_INPUT.to_string(), NodeValue::Float(1.0))],
+				keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), vol_track)],
+			},
+			MontageAudioEffect {
+				type_id: AUDIO_EFFECT_PAN_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![(AUDIO_PAN_INPUT.to_string(), NodeValue::Float(0.0))],
+				keyframes: vec![(AUDIO_PAN_INPUT.to_string(), pan_track)],
+			},
+		],
+	};
+
+	let range = TimeRange::new(Rational::new(1, 4), Rational::new(3, 4));
+	let params = AudioTicketParams {
+		viewer: 0,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		montage: vec![clip.clone()],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+
+	let inline_samples = match eval::render_audio_samples(&params).expect("inline audio render") {
+		TicketPayload::Audio(a) => a.samples,
+		other => panic!("expected Audio payload, got {other:?}"),
+	};
+
+	let slot_bytes = eval::audio_samples_byte_len(&params).expect("byte len");
+	let mut s = WorkerSession::create("none").unwrap();
+	let (hs, out_region, _in) = parent_side(2, slot_bytes as i64, false);
+	let resp = s.handle_line(&hs.to_string()).expect("hello_caps");
+	assert_eq!(resp["clip_audio_keyframes"], true);
+
+	let wire_clip = crate::worker::ipc::wire_montage_clip_from(&clip);
+	let spec = AudioTicketSpec {
+		ticket: 77,
+		slot: 0,
+		time_num: 1,
+		time_den: 4,
+		duration_num: 1,
+		duration_den: 2,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		channels: 2,
+		montage: vec![wire_clip],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let mut batch_value = serde_json::to_value(RenderAudioBatchMsg {
+		batch_id: 19,
+		tickets: vec![spec],
+	})
+	.unwrap();
+	batch_value.as_object_mut().unwrap().insert(
+		"type".to_string(),
+		Value::String(TYPE_RENDER_AUDIO_BATCH.to_string()),
+	);
+
+	let mut out: Vec<u8> = Vec::new();
+	s.handle_render_audio_batch_stream(&batch_value.to_string(), &mut out)
+		.unwrap();
+	let lines: Vec<Value> = String::from_utf8(out)
+		.unwrap()
+		.lines()
+		.map(|l| serde_json::from_str(l).unwrap())
+		.collect();
+	assert_eq!(lines.len(), 2, "accepted + frame_ready: {lines:?}");
+	assert_eq!(lines[0]["type"], "batch_accepted");
+	assert_eq!(lines[1]["type"], "frame_ready");
+	assert_eq!(lines[1]["ticket"], 77);
+	assert_eq!(lines[1]["slot"], 0);
+
+	let parent_pool = unsafe { FrameSlotPool::attach(out_region.data()) };
+	let mut consumed = 0;
+	assert!(unsafe { parent_pool.consume(&mut consumed) });
+	assert_eq!(consumed, 0);
+	let meta = unsafe { &*parent_pool.meta_const(consumed) };
+	assert_eq!(meta.data_size as usize, slot_bytes);
+	let bytes =
+		unsafe { std::slice::from_raw_parts(parent_pool.slot_data_const(consumed), slot_bytes) };
+	let worker_samples: Vec<f32> = bytes
+		.chunks_exact(4)
+		.map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+		.collect();
+	unsafe { parent_pool.release(consumed) };
+	let _ = std::fs::remove_file(&path);
+
+	assert_eq!(worker_samples.len(), inline_samples.len());
+	assert!(
+		worker_samples.iter().any(|&v| v.abs() > 1e-3),
+		"rendered audio must be non-silent"
+	);
+	for (idx, (&w, &i)) in worker_samples.iter().zip(&inline_samples).enumerate() {
+		assert!(
+			(w - i).abs() < 1e-6,
+			"worker/inline parity mismatch at sample {idx}: {w} vs {i}"
+		);
+	}
 }

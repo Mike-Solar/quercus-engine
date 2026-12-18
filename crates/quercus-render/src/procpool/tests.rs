@@ -438,7 +438,7 @@ fn slot_bytes_for_format_matrix() {
 	assert_eq!(slot_bytes_for(2, 2, 3), 32); // F16
 	assert_eq!(slot_bytes_for(2, 2, 4), 64); // F32
 	assert_eq!(slot_bytes_for(2, 2, 9), 64); // unknown -> F32
-											 // Negative dimensions clamp to zero pixels.
+										  // Negative dimensions clamp to zero pixels.
 	assert_eq!(slot_bytes_for(-3, 5, 0), 0);
 	assert_eq!(slot_bytes_for(3, -5, 0), 0);
 }
@@ -1935,6 +1935,205 @@ fn post_refuses_unclipped_audio_when_worker_lacks_cap() {
 		assert!(inner.workers[0].caps.as_ref().unwrap().unclipped_audio);
 	}
 	assert!(dispatcher.post(test_job(1, 2, Some(make_audio(true)), &results)));
+}
+
+#[test]
+fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline() {
+	use quercus_core::{Rational, TimeRange};
+	use quercus_node::block::{
+		AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_PAN_INPUT, AUDIO_VOLUME_INPUT,
+	};
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_node::value::NodeValue;
+
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("audio-kf-cap"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		// Legacy worker hello_caps (no `clip_audio_keyframes` field -> defaults to false).
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"unclipped_audio":true}"#,
+			&mut fired,
+		);
+		assert_eq!(inner.workers[0].state, WorkerState::Alive);
+		assert!(!inner.workers[0].caps.as_ref().unwrap().clip_audio_keyframes);
+		// Keep the stdin-less shell handle from being marked dead when `post()`
+		// triggers `poll()` on accepted tickets.
+		inner.workers[0].reconfiguring = true;
+	}
+
+	let one_key_track = || {
+		let mut track = KeyframeTrack::new();
+		track.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.5),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		track
+	};
+	let base_clip = || crate::ticket::MontageClip {
+		filename: String::new(),
+		stream_index: 0,
+		in_time: Rational::new(0, 1),
+		out_time: Rational::new(1, 1),
+		media_in: Rational::new(0, 1),
+		gain: 1.0,
+		pan: 0.0,
+		fade_in: Rational::new(0, 1),
+		fade_out: Rational::new(0, 1),
+		gain_keyframes: KeyframeTrack::new(),
+		effects: Vec::new(),
+		audio_effects: Vec::new(),
+	};
+	let make_audio = |clip: crate::ticket::MontageClip| {
+		Arc::new(AudioTicketParams {
+			viewer: 1,
+			range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 100)),
+			sample_rate: 48_000,
+			channel_layout: 0x3,
+			montage: vec![clip],
+			..Default::default()
+		})
+	};
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+
+	// 1. Static clip: accepted by legacy worker.
+	let static_audio = make_audio(base_clip());
+	assert!(!static_audio.has_audio_keyframes());
+	assert!(dispatcher.post(test_job(1, 0, Some(static_audio), &results)));
+
+	// 2. Disabled animated effect (inactive track): accepted by legacy worker.
+	let mut disabled_clip = base_clip();
+	disabled_clip
+		.audio_effects
+		.push(crate::ticket::MontageAudioEffect {
+			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+			enabled: false,
+			params: Vec::new(),
+			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), one_key_track())],
+		});
+	let disabled_audio = make_audio(disabled_clip);
+	assert!(!disabled_audio.has_audio_keyframes());
+	assert!(dispatcher.post(test_job(1, 1, Some(disabled_audio), &results)));
+
+	// 3. Enabled effect with an empty keyframe track (inactive): accepted.
+	let mut empty_track_clip = base_clip();
+	empty_track_clip
+		.audio_effects
+		.push(crate::ticket::MontageAudioEffect {
+			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+			enabled: true,
+			params: Vec::new(),
+			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), KeyframeTrack::new())],
+		});
+	let empty_track_audio = make_audio(empty_track_clip);
+	assert!(!empty_track_audio.has_audio_keyframes());
+	assert!(dispatcher.post(test_job(1, 2, Some(empty_track_audio), &results)));
+
+	// 4. Active gain keyframes: refused by legacy worker.
+	let mut gain_kf_clip = base_clip();
+	gain_kf_clip.gain_keyframes = one_key_track();
+	let gain_kf_audio = make_audio(gain_kf_clip);
+	assert!(gain_kf_audio.has_audio_keyframes());
+	assert!(!dispatcher.post(test_job(1, 3, Some(gain_kf_audio.clone()), &results)));
+
+	// 5. Enabled animated Volume & Pan effects: refused by legacy worker.
+	let mut vol_kf_clip = base_clip();
+	vol_kf_clip
+		.audio_effects
+		.push(crate::ticket::MontageAudioEffect {
+			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+			enabled: true,
+			params: Vec::new(),
+			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), one_key_track())],
+		});
+	let vol_kf_audio = make_audio(vol_kf_clip);
+	assert!(vol_kf_audio.has_audio_keyframes());
+	assert!(!dispatcher.post(test_job(1, 4, Some(vol_kf_audio.clone()), &results)));
+
+	let mut pan_kf_clip = base_clip();
+	pan_kf_clip
+		.audio_effects
+		.push(crate::ticket::MontageAudioEffect {
+			type_id: AUDIO_EFFECT_PAN_TYPE_ID.to_string(),
+			enabled: true,
+			params: Vec::new(),
+			keyframes: vec![(AUDIO_PAN_INPUT.to_string(), one_key_track())],
+		});
+	let pan_kf_audio = make_audio(pan_kf_clip);
+	assert!(pan_kf_audio.has_audio_keyframes());
+	assert!(!dispatcher.post(test_job(1, 5, Some(pan_kf_audio.clone()), &results)));
+
+	// 6. TicketArena with inline audio fallback automatically falls back to
+	// inline rendering when the legacy worker declines the animated ticket.
+	let inline_fallback = crate::worker::InlineDispatcher::sync();
+	let arena = crate::ticket::TicketArena::new_with_audio_fallback(
+		dispatcher.clone(),
+		dispatcher.clone(),
+		Some(inline_fallback),
+		crate::ticket::TicketArena::audio_producer(),
+	);
+	let mut fallback_clip = base_clip();
+	// Place clip outside the requested range so inline eval renders cleanly
+	// without needing a media file on disk, while still carrying active keyframes.
+	fallback_clip.in_time = Rational::new(5, 1);
+	fallback_clip.out_time = Rational::new(6, 1);
+	fallback_clip.gain_keyframes = one_key_track();
+	let fallback_params = AudioTicketParams {
+		viewer: 1,
+		range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 100)),
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		montage: vec![fallback_clip],
+		..Default::default()
+	};
+	let delivered: Arc<Mutex<Option<TicketResult>>> = Arc::new(Mutex::new(None));
+	let delivered_cb = delivered.clone();
+	let id = arena.next_id();
+	arena.submit_audio_with_id(
+		id,
+		fallback_params,
+		Box::new(move |res| {
+			*delivered_cb.lock().unwrap() = Some(res);
+		}),
+	);
+	let result = delivered
+		.lock()
+		.unwrap()
+		.take()
+		.expect("inline fallback delivers synchronously");
+	assert!(
+		matches!(result, Ok(TicketPayload::Audio(_))),
+		"legacy worker decline must fall back to inline TicketPayload::Audio, got {result:?}"
+	);
+
+	// 7. Upgraded worker advertising `clip_audio_keyframes: true` accepts all
+	// active animated audio tickets.
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"unclipped_audio":true,"clip_audio_keyframes":true}"#,
+			&mut fired,
+		);
+		assert!(inner.workers[0].caps.as_ref().unwrap().clip_audio_keyframes);
+		inner.workers[0].reconfiguring = true;
+	}
+	assert!(dispatcher.post(test_job(1, 6, Some(gain_kf_audio), &results)));
+	assert!(dispatcher.post(test_job(1, 7, Some(vol_kf_audio), &results)));
+	assert!(dispatcher.post(test_job(1, 8, Some(pan_kf_audio), &results)));
 }
 
 #[test]
