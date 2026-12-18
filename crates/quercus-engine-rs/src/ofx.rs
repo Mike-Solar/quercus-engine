@@ -193,6 +193,8 @@ unsafe extern "C" {
 	fn quercus_ofx_instance_get_rod(id: u64, time: f64, out: *mut QuercusOfxRectD) -> bool;
 
 	fn quercus_ofx_interact_create(instance: u64) -> u64;
+	fn quercus_ofx_param_interact_create(instance: u64, name: *const u8, name_len: usize) -> u64;
+	fn quercus_ofx_param_interact_size(id: u64, axis: i32) -> f64;
 	fn quercus_ofx_interact_destroy(id: u64);
 	fn quercus_ofx_interact_draw(
 		id: u64,
@@ -1427,6 +1429,11 @@ impl Instance {
 		unsafe { quercus_ofx_instance_get_rod(self.id, time, &mut out) }.then(|| out.into())
 	}
 
+	/// Opens a parameter control, or returns None for a standard control.
+	pub fn create_parameter_interact(&self, name: &str) -> Option<Interact> {
+		create_parameter_interact(self.id, name)
+	}
+
 	/// Creates the overlay interact (None when the plugin declares
 	/// none). The interact is destroyed on drop.
 	pub fn create_interact(&self) -> Option<Interact> {
@@ -1486,7 +1493,14 @@ pub fn create_interact(instance: u64) -> Option<Interact> {
 	(id != 0).then_some(Interact { id })
 }
 
-/// A plugin's overlay interact (custom UI on the viewer). Drop
+/// Opens a custom parameter control from a node's instance registry ID.
+/// Send events through the returned interact and drop it to close the control.
+pub fn create_parameter_interact(instance: u64, name: &str) -> Option<Interact> {
+	let id = unsafe { quercus_ofx_param_interact_create(instance, name.as_ptr(), name.len()) };
+	(id != 0).then_some(Interact { id })
+}
+
+/// A plugin's viewer overlay or custom parameter control. Drop
 /// destroys it. Action methods return OFX status codes ([`status`]).
 #[derive(Debug)]
 pub struct Interact {
@@ -1494,6 +1508,14 @@ pub struct Interact {
 }
 
 impl Interact {
+	/// Returns the parameter viewport size in pixels, initially the preferred
+	/// size constrained by minimum dimensions and aspect. Overlays return None.
+	pub fn parameter_size(&self) -> Option<(f64, f64)> {
+		let w = unsafe { quercus_ofx_param_interact_size(self.id, 0) };
+		let h = unsafe { quercus_ofx_param_interact_size(self.id, 1) };
+		(w > 0. && h > 0.).then_some((w, h))
+	}
+
 	/// The engine registry id.
 	pub fn id(&self) -> u64 {
 		self.id

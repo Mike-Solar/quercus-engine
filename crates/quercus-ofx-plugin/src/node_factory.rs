@@ -582,9 +582,10 @@ fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 		ofx::TYPE_CUSTOM => {
 			// C++ also reads the default as a string (plugin.cpp:83-87); node
 			// inputs are binary, preserved byte-for-byte.
-			Some(NodeValue::Binary(
-				prop_str(props, ofx::P_DEFAULT, 0).into_bytes(),
-			))
+			Some(NodeValue::Binary(match props.get(ofx::P_DEFAULT, 0) {
+				Some(crate::property::Value::String(text)) => text.as_bytes().to_vec(),
+				_ => Vec::new(),
+			}))
 		}
 		ofx::TYPE_RGB | ofx::TYPE_RGBA => {
 			let count = if def.ofx_type == ofx::TYPE_RGBA { 4 } else { 3 };
@@ -1515,6 +1516,13 @@ fn execute_plugin_job(
 	// instance, and keep the lock through begin/render/end.
 	for (key, nv) in values {
 		match nv {
+			NodeValue::Binary(_) => {
+				if let Some(param) = inst.value.params.find(key) {
+					if let Some(value) = param.value_from_node_value(nv) {
+						param.set_ofx(value);
+					}
+				}
+			}
 			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
 			_ => {}
 		}

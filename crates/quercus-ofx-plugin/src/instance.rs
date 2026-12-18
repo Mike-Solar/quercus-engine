@@ -2361,6 +2361,12 @@ impl Instance {
 		// the instance (ofxInteract.h requires as \pre for
 		// kOfxActionDestroyInstanceInteract that the instance members are not
 		// yet destroyed).
+		for p in &self.params.params {
+			let control = p.control.lock().unwrap_or_else(|e| e.into_inner()).take();
+			if let Some(control) = control {
+				control.destroy_locked(Some(self));
+			}
+		}
 		let interact = self
 			.interact
 			.lock()

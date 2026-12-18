@@ -615,7 +615,10 @@ fn dispatch_plugin_changed(
 	let instance = instance.borrow();
 	let (time, scale) = crate::suites::render_ctx()
 		.map(|context| (context.time, context.scale))
-		.unwrap_or((0.0, crate::instance::RenderScale { x: 1.0, y: 1.0 }));
+		.unwrap_or((
+			crate::suites::interact::event_time(instance),
+			crate::instance::RenderScale { x: 1.0, y: 1.0 },
+		));
 	instance
 		.instance_changed(name, ChangeReason::PluginEdited, time, scale)
 		.map_err(|_| status::FAILED)
@@ -1135,7 +1138,9 @@ pub unsafe extern "C" fn ofx_param_set_string_impl(
 			ParamRef::Instance(p) => p,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		let value = if param.def.ofx_type == crate::param::TYPE_STRCHOICE {
+		let value = if param.def.ofx_type == crate::param::TYPE_CUSTOM {
+			ParamValue::Bytes(s.into_bytes())
+		} else if param.def.ofx_type == crate::param::TYPE_STRCHOICE {
 			ParamValue::StrChoice(s)
 		} else {
 			ParamValue::String(s)
