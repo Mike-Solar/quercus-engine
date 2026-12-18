@@ -1938,6 +1938,93 @@ pub unsafe extern "C" fn quercus_sequence_frame_rate(
 	.unwrap_or_default()
 }
 
+/// Project/composition metadata used for OFX instances created outside a
+/// render job. Rendering uses an independent per-project snapshot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuercusOfxProjectMetadata {
+	/// Project width in canonical pixels.
+	pub width: f64,
+	/// Project height in canonical pixels.
+	pub height: f64,
+	/// Project x offset.
+	pub offset_x: f64,
+	/// Project y offset.
+	pub offset_y: f64,
+	/// Project extent width.
+	pub extent_width: f64,
+	/// Project extent height.
+	pub extent_height: f64,
+	/// Pixel aspect ratio.
+	pub pixel_aspect_ratio: f64,
+	/// Frames per second.
+	pub frame_rate: f64,
+	/// Effect duration in seconds.
+	pub effect_duration: f64,
+	/// Interactive versus background render status.
+	pub interactive: bool,
+}
+
+/// Read a coherent sequence snapshot for OFX instance creation.
+/// Returns false without writing on invalid input or missing video parameters.
+///
+/// # Safety
+/// The project must be null or a live project handle. The output pointer must
+/// be null or writable for one QuercusOfxProjectMetadata.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_ofx_sequence_metadata(
+	project: *const ProjectHandle,
+	id: u64,
+	interactive: bool,
+	out: *mut QuercusOfxProjectMetadata,
+) -> bool {
+	if out.is_null() {
+		return false;
+	}
+	let Some(id) = NodeId::from_identity(id) else {
+		return false;
+	};
+	let Some(m) = with_project(project, |g| {
+		let seq = g
+			.graph
+			.get(id)?
+			.behavior
+			.as_any()?
+			.downcast_ref::<SequenceBehavior>()?;
+		seq.video_params.first()?;
+		let mut m = quercus_render::eval::ProjectMetadata::for_sequence(seq, interactive);
+		let length = crate::editor_commands::sequence::sequence_length(&g.graph, id);
+		// Preserve zero for an empty timeline. Host installation applies
+		// its own minimum domain for instances without a positive duration.
+		m.effect_duration = if length > Rational::new(0, 1) {
+			length
+		} else {
+			seq.last_length
+		}
+		.to_f64()
+		.max(0.);
+		Some(m)
+	})
+	.flatten() else {
+		return false;
+	};
+	unsafe {
+		out.write(QuercusOfxProjectMetadata {
+			width: m.width,
+			height: m.height,
+			offset_x: m.offset_x,
+			offset_y: m.offset_y,
+			extent_width: m.extent_width,
+			extent_height: m.extent_height,
+			pixel_aspect_ratio: m.pixel_aspect_ratio,
+			frame_rate: m.frame_rate,
+			effect_duration: m.effect_duration,
+			interactive: m.interactive,
+		})
+	};
+	true
+}
+
 /// Reads the sequence's output width and height in pixels.
 ///
 /// Both out pointers are optional: a null `width` or `height` is simply not
@@ -2044,6 +2131,45 @@ pub unsafe extern "C" fn quercus_sequence_set_video_params(
 			v.height = height;
 			v.frame_rate =
 				quercus_core::Rational::new(i64::from(frame_rate_num), i64::from(frame_rate_den));
+		}
+		true
+	})
+	.unwrap_or(false)
+}
+
+/// Sets the pixel aspect ratio on the sequence's first video stream.
+///
+/// Returns false for an invalid project, sequence, missing video stream or nonpositive ratio.
+///
+/// # Safety
+///
+/// `project` must be null or a live project for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_sequence_set_pixel_aspect(
+	project: *const ProjectHandle,
+	id: u64,
+	num: i32,
+	den: i32,
+) -> bool {
+	if num <= 0 || den <= 0 {
+		return false;
+	}
+	let Some(id) = NodeId::from_identity(id) else {
+		return false;
+	};
+	with_project_mut(project, |g| {
+		let Some(s) = g
+			.graph
+			.get_mut(id)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<SequenceBehavior>())
+		else {
+			return false;
+		};
+		if let Some(v) = s.video_params.first_mut() {
+			v.pixel_aspect_ratio = quercus_core::Rational::new(i64::from(num), i64::from(den));
+		} else {
+			return false;
 		}
 		true
 	})

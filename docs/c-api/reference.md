@@ -5,11 +5,11 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2804001d49ae15ce9d70939fa906fc557ad7f0c96d8d5ff01ca6b36883f949b1` |
-| Header lines | 1625 |
-| Functions | 768 |
+| Header SHA-256 | `3b450bbcd18486c86208a0f7c99bdd6f31af0c2f3efda77d18c05b2a88b9174b` |
+| Header lines | 1640 |
+| Functions | 770 |
 | Modules | 26 |
-| Named POD structs | 62 |
+| Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 15 |
 | Callback typedefs | 13 |
@@ -43,7 +43,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`editor`](#module-editor) | 108 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
-| [`sequence`](#module-sequence) | 10 |
+| [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
 | [`block`](#module-block) | 20 |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 100 |
+| [`ofx`](#module-ofx) | 101 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **768** |
+| **Total** | **770** |
 
 ## Enums (15)
 
@@ -415,7 +415,7 @@ typedef enum VideoRateControl {
 } VideoRateControl;
 ```
 
-## Structs (62 named POD structs)
+## Structs (63 named POD structs)
 
 All structs are plain data (`#[repr(C)]` in Rust). Field declarations are reproduced verbatim from the header. The header also type-checks the layout of `Rational` (16 bytes), `TimeRange` (32 bytes), `NodeValue` (56 bytes), and `StorageProjectHandle` (32 bytes) with static assertions.
 
@@ -644,6 +644,25 @@ struct OffsetEstimate {
     int64_t offset_samples;
     double confidence;
     bool valid;
+};
+```
+
+### `OfxProjectMetadata`
+
+Project/composition metadata used for OFX instances created outside a render job. Rendering uses an independent per-project snapshot.
+
+```c
+struct OfxProjectMetadata {
+    double width;
+    double height;
+    double offset_x;
+    double offset_y;
+    double extent_width;
+    double extent_height;
+    double pixel_aspect_ratio;
+    double frame_rate;
+    double effect_duration;
+    bool interactive;
 };
 ```
 
@@ -2600,7 +2619,7 @@ bool quercus_footage_video_params(const void* project, uint64_t id, int32_t ordi
 int32_t quercus_footage_video_stream_count(const void* project, uint64_t id);
 ```
 <a id="module-sequence"></a>
-## Module: `sequence` (10 functions)
+## Module: `sequence` (11 functions)
 
 ### `quercus_sequence_create` — Creates a sequence with the default 2V+2A track layout, mounted in the bin root. (Creation itself is not undoable, like the app.)
 ```c
@@ -2629,6 +2648,10 @@ Rational quercus_sequence_playhead(const void* project, uint64_t id);
 ### `quercus_sequence_set_interlaced` — Sets the sequence's interlaced flag (true when it was a sequence).
 ```c
 bool quercus_sequence_set_interlaced(const void* project, uint64_t id, bool interlaced);
+```
+### `quercus_sequence_set_pixel_aspect` — Sets the first video stream's pixel aspect ratio. Both terms must be positive.
+```c
+bool quercus_sequence_set_pixel_aspect(const void* project, uint64_t id, int32_t num, int32_t den);
 ```
 ### `quercus_sequence_set_video_params` — Sets the sequence's output video params (width/height/frame rate; pixel format stays F32 RGBA).
 ```c
@@ -3785,7 +3808,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (100 functions)
+## Module: `ofx` (101 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4150,6 +4173,10 @@ int32_t quercus_ofx_scan(void);
 ### `quercus_ofx_scan_path` — Scans one extra plugin directory on top of the standard OFX search paths, loading any bundles found into the discovered set.
 ```c
 bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
+```
+### `quercus_ofx_sequence_metadata` — Snapshot geometry, frame rate and duration from the same graph revision.
+```c
+bool quercus_ofx_sequence_metadata(const void* project, uint64_t sequence, bool interactive, OfxProjectMetadata* out);
 ```
 ### `quercus_ofx_set_clear_persistent_message_handler` — Registers the notification sent after persistent messages are cleared.
 ```c
@@ -4675,6 +4702,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 701 | 768 |
-| Functions (neutral fallback) | 67 | 768 |
-| Types and callbacks (Rust SDK summary) | 68 | 91 |
+| Functions (Rust SDK summary) | 703 | 770 |
+| Functions (neutral fallback) | 67 | 770 |
+| Types and callbacks (Rust SDK summary) | 69 | 92 |

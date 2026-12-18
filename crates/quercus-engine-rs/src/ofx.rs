@@ -31,6 +31,12 @@ use crate::codec::string_out;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_ofx_sequence_metadata(
+		project: *const c_void,
+		sequence: u64,
+		interactive: bool,
+		out: *mut OfxProjectMetadata,
+	) -> bool;
 	fn quercus_ofx_scan() -> i32;
 	fn quercus_ofx_scan_path(path: *const u8, path_len: usize) -> bool;
 	fn quercus_ofx_plugin_count() -> i32;
@@ -502,6 +508,7 @@ pub fn set_project_extent(width: f64, height: f64) {
 
 /// Project/composition metadata used for OFX instances created outside a
 /// render job. Rendering uses an independent per-project snapshot.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OfxProjectMetadata {
 	/// Project width in canonical pixels.
@@ -541,6 +548,20 @@ impl Default for OfxProjectMetadata {
 			interactive: false,
 		}
 	}
+}
+
+/// Snapshot geometry, frame rate and duration from the same graph revision.
+/// Returns None for a stale sequence or a sequence without a video stream.
+pub fn sequence_metadata(
+	project: &crate::node::Project,
+	sequence: crate::node::NodeId,
+	interactive: bool,
+) -> Option<OfxProjectMetadata> {
+	let mut out = OfxProjectMetadata::default();
+	unsafe {
+		quercus_ofx_sequence_metadata(project.as_raw(), sequence.raw(), interactive, &mut out)
+	}
+	.then_some(out)
 }
 
 /// Pushes project/composition metadata for subsequently created OFX instances.

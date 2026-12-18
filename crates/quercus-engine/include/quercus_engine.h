@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 62 POD structs, 15 enums, 768 functions. */
+/* 63 POD structs, 15 enums, 770 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -243,6 +243,7 @@ typedef struct ValueRaw ValueRaw;
 typedef struct KeyframeRaw KeyframeRaw;
 typedef struct MinMax MinMax;
 typedef struct OffsetEstimate OffsetEstimate;
+typedef struct OfxProjectMetadata OfxProjectMetadata;
 typedef struct ParamRaw ParamRaw;
 typedef struct Xy Xy;
 typedef struct Primaries Primaries;
@@ -423,6 +424,18 @@ struct OffsetEstimate {
     int64_t offset_samples;
     double confidence;
     bool valid;
+};
+struct OfxProjectMetadata {
+    double width;
+    double height;
+    double offset_x;
+    double offset_y;
+    double extent_width;
+    double extent_height;
+    double pixel_aspect_ratio;
+    double frame_rate;
+    double effect_duration;
+    bool interactive;
 };
 struct ParamRaw {
     int32_t value_type;
@@ -1356,6 +1369,7 @@ bool quercus_ofx_plugin_version_at(int32_t index, uint32_t* major, uint32_t* min
 int32_t quercus_ofx_register_plugin_nodes(void);
 int32_t quercus_ofx_scan(void);
 bool quercus_ofx_scan_path(const uint8_t* path, size_t path_len);
+bool quercus_ofx_sequence_metadata(const void* project, uint64_t sequence, bool interactive, OfxProjectMetadata* out);
 int32_t quercus_ofx_set_clear_persistent_message_handler(ClearPersistentMessageFn cb, void* userdata);
 int32_t quercus_ofx_set_message_handler(MessageFn cb, void* userdata);
 int32_t quercus_ofx_set_persistent_message_handler(PersistentMessageFn cb, void* userdata);
@@ -1501,6 +1515,7 @@ int32_t quercus_sequence_interlaced(const void* project, uint64_t id);
 Rational quercus_sequence_length(const void* project, uint64_t id);
 Rational quercus_sequence_playhead(const void* project, uint64_t id);
 bool quercus_sequence_set_interlaced(const void* project, uint64_t id, bool interlaced);
+bool quercus_sequence_set_pixel_aspect(const void* project, uint64_t id, int32_t num, int32_t den);
 bool quercus_sequence_set_video_params(const void* project, uint64_t id, int32_t width, int32_t height, int32_t frame_rate_num, int32_t frame_rate_den);
 uint64_t quercus_sequence_track_list_at(const void* project, uint64_t id, int32_t index);
 int32_t quercus_sequence_track_list_count(const void* project, uint64_t id);

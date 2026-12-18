@@ -404,7 +404,17 @@ pub(crate) fn insert_impl(
 		if effect_input_of(&g.graph, host).is_none() {
 			return Err("node cannot host effects (no effect input)".to_string());
 		}
-		let Some((core, behavior)) = Factory::global().create_any(type_id) else {
+		let chain_vec = chain(&g.graph, host);
+		let (upstream, _) = neighbors(&g.graph, host, &chain_vec, index.min(chain_vec.len()));
+		let metadata = quercus_render::eval::ClipMetadata::for_insert(
+			&g.graph,
+			host,
+			upstream,
+			quercus_ofx_plugin::host::current_project_metadata().frame_rate,
+		);
+		let Some((core, behavior)) = quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
+			Factory::global().create_any(type_id)
+		}) else {
 			return Err(format!("unknown node type id \"{type_id}\""));
 		};
 		if core.effect_input.is_empty() {
@@ -417,7 +427,7 @@ pub(crate) fn insert_impl(
 			generation: 0,
 			vacant: false,
 		};
-		(chain(&g.graph, host), entry, new_input)
+		(chain_vec, entry, new_input)
 	};
 	let pos = index.min(chain_vec.len());
 	let (upstream, downstream) = {

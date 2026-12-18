@@ -2067,9 +2067,10 @@ impl Host {
 			interact: std::sync::Mutex::new(None),
 		};
 		init_instance_props(&instance.props, &instance, &ctx_desc.props);
+		let metadata = CREATION_CLIPS.take().unwrap_or_default();
 		for clip in &instance.clips {
-			clip.apply_metadata(
-				&Default::default(),
+			clip.apply_creation_metadata(
+				&metadata,
 				None,
 				0.0,
 				instance.creation_project.frame_rate,
@@ -2430,8 +2431,24 @@ pub fn set_project_metadata(metadata: quercus_render::eval::ProjectMetadata) {
 }
 
 thread_local! {
+ static CREATION_CLIPS:std::cell::Cell<Option<quercus_render::eval::ClipMetadata>>=const{std::cell::Cell::new(None)};
  static CREATION_PROJECT:std::cell::Cell<Option<quercus_render::eval::ProjectMetadata>>=const{std::cell::Cell::new(None)};
 }
+/// Supply source metadata for the next instance on this thread only.
+pub fn with_clip_metadata<T>(
+	metadata: quercus_render::eval::ClipMetadata,
+	create: impl FnOnce() -> T,
+) -> T {
+	struct Restore(Option<quercus_render::eval::ClipMetadata>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			CREATION_CLIPS.set(self.0.take());
+		}
+	}
+	let _restore = Restore(CREATION_CLIPS.replace(Some(metadata)));
+	create()
+}
+
 /// Scope lazy instance creation to a worker job without replacing inspector defaults.
 pub fn with_project_metadata<T>(
 	project: quercus_render::eval::ProjectMetadata,

@@ -1257,6 +1257,8 @@ fn create_plugin_node(
 	Some((core, Box::new(node)))
 }
 
+mod loading;
+
 /// Scans the host's plugin cache and registers dynamic entries with the node
 /// factory (C++ `NodeFactory::register_plugin_nodes`, factory.cpp:148-186).
 /// Returns the list of newly registered type ids; existing ids are skipped
@@ -1283,6 +1285,7 @@ pub fn register_plugin_nodes() -> Vec<String> {
 		let name = plugin_display_name(&inst.value);
 		let description = plugin_description(&inst.value);
 		let sub_category = sub_category_for(&context).to_string();
+		loading::remember_schema(&plugin.identifier, build_core(&inst.value));
 		drop(inst);
 
 		let identifier = plugin.identifier.clone();

@@ -209,7 +209,28 @@ impl ClipInstance {
 		time: f64,
 		rate: f64,
 	) {
-		let source = texture.and_then(|_| job.sources.get(&self.name));
+		self.install_metadata(job, texture, time, rate, texture.is_some());
+	}
+
+	pub(crate) fn apply_creation_metadata(
+		&self,
+		job: &ClipMetadata,
+		texture: Option<&crate::render::Texture>,
+		time: f64,
+		rate: f64,
+	) {
+		self.install_metadata(job, texture, time, rate, true);
+	}
+
+	fn install_metadata(
+		&self,
+		job: &ClipMetadata,
+		texture: Option<&crate::render::Texture>,
+		time: f64,
+		rate: f64,
+		has_source: bool,
+	) {
+		let source = has_source.then(|| job.sources.get(&self.name)).flatten();
 		let raw_rate = source
 			.map(|s| s.frame_rate)
 			.filter(|r| r.is_finite() && *r > 0.0)

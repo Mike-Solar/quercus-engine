@@ -138,6 +138,12 @@ unsafe extern "C" {
 		frame_rate_num: i32,
 		frame_rate_den: i32,
 	) -> bool;
+	fn quercus_sequence_set_pixel_aspect(
+		project: *const c_void,
+		id: u64,
+		num: i32,
+		den: i32,
+	) -> bool;
 	fn quercus_sequence_set_interlaced(project: *const c_void, id: u64, interlaced: bool) -> bool;
 	fn quercus_node_label(project: *const c_void, id: u64, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_node_set_label(
@@ -916,6 +922,11 @@ impl Project {
 				frame_rate_den,
 			)
 		}
+	}
+
+	/// Sets the first video stream's pixel aspect ratio. Both terms must be positive.
+	pub fn sequence_set_pixel_aspect(&self, sequence: NodeId, num: i32, den: i32) -> bool {
+		unsafe { quercus_sequence_set_pixel_aspect(self.ptr, sequence.0, num, den) }
 	}
 
 	/// Returns the node's user-visible label (set on import/creation or via

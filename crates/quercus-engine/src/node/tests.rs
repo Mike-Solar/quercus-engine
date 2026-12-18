@@ -354,3 +354,82 @@ fn null_safety_sweep() {
 		quercus_project_release(std::ptr::null());
 	}
 }
+
+#[test]
+fn ofx_sequence_metadata_uses_canonical_geometry() {
+	let _guard = UNDO_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	unsafe {
+		let p = quercus_project_new();
+		let seq = quercus_sequence_create(p, b"S".as_ptr(), 1);
+		let mut empty = std::mem::MaybeUninit::uninit();
+		assert!(quercus_ofx_sequence_metadata(
+			p,
+			seq,
+			false,
+			empty.as_mut_ptr()
+		));
+		assert_eq!(empty.assume_init().effect_duration, 0.0);
+		assert!(quercus_sequence_set_video_params(
+			p, seq, 720, 576, 24000, 1001
+		));
+		with_project_mut(p, |g| {
+			let seq = g
+				.graph
+				.get_mut(NodeId::from_identity(seq).unwrap())
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<SequenceBehavior>()
+				.unwrap();
+			let v = &mut seq.video_params[0];
+
+			v.offset_x = -4.;
+			v.offset_y = 8.;
+			seq.last_length = Rational::new(7, 2);
+		})
+		.unwrap();
+		assert!(quercus_sequence_set_pixel_aspect(p, seq, 16, 15));
+		assert!(!quercus_sequence_set_pixel_aspect(p, seq, 0, 15));
+		assert!(!quercus_sequence_set_pixel_aspect(p, seq, 16, 0));
+		let mut out = std::mem::MaybeUninit::uninit();
+		assert!(!quercus_ofx_sequence_metadata(
+			p,
+			seq,
+			true,
+			std::ptr::null_mut()
+		));
+		assert!(quercus_ofx_sequence_metadata(
+			p,
+			seq,
+			true,
+			out.as_mut_ptr()
+		));
+		let mut m = out.assume_init();
+		assert_eq!(
+			(m.width, m.height, m.offset_x, m.offset_y),
+			(768., 576., -4., 8.)
+		);
+		assert_eq!(
+			(m.frame_rate, m.pixel_aspect_ratio, m.effect_duration),
+			(24000. / 1001., 16. / 15., 3.5)
+		);
+		assert!(m.interactive);
+		let before = m;
+		assert!(!quercus_ofx_sequence_metadata(
+			p,
+			quercus_project_root(p),
+			false,
+			&mut m
+		));
+		assert!(!quercus_ofx_sequence_metadata(
+			std::ptr::null(),
+			seq,
+			false,
+			&mut m
+		));
+		assert_eq!(before, m);
+		quercus_project_release(p);
+		quercus_undo::global::clear().unwrap();
+	}
+}

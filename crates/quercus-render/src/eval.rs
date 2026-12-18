@@ -158,7 +158,8 @@ impl ProjectMetadata {
 		))
 	}
 
-	fn for_sequence(
+	/// Capture canonical project geometry and timing for an OFX instance.
+	pub fn for_sequence(
 		sequence: &quercus_node::sequence::SequenceBehavior,
 		interactive: bool,
 	) -> Self {

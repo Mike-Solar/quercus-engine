@@ -744,6 +744,21 @@ pub fn load_with_id_map(
 	Ok((project, id_map))
 }
 
+/// Optional two-stage plugin loader. Parse saved controls using the discovery
+/// schema, then instantiate only once all media edges and tracks exist.
+pub struct PluginLoader {
+	/// Returns a detached schema for a registered plugin.
+	pub schema: fn(&str) -> Option<NodeCore>,
+	/// Replaces detached nodes with live instances or fails the entire load.
+	pub bind: fn(&mut Graph, &[(NodeId, String)]) -> crate::error::Result<()>,
+}
+static PLUGIN_LOADER: std::sync::OnceLock<PluginLoader> = std::sync::OnceLock::new();
+
+/// Installs the process-wide loader when the plugin host registers its factory.
+pub fn install_plugin_loader(loader: PluginLoader) {
+	let _ = PLUGIN_LOADER.set(loader);
+}
+
 /// Parse the `<project>` body: uuid, nodes, settings. C++ full saves
 /// wrap the data in a container (`<olive><project><project version="1">
 /// ...</project><layout>...</layout></project>` — `// CPP-PARITY:
@@ -759,6 +774,7 @@ fn load_project_body(
 	let mut connections: Vec<(u64, NodeId, String, i32)> = Vec::new();
 	// Deferred links: (identity_a, identity_b).
 	let mut links: Vec<(u64, u64)> = Vec::new();
+	let mut deferred = Vec::new();
 
 	loop {
 		if !reader.next_start_element() {
@@ -780,6 +796,7 @@ fn load_project_body(
 							&mut id_map,
 							&mut connections,
 							&mut links,
+							&mut deferred,
 						)?;
 						if project.root == NodeId::INVALID {
 							// The first node is the root folder when the
@@ -854,7 +871,11 @@ fn load_project_body(
 	// pair. A file that already carries both endpoints — and possibly a
 	// hand-wired output — is left untouched.
 	project.graph.ensure_endpoints();
-
+	if !deferred.is_empty() {
+		if let Some(loader) = PLUGIN_LOADER.get() {
+			(loader.bind)(&mut project.graph, &deferred)?;
+		}
+	}
 	Ok(id_map)
 }
 
@@ -881,6 +902,7 @@ fn load_node(
 	id_map: &mut std::collections::HashMap<u64, NodeId>,
 	connections: &mut Vec<(u64, NodeId, String, i32)>,
 	links: &mut Vec<(u64, u64)>,
+	deferred: &mut Vec<(NodeId, String)>,
 ) -> crate::error::Result<NodeId> {
 	use crate::error::Error;
 	let type_id = reader.attribute("id").unwrap_or_default();
@@ -895,22 +917,31 @@ fn load_node(
 	// types fall back to an error. `create_any` also covers the dynamic
 	// (runtime-registered OpenFX plugin) entries — `find` alone would
 	// reject every project that carries a plugin node.
-	let (core, behavior): (NodeCore, Box<dyn crate::node::NodeBehavior>) =
-		match create_timeline_type(&type_id) {
+	let schema = PLUGIN_LOADER
+		.get()
+		.and_then(|loader| (loader.schema)(&type_id));
+	let pending = schema.is_some();
+	let (core, behavior): (NodeCore, Box<dyn crate::node::NodeBehavior>) = match schema
+		.map(|core| (core, crate::nodes::plugin::create().1))
+		.or_else(|| create_timeline_type(&type_id))
+	{
+		Some(x) => x,
+		None => match crate::factory::Factory::global().create_any(&type_id) {
 			Some(x) => x,
-			None => match crate::factory::Factory::global().create_any(&type_id) {
-				Some(x) => x,
-				None => {
-					// Unknown type: skip the element body.
-					reader.skip_current_element();
-					return Err(Error::Failed(format!("unknown node type '{}'", type_id)));
-				}
-			},
-		};
+			None => {
+				// Unknown type: skip the element body.
+				reader.skip_current_element();
+				return Err(Error::Failed(format!("unknown node type '{}'", type_id)));
+			}
+		},
+	};
 
 	// The node enters the graph before its body is parsed so deferred
 	// connections/links can reference it by id.
 	let id = graph.add_node(core, behavior);
+	if pending {
+		deferred.push((id, type_id));
+	}
 	if let Some(ptr) = ptr {
 		id_map.insert(ptr, id);
 	}

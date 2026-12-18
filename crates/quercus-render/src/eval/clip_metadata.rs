@@ -62,6 +62,24 @@ impl ClipMetadata {
 		job
 	}
 
+	/// Describe a filter being inserted before its graph edges exist.
+	pub fn for_insert(graph: &Graph, block: NodeId, upstream: Option<NodeId>, rate: f64) -> Self {
+		let interval = graph
+			.get(block)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+			.map(|clip| [clip.core.in_().to_f64(), clip.core.out().to_f64()])
+			.or_else(|| block_interval(graph, block, rate));
+		let mut job = Self {
+			interval,
+			..Self::default()
+		};
+		if let Some(media) = upstream.and_then(|id| source_metadata(graph, id)) {
+			job.sources.insert("Source".to_owned(), media);
+		}
+		job
+	}
+
 	/// Capture source information while the montage builder still has a graph.
 	pub fn for_montage(
 		graph: &Graph,
