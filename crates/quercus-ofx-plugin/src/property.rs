@@ -60,6 +60,7 @@ pub struct Property {
 	pub name: String,
 	/// Element array; dimension = len.
 	pub values: Vec<Value>,
+	pub(crate) defaults: Vec<Value>,
 }
 
 /// A property set. Thread-safe (internal Mutex); an OFX object's `*Handle`
@@ -105,10 +106,12 @@ impl PropertySet {
 	pub fn define(&self, name: &str, values: Vec<Value>) {
 		let mut props = lock(&self.props);
 		if let Some(p) = props.iter_mut().find(|p| p.name == name) {
+			p.defaults = values.clone();
 			p.values = values;
 		} else {
 			props.push(Property {
 				name: name.to_string(),
+				defaults: values.clone(),
 				values,
 			});
 		}

@@ -1179,6 +1179,34 @@ pub struct PluginCache {
 	binaries: Mutex<Vec<LoadedBinary>>,
 }
 
+const SINGLE: &str = "OfxImageEffectPluginPropSingleInstance";
+const OBSOLETE: &str = "OfxImageEffectPluginPropObsolete";
+fn visible(p: &&Arc<Plugin>) -> bool {
+	!matches!(p.descriptor.props.get(OBSOLETE, 0), Some(Value::Int(1)))
+}
+static SINGLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) struct SingleLease(String);
+impl SingleLease {
+	fn acquire(id: &str) -> error::Result<Self> {
+		let mut ids = SINGLES.lock().unwrap_or_else(|e| e.into_inner());
+		if ids.iter().any(|s| s == id) {
+			return Err(error::Error::OfxAction {
+				action: ACTION_CREATE_INSTANCE,
+				status: status::ERR_EXISTS,
+			});
+		}
+		ids.push(id.to_owned());
+		Ok(Self(id.to_owned()))
+	}
+}
+impl Drop for SingleLease {
+	fn drop(&mut self) {
+		SINGLES
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.retain(|id| id != &self.0)
+	}
+}
 /// Process-wide serialization of dlopen + `OfxGetNumberOfPlugins`: an OFX binary runs
 /// its own global initialization on the first query, and that initialization is not
 /// thread-safe (two threads entering CImg's static map at once corrupts memory; see
@@ -1621,9 +1649,23 @@ impl PluginCache {
 		Some(plugin)
 	}
 
-	/// Number of loaded plugins.
+	/// Snapshot for node registration including hidden legacy constructors.
+	pub(crate) fn plugins_for_registration(&self) -> Vec<(Arc<Plugin>, bool)> {
+		self.plugins
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.map(|p| (p.clone(), !visible(&p)))
+			.collect()
+	}
+	/// Number of plugins available for new effects.
 	pub fn count(&self) -> usize {
-		self.plugins.lock().unwrap_or_else(|e| e.into_inner()).len()
+		self.plugins
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.filter(visible)
+			.count()
 	}
 
 	/// The `index`-th loaded plugin, in discovery (load) order; returns `None` when out
@@ -1635,7 +1677,9 @@ impl PluginCache {
 		self.plugins
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
-			.get(index)
+			.iter()
+			.filter(visible)
+			.nth(index)
 			.cloned()
 	}
 
@@ -1776,6 +1820,8 @@ fn init_descriptor_props(props: &PropertySet, bundle: &Path) {
 	// kOfxOpenGLPropPixelDepth (empty array) — the plugin writes them via the
 	// property suite during describe (same as HostSupport: propSet does not
 	// create properties; the host predefines the property universe).
+	props.set_one(SINGLE, Value::Int(0));
+	props.set_one(OBSOLETE, Value::Int(0));
 	props.set_one(PROP_GL_RENDER_SUPPORTED, Value::String(cs("false")));
 	props.set_one(crate::opencl::SUPPORT, Value::String(cs("false")));
 	props.define(PROP_GL_PIXEL_DEPTH, vec![]);
@@ -1998,6 +2044,10 @@ impl Host {
 				.collect(),
 		};
 
+		let mut lifecycle = crate::instance::LifecycleState::new();
+		if matches!(ctx_desc.props.get(SINGLE, 0), Some(Value::Int(1))) {
+			lifecycle.single = Some(SingleLease::acquire(identifier)?);
+		}
 		let instance = Instance {
 			props: PropertySet::new(),
 			plugin,
@@ -2012,7 +2062,7 @@ impl Host {
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
-			lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
+			lifecycle: std::sync::Mutex::new(lifecycle),
 			render_lock: std::sync::Mutex::new(()),
 			interact: std::sync::Mutex::new(None),
 		};

@@ -1266,11 +1266,7 @@ pub fn register_plugin_nodes() -> Vec<String> {
 
 	let host = Host::global();
 	let mut registered = Vec::new();
-	for i in 0..host.cache.count() {
-		let Some(plugin) = host.cache.at(i) else {
-			continue;
-		};
-
+	for (plugin, hidden) in host.cache.plugins_for_registration() {
 		// Metadata instance (name/description; discarded after creation).
 		// Context selection: filter first, falling back in order when
 		// instantiation fails (createInstance of plugins like TrackerPM only
@@ -1290,12 +1286,11 @@ pub fn register_plugin_nodes() -> Vec<String> {
 		drop(inst);
 
 		let identifier = plugin.identifier.clone();
-		let create: DynNodeConstructor = Arc::new(move || {
-			create_plugin_node(&identifier, &context)
-				.unwrap_or_else(quercus_node::nodes::plugin::create)
-		});
+		let create: DynNodeConstructor =
+			Arc::new(move || create_plugin_node(&identifier, &context));
 
 		let meta = DynamicNodeMeta {
+			hidden,
 			type_id: plugin.identifier.clone(),
 			name,
 			categories: vec![Category::OpenFx],
@@ -1303,7 +1298,7 @@ pub fn register_plugin_nodes() -> Vec<String> {
 			description,
 			create,
 		};
-		if quercus_node::factory::Factory::global().register_dynamic(meta) {
+		if quercus_node::factory::Factory::global().register_dynamic(meta) && !hidden {
 			registered.push(plugin.identifier.clone());
 		}
 	}

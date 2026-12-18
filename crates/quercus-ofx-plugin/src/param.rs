@@ -605,6 +605,7 @@ pub struct ParamInstance {
 	render_animation: std::sync::Mutex<Option<Option<quercus_node::keyframe::KeyframeTrack>>>,
 	/// Strings returned to plugins remain alive for the instance lifetime.
 	string_history: std::sync::Mutex<Vec<CString>>,
+	pub(crate) byte_history: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 impl ParamInstance {
@@ -632,6 +633,7 @@ impl ParamInstance {
 			animation: std::sync::Mutex::new(None),
 			render_animation: std::sync::Mutex::new(None),
 			string_history: std::sync::Mutex::new(Vec::new()),
+			byte_history: Default::default(),
 		}
 	}
 
@@ -702,6 +704,9 @@ impl ParamInstance {
 			return param_value_from_node(&pod, &self.def.ofx_type);
 		}
 		match (nv, self.def.ofx_type.as_str()) {
+			(quercus_node::value::NodeValue::Binary(bytes), TYPE_BYTES) => {
+				Some(ParamValue::Bytes(bytes.clone()))
+			}
 			(quercus_node::value::NodeValue::Binary(bytes), TYPE_CUSTOM) if !bytes.contains(&0) => {
 				Some(ParamValue::Bytes(bytes.clone()))
 			}
@@ -972,7 +977,9 @@ pub(crate) fn write_plugin_value_to_node(
 						.map_err(node_bridge_status)?;
 					instance.submit_undo_command(cmd, &label);
 				}
-				ParamValue::Bytes(bytes) if param.def.ofx_type == TYPE_CUSTOM => {
+				ParamValue::Bytes(bytes)
+					if matches!(param.def.ofx_type.as_str(), TYPE_CUSTOM | TYPE_BYTES) =>
+				{
 					let cmd = node::set_standard_undoable(
 						&node_ref,
 						param_name,

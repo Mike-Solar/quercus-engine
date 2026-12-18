@@ -350,6 +350,7 @@ pub unsafe extern "C" fn quercus_ofx_plugin_context_at(
 /// inert (their render entry short-circuits).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_shutdown() {
+	quercus_ofx_clear_viewer();
 	ofx::interact::shutdown();
 	unsafe { quercus_ofx_set_progress_handler(None, None, ptr::null_mut()) };
 	Host::global().shutdown();
@@ -583,34 +584,68 @@ pub extern "C" fn quercus_ofx_set_project_metadata(
 // Viewer time (timeline suite fallback provider)
 // ---------------------------------------------------------------------------
 
-static VIEWER_TIME: OnceLock<Mutex<ViewerTimeInfo>> = OnceLock::new();
+#[derive(Default)]
+struct ViewerState {
+	info: Option<ViewerTimeInfo>,
+	pending: Option<f64>,
+	polling: bool,
+}
+static VIEWER_TIME: OnceLock<Mutex<ViewerState>> = OnceLock::new();
 static VIEWER_PROVIDER: OnceLock<()> = OnceLock::new();
-
-fn viewer_slot() -> &'static Mutex<ViewerTimeInfo> {
-	VIEWER_TIME.get_or_init(|| {
-		Mutex::new(ViewerTimeInfo {
-			time: 0.0,
-			range_min: 0.0,
-			range_max: 0.0,
-		})
-	})
+fn viewer_slot() -> &'static Mutex<ViewerState> {
+	VIEWER_TIME.get_or_init(Default::default)
 }
 
-/// Updates the active-viewer time snapshot the timeline suite falls
-/// back to when no render context is live. Installs the provider on
-/// first call.
+/// Attach or refresh the active viewer snapshot in seconds. Poll
+/// quercus_ofx_take_viewer_seek on the UI thread to apply plug-in seeks.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_set_viewer_time(time: f64, range_min: f64, range_max: f64) {
 	VIEWER_PROVIDER.get_or_init(|| {
 		timeline::set_active_viewer_provider(Some(Arc::new(|| {
-			Some(*viewer_slot().lock().unwrap_or_else(|e| e.into_inner()))
+			viewer_slot().lock().unwrap_or_else(|e| e.into_inner()).info
+		})));
+		timeline::set_viewer_seek(Some(Arc::new(|time| {
+			let mut state = viewer_slot().lock().unwrap_or_else(|e| e.into_inner());
+			if !state.polling {
+				return false;
+			}
+			let Some(info) = state.info.as_mut() else {
+				return false;
+			};
+			info.time = time;
+			state.pending = Some(time);
+			true
 		})));
 	});
-	*viewer_slot().lock().unwrap_or_else(|e| e.into_inner()) = ViewerTimeInfo {
+	viewer_slot().lock().unwrap_or_else(|e| e.into_inner()).info = Some(ViewerTimeInfo {
 		time,
 		range_min,
 		range_max,
+	});
+}
+
+/// Return the latest pending viewer seek once, in seconds. False means no request.
+///
+/// # Safety
+/// A non-null output must point to one writable double.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_ofx_take_viewer_seek(out: *mut f64) -> bool {
+	if out.is_null() {
+		return false;
+	}
+	let mut state = viewer_slot().lock().unwrap_or_else(|e| e.into_inner());
+	state.polling = state.info.is_some();
+	let Some(time) = state.pending.take() else {
+		return false;
 	};
+	unsafe { out.write(time) };
+	true
+}
+
+/// Detach the current viewer and discard pending seeks.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_clear_viewer() {
+	*viewer_slot().lock().unwrap_or_else(|e| e.into_inner()) = ViewerState::default();
 }
 
 // ---------------------------------------------------------------------------
@@ -896,8 +931,27 @@ mod tests {
 			VIEWER_PROVIDER.get().is_some(),
 			"set_viewer_time installs the provider"
 		);
-		let info = *viewer_slot().lock().unwrap_or_else(|e| e.into_inner());
+		let info = viewer_slot()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.info
+			.unwrap();
 		assert_eq!(info.time, 3.5);
 		assert_eq!((info.range_min, info.range_max), (1.0, 99.0));
+		let suite = timeline::suite_v1();
+		let mut value = 0.;
+		let h = std::ptr::dangling_mut();
+		unsafe {
+			assert_eq!((suite.goto_time)(h, 7.5), 5);
+			assert!(!quercus_ofx_take_viewer_seek(&mut value));
+			assert_eq!((suite.goto_time)(h, 7.5), 0);
+			assert_eq!((suite.get_time)(h, &mut value), 0);
+			assert_eq!(value, 7.5);
+			assert!(quercus_ofx_take_viewer_seek(&mut value));
+			assert_eq!(value, 7.5);
+			assert!(!quercus_ofx_take_viewer_seek(&mut value));
+			quercus_ofx_clear_viewer();
+			assert_eq!((suite.goto_time)(h, 3.), 5);
+		}
 	}
 }

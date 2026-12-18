@@ -22,9 +22,7 @@
 //! active-viewer time source injected by the app
 //! ([`set_active_viewer_provider`], the phase 6a injection point); when
 //! that is absent too, the headless defaults of time 0 / time range (0,0)
-//! apply. In phase 1 there is no timeline driver for gotoTime → OK no-op
-//! (render time is fixed by the driver, see
-//! [`crate::suites::set_render_ctx`]).
+//! apply. Viewer seeks use the active viewer outside render actions.
 
 use std::ffi::{c_double, c_int, c_void};
 use std::panic;
@@ -159,29 +157,34 @@ unsafe extern "C" fn timeline_get_time(handle: *mut c_void, time: *mut c_double)
 	}
 }
 
-/// OfxTimeLineSuiteV1 `gotoTime`: in phase 1 the host does not move the
-/// timeline for plugins (render time is fixed by the driver), so after
-/// checking the handle it returns `OK` directly without changing any
-/// state.
-///
-/// # Arguments
-///
-/// * `handle` - instance handle passed by the host; only used for the null
-///   check (null → `ERR_BAD_HANDLE`).
-/// * `_time` - time in seconds the plugin asks to jump to; currently
-///   ignored.
-///
-/// # Returns
-///
-/// `OK`, or `ERR_BAD_HANDLE` when the handle is null; `FAILED` when a
-/// panic occurs inside the callback.
-///
+/// Receives seconds and returns whether an active viewer accepted the seek.
+pub type ViewerSeek = Arc<dyn Fn(f64) -> bool + Send + Sync>;
+static SEEK: Mutex<Option<ViewerSeek>> = Mutex::new(None);
+/// Attach a viewer seek handler, or pass None on teardown.
+pub fn set_viewer_seek(handler: Option<ViewerSeek>) {
+	*SEEK.lock().unwrap_or_else(|e| e.into_inner()) = handler;
+}
+
 /// # Safety
-///
-/// `handle` is only checked for null and never dereferenced, so any opaque
-/// pointer value may be passed (including null).
-unsafe extern "C" fn timeline_goto_time(handle: *mut c_void, _time: c_double) -> c_int {
-	unsafe { caught(handle, || status::OK) }
+/// The opaque handle is only checked for null.
+unsafe extern "C" fn timeline_goto_time(handle: *mut c_void, time: c_double) -> c_int {
+	unsafe {
+		caught(handle, || {
+			let seconds = crate::suites::seconds(time);
+			if !seconds.is_finite() {
+				return status::ERR_VALUE;
+			}
+			if render_ctx().is_some() || active_viewer().is_none() {
+				return status::ERR_UNSUPPORTED;
+			}
+			let seek = SEEK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+			if seek.is_some_and(|f| f(seconds)) {
+				status::OK
+			} else {
+				status::ERR_UNSUPPORTED
+			}
+		})
+	}
 }
 
 /// OfxTimeLineSuiteV1 `getTimeBounds`: writes the current time range into
@@ -278,7 +281,7 @@ mod tests {
 			assert_eq!(t, 42.5);
 			assert_eq!((s.get_time_bounds)(handle, &mut min, &mut max), status::OK);
 			assert_eq!((min, max), (10.0, 200.0));
-			assert_eq!((s.goto_time)(handle, 99.0), status::OK);
+			assert_eq!((s.goto_time)(handle, 99.0), status::ERR_UNSUPPORTED);
 		}
 		set_render_ctx(None);
 
@@ -299,7 +302,17 @@ mod tests {
 			let scale = rate.unwrap_or(1.0);
 			assert_eq!((t, min, max), (2.0 * scale, -scale, 4.0 * scale));
 		}
+		set_viewer_seek(Some(Arc::new(|t| t == 2.5)));
+		{
+			let _clock = crate::suites::FrameClock::enter(24.).unwrap();
+			unsafe {
+				assert_eq!((s.goto_time)(handle, 60.), status::OK);
+				assert_eq!((s.goto_time)(handle, f64::NAN), status::ERR_VALUE);
+			}
+		}
+		set_viewer_seek(None);
 		set_active_viewer_provider(None);
+		unsafe { assert_eq!((s.goto_time)(handle, 99.), status::ERR_UNSUPPORTED) }
 
 		// Null handle / null out.
 		unsafe {

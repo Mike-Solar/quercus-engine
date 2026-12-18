@@ -38,7 +38,7 @@ pub type NodeConstructor = fn() -> (NodeCore, Box<dyn NodeBehavior>);
 /// matching the C++ `NodeFactory::create` `n->copy()` semantics for
 /// plugin library entries).
 pub type DynNodeConstructor =
-	std::sync::Arc<dyn Fn() -> (NodeCore, Box<dyn NodeBehavior>) + Send + Sync>;
+	std::sync::Arc<dyn Fn() -> Option<(NodeCore, Box<dyn NodeBehavior>)> + Send + Sync>;
 
 /// Static metadata for the node menu (C++ factory listing).
 #[derive(Clone)]
@@ -58,6 +58,8 @@ pub struct NodeMeta {
 /// known at scan time.
 #[derive(Clone)]
 pub struct DynamicNodeMeta {
+	/// Keep legacy constructors available by identifier only.
+	pub hidden: bool,
 	/// Type id (the OFX plugin identifier).
 	pub type_id: String,
 	/// Display name (the plugin descriptor's label).
@@ -140,7 +142,11 @@ impl Factory {
 	/// The runtime entries (clone of the current list; registration
 	/// order).
 	pub fn dynamic_entries(&self) -> Vec<DynamicNodeMeta> {
-		self.dynamic().clone()
+		self.dynamic()
+			.iter()
+			.filter(|e| !e.hidden)
+			.cloned()
+			.collect()
 	}
 
 	/// Clone the runtime (plugin/OFX) entry registered for `type_id`, or
@@ -164,12 +170,12 @@ impl Factory {
 		if let Some(meta) = self.find(type_id) {
 			return Some((meta.create)());
 		}
-		self.find_dynamic(type_id).map(|m| (m.create)())
+		self.find_dynamic(type_id).and_then(|m| (m.create)())
 	}
 
 	/// Combined entry count (static + dynamic).
 	pub fn total_count(&self) -> usize {
-		self.entries.len() + self.dynamic().len()
+		self.entries.len() + self.dynamic().iter().filter(|e| !e.hidden).count()
 	}
 
 	/// Type id at a combined index (static entries first, then dynamic
@@ -179,7 +185,9 @@ impl Factory {
 			return Some(self.entries[index].type_id.to_string());
 		}
 		self.dynamic()
-			.get(index - self.entries.len())
+			.iter()
+			.filter(|e| !e.hidden)
+			.nth(index - self.entries.len())
 			.map(|m| m.type_id.clone())
 	}
 

@@ -647,7 +647,7 @@ fn get_n_error_paths() {
 	}
 }
 
-/// propReset is explicitly unsupported; propGetDimension with null
+/// propReset restores the original dimension; propGetDimension with null
 /// out/undefined/empty array.
 #[test]
 fn reset_and_dimension() {
@@ -660,10 +660,22 @@ fn reset_and_dimension() {
 	let nmissing = cs("missing");
 	let mut dim = -1;
 	unsafe {
-		assert_eq!(
-			(s.reset)(handle(&set), na.as_ptr()),
-			status::ERR_UNSUPPORTED
-		);
+		let h = handle(&set);
+		assert_eq!((s.set_int)(h, na.as_ptr(), 0, 99), 0);
+		assert_eq!((s.set_int_n)(h, na.as_ptr(), 0, [1].as_ptr()), 0);
+		assert_eq!((s.set_double)(h, na.as_ptr(), 0, 1.), status::ERR_UNKNOWN);
+		assert_eq!((s.reset)(h, na.as_ptr()), 0);
+		assert!(matches!(set.get("a", 0), Some(Value::Int(1))));
+		set.define("pair", vec![Value::Int(2), Value::Int(3)]);
+		assert_eq!((s.set_int)(h, c"pair".as_ptr(), 2, 4), 0);
+		assert_eq!((s.set_int)(h, c"pair".as_ptr(), 0, 6), 0);
+		assert_eq!((s.reset)(h, c"pair".as_ptr()), 0);
+		assert_eq!(set.dimension("pair"), 2);
+		assert!(matches!(set.get("pair", 0), Some(Value::Int(2))));
+		assert!(matches!(set.get("pair", 1), Some(Value::Int(3))));
+		assert_eq!((s.set_int)(h, ne.as_ptr(), 0, 6), 0);
+		assert_eq!((s.reset)(h, ne.as_ptr()), 0);
+		assert_eq!((s.reset)(h, nmissing.as_ptr()), status::ERR_UNSUPPORTED);
 		assert_eq!(
 			(s.get_dimension)(handle(&set), na.as_ptr(), std::ptr::null_mut()),
 			status::ERR_VALUE

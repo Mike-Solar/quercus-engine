@@ -843,7 +843,7 @@ pub unsafe extern "C" fn ofx_param_invalid_kind_impl(param: *mut c_void) -> c_in
 /// Query the [`ParamKind`] of a parameter handle (used by the C shim for type
 /// dispatch).
 ///
-/// Returns the integer encoding of the kind (1..=12, encoding in
+/// Returns the integer encoding of the kind (13 for Bytes and 1..=12, encoding in
 /// [`ParamKind::from_i32`]); for an empty/invalid handle or an unknown type it
 /// returns 0, which the C shim treats as a dispatch failure. Panics are also
 /// swallowed and treated as 0, so this entry point never unwinds into C.
@@ -855,6 +855,8 @@ pub unsafe extern "C" fn ofx_param_invalid_kind_impl(param: *mut c_void) -> c_in
 pub unsafe extern "C" fn ofx_param_kind_of(param: *mut c_void) -> c_int {
 	panic::catch_unwind(panic::AssertUnwindSafe(|| match resolve_param(param) {
 		Ok(r) => match &r {
+			ParamRef::Instance(p) if p.def.ofx_type == crate::param::TYPE_BYTES => 13,
+			ParamRef::Def(p) if p.ofx_type == crate::param::TYPE_BYTES => 13,
 			ParamRef::Instance(p) => p.def.kind().map_or(0, |k| k as c_int),
 			ParamRef::Def(d) => d.kind().map_or(0, |k| k as c_int),
 		},
@@ -1894,5 +1896,6 @@ pub fn suite_v1() -> &'static ParameterSuiteV1 {
 	})
 }
 
+mod bytes;
 #[cfg(test)]
 mod tests;

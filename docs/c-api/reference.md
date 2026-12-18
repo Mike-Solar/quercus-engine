@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `7b0d4fc8e6624cc1ebcf4e3d86ea08ea7a1b36486c20757a198dff01612e5eaa` |
-| Header lines | 1612 |
-| Functions | 757 |
+| Header SHA-256 | `e13a74985959c1b4a6e41b33e7e508d2f600744313db89dccb4a04ed42a05a1a` |
+| Header lines | 1614 |
+| Functions | 759 |
 | Modules | 26 |
 | Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 98 |
+| [`ofx`](#module-ofx) | 100 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **757** |
+| **Total** | **759** |
 
 ## Enums (15)
 
@@ -3747,7 +3747,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (98 functions)
+## Module: `ofx` (100 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -3756,6 +3756,10 @@ int32_t quercus_ofx_alive_count(void);
 ### `quercus_ofx_cancel_render` — Cancels inline and worker plugin renders at their next progress boundary.
 ```c
 void quercus_ofx_cancel_render(void);
+```
+### `quercus_ofx_clear_viewer` — Detach the active viewer and discard pending seeks.
+```c
+void quercus_ofx_clear_viewer(void);
 ```
 ### `quercus_ofx_curveset_add_curve` — Appends an empty curve, returning its index.
 ```c
@@ -4140,6 +4144,10 @@ void quercus_ofx_set_viewer_time(double time, double range_min, double range_max
 ### `quercus_ofx_shutdown` — Shuts the host down (destroys live instances, unloads plugins).
 ```c
 void quercus_ofx_shutdown(void);
+```
+### `quercus_ofx_take_viewer_seek` — Poll after attaching the viewer to enable seeks. Consume the latest seek in seconds on the UI thread.
+```c
+bool quercus_ofx_take_viewer_seek(double* out);
 ```
 <a id="module-plugin"></a>
 ## Module: `plugin` (10 functions)
@@ -4629,6 +4637,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 690 | 757 |
-| Functions (neutral fallback) | 67 | 757 |
+| Functions (Rust SDK summary) | 692 | 759 |
+| Functions (neutral fallback) | 67 | 759 |
 | Types and callbacks (Rust SDK summary) | 68 | 91 |

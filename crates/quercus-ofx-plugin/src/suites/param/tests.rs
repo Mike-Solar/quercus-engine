@@ -72,6 +72,7 @@ fn make_instance_with_entry(entry: crate::host::EntryPoint) -> (Arc<Instance>, *
 	let dhandle = descriptor_handle(&desc);
 	unsafe {
 		for (t, n) in [
+			("OfxParamTypeBytes", "blob"),
 			("OfxParamTypeInteger", "gain"),
 			("OfxParamTypeInteger2D", "gain2"),
 			("OfxParamTypeInteger3D", "gain3"),
@@ -1130,6 +1131,42 @@ fn set_value_writes_back_to_bound_node() {
 			.core
 			.standard_value("gain", -1),
 		quercus_node::value::NodeValue::Int(6)
+	);
+	use quercus_node::value::{NodeValue, ValueType};
+	project
+		.lock()
+		.unwrap()
+		.graph
+		.get_mut(node_id)
+		.unwrap()
+		.core
+		.add_input(quercus_node::input::Input::new(
+			"blob",
+			ValueType::Binary,
+			NodeValue::Binary(vec![]),
+		));
+	let param = inst.params.find("blob").unwrap();
+	register_param_owner(tag::strip(param_handle(&inst, "blob")) as usize, &inst);
+	let bytes = vec![0, 255, 0, 3];
+	set_and_notify(param, ParamValue::Bytes(bytes.clone())).unwrap();
+	let read = || {
+		project
+			.lock()
+			.unwrap()
+			.graph
+			.get(node_id)
+			.unwrap()
+			.core
+			.standard_value("blob", -1)
+	};
+	assert_eq!(read(), NodeValue::Binary(bytes.clone()));
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(read(), NodeValue::Binary(vec![]));
+	quercus_undo::global::redo().unwrap();
+	let fresh = ParamInstance::from_def(ParamDef::new("blob", crate::param::TYPE_BYTES));
+	assert_eq!(
+		fresh.value_from_node_value(&read()),
+		Some(ParamValue::Bytes(bytes))
 	);
 	unregister_params_of(&inst.props as *const PropertySet as usize);
 	crate::node::unregister_node(identity);

@@ -77,6 +77,8 @@ unsafe extern "C" {
 		interactive: bool,
 	);
 	fn quercus_ofx_set_viewer_time(time: f64, range_min: f64, range_max: f64);
+	fn quercus_ofx_take_viewer_seek(out: *mut f64) -> bool;
+	fn quercus_ofx_clear_viewer();
 	fn quercus_ofx_cancel_render();
 
 	fn quercus_ofx_set_progress_handler(
@@ -565,6 +567,15 @@ pub fn set_viewer_time(time: f64, range_min: f64, range_max: f64) {
 	unsafe { quercus_ofx_set_viewer_time(time, range_min, range_max) }
 }
 
+/// Poll after attaching the viewer to enable seeks. Consume the latest seek in seconds on the UI thread.
+pub fn take_viewer_seek() -> Option<f64> {
+	let mut value = 0.;
+	unsafe { quercus_ofx_take_viewer_seek(&mut value) }.then_some(value)
+}
+/// Detach the active viewer and discard pending seeks.
+pub fn clear_viewer() {
+	unsafe { quercus_ofx_clear_viewer() }
+}
 /// Cancels inline and worker plugin renders at their next progress boundary.
 pub fn cancel_render() {
 	unsafe { quercus_ofx_cancel_render() }

@@ -392,6 +392,7 @@ mod tests {
 		assert!(fetch_suite("OfxInteractSuite", 2).is_none());
 		assert!(fetch_suite("OfxDrawSuite", 2).is_none());
 		assert!(fetch_suite("OfxParametricParameterSuite", 2).is_none());
+		assert!(fetch_suite("OfxDialogSuite", 1).is_none());
 		assert!(fetch_suite("OfxBogusSuite", 1).is_none());
 		assert!(fetch_suite("", 1).is_none());
 	}

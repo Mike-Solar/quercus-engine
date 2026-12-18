@@ -36,10 +36,7 @@
 //!   only queried by host-internal logic) — this implementation faithfully does
 //!   not intercept; if that is needed later, add a read-only flag to PropertySet
 //!   and re-evaluate.
-//! - propReset: HostSupport restores the define-time default values
-//!   (ofxhPropertySuite.cpp:330); this crate does not keep a snapshot of the
-//!   defaults, so phase 1 deliberately returns kOfxStatErrUnsupported (telling
-//!   the truth is safer than a silent no-op).
+//! - propReset restores the full definition including empty arrays.
 
 use std::env;
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
@@ -278,6 +275,7 @@ fn set_value(
 			values.push(value);
 			props.push(crate::property::Property {
 				name: name.to_string(),
+				defaults: values.clone(),
 				values,
 			});
 			return Ok(());
@@ -285,6 +283,12 @@ fn set_value(
 		// Empty property (a host-predefined empty array, e.g. OfxImageEffectPropSupportedContexts)
 		// has no type probe: push directly per HS's index == size append semantics.
 		if p.values.is_empty() {
+			if p.defaults
+				.first()
+				.is_some_and(|v| Kind::of(v) != Kind::of(&value))
+			{
+				return Err(status::ERR_UNKNOWN);
+			}
 			if idx != 0 {
 				if env::var_os("QUERCUS_OFX_TRACE").is_some() {
 					eprintln!("[ofx] propSet into empty predefined array: {name}[{idx}]");
@@ -466,12 +470,13 @@ fn set_values(
 			// Same as single-element set_value: undefined properties are implicitly created per OFX semantics.
 			props.push(crate::property::Property {
 				name: name.to_string(),
+				defaults: values.clone(),
 				values,
 			});
 			return Ok(());
 		};
 		// With count == 0 there is no type to probe (HS still does fetchTypedProperty).
-		if let Some(first) = p.values.first() {
+		if let Some(first) = p.values.first().or_else(|| p.defaults.first()) {
 			if let Some(v) = values.first() {
 				if Kind::of(first) != Kind::of(v) {
 					return Err(status::ERR_UNKNOWN);
@@ -1080,14 +1085,7 @@ unsafe extern "C" fn prop_get_int_n(
 
 // ---- propReset / propGetDimension -----------------------------------------
 
-/// propReset: reset a property to its define-time default — not supported by
-/// this crate yet.
-///
-/// This crate does not keep a snapshot of the defaults, so it **always** returns
-/// kOfxStatErrUnsupported (see the module docs; HostSupport performs the real
-/// restore, and a silent no-op would hide the gap on the host side). Invalid
-/// property name → kOfxStatErrValue; `handle` NULL → kOfxStatErrBadHandle.
-///
+/// Restore defaults using the normal write checks and change notifications.
 /// # Safety
 ///
 /// `handle` must point to a live `PropertySet` (or a registered object encoded
@@ -1097,11 +1095,15 @@ unsafe extern "C" fn prop_reset(handle: *mut c_void, name: *const c_char) -> c_i
 	unsafe {
 		caught(handle, |set| {
 			let name = c_name(name)?;
-			// HS `reset()` restores the defaults from define time
-			// (ofxhPropertySuite.cpp:330); this crate does not keep a default-value snapshot,
-			// so phase 1 explicitly does not support it (see the module docs).
-			let _ = (set, name);
-			Err(status::ERR_UNSUPPORTED)
+			let defaults = set
+				.with_locked(|props| {
+					props
+						.iter()
+						.find(|p| p.name == name)
+						.map(|p| p.defaults.clone())
+				})
+				.ok_or(status::ERR_UNSUPPORTED)?;
+			set_values(handle, set, name, defaults.len() as c_int, defaults)
 		})
 	}
 }

@@ -1264,3 +1264,50 @@ fn legacy_contexts_precede_interactive_fallbacks() {
 		"OfxImageEffectContextTransition"
 	);
 }
+
+#[test]
+fn single_instance_lease_and_obsolete_enumeration() {
+	let plugin = fake_plugin(
+		"single.fixture",
+		vec!["OfxImageEffectContextFilter".into()],
+		entry_ok,
+	);
+	plugin.descriptor.props.set_one(SINGLE, Value::Int(1));
+	let old = fake_plugin(
+		"old.fixture",
+		vec!["OfxImageEffectContextFilter".into()],
+		entry_ok,
+	);
+	old.descriptor.props.set_one(OBSOLETE, Value::Int(1));
+	let host = local_host(vec![old, plugin]);
+	assert_eq!(host.cache.count(), 1);
+	assert_eq!(host.cache.at(0).unwrap().identifier, "single.fixture");
+	assert!(host.cache.at(1).is_none());
+	assert!(host.cache.find("old.fixture").is_some());
+	let first = host.create_instance("single.fixture", None).unwrap();
+	assert_eq!(
+		host.create_instance("single.fixture", None)
+			.err()
+			.unwrap()
+			.ofx_status(),
+		Some(status::ERR_EXISTS)
+	);
+	first.value.notify_destroy();
+	let next = host.create_instance("single.fixture", None).unwrap();
+	drop(first);
+	assert!(host.create_instance("single.fixture", None).is_err());
+	drop(next);
+	let bad = fake_plugin(
+		"single.bad",
+		vec!["OfxImageEffectContextFilter".into()],
+		entry_create_fails,
+	);
+	bad.descriptor.props.set_one(SINGLE, Value::Int(1));
+	let host = local_host(vec![bad]);
+	for _ in 0..2 {
+		assert!(matches!(
+			host.create_instance("single.bad", None),
+			Err(error::Error::Failed(_))
+		))
+	}
+}

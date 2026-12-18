@@ -205,9 +205,11 @@ fn property_suite_roundtrip() {
 		assert_eq!((s.get_int)(h, nope.as_ptr(), 0, &mut v), UNKNOWN);
 	}
 
-	// propReset: explicitly unsupported in phase 1 (no default-value snapshot) → ErrUnsupported.
+	// Reset both the property value and dimension.
 	unsafe {
-		assert_eq!((s.reset)(h, name.as_ptr()), UNSUPPORTED);
+		assert_eq!((s.reset)(h, name.as_ptr()), OK);
+		assert_eq!((s.get_int)(h, name.as_ptr(), 0, &mut v), OK);
+		assert_eq!(v, 0);
 	}
 
 	// Null handle → BadHandle.
@@ -718,7 +720,7 @@ fn timeline_suite_values() {
 		assert_eq!(t, 42.5);
 		assert_eq!((s.get_time_bounds)(handle, &mut min, &mut max), OK);
 		assert_eq!((min, max), (10.0, 200.0));
-		assert_eq!((s.goto_time)(handle, 99.0), OK);
+		assert_eq!((s.goto_time)(handle, 99.0), UNSUPPORTED);
 	}
 	set_render_ctx(None);
 }

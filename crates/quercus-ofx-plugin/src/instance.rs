@@ -85,6 +85,7 @@ impl Drop for PrivateDataSync {
 /// cannot accidentally close each other's action brackets.
 #[derive(Default)]
 pub struct LifecycleState {
+	pub(crate) single: Option<crate::host::SingleLease>,
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
 	instance_edit_depth: u32,
@@ -2545,6 +2546,11 @@ impl Instance {
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			eprintln!("destroyInstance notification failed: {stat}");
 		}
+		self.lifecycle
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.single
+			.take();
 	}
 }
 

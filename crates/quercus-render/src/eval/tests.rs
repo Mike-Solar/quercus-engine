@@ -4369,16 +4369,17 @@ fn gpu_shader_job_reports_compile_failures() {
 	}
 	let _ = quercus_node::factory::Factory::global().register_dynamic(
 		quercus_node::factory::DynamicNodeMeta {
+			hidden: false,
 			type_id: "org.quercus.test.badshader".into(),
 			name: "BadShader".into(),
 			categories: Vec::new(),
 			sub_category: String::new(),
 			description: String::new(),
 			create: Arc::new(|| {
-				(
+				Some((
 					quercus_node::node::NodeCore::new(),
 					Box::new(BadShaderBehavior),
-				)
+				))
 			}),
 		},
 	);

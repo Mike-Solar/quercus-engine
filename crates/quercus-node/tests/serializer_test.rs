@@ -1193,12 +1193,13 @@ fn dynamic_plugin_node_round_trips_across_load() {
 
 	// The scan registers the dynamic entry...
 	let registered = Factory::global().register_dynamic(DynamicNodeMeta {
+		hidden: false,
 		type_id: TYPE_ID.to_string(),
 		name: "Dynamic Probe".to_string(),
 		categories: vec![Category::OpenFx],
 		sub_category: "Filter".to_string(),
 		description: "test probe".to_string(),
-		create: std::sync::Arc::new(move || (probe_core(), Box::new(Probe))),
+		create: std::sync::Arc::new(move || Some((probe_core(), Box::new(Probe)))),
 	});
 	assert!(registered, "the probe type id was not registered before");
 

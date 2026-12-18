@@ -149,7 +149,7 @@ Only the General context receives `GetTimeDomain`, as required by the bundled Op
 | String | Full | |
 | RGB / RGBA | Full | |
 | Custom | Partial | Binary values with custom GUI support (see §4.3). No custom interpolation. |
-| Bytes | Partial | Value stored; no variadic get/set |
+| Bytes | Supported | Non-animated OfxBytes pointers via variadic get/set. Reads are retained for the instance lifetime. A parameter can retain 4096 distinct reads up to 64 MiB total, then returns ErrMemory. |
 | Group / Page | Full | Page/group hierarchy is built in `src/node_factory.rs` |
 | PushButton | Full | Fires `InstanceChanged` |
 | Parametric | Partial | Type and `OfxParametricParameterSuite` are implemented; no interactive curve editor |
@@ -285,13 +285,13 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 | Suite | Status | Notes |
 | --- | --- | --- |
-| `OfxPropertySuite` | Partial | `propReset` returns `kOfxStatErrUnsupported` (`src/suites/property.rs:1059-1070`); read-only properties are not enforced |
+| `OfxPropertySuite` | Partial | Reset restores definition values and dimensions. Undefined reset returns Unsupported. Read-only properties are not enforced. |
 | `OfxMemorySuite` | Full | 16-byte alignment, ledger-backed frees |
 | `OfxMultiThreadSuite` | Full | After the ABI-1 fix |
 | `OfxMessageSuite` v1/v2 | Full | Persistent messages implemented |
 | `OfxProgressSuite` v1/v2 | Full | |
-| `OfxTimeLineSuite` | Partial | `getTime`/`getTimeBounds` work; `gotoTime` is an explicit no-op (`src/suites/timeline.rs:25-27`) |
-| `OfxDialogSuite` | Missing | Not provided; `RequestDialog`/`NotifyRedrawPending` unavailable |
+| `OfxTimeLineSuite` | Supported | After attaching a viewer, poll once to enable seeks. Snapshot-only clients return Unsupported. gotoTime updates the active viewer snapshot and queues a seek in seconds for quercus_ofx_take_viewer_seek. Call quercus_ofx_clear_viewer on detach. Headless and render calls return Unsupported. |
+| `OfxDialogSuite` | Intentionally absent | fetchSuite returns NULL. There is no UI dialog dispatcher or ActionDialog. |
 | `OfxOpenCLProgramSuite` | Supported | Opt-in, requires GPU queue |
 | `OfxImageEffectOpenGLRenderSuite` | Full | See §7 |
 | `OfxInteractSuite` | Full | |
@@ -318,7 +318,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 10. Native non-Float GL textures.
 13. Dialog and Metal rendering.
-14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+SingleInstance creation returns kOfxStatErrExists for a second live instance. Obsolete descriptors are hidden from enumeration and remain available by identifier for existing projects.
 
 ## 11. Issue tracking
 
@@ -337,7 +337,7 @@ The functional gaps above are tracked in the upstream repository:
 | Byte/Short/Half pixel depths | Implemented for [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
 | `KeyRepeat` / `drawText` | Implemented for [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
 | OpenCL render / `OfxOpenCLProgramSuite` | Buffer support for [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
-| `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
+| `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | See [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
 | Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |

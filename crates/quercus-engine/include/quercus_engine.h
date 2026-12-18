@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 62 POD structs, 15 enums, 757 functions. */
+/* 62 POD structs, 15 enums, 759 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1256,6 +1256,7 @@ int32_t quercus_node_type_id(const void* project, uint64_t id, uint8_t* buf, siz
 bool quercus_node_value_at_time(const void* project, uint64_t id, const uint8_t* input_id, size_t input_id_len, int32_t element, Rational time, NodeValue* out);
 int32_t quercus_ofx_alive_count(void);
 void quercus_ofx_cancel_render(void);
+void quercus_ofx_clear_viewer(void);
 int32_t quercus_ofx_curveset_add_curve(const void* set);
 int32_t quercus_ofx_curveset_add_identity_curve(const void* set, double lo, double hi);
 void quercus_ofx_curveset_add_ref(const void* set);
@@ -1352,6 +1353,7 @@ void quercus_ofx_set_project_extent(double width, double height);
 void quercus_ofx_set_project_metadata(double width, double height, double offset_x, double offset_y, double extent_width, double extent_height, double pixel_aspect_ratio, double frame_rate, double effect_duration, bool interactive);
 void quercus_ofx_set_viewer_time(double time, double range_min, double range_max);
 void quercus_ofx_shutdown(void);
+bool quercus_ofx_take_viewer_seek(double* out);
 int32_t quercus_otio_clip_enabled(const void* c);
 int32_t quercus_otio_clip_media_url(const void* c, uint8_t* buf, size_t buf_len);
 void* quercus_otio_clip_new(const uint8_t* name, size_t name_len, const uint8_t* url, size_t url_len, const QuercusOtioTimeRange* source_range);

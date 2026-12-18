@@ -34,6 +34,10 @@
  */
 
 #include <stdarg.h>
+#include <stddef.h>
+#include "../ofx/ofxParam.h"
+extern int ofx_param_get_bytes(void *param, OfxBytes *out);
+extern int ofx_param_set_bytes(void *param, const OfxBytes *in);
 
 /* Rust exports */
 extern int ofx_param_kind_of(void *param);
@@ -62,7 +66,7 @@ enum {
     KIND_RGB = 9,
     KIND_RGBA = 10,
     KIND_STRING = 11,
-    KIND_STRCHOICE = 12
+    KIND_STRCHOICE = 12, KIND_BYTES = 13
 };
 
 static int call_get_numeric(void *param, int has_time, double time, int kind, void *out)
@@ -205,6 +209,7 @@ static int get_dispatch(void *param, int has_time, double time, int kind, va_lis
         }
         return r;
     }
+    case KIND_BYTES: return ofx_param_get_bytes(param, va_arg(ap, OfxBytes *));
     case KIND_STRING:
     case KIND_STRCHOICE: {
         char **p = va_arg(ap, char **);
@@ -273,6 +278,7 @@ static int set_dispatch(void *param, int has_time, double time, int kind, va_lis
         double buf[4] = { a, b, c, d };
         return call_set_numeric(param, has_time, time, kind, buf);
     }
+    case KIND_BYTES: return has_time ? 5 : ofx_param_set_bytes(param, va_arg(ap, OfxBytes *));
     case KIND_STRING:
     case KIND_STRCHOICE: {
         const char *s = va_arg(ap, const char *);
