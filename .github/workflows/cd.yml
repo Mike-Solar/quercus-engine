@@ -28,13 +28,13 @@ jobs:
       matrix:
         include:
           - name: Linux
-            runner: ubuntu-24.04
+            runner: warp-ubuntu-latest-x64-8x
             platform: linux
           - name: macOS
-            runner: macos-26
+            runner: warp-macos-26-arm64-12x
             platform: macos
           - name: Windows
-            runner: windows-2022
+            runner: warp-windows-2025-vs2026-x64-8x
             platform: windows
 
     steps:
@@ -104,24 +104,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/ffmpeg
-          key: ffmpeg-macos-arm64-${{ hashFiles('tooling/ffmpeg/build-ffmpeg.sh', 'tooling/ffmpeg/build-deps.sh') }}
-          restore-keys: ffmpeg-macos-arm64-
-
-      - name: Validate cached FFmpeg (macOS)
-        if: matrix.platform == 'macos'
-        id: ffmpeg-cache
-        shell: bash
-        run: |
-          if [[ -f .cache/ffmpeg/.build-complete ]]; then
-            echo "valid=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "valid=false" >> "$GITHUB_OUTPUT"
-          fi
+          key: ffmpeg-macos-26-arm64-${{ hashFiles('tooling/ffmpeg/build-ffmpeg.sh', 'tooling/ffmpeg/build-deps.sh') }}
 
       - name: Build shared FFmpeg (macOS)
-        if: matrix.platform == 'macos' && steps.ffmpeg-cache.outputs.valid != 'true'
+        if: matrix.platform == 'macos'
         shell: bash
-        run: tooling/ffmpeg/build-ffmpeg.sh --shared
+        run: |
+          if [[ ! -f .cache/ffmpeg/.build-complete || ! -f .cache/ffmpeg/lib/pkgconfig/libavcodec.pc ]]; then
+            tooling/ffmpeg/build-ffmpeg.sh --shared
+          fi
 
       - name: Install prebuilt FFmpeg (Windows)
         if: matrix.platform == 'windows'
