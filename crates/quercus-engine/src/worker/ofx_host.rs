@@ -284,7 +284,7 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	}
 	// SAFETY: `slot` was just consumed; the meta POD is initialized by the
 	// producer before publish.
-	let meta = unsafe { &*pool.meta_const(slot) };
+	let meta = unsafe { *pool.meta_const(slot) };
 	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
 		unsafe {
 			pool.release(slot);
@@ -299,6 +299,7 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	}
 	let mut frame = Frame::new();
 	let mut pod = VideoParamsPod::default();
+	(pod.pixel_aspect_num, pod.pixel_aspect_den) = meta.ofx_aspect();
 	pod.width = meta.width;
 	pod.height = meta.height;
 	pod.format = PixelFormat::F32 as i32;
@@ -341,6 +342,7 @@ fn write_output_frame(pool: &FrameSlotPool, frame: &Frame) -> Result<i32, String
 		ptr::copy_nonoverlapping(frame.data.as_ptr(), pool.slot_data(slot), bytes);
 		let meta = &mut *pool.meta(slot);
 		*meta = Default::default();
+		meta.set_ofx_aspect(frame.params.pixel_aspect_num, frame.params.pixel_aspect_den);
 		meta.width = frame.width;
 		meta.height = frame.height;
 		meta.format = PixelFormat::F32 as i32;

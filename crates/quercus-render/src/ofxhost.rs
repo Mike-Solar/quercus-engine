@@ -723,6 +723,7 @@ fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u3
 		ptr::copy_nonoverlapping(frame.data.as_ptr(), pool.slot_data(slot), bytes);
 		let meta = &mut *pool.meta(slot);
 		*meta = Default::default();
+		meta.set_ofx_aspect(frame.params.pixel_aspect_num, frame.params.pixel_aspect_den);
 		meta.width = frame.width;
 		meta.height = frame.height;
 		meta.format = PixelFormat::F32 as i32;
@@ -766,7 +767,8 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 			"OFX host output slot mismatch: expected {slot}, got {consumed}"
 		));
 	}
-	let meta = region.meta_copy(slot);
+	// SAFETY: the consumed slot is owned until release below.
+	let meta = unsafe { *pool.meta_const(slot) };
 	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
 		unsafe {
 			pool.release(slot);
@@ -780,6 +782,7 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 	}
 	let mut frame = Frame::new();
 	let mut pod = VideoParamsPod::default();
+	(pod.pixel_aspect_num, pod.pixel_aspect_den) = meta.ofx_aspect();
 	pod.width = meta.width;
 	pod.height = meta.height;
 	pod.format = PixelFormat::F32 as i32;

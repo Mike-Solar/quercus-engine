@@ -211,7 +211,7 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`, `RoD`, `Components`, `PixelDepth`, `PreMultiplication`, `Field`, `PAR`, `UniqueIdentifier`, `RenderScale`) — see `src/image.rs:278-340`. Two caveats:
 
-- CPU and GL image properties use the negotiated clip pixel aspect ratio.
+- CPU and GL image properties use the negotiated clip pixel aspect ratio. The host rejects mixed ratios for effects without multiple-PAR support. CPU outputs and OFX shared-memory slots retain the ratio across effects.
 - All images are float RGBA/RGB/Alpha; the source texture is converted to F32 on fetch (`src/clip.rs:269-340`).
 
 ## 6. Rendering pipeline
@@ -233,8 +233,8 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 ### 6.3 Sequence and sequential rendering
 
 - `BeginSequenceRender`/`EndSequenceRender` are called with a frame range and step 1.
-- `BeginSequenceRender` declares `kOfxImageEffectPropSequentialRenderStatus = 1` (`src/instance.rs:1116`), but each per-frame `Render` declares `0` (`src/instance.rs:691`). A plug-in that checks the per-frame status sees an inconsistent picture.
-- A plug-in's own `kOfxImageEffectInstancePropSequentialRender` requirement is never read; the host may render frames in any order. Temporal plug-ins that require sequential rendering can produce wrong results.
+- The host reports sequential capability 2. An explicit begin/end bracket for an effect requiring order (1) reports status 1 throughout. The same instance must receive every frame from the start in unit steps at a fixed rate. A one-frame bracket is valid. End and restart before seeking or retrying a failed action. Cancellation before dispatch consumes no frame.
+- Optional and non-sequential effects report status 0 and may seek. Requirement changes take effect before dispatch. Independent graph and worker tickets cannot maintain ordered state across restarts and explicitly reject required effects.
 - Host-frame threading is not performed even though `kOfxImageEffectPluginPropHostFrameThreading` defaults to 1 (performance only).
 
 ### 6.4 Pixel formats and fields
@@ -293,7 +293,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P1 — missing capability that is currently advertised or commonly used**
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
-6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
+6. Explicit ordered sequences are supported (see §6.3).
 7. Add `GetFramesNeeded`.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
 9. CPU images carry the negotiated PAR.

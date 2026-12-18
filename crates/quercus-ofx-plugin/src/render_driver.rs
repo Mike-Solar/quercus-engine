@@ -359,6 +359,7 @@ pub fn render_frame(
 	let _lock =
 		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
+	inst.check_frame_order(job.time)?;
 	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
 }
@@ -441,6 +442,29 @@ pub fn render_frame_region(
 }
 
 fn render_request_locked(
+	inst: &Instance,
+	job: &RenderJob,
+	scale: RenderScale,
+	window: Option<OfxRectD>,
+) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	let (mut output, rois) = render_pixels_locked(inst, job, scale, window)?;
+	if let Texture::Cpu(frame) = &mut output {
+		let clip = inst
+			.clips
+			.iter()
+			.find(|c| c.name == "Output")
+			.ok_or(crate::error::Error::NotFound)?;
+		let ratio = quercus_core::Rational::from_double(clip.pixel_aspect());
+		if ratio.numerator() <= 0 || ratio.denominator() <= 0 {
+			return Err(crate::error::Error::Invalid);
+		}
+		frame.params.pixel_aspect_num = ratio.numerator() as i32;
+		frame.params.pixel_aspect_den = ratio.denominator() as i32;
+	}
+	Ok((output, rois))
+}
+
+fn render_pixels_locked(
 	inst: &Instance,
 	job: &RenderJob,
 	scale: RenderScale,
@@ -548,6 +572,7 @@ fn render_request_locked(
 			return Err(error);
 		}
 	}
+	inst.check_frame_order(job.time)?;
 	inst.get_time_domain()?;
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
@@ -583,6 +608,24 @@ fn render_request_locked(
 		.find(|c| c.name == "Output")
 		.ok_or_else(|| Error::Failed("instance has no Output clip".into()))?;
 	let par = output_clip.pixel_aspect();
+	if !matches!(
+		inst.plugin
+			.descriptor
+			.props
+			.get("OfxImageEffectPropSupportsMultipleClipPARs", 0),
+		Some(crate::property::Value::Int(1))
+	) && inst.clips.iter().any(|c| {
+		c.name != "Output"
+			&& matches!(
+				c.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+				Some(crate::property::Value::Int(1))
+			)
+			&& (c.pixel_aspect() - par).abs() > 1e-9 * par
+	}) {
+		return Err(Error::Failed(
+			"OFX effect does not support mixed clip pixel aspect ratios".into(),
+		));
+	}
 	let full = OfxRectD {
 		x1: 0.,
 		y1: 0.,
@@ -649,9 +692,8 @@ fn render_request_locked(
 	// 8. Output clip format (pluginrenderer.cpp:1686-1697; depth per negotiation).
 	output_clip.set_video_params(depth_format, components.channel_count() as i32);
 
-	if !spatial {
-		// 9. isIdentity short-circuit (ofxRendering "Identity Effects"): plugin declares
-		// this frame equivalent to some input clip → pass through that clip's frame at the pass-through time.
+	// Ordered effects need every action, and spatial requests need the requested window.
+	if !spatial && !inst.ordered_sequence() && !inst.requires_order() {
 		if let Some((t, clip_name)) = inst.is_identity(job.time)? {
 			passthrough(inst, &clip_name, t, &mut dst)?;
 			return Ok((dst, zip_rois(inst, &rois)));
@@ -659,6 +701,7 @@ fn render_request_locked(
 	}
 	// Parameter overrides were applied before GetTimeDomain.
 
+	inst.check_frame_order(job.time)?;
 	// 11. render action.
 	let mut cuda_error = None;
 	if cuda_requested {
@@ -713,6 +756,9 @@ fn render_request_locked(
 					"CUDA preparation failed and no fallback is permitted: {cuda_err}"
 				)));
 			}
+		}
+		if inst.ordered_sequence() && cuda_error.is_some() {
+			return Err(cuda_error.unwrap());
 		}
 		if cuda_error.is_some() {
 			if let Err(transition_error) = transition_cuda_fallback(inst, gl_available_for_fallback)
@@ -772,6 +818,9 @@ fn render_request_locked(
 					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
 					Ok(false) => {}
 					Err(err) => {
+						if inst.ordered_sequence() {
+							return Err(err);
+						}
 						eprintln!("[ofx] GPU zero-copy render failed, falling back: {err}");
 					}
 				}
@@ -793,6 +842,9 @@ fn render_request_locked(
 			) {
 				Ok(image) => write_output_frame(&mut dst, &image)?,
 				Err(gl_err) => {
+					if inst.ordered_sequence() {
+						return Err(gl_err);
+					}
 					if !allow_cpu_render {
 						return Err(Error::Failed(format!(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
