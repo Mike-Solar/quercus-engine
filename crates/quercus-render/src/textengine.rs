@@ -70,7 +70,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
 use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
@@ -319,48 +319,83 @@ pub fn clear_font_families_cache() {
 	*lock_families() = None;
 }
 
-/// The cached family list; `None` means "rescan on the next
-/// [`font_families`] call".
-static FAMILIES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// The cached `(display name, family name)` list; `None` means rescan.
+type FontOptions = Arc<[(String, String)]>;
+static FONT_OPTIONS: Mutex<Option<FontOptions>> = Mutex::new(None);
 
-/// Locks the family cache, recovering from a poisoned lock like
-/// [`lock_system`].
-fn lock_families() -> MutexGuard<'static, Option<Vec<String>>> {
-	FAMILIES.lock().unwrap_or_else(|e| e.into_inner())
+/// Locks the option cache, recovering from a poisoned lock like [`lock_system`].
+fn lock_families() -> MutexGuard<'static, Option<FontOptions>> {
+	FONT_OPTIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The sorted, de-duplicated font families of the system font database.
-///
-/// Feeds the text nodes' `font_family_in` combo (the `combo_option`
-/// injection in [`super::effectchain::effect_params`]). Names are the
-/// English family names, so they match what a project stores; an empty
-/// database yields an empty list and the combo keeps free-form entry.
-///
-/// The list is cached because `effect_params` rebuilds the inspector's
-/// parameters on every engine change; [`add_font_data`] / [`add_font_dir`]
-/// invalidate it, so a caller that registers fonts after the first call
-/// still sees them.
-pub fn font_families() -> Vec<String> {
-	// The cache lock is held while the database is scanned, so an add landing
-	// in between cannot be lost: the add needs the (exclusive) system lock to
-	// change the database, then clears this cache afterwards, which blocks
-	// until this snapshot is stored and drops it again.
-	let mut cache = lock_families();
-	if let Some(families) = cache.as_ref() {
-		return families.clone();
+/// Choose a style-qualified display family from fontdb's existing names.
+fn font_display_name(
+	families: &[(String, fontdb::Language)],
+	post_script_name: &str,
+) -> Option<String> {
+	fn normalized(name: &str) -> String {
+		name.chars()
+			.filter(|c| c.is_alphanumeric())
+			.flat_map(char::to_lowercase)
+			.collect()
 	}
-	let mut names: Vec<String> = {
+	let post_script = normalized(post_script_name);
+	families
+		.iter()
+		.filter(|(name, _)| {
+			let name = normalized(name);
+			!name.is_empty()
+				&& !post_script.is_empty()
+				&& (post_script.starts_with(&name) || name.starts_with(&post_script))
+		})
+		.max_by_key(|(name, _)| name.chars().count())
+		.or_else(|| families.first())
+		.map(|(name, _)| name.clone())
+}
+
+/// Font choices as `(display name, family name)` pairs. Display labels may
+/// include the face style; the family remains the shaping/serialization value.
+pub fn font_options() -> Vec<(String, String)> {
+	font_options_snapshot().to_vec()
+}
+
+/// Share the current list across indexed lookups without copying every string.
+pub fn font_options_snapshot() -> Arc<[(String, String)]> {
+	let mut cache = lock_families();
+	if let Some(options) = cache.as_ref() {
+		return options.clone();
+	}
+	let mut options: Vec<(String, String)> = {
 		let sys = lock_system();
 		sys.font_system
 			.db()
 			.faces()
-			.filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+			.filter_map(|face| {
+				let family = face.families.first()?.0.clone();
+				let display = font_display_name(&face.families, &face.post_script_name)
+					.unwrap_or_else(|| family.clone());
+				Some((display, family))
+			})
 			.collect()
 	};
-	names.sort();
-	names.dedup();
-	*cache = Some(names.clone());
-	names
+	options.sort();
+	options.dedup();
+	let options: FontOptions = options.into();
+	*cache = Some(options.clone());
+	options
+}
+
+/// Sorted, de-duplicated family values used by the text shaper and project
+/// serializer. [`add_font_data`] / [`add_font_dir`] invalidate the shared
+/// option cache, so newly registered fonts appear here too.
+pub fn font_families() -> Vec<String> {
+	let mut families: Vec<String> = font_options()
+		.into_iter()
+		.map(|(_, family)| family)
+		.collect();
+	families.sort();
+	families.dedup();
+	families
 }
 
 /// The pixel-space clip rectangle of a render, already intersected with the

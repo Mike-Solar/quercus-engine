@@ -246,6 +246,56 @@ pub unsafe extern "C" fn quercus_render_textengine_font_family_at(
 	}
 }
 
+fn font_options() -> std::sync::Arc<[(String, String)]> {
+	quercus_render::textengine::font_options_snapshot()
+}
+
+/// Number of `(display name, family)` options exposed by the text backend.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_render_textengine_font_option_count() -> i32 {
+	font_options().len() as i32
+}
+
+fn font_option_string_at(index: i32, display: bool, buf: *mut u8, buf_len: usize) -> i32 {
+	if index < 0 {
+		return -1;
+	}
+	match font_options().get(index as usize) {
+		Some((label, family)) => {
+			crate::codec::copy_str_out(if display { label } else { family }, buf, buf_len)
+		}
+		None => -1,
+	}
+}
+
+/// A font option's full display name, snprintf-style; -1 when out of range.
+///
+/// # Safety
+///
+/// `buf` must be null or point to at least `buf_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_textengine_font_option_display_at(
+	index: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	font_option_string_at(index, true, buf, buf_len)
+}
+
+/// A font option's shaping family value, snprintf-style; -1 when out of range.
+///
+/// # Safety
+///
+/// `buf` must be null or point to at least `buf_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_textengine_font_option_family_at(
+	index: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	font_option_string_at(index, false, buf, buf_len)
+}
+
 /// Swizzles BGRA8 pixels to RGBA8 (`src` and `dst` may not overlap);
 /// both buffers are `pixel_count*4` bytes. False on invalid input.
 #[unsafe(no_mangle)]

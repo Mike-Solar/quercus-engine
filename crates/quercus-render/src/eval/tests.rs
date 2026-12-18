@@ -152,6 +152,43 @@ fn cache_job_missing_file_substitutes_its_input() {
 }
 
 #[test]
+fn text_presentation_clamps_before_interpolating_the_top_left_edge() {
+	use quercus_node::traverser::RenderHooks;
+
+	let mut frame = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
+	for channel in frame.data[..16].chunks_exact_mut(4) {
+		channel.copy_from_slice(&1.0f32.to_le_bytes());
+	}
+	let mut params = NodeValueRow::new();
+	params.insert("tex_in".into(), texture_value(Texture::Cpu(frame)));
+	params.insert("size_in".into(), NodeValue::Vec2([4.0, 4.0]));
+	let job = Job::ShaderJob(ShaderJobPayload {
+		type_id: "org.olivevideoeditor.Olive.text3".into(),
+		shader_id: "cpu_present".into(),
+		effect_input: "tex_in".into(),
+		params,
+		..ShaderJobPayload::default()
+	});
+	let mut table = NodeValueTable::default();
+	table.push(
+		quercus_node::value::ValueType::Texture,
+		NodeValue::Texture(quercus_node::handle::make_owned(job)),
+		None,
+	);
+	let mut hooks = RenderEvalHooks::new();
+	hooks.frame_size = Some((4, 4));
+	hooks.resolve(
+		quercus_node::id::NodeId::INVALID,
+		&NodeValueRow::new(),
+		&mut table,
+	);
+	let output = resolved_texture(&table);
+	assert_eq!(output.size(), (4, 4));
+	// Output pixel (0,0) samples source (-0.25,-0.25).
+	assert_eq!(first_pixel(&output), [1.0; 4]);
+}
+
+#[test]
 fn nested_cache_job_resolves_through_the_outer_shader_job() {
 	use quercus_node::traverser::RenderHooks;
 
