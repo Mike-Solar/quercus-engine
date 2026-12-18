@@ -147,6 +147,15 @@ pub struct ProjectMetadata {
 }
 
 impl ProjectMetadata {
+	/// Output pixel dimensions shared by generators and the isolated host pool.
+	pub fn generator_size(self) -> (i32, i32) {
+		let project = self.sanitized();
+		project.render_size.unwrap_or((
+			(project.width / project.pixel_aspect_ratio).round() as i32,
+			project.height as i32,
+		))
+	}
+
 	fn for_sequence(
 		sequence: &quercus_node::sequence::SequenceBehavior,
 		interactive: bool,

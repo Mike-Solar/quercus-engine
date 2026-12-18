@@ -1418,6 +1418,23 @@ impl Clone for FrameSlotPool {
 }
 
 impl FrameSlotPool {
+	/// Validate the complete mapping, including alignment, rings and metadata,
+	/// before a resize can invalidate an existing host pool.
+	pub(crate) fn fits_mapping(slot_count: u32, slot_data_bytes: usize) -> bool {
+		let count = slot_count as usize;
+		// The worker protocol sends signed counts. Bound metadata first so
+		// both smaller index rings also fit on 32-bit targets.
+		if slot_count > i32::MAX as u32 || count > isize::MAX as usize / FRAME_SLOT_META_SIZE {
+			return false;
+		}
+		let overhead = Self::bytes_needed(slot_count, 0);
+		slot_data_bytes
+			.checked_next_multiple_of(K_ALIGN)
+			.and_then(|stride| stride.checked_mul(count))
+			.and_then(|pixels| overhead.checked_add(pixels))
+			.is_some_and(|total| total <= isize::MAX as usize)
+	}
+
 	/// Total bytes a region must provide to back a pool of
 	/// `slot_count` x `slot_data_bytes`
 	/// (`FrameSlotPool::bytes_needed`).

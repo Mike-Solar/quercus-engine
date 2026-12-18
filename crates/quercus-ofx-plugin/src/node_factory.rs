@@ -1140,11 +1140,7 @@ fn execute_plugin_job(
 	// same GpuContext; otherwise keep CPU F32 (the old path). Creation failure
 	// falls back to CPU without blocking the plugin.
 	let (w, h) = if generator {
-		let project = project.sanitized();
-		project.render_size.unwrap_or((
-			(project.width / project.pixel_aspect_ratio).round() as i32,
-			project.height as i32,
-		))
+		project.generator_size()
 	} else {
 		req.src.size()
 	};
