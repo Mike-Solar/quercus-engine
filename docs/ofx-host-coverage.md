@@ -40,7 +40,7 @@ Legend:
 | `kOfxParamHostPropSupportsStrChoice` | `1` (`src/host.rs:1677`) | `StrChoice` is implemented and advertised | OK |
 | `kOfxImageEffectPropSetableFrameRate` | `0` | Plug-ins cannot change the output frame rate | Limitation (retimers) |
 | `kOfxImageEffectPropSetableFielding` | `0` | No field output control | Limitation |
-| `kOfxImageEffectPropSupportsMultipleClipDepths` | `0` | Consistent: the pipeline is float-only | OK |
+| `kOfxImageEffectPropSupportsMultipleClipDepths` | `1` | Independent input depths for effects declaring mixed support | OK |
 
 ## 3. Action coverage
 
@@ -226,7 +226,7 @@ Each side of a transition uses its own media interval during evaluation. The out
 Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`, `RoD`, `Components`, `PixelDepth`, `PreMultiplication`, `Field`, `PAR`, `UniqueIdentifier`, `RenderScale`) — see `src/image.rs:278-340`. Two caveats:
 
 - CPU and GL image properties use the negotiated clip pixel aspect ratio. The host rejects mixed ratios for effects without multiple-PAR support. CPU outputs and OFX shared-memory slots retain the ratio across effects.
-- All images are float RGBA/RGB/Alpha; the source texture is converted to F32 on fetch (`src/clip.rs:269-340`).
+- CPU and CUDA images use negotiated Float, Half, Short or Byte samples for RGBA/RGB/Alpha. GL textures require Float.
 
 ## 6. Rendering pipeline
 
@@ -253,7 +253,7 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 ### 6.4 Pixel formats and fields
 
-- Host-supported pixel depths: `OfxBitDepthFloat` only (`src/host.rs:1646-1651`). Plug-ins that support only byte/short/half depths will typically decline to load when they check the host description.
+- CPU depth preference is Float, Half, Short, Byte in that order within the advertised set. Missing declarations default to Float. Unsupported lists are rejected. GetClipPreferences selects a common output depth unless the effect enables mixed depths. Byte and Short clamp to [0,1] with nearest rounding. Half retains HDR values. Image rows use the negotiated sample size. Results return to the F32 graph. GL textures require Float.
 - Supported components: RGBA, RGB, Alpha.
 - Field rendering is not implemented: fielding is advertised as non-settable, field extraction is not performed, and every image/clip is progressive.
 
@@ -314,7 +314,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 **P2 — feature breadth**
 
-10. Byte/Short/Half pixel-depth support.
+10. Native non-Float GL textures.
 11. `KeyRepeat`.
 12. `drawText`.
 13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
@@ -333,8 +333,8 @@ The functional gaps above are tracked in the upstream repository:
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |
 | Custom parameter interacts | [#37](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/37) |
 | Lifecycle actions | Implemented for [#38](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/38) |
-| Retimer context | [#39](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/39) |
-| Byte/Short/Half pixel depths | [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
+| Retimer context | Implemented for [#39](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/39) |
+| Byte/Short/Half pixel depths | Implemented for [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
 | `KeyRepeat` / `drawText` | [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
 | OpenCL render / `OfxOpenCLProgramSuite` | [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |

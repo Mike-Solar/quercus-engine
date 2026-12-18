@@ -1475,6 +1475,27 @@ fn input_state_follows_each_job_even_after_early_exit() {
 /// render_frame: same-time isIdentity hit → passthrough the referenced input
 /// clip's frame; a reference to an unknown clip → explicit failure.
 #[test]
+fn render_frame_byte_identity_preserves_float() {
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::instance::depth::SUPPORTED,
+				Value::String(cs("OfxBitDepthByte")),
+			),
+			("test.identity_clip", Value::String(cs("Source"))),
+			("test.identity_time", Value::Double(0.0)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let src_tex = f32_texture(2, 2, 0.5);
+	inst.clips[0].set_input_texture(Some(src_tex.clone()), 0.0);
+	let j = job(f32_texture(2, 2, 0.25), Some(src_tex));
+	let (out, _) = render_frame(&inst, &j).expect("passthrough should succeed");
+	assert_eq!(first_pixel(&out), [0.5, 0.5, 0.5, 0.5]);
+}
+#[test]
 fn render_frame_identity_passthrough() {
 	let inst = make_instance(
 		vec![],
@@ -2220,4 +2241,39 @@ fn packed_mask_prevents_rgba_gl_dispatch() {
 		matches!(inst.props.get("test.action_log",0),Some(Value::String(log)) if log.to_string_lossy()=="begin.gl;end.gl;begin.cpu;render.cpu;")
 	);
 	end_sequence(&inst, range, None).unwrap();
+}
+
+#[test]
+fn explicit_gl_depth_is_independent_of_cpu_depth() {
+	for (depth, expected) in [
+		(None, true),
+		(Some("OfxBitDepthFloat"), true),
+		(Some("OfxBitDepthByte"), false),
+	] {
+		let mut props = vec![(
+			crate::host::PROP_GL_RENDER_SUPPORTED,
+			Value::String(cs("needed")),
+		)];
+		if let Some(depth) = depth {
+			props.push((crate::host::PROP_GL_PIXEL_DEPTH, Value::String(cs(depth))));
+		}
+		let inst = make_instance(
+			props,
+			vec![
+				("test.gl_succeed", Value::Int(1)),
+				(
+					crate::instance::depth::SUPPORTED,
+					Value::String(cs("OfxBitDepthByte")),
+				),
+			],
+			&["Source", "Output"],
+			vec![],
+		);
+		let marker: Renderer = std::sync::Arc::new(crate::render::GlKindMarker);
+		assert_eq!(
+			should_use_opengl(&inst, &Some(marker)),
+			expected,
+			"{depth:?}"
+		);
+	}
 }

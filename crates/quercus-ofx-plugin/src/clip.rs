@@ -462,6 +462,15 @@ impl ClipInstance {
 		scale: RenderScale,
 		region: Option<OfxRectD>,
 	) -> crate::error::Result<crate::image::Image> {
+		self.fetch_with_depth(time, scale, region, true)
+	}
+	pub(crate) fn fetch_with_depth(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		region: Option<OfxRectD>,
+		negotiated_depth: bool,
+	) -> crate::error::Result<crate::image::Image> {
 		use crate::error::Error;
 		use crate::render::PIXEL_FORMAT_F32;
 
@@ -645,7 +654,7 @@ impl ClipInstance {
 				_ => None,
 			})
 			.unwrap_or(crate::image::BitDepth::Float);
-		if negotiated != crate::image::BitDepth::Float {
+		if negotiated_depth && negotiated != crate::image::BitDepth::Float {
 			image = image.convert_depth(negotiated);
 		}
 		image.set_geometry(par, scale, rod);

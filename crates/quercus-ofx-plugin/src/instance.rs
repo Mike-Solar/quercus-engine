@@ -848,6 +848,7 @@ impl Instance {
 		out.set_one(PROP_CONTINUOUS_SAMPLES, continuous);
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
 
+		let default_depth = depth::preferred(&self.props).ok_or(crate::error::Error::Invalid)?;
 		// Keep in-band RGBA when available. Alpha-only inputs need a packed plane.
 		for clip in &self.clips {
 			let property = crate::descriptor::CLIP_SUPPORTED_COMPONENTS;
@@ -865,7 +866,7 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_DEPTH, &clip.name),
-				Value::String(CString::new("OfxBitDepthFloat").unwrap()),
+				Value::String(CString::new(default_depth.to_ofx()).unwrap()),
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
@@ -898,7 +899,15 @@ impl Instance {
 		// 4. Feed back (HS:1721-1740: each clip's negotiation result is written
 		// back to the instance properties).
 		let mut output_components = "OfxImageComponentRGBA".to_string();
-		let mut output_bit_depth = "OfxBitDepthFloat".to_string();
+		let output_depth = depth::requested(
+			&self.props,
+			&out,
+			&crate::host::clip_pref_prop(CLIP_PREF_DEPTH, "Output"),
+			default_depth,
+		)?;
+		let multiple = [depth::MULTIPLE, depth::LEGACY]
+			.iter()
+			.any(|name| matches!(self.props.get(name, 0), Some(Value::Int(1))));
 		let mut output_par = 1.0;
 		let premult = out
 			.get(PROP_PREMULT, 0)
@@ -922,13 +931,11 @@ impl Instance {
 					_ => "OfxImageComponentRGBA".to_string(),
 				})
 				.unwrap_or_else(|| "OfxImageComponentRGBA".to_string());
-			let depth = out
-				.get(&depth_name, 0)
-				.map(|v| match v {
-					Value::String(s) => s.to_string_lossy().into_owned(),
-					_ => "OfxBitDepthFloat".to_string(),
-				})
-				.unwrap_or_else(|| "OfxBitDepthFloat".to_string());
+			let depth = if multiple {
+				depth::requested(&self.props, &out, &depth_name, default_depth)?
+			} else {
+				output_depth
+			};
 			let par = out
 				.get(&par_name, 0)
 				.and_then(|v| match v {
@@ -942,7 +949,7 @@ impl Instance {
 			);
 			clip.props.set_one(
 				crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH,
-				Value::String(CString::new(depth.clone()).unwrap()),
+				Value::String(CString::new(depth.to_ofx()).unwrap()),
 			);
 			clip.props
 				.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
@@ -952,7 +959,7 @@ impl Instance {
 			);
 			if clip.name == "Output" {
 				output_components = comps;
-				output_bit_depth = depth;
+
 				output_par = par;
 			}
 		}
@@ -974,7 +981,7 @@ impl Instance {
 
 		Ok(ClipPreferences {
 			output_components,
-			output_bit_depth,
+			output_bit_depth: output_depth.to_ofx().into(),
 			pixel_aspect_ratio: output_par,
 			frame_rate,
 			field,
@@ -2570,7 +2577,7 @@ fn read_rect(props: &PropertySet, name: &str) -> Option<OfxRectD> {
 pub struct ClipPreferences {
 	/// Output components (kOfxImageComponentRGBA etc.).
 	pub output_components: String,
-	/// Output bit depth (kOfxBitDepthFloat etc.; always float on the all-F32 pipeline).
+	/// Output bit depth (kOfxBitDepthFloat etc., converted to float after processing).
 	pub output_bit_depth: String,
 	/// Pixel aspect ratio.
 	pub pixel_aspect_ratio: f64,
@@ -2582,3 +2589,5 @@ pub struct ClipPreferences {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod depth;

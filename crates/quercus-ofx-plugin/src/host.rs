@@ -1599,9 +1599,11 @@ impl PluginCache {
 			})
 			.collect();
 		contexts.sort_by_key(|c| interactive_context(c) || c.as_str() == RETIMER);
-		if contexts.is_empty() {
+		if contexts.is_empty()
+			|| crate::instance::depth::preferred(&plugin.descriptor.props).is_none()
+		{
 			eprintln!(
-				"[ofx] {}: no standard contexts after describe",
+				"[ofx] {}: no supported context or pixel depth after describe",
 				plugin.identifier
 			);
 			if let Some(loaded) = loaded.as_deref_mut() {
@@ -1748,7 +1750,8 @@ fn init_descriptor_props(props: &PropertySet, bundle: &Path) {
 	props.set_one("OfxImageEffectPropSupportsMultiResolution", Value::Int(1));
 	props.set_one(PROP_SUPPORTS_TILES, Value::Int(1));
 	props.set_one("OfxImageEffectPropTemporalClipAccess", Value::Int(0));
-	props.define("OfxImageEffectPropSupportedPixelDepths", vec![]);
+	props.define(crate::instance::depth::SUPPORTED, vec![]);
+	props.set_one(crate::instance::depth::MULTIPLE, Value::Int(0));
 	props.set_one(
 		"OfxImageEffectPluginPropFieldRenderTwiceAlways",
 		Value::Int(1),
@@ -1972,6 +1975,12 @@ impl Host {
 				.props
 				.set_one(crate::descriptor::CLIP_TEMPORAL_ACCESS, Value::Int(1));
 		}
+		if crate::instance::depth::preferred(&ctx_desc.props).is_none() {
+			return Err(error::Error::OfxAction {
+				action: ACTION_DESCRIBE_IN_CONTEXT,
+				status: status::ERR_UNSUPPORTED,
+			});
+		}
 		// populate (HS: Instance::populate: clip instances + param instances,
 		// ofxhImageEffect.cpp:389-460).
 		let clips = ctx_desc
@@ -2179,11 +2188,12 @@ fn init_host_props(props: &PropertySet) {
 		"OfxPropVersion",
 		vec![Value::Int(0), Value::Int(0), Value::Int(0)],
 	);
-	// Capability declaration: host-side negotiation inputs (phase 1 is F32+RGBA
-	// end to end).
 	props.define(
-		"OfxImageEffectPropSupportedPixelDepths",
-		vec![Value::String(cs("OfxBitDepthFloat"))],
+		crate::instance::depth::SUPPORTED,
+		crate::instance::depth::DEPTHS
+			.iter()
+			.map(|d| Value::String(cs(d.to_ofx())))
+			.collect(),
 	);
 	props.define(
 		"OfxImageEffectPropSupportedComponents",
@@ -2212,15 +2222,12 @@ fn init_host_props(props: &PropertySet) {
 	props.set_one("OfxImageEffectPropSupportsMultiResolution", Value::Int(1));
 	props.set_one("OfxImageEffectPropSupportsTiles", Value::Int(1));
 	props.set_one("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1));
-	// Pixel depth supports Float only (phase 1 is F32 end to end); no
-	// multi-depth negotiation.
-	props.set_one(
-		"OfxImageEffectPropSupportsMultipleClipDepths",
-		Value::Int(0),
-	);
-	// Older ofxs fetchHostDescription reads the synonym without "Supports"
-	// (kOfxImageEffectPropMultipleClipDepths in ofxImageEffect.h).
-	props.set_one("OfxImageEffectPropMultipleClipDepths", Value::Int(0));
+	for key in [
+		crate::instance::depth::MULTIPLE,
+		crate::instance::depth::LEGACY,
+	] {
+		props.set_one(key, Value::Int(1));
+	}
 	props.set_one("OfxImageEffectPropSetableFrameRate", Value::Int(0));
 	props.set_one("OfxImageEffectPropSetableFielding", Value::Int(0));
 	// The remaining fetchHostDescription reads (some ofxs versions read them
@@ -2304,7 +2311,16 @@ fn publish_contexts(props: &PropertySet) {
 /// OCIO mode + the native config.
 fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &PropertySet) {
 	props.set_one(PROP_TYPE, Value::String(cs("OfxTypeImageEffectInstance")));
+	use crate::instance::depth::{LEGACY, MULTIPLE, SUPPORTED};
+	props.define(
+		SUPPORTED,
+		(0..descriptor.dimension(SUPPORTED))
+			.filter_map(|i| descriptor.get(SUPPORTED, i))
+			.collect(),
+	);
 	for name in [
+		MULTIPLE,
+		LEGACY,
 		crate::descriptor::CLIP_TEMPORAL_ACCESS,
 		PROP_CPU_RENDER_SUPPORTED,
 		PROP_CUDA_RENDER_SUPPORTED,

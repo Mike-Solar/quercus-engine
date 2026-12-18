@@ -2241,11 +2241,13 @@ static OfxStatus retimeEntry(const char *action, const void *handle,
 }
 static const OfxPlugin retimer={kOfxImageEffectPluginApi,1,"org.quercus.test-plugin.retimer",1,0,setHost,retimeEntry};
 
+#include "depth_fixtures.h"
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 15 : 0;
+    return g_binary_host_seen ? 19 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2277,5 +2279,9 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
     if (nth == 12) return (OfxPlugin *)&tracker;
     if (nth == 13) return (OfxPlugin *)&paint;
     if (nth == 14) return (OfxPlugin *)&retimer;
+    if (nth == 15) return (OfxPlugin *)&bytefx;
+    if (nth == 16) return (OfxPlugin *)&shortfx;
+    if (nth == 17) return (OfxPlugin *)&halffx;
+    if (nth == 18) return (OfxPlugin *)&mixedfx;
     return NULL;
 }

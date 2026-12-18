@@ -36,6 +36,7 @@ fn main() {
 	// directly to get a dylib/so.
 	println!("cargo:rerun-if-changed=cbits/quercus_test_plugin.c");
 	println!("cargo:rerun-if-changed=cbits/interactive_fixtures.h");
+	println!("cargo:rerun-if-changed=cbits/depth_fixtures.h");
 	build_test_plugin();
 }
 

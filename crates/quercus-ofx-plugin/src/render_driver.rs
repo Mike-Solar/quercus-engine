@@ -745,6 +745,23 @@ fn render_pixels_locked(
 		"OfxImageComponentAlpha" => crate::image::Components::Alpha,
 		_ => return Err(Error::Failed("unknown negotiated components".into())),
 	};
+	// Snapshot negotiated input formats before a GL attempt overwrites
+	// them. A CPU retry must restore each clip independently.
+	let input_formats = inst
+		.clips
+		.iter()
+		.map(|clip| {
+			match clip
+				.props
+				.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0)
+			{
+				Some(Value::String(s)) => {
+					cpu_depth_format(&s.to_string_lossy()).map(|(_, fmt)| fmt)
+				}
+				_ => Err(Error::Invalid),
+			}
+		})
+		.collect::<Result<Vec<_>, _>>()?;
 	// Both the imported and uploaded GL input paths require RGBA. Never
 	// hand a packed plane to an RGBA texture or retry CUDA through GL with it.
 	if (use_opengl || gl_available_for_fallback)
@@ -836,7 +853,7 @@ fn render_pixels_locked(
 
 	// 6. Input clips: RoD and format (pluginrenderer.cpp:1627-1665; depth per
 	// negotiation — input images for non-F32 plugins are converted down on fetch).
-	for clip in &inst.clips {
+	for (clip, fmt) in inst.clips.iter().zip(&input_formats) {
 		if clip.name == "Output" {
 			continue;
 		}
@@ -856,8 +873,11 @@ fn render_pixels_locked(
 				},
 				job.time,
 			);
-			clip.set_video_params(depth_format, clip.negotiated_channels());
 		}
+		clip.set_video_params(
+			if use_opengl { 4 } else { *fmt },
+			clip.negotiated_channels(),
+		);
 	}
 
 	// 7. getRegionOfInterest (pluginrenderer.cpp:1666-1680). RoI is advisory:
@@ -952,7 +972,7 @@ fn render_pixels_locked(
 			if use_opengl {
 				depth = crate::image::BitDepth::Float;
 				depth_format = 4;
-				set_backend_formats(inst, depth_format, components);
+				set_backend_formats(inst, depth_format, components, None);
 			}
 		}
 	}
@@ -1030,7 +1050,7 @@ fn render_pixels_locked(
 					}
 					transition_gl_to_cpu(inst)?;
 					(depth, depth_format) = cpu_depth_format(&prefs.output_bit_depth)?;
-					set_backend_formats(inst, depth_format, components);
+					set_backend_formats(inst, depth_format, components, Some(&input_formats));
 					eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
 					render_cpu_frame(
 						inst,
@@ -1138,14 +1158,15 @@ fn set_backend_formats(
 	inst: &Instance,
 	depth_format: i32,
 	output_components: crate::image::Components,
+	inputs: Option<&[i32]>,
 ) {
-	for clip in &inst.clips {
+	for (index, clip) in inst.clips.iter().enumerate() {
 		let components = if clip.name == "Output" {
 			output_components.channel_count() as i32
 		} else {
 			clip.negotiated_channels()
 		};
-		clip.set_video_params(depth_format, components);
+		clip.set_video_params(inputs.map_or(depth_format, |fmts| fmts[index]), components);
 	}
 }
 
@@ -1551,6 +1572,9 @@ pub(crate) fn plugin_supports_opengl(inst: &Instance) -> bool {
 }
 
 fn should_use_opengl(inst: &Instance, renderer: &Option<Renderer>) -> bool {
+	if pick_gl_pixel_depth(&inst.plugin.descriptor.props).is_none() {
+		return false;
+	}
 	#[cfg(test)]
 	if matches!(inst.props.get("test.gl_succeed", 0), Some(Value::Int(1)))
 		&& renderer.as_ref().is_some_and(render::renderer_is_open_gl)
@@ -1699,7 +1723,7 @@ fn passthrough(
 		.iter()
 		.find(|c| c.name == clip_name)
 		.ok_or_else(|| Error::Failed(format!("isIdentity references unknown clip {clip_name}")))?;
-	let image = clip.fetch_image(t, RenderScale { x: 1.0, y: 1.0 }, None)?;
+	let image = clip.fetch_with_depth(t, RenderScale { x: 1.0, y: 1.0 }, None, false)?;
 	write_output_frame(dst, &image)
 }
 

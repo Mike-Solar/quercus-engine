@@ -84,8 +84,8 @@ fn clip_preferences_component_depth_matrix() {
 	});
 }
 
-/// Bit-depth fallback chain (Half→Byte): the host currently only announces F32 support and the plugin declares
-/// F32 — passthrough. The plugin-side fallback-chain variants are `// TODO(plugin)`.
+/// Bit-depth fallback chain (Half→Byte): the host prefers F32 and the plugin declares
+/// F32 — passthrough.
 #[test]
 fn bit_depth_fallback_chain() {
 	common::with_host(|| {
@@ -229,5 +229,79 @@ fn sequence_render_brackets() {
 		assert!(inst.value.sequence_range.lock().unwrap().is_none());
 
 		Host::global().shutdown();
+	});
+}
+
+#[test]
+fn native_depth_fixtures_validate_image_stride_and_quantization() {
+	use quercus_core::{texture::Texture, PixelFormat, Rational};
+	use quercus_ofx_plugin::render_driver::{render_frame, RenderJob};
+	common::with_host(|| {
+		let Some(dir) = common::test_plugin_scan_dir() else {
+			common::skip("fixture unavailable");
+			return;
+		};
+		let host = Host::global();
+		host.cache.scan_path(&dir).unwrap();
+		assert_eq!(
+			host.props
+				.dimension("OfxImageEffectPropSupportedPixelDepths"),
+			4
+		);
+		for (name, depth, scale) in [
+			("bytefx", "Byte", 255.),
+			("shortfx", "Short", 65535.),
+			("halffx", "Half", 0.),
+			("mixedfx", "Short", 255.),
+		] {
+			let inst = host
+				.create_instance(&format!("org.quercus.test-plugin.{name}"), None)
+				.unwrap();
+			let prefs = inst.value.get_clip_preferences().unwrap();
+			assert_eq!(prefs.output_bit_depth, format!("OfxBitDepth{depth}"));
+			let make = |v: [f32; 4]| {
+				let mut f = quercus_render::eval::generate_frame(
+					Rational::new(0, 1),
+					(3, 2),
+					PixelFormat::F32,
+				)
+				.unwrap();
+				for px in f.data.chunks_exact_mut(16) {
+					for (c, x) in px.chunks_exact_mut(4).zip(v) {
+						c.copy_from_slice(&x.to_le_bytes());
+					}
+				}
+				Texture::wrap_frame(f)
+			};
+			let input = [0.125, -0.5, 1.5, 1.];
+			let job = RenderJob {
+				dst: make([0.; 4]),
+				src: Some(make(input)),
+				effect_input_id: Some("Source".into()),
+				..Default::default()
+			};
+			let frame = render_frame(&inst.value, &job)
+				.unwrap()
+				.0
+				.to_frame()
+				.unwrap();
+			for y in 0..2 {
+				for x in 0..3 {
+					for (ch, v) in input.into_iter().enumerate() {
+						let i = y * frame.linesize_bytes() + x * 16 + ch * 4;
+						let got = f32::from_le_bytes(frame.data[i..i + 4].try_into().unwrap());
+						let want = if scale == 0. {
+							v
+						} else {
+							(v.clamp(0., 1.) * scale).round() / scale
+						};
+						assert!(
+							(got - want).abs() < 1e-6,
+							"{name} {x} {y} {ch}: {got} vs {want}"
+						);
+					}
+				}
+			}
+		}
 	});
 }
