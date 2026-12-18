@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// The default path table includes every home- and app-relative location
 /// plus the platform-gated OFX standard locations.
@@ -449,6 +450,165 @@ fn overlay_interact_entry_null_pointer_and_v1_fallback() {
 }
 
 // ---- Entry protection after unload ------------------------------------
+
+static UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PURGE_OK_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PURGE_FAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_record_unload(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, ACTION_UNLOAD) {
+		UNLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+	status::OK
+}
+
+unsafe extern "C" fn entry_record_purge_ok(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, ACTION_PURGE_CACHES) {
+		PURGE_OK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+	status::OK
+}
+
+unsafe extern "C" fn entry_record_purge_fail(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, ACTION_PURGE_CACHES) {
+		PURGE_FAIL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		return status::ERR_FATAL;
+	}
+	status::OK
+}
+
+#[test]
+fn unload_is_binary_scoped_and_blocks_later_entries() {
+	UNLOAD_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let Some(path) = fixture_lib() else {
+		eprintln!("SKIP: test plugin not built");
+		return;
+	};
+	let handle = dl_open(&path).expect("dlopen fixture");
+	let mut first = fake_plugin("test.unload.first", vec![], entry_record_unload);
+	let mut second = fake_plugin("test.unload.second", vec![], entry_record_unload);
+	Arc::get_mut(&mut first).unwrap().lib = handle;
+	Arc::get_mut(&mut second).unwrap().lib = handle;
+	let cache = test_cache();
+	cache
+		.plugins
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.extend([first.clone(), second.clone()]);
+	cache
+		.binaries
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push(LoadedBinary {
+			handle,
+			bundle_path: path,
+			loaded: vec![first.clone(), second.clone()],
+		});
+
+	cache.unload_all();
+	assert_eq!(UNLOAD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+	assert!(first.unloaded.load(std::sync::atomic::Ordering::Acquire));
+	assert!(second.unloaded.load(std::sync::atomic::Ordering::Acquire));
+	let stat = unsafe { first.call_action(ACTION_UNLOAD, std::ptr::null_mut(), None, None) };
+	assert_eq!(stat, status::ERR_FATAL);
+	cache.unload_all();
+	assert_eq!(
+		UNLOAD_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+		1,
+		"repeated shutdown cannot repeat Unload or touch an unloaded entry"
+	);
+}
+
+unsafe extern "C" fn entry_load_then_fail_describe(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, ACTION_DESCRIBE) {
+		return status::ERR_FATAL;
+	}
+	if action_is(action, ACTION_UNLOAD) {
+		UNLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+	status::OK
+}
+
+#[test]
+fn successful_load_is_recorded_before_describe_failure() {
+	UNLOAD_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let cache = test_cache();
+	let api = CString::new("OfxImageEffectPluginAPI").unwrap();
+	let identifier = CString::new("test.describe.unload").unwrap();
+	let mut ofx = raw_ofx_plugin(
+		Some(&api),
+		1,
+		Some(&identifier),
+		None,
+		Some(entry_load_then_fail_describe),
+	);
+	let mut loaded = Vec::new();
+	let plugin = unsafe {
+		cache.build_plugin_with_loaded(
+			&mut ofx,
+			std::ptr::null_mut(),
+			Path::new("describe-failure.ofx.bundle"),
+			Some(&mut loaded),
+		)
+	};
+	assert!(plugin.is_none());
+	assert_eq!(loaded.len(), 1);
+	notify_binary_unload(&loaded);
+	assert_eq!(UNLOAD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_purge_is_best_effort_and_returns_first_error() {
+	PURGE_OK_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	PURGE_FAIL_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let host = local_host(vec![
+		fake_plugin(
+			"test.purge.fail",
+			vec!["OfxImageEffectContextFilter".into()],
+			entry_record_purge_fail,
+		),
+		fake_plugin(
+			"test.purge.ok",
+			vec!["OfxImageEffectContextFilter".into()],
+			entry_record_purge_ok,
+		),
+	]);
+	let failing = host.create_instance("test.purge.fail", None).unwrap();
+	let succeeding = host.create_instance("test.purge.ok", None).unwrap();
+	let error = host.purge_caches().expect_err("first failure is returned");
+	assert_eq!(error.ofx_status(), Some(status::ERR_FATAL));
+	assert_eq!(
+		PURGE_FAIL_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+		1
+	);
+	assert_eq!(
+		PURGE_OK_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+		1,
+		"later instances still receive PurgeCaches"
+	);
+	drop(failing);
+	drop(succeeding);
+}
 
 #[test]
 fn unloaded_plugin_actions_fail_without_touching_entry() {

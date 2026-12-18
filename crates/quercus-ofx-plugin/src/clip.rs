@@ -208,11 +208,7 @@ impl ClipInstance {
 		texture: Option<&crate::render::Texture>,
 		time: f64,
 	) {
-		let rate = if job.frame_rate.is_finite() && job.frame_rate > 0.0 {
-			job.frame_rate
-		} else {
-			24.0
-		};
+		let rate = job.effective_frame_rate();
 		let source = texture.and_then(|_| job.sources.get(&self.name));
 		let raw_rate = source
 			.map(|s| s.frame_rate)

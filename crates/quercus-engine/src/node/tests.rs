@@ -4,6 +4,28 @@ fn cstr_arg(s: &str) -> (*const u8, usize) {
 	(s.as_ptr(), s.len())
 }
 
+#[test]
+fn block_links_read_the_node_link_group() {
+	let project = quercus_project_new();
+	let (a, b) = unsafe {
+		let inner = &*project;
+		let mut guard = inner.inner.lock().unwrap();
+		let (a_core, a_behavior) = quercus_node::block::clip_create();
+		let a = guard.graph.add_node(a_core, a_behavior);
+		let (b_core, b_behavior) = quercus_node::block::clip_create();
+		let b = guard.graph.add_node(b_core, b_behavior);
+		assert!(guard.graph.link(a, b));
+		(a.identity(), b.identity())
+	};
+	unsafe {
+		assert_eq!(quercus_block_link_count(project, a), 1);
+		assert_eq!(quercus_block_link_count(project, b), 1);
+		assert_eq!(quercus_block_link_at(project, a, 0), b);
+		assert_eq!(quercus_block_link_at(project, b, 0), a);
+		quercus_project_release(project);
+	}
+}
+
 /// A project with one footage node in the root folder.
 fn project_with_footage() -> *mut ProjectHandle {
 	let project = quercus_project_new();

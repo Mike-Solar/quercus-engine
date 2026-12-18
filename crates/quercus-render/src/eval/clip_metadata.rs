@@ -59,6 +59,15 @@ impl Default for ClipMetadata {
 }
 
 impl ClipMetadata {
+	/// Frame grid shared by action times and mapped clip properties.
+	pub fn effective_frame_rate(&self) -> f64 {
+		if self.frame_rate.is_finite() && self.frame_rate > 0.0 {
+			self.frame_rate
+		} else {
+			24.0
+		}
+	}
+
 	pub(super) fn for_graph(
 		rate: f64,
 		interval: Option<[f64; 2]>,

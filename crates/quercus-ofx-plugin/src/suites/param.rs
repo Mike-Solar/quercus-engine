@@ -477,11 +477,15 @@ fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
 
 /// instanceChanged trigger after a successful paramSetValue (HS:
 /// ofxhParam.cpp:1991-1994 `paramChangedByPlugin`). A no-op when the instance
-/// is not registered (the unbound-node case is already a no-op). The parametric
-/// suite's Set/Add/Delete reuse this path (pub(crate): suites/parametric.rs).
+/// is not registered. An unbound node still receives the OFX action but skips
+/// node write-back. The parametric suite's Set/Add/Delete reuse this path.
 pub(crate) fn notify_changed(param_props: usize, name: &str) {
 	if let Some(inst) = owner_instance(param_props) {
-		crate::param::notify_instance_changed(inst, name, ChangeReason::PluginEdited);
+		if let Err(error) =
+			crate::param::notify_instance_changed(inst, name, ChangeReason::PluginEdited)
+		{
+			eprintln!("paramSetValue({name}): InstanceChanged failed: {error}");
+		}
 	}
 }
 

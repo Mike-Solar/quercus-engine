@@ -54,8 +54,8 @@ use quercus_core::texture::{Frame, Texture};
 use quercus_render::eval::{self, JobSpec, PluginJobRequest};
 use quercus_render::ipc::{
 	FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg, PluginProgressMsg, SharedMemoryRegion,
-	ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB, TYPE_PLUGIN_CANCEL, TYPE_SHUTDOWN, error_message,
-	write_message,
+	ShmMode, TYPE_HANDSHAKE, TYPE_OFX_JOB, TYPE_PLUGIN_CANCEL, TYPE_PLUGIN_PURGE_CACHES,
+	TYPE_SHUTDOWN, error_message, write_message,
 };
 
 /// Sticky plugin cancel (protocol parity with `worker.rs`): set by
@@ -619,6 +619,11 @@ pub fn ofx_host_main(args: &[String]) -> i32 {
 				None => emit(&error_message("ofx_job before handshake", None)),
 			},
 			Some(TYPE_PLUGIN_CANCEL) => OFX_CANCEL.store(true, Ordering::Relaxed),
+			Some(TYPE_PLUGIN_PURGE_CACHES) => {
+				if let Err(error) = host::Host::global().purge_caches() {
+					eprintln!("ofx-host: PurgeCaches failed: {error}");
+				}
+			}
 			Some(TYPE_SHUTDOWN) => break,
 			other => emit(&error_message(
 				&format!("unknown message type: {}", other.unwrap_or("<missing>")),
@@ -626,6 +631,7 @@ pub fn ofx_host_main(args: &[String]) -> i32 {
 			)),
 		}
 	}
+	host::Host::global().shutdown();
 	0
 }
 
