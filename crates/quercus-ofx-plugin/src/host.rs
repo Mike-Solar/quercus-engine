@@ -1977,6 +1977,14 @@ impl Host {
 			interact: std::sync::Mutex::new(None),
 		};
 		init_instance_props(&instance.props, &instance, &ctx_desc.props);
+		for clip in &instance.clips {
+			clip.apply_metadata(
+				&Default::default(),
+				None,
+				0.0,
+				instance.creation_project.frame_rate,
+			);
+		}
 
 		let arc = Arc::new(RefBox {
 			refs: std::sync::atomic::AtomicU32::new(1),

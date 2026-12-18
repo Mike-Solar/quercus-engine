@@ -1425,6 +1425,7 @@ fn audio_ticket_params_maps_montage_and_effects() {
 			fade_out_den: 1,
 			audio_effects: vec![],
 			effects: vec![WireMontageEffect {
+				metadata: Default::default(),
 				project: Default::default(),
 				type_id: "org.quercus.gain".to_string(),
 				enabled: true,

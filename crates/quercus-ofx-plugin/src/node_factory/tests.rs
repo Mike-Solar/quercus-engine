@@ -384,6 +384,7 @@ fn render_real_plugin_smoke(identifier: &str) {
 		effect_input_id: Some("Source".to_string()),
 		inputs: Vec::new(),
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 		project: quercus_render::eval::ProjectMetadata::default(),
 	};
@@ -1504,6 +1505,7 @@ fn execute_plugin_job_spec_and_source_branches() {
 			effect_input_id: Some(SOURCE_CLIP.to_string()),
 			inputs: Vec::new(),
 			values,
+			metadata: Default::default(),
 			animations: Vec::new(),
 			project: quercus_render::eval::ProjectMetadata::default(),
 		}

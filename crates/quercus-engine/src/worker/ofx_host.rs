@@ -430,6 +430,7 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 		instance,
 		type_id: job.type_id.clone(),
 		time: job.time,
+		metadata: job.metadata.clone(),
 		effect_input_id: if job.effect_input_id.is_empty() {
 			None
 		} else {

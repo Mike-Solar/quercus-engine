@@ -87,6 +87,8 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Composition interval and original clip parameters.
+	pub metadata: quercus_render::eval::ClipMetadata,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
@@ -111,6 +113,7 @@ impl Default for RenderJob {
 			src: None,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
 			project: quercus_render::eval::ProjectMetadata::default(),
@@ -356,7 +359,25 @@ pub fn render_frame(
 	let _lock =
 		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
+	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
+}
+
+pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	let rate = job.project.sanitized().frame_rate;
+	// Refresh disconnected clips too: instances can be reused across jobs.
+	for clip in &inst.clips {
+		let input = pick_input(&clip.name, job).filter(usable);
+		let texture = if clip.name == "Output" {
+			Some(&job.dst)
+		} else {
+			input.as_ref()
+		};
+		clip.apply_metadata(&job.metadata, texture, job.time, rate);
+		if clip.name != "Output" {
+			clip.set_input_texture(input, job.time);
+		}
+	}
 }
 
 pub(crate) fn render_frame_locked(
@@ -457,13 +478,6 @@ pub(crate) fn render_frame_locked(
 	inst.set_interactive(job.project.interactive || job.interactive);
 	apply_param_overrides(inst, &job.values);
 
-	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
-	for clip in &inst.clips {
-		if clip.name == "Output" {
-			continue;
-		}
-		clip.set_input_texture(pick_input(&clip.name, job).filter(usable), job.time);
-	}
 	let mut time_params: Vec<&str> = Vec::new();
 	for (name, track) in &job.animations {
 		let name = name.as_str();

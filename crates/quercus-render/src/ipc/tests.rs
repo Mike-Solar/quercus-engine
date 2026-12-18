@@ -92,6 +92,10 @@ fn ofx_job_wire_roundtrip() {
 			input: "gain".into(),
 			value: WireNodeValue::Float(0.25),
 		}],
+		metadata: crate::eval::ClipMetadata {
+			interval: Some([0.5, 3.0]),
+			..Default::default()
+		},
 		animations: Vec::new(),
 		src_slot: Some(3),
 		project: crate::eval::ProjectMetadata {
@@ -298,6 +302,7 @@ fn render_batch_wire_roundtrip() {
 						}],
 					}],
 					effects: vec![WireMontageEffect {
+						metadata: Default::default(),
 						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
@@ -315,6 +320,7 @@ fn render_batch_wire_roundtrip() {
 					out_den: 24,
 					track_index: 1,
 					effects: vec![WireMontageEffect {
+						metadata: Default::default(),
 						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
@@ -1205,6 +1211,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		effect_input_id: "Source".into(),
 		inputs: Vec::new(),
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
 		src_slot: Some(0),
 		project: crate::eval::ProjectMetadata::default(),

@@ -59,6 +59,19 @@ pub trait RenderHooks {
 		let _ = (node, row, table);
 	}
 
+	/// Graph-aware variant used by backends that need upstream
+	/// source metadata. The default preserves the original hook contract.
+	fn resolve_in_graph(
+		&mut self,
+		graph: &Graph,
+		node: NodeId,
+		row: &NodeValueRow,
+		table: &mut NodeValueTable,
+	) {
+		let _ = graph;
+		self.resolve(node, row, table);
+	}
+
 	/// Cancel-check polled between nodes (C++ `IsCancelled`).
 	fn is_cancelled(&self) -> bool {
 		false
@@ -227,7 +240,7 @@ impl Traverser {
 				let row = build_row(graph, &cache, entry, node, time);
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
-				hooks.resolve(node, &row, &mut table);
+				hooks.resolve_in_graph(graph, node, &row, &mut table);
 				cache.insert((node, time), table);
 			}
 			for (to, _, _) in graph.output_connections(node) {
@@ -354,7 +367,7 @@ fn walk_dfs(
 				let row = build_row(graph, cache, entry, node, time);
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
-				hooks.resolve(node, &row, &mut table);
+				hooks.resolve_in_graph(graph, node, &row, &mut table);
 				cache.insert((node, time), table);
 			}
 		}

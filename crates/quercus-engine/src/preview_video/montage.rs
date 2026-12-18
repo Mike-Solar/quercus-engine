@@ -78,6 +78,12 @@ fn clip_effects(
 				})
 				.collect();
 			Some(MontageEffect {
+				metadata: quercus_render::eval::ClipMetadata::for_montage(
+					&project.graph,
+					effect,
+					clip,
+					sequence,
+				),
 				project: quercus_render::eval::ProjectMetadata::for_block(
 					&project.graph,
 					clip,

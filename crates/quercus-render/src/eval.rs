@@ -89,7 +89,9 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// when the node is not OCIO-based or the processor cannot be generated
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
+mod clip_metadata;
 mod job_hooks;
+pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
 #[cfg(test)]
 pub(crate) use audio::{
@@ -299,6 +301,8 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
+		/// Clip timing and original media formats before OFX negotiation.
+		metadata: ClipMetadata,
 		/// Param overrides: input id -> node value (the tagged values
 		/// captured at evaluation time).
 		values: Vec<(String, NodeValue)>,
@@ -311,6 +315,8 @@ pub enum JobSpec {
 
 /// The hooks implementation handed to the quercusnode traverser.
 pub struct RenderEvalHooks {
+	/// Active block interval in seconds, with an exclusive out point.
+	pub clip_interval: Option<[f64; 2]>,
 	/// Project metadata attached to every plugin job resolved by this hook.
 	pub project: ProjectMetadata,
 	/// Cache usage toggle (C++ use_cache).
@@ -523,18 +529,30 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 
 	fn resolve(
 		&mut self,
+		_node: quercus_node::id::NodeId,
+		_row: &NodeValueRow,
+		table: &mut NodeValueTable,
+	) {
+		let mut in_flight = HashSet::new();
+		for (_, value, _) in &mut table.rows {
+			self.resolve_value(value, 0, &mut in_flight);
+		}
+	}
+
+	fn resolve_in_graph(
+		&mut self,
+		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
 		_row: &NodeValueRow,
 		table: &mut NodeValueTable,
 	) {
-		let _ = node;
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
-			self.resolve_value(value, 0, &mut in_flight);
+			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node)));
 		}
 	}
 }
@@ -1812,10 +1830,16 @@ fn evaluate_block_frame(
 	time: Rational,
 ) -> Result<Option<Texture>> {
 	let request = quercus_node::traverser::EvalRequest::new(block, time);
+	// A transition's sides evaluate in their own media time. Restore the
+	// enclosing interval before handling either success or failure.
+	let previous = hooks.clip_interval;
+	hooks.clip_interval =
+		clip_metadata::block_interval(graph, block, hooks.project.sanitized().frame_rate);
 	let duration = hooks.project.effect_duration;
 	hooks.project.effect_duration = block_effect_duration(graph, block, duration);
 	let result = traverser.evaluate(graph, &request, hooks);
 	hooks.project.effect_duration = duration;
+	hooks.clip_interval = previous;
 	let table = result
 		.map_err(|e| Error::Failed(format!("graph evaluation of block {block:?} failed: {e:?}")))?;
 	let Some(NodeValue::Texture(handle)) = table.get(quercus_node::value::ValueType::Texture)
@@ -2272,6 +2296,11 @@ pub fn render_graph_frame_with_interactive(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for clip in clips {
+					hooks.clip_interval = clip_metadata::block_interval(
+						&project_guard.graph,
+						clip,
+						project_metadata.frame_rate,
+					);
 					hooks.project.effect_duration = block_effect_duration(
 						&project_guard.graph,
 						clip,
@@ -2322,6 +2351,11 @@ pub fn render_graph_frame_with_interactive(
 				progress,
 				shader,
 			} => {
+				hooks.clip_interval = clip_metadata::block_interval(
+					&project_guard.graph,
+					block,
+					project_metadata.frame_rate,
+				);
 				hooks.project.effect_duration = block_effect_duration(
 					&project_guard.graph,
 					block,
@@ -2356,6 +2390,11 @@ pub fn render_graph_frame_with_interactive(
 				}
 			}
 			TrackRenderStep::Adjustment { block, progress } => {
+				hooks.clip_interval = clip_metadata::block_interval(
+					&project_guard.graph,
+					block,
+					project_metadata.frame_rate,
+				);
 				hooks.project.effect_duration = block_effect_duration(
 					&project_guard.graph,
 					block,
@@ -3344,6 +3383,7 @@ fn apply_montage_effect(
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
+		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
 		project: effect.project,

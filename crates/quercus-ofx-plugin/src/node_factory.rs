@@ -1388,6 +1388,7 @@ fn execute_plugin_job(
 		time,
 		effect_input_id,
 		inputs,
+		metadata,
 		values,
 		animations,
 		project,
@@ -1489,6 +1490,7 @@ fn execute_plugin_job(
 		src: (!generator).then(|| req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
+		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
 		project: *project,
@@ -1520,6 +1522,7 @@ fn execute_plugin_job(
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
 	inst.value.set_project_metadata(job.project);
+	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

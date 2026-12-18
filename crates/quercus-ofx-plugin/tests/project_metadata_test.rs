@@ -457,6 +457,22 @@ fn general_domain_override_and_default_do_not_leak_between_renders() {
 			.unwrap();
 		for (project, min, max) in [(metadata_b(), 2., 6.), (metadata_a(), 0., 96.)] {
 			let output = render_metadata(&instance, project);
+			let range = instance
+				.value
+				.clips
+				.iter()
+				.find(|c| c.name == "Output")
+				.unwrap()
+				.frame_range()
+				.unwrap();
+			// The default job has no interval, so only its current sample is available.
+			let sample = 3.0 * project.frame_rate;
+			let expected = if project.interactive {
+				(min, max)
+			} else {
+				(sample, sample)
+			};
+			assert_eq!((range.min, range.max), expected);
 			let (_, second) = first_two_pixels(&output);
 			assert_eq!(second[0], ((max - min) / 8.) as f32);
 			for (index, value) in [min, max].into_iter().enumerate() {

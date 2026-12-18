@@ -4,6 +4,7 @@ impl RenderEvalHooks {
 	/// A hook set with every optional hook unset (`use_cache` off).
 	pub fn new() -> Self {
 		Self {
+			clip_interval: None,
 			project: ProjectMetadata::default(),
 			use_cache: false,
 			ticket: None,
@@ -132,6 +133,7 @@ impl RenderEvalHooks {
 			time,
 			effect_input_id,
 			inputs,
+			metadata: _,
 			values,
 			animations: _,
 			project: _,
@@ -190,6 +192,16 @@ impl RenderEvalHooks {
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
 	) {
+		self.resolve_value_in_graph(value, depth, in_flight, None);
+	}
+
+	pub(crate) fn resolve_value_in_graph(
+		&mut self,
+		value: &mut NodeValue,
+		depth: usize,
+		in_flight: &mut HashSet<usize>,
+		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+	) {
 		/// Job-nesting recursion ceiling (defensive; real graphs nest a
 		/// generator job inside a merge job and stop there).
 		const MAX_JOB_DEPTH: usize = 64;
@@ -208,7 +220,7 @@ impl RenderEvalHooks {
 		}
 		let job = (unsafe { quercus_node::jobs::job_ref(handle) }).cloned();
 		if let Some(job) = job {
-			if let Some(resolved) = self.process_job(&job, depth + 1, in_flight) {
+			if let Some(resolved) = self.process_job(&job, depth + 1, in_flight, context) {
 				*value = resolved;
 			}
 		}
@@ -223,13 +235,16 @@ impl RenderEvalHooks {
 		job: &Job,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
+		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
 	) -> Option<NodeValue> {
 		match job {
 			Job::FootageJob(payload) => self.process_footage_job_value(payload),
 			Job::ShaderJob(payload) => {
 				Some(self.process_shader_job_value(payload, depth, in_flight))
 			}
-			Job::PluginJob(payload) => self.process_plugin_job_value(payload, depth, in_flight),
+			Job::PluginJob(payload) => {
+				self.process_plugin_job_value_in_graph(payload, depth, in_flight, context)
+			}
 			Job::ColorTransformJob(payload) => {
 				Some(self.process_color_transform_job_value(payload, depth, in_flight))
 			}
@@ -403,11 +418,22 @@ impl RenderEvalHooks {
 	/// them into clip input textures and scalar param overrides, then
 	/// dispatch the render through the installed executor. A failed render
 	/// leaves the box in the row (the executor has already reported it).
+	#[cfg(test)]
 	pub(crate) fn process_plugin_job_value(
 		&mut self,
 		payload: &PluginJobPayload,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
+	) -> Option<NodeValue> {
+		self.process_plugin_job_value_in_graph(payload, depth, in_flight, None)
+	}
+
+	fn process_plugin_job_value_in_graph(
+		&mut self,
+		payload: &PluginJobPayload,
+		depth: usize,
+		in_flight: &mut HashSet<usize>,
+		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
 	) -> Option<NodeValue> {
 		let mut payload = payload.clone();
 		for value in payload.values.values_mut() {
@@ -443,7 +469,6 @@ impl RenderEvalHooks {
 		let src = effect_src
 			.or_else(|| inputs.first().map(|(_, t)| t.clone()))
 			.unwrap_or_else(Texture::dummy);
-
 		let spec = JobSpec::Plugin {
 			instance: payload.instance.0,
 			type_id: payload.type_id.clone(),
@@ -454,6 +479,7 @@ impl RenderEvalHooks {
 				Some(payload.effect_input_id.clone())
 			},
 			inputs,
+			metadata: ClipMetadata::for_graph(self.clip_interval, context),
 			values,
 			animations: payload.animations.clone(),
 			project: self.project.sanitized(),

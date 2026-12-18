@@ -166,6 +166,7 @@ struct HostJobFrames {
 	time: f64,
 	effect_input_id: String,
 	inputs: Vec<(String, Frame)>,
+	metadata: crate::eval::ClipMetadata,
 	project: crate::eval::ProjectMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
@@ -426,6 +427,7 @@ impl OfxHost {
 			time: frames.time,
 			effect_input_id: frames.effect_input_id.clone(),
 			inputs,
+			metadata: frames.metadata.clone(),
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
 			project: frames.project,
@@ -461,6 +463,7 @@ impl OfxHost {
 			time,
 			effect_input_id,
 			inputs,
+			metadata,
 			values,
 			animations,
 			project,
@@ -500,6 +503,7 @@ impl OfxHost {
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
 			project: *project,
 			inputs: frames,
+			metadata: metadata.clone(),
 			src,
 			values,
 			animations,
@@ -862,6 +866,7 @@ mod tests {
 			effect_input_id: None,
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			project: ProjectMetadata::default(),
 		}
@@ -922,6 +927,7 @@ mod tests {
 	#[test]
 	fn generator_pool_uses_project_pixels_without_a_render_size() {
 		let mut job = HostJobFrames {
+			metadata: Default::default(),
 			instance_key: 0,
 			type_id: String::new(),
 			time: 0.0,
@@ -958,6 +964,7 @@ mod tests {
 				"gain".to_string(),
 				quercus_node::value::NodeValue::Float(0.5),
 			)],
+			metadata: Default::default(),
 			animations: Vec::new(),
 			project: ProjectMetadata::default(),
 		};

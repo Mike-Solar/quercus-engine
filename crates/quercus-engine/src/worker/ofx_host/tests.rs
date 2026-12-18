@@ -561,6 +561,7 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 				effect_input_id,
 				inputs,
 				values,
+				metadata: _,
 				animations: _,
 				project: actual_project,
 			} => {

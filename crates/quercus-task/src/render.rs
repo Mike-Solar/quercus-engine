@@ -448,6 +448,9 @@ impl RenderTask {
 					));
 				}
 				Some(MontageEffect {
+					metadata: quercus_render::eval::ClipMetadata::for_montage(
+						graph, fx, host, sequence,
+					),
 					project: quercus_render::eval::ProjectMetadata::for_block(
 						graph, host, sequence, false,
 					),

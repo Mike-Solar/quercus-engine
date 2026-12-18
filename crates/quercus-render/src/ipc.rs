@@ -478,6 +478,9 @@ impl WireEffectAnimation {
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WireMontageEffect {
+	/// Original media and composition timing for OFX.
+	#[serde(default)]
+	pub metadata: crate::eval::ClipMetadata,
 	/// Native sequence geometry and effect duration.
 	#[serde(default)]
 	pub project: crate::eval::ProjectMetadata,
@@ -679,6 +682,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 /// parameters without a wire representation are dropped).
 pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEffect {
 	WireMontageEffect {
+		metadata: effect.metadata.clone(),
 		project: effect.project,
 		type_id: effect.type_id.clone(),
 		enabled: effect.enabled,
@@ -705,6 +709,7 @@ pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEff
 /// when a worker deserializes a batch ticket.
 pub fn montage_effect_from(wire: &WireMontageEffect) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		metadata: wire.metadata.clone(),
 		project: wire.project,
 		type_id: wire.type_id.clone(),
 		enabled: wire.enabled,
@@ -968,6 +973,8 @@ pub struct OfxJobMsg {
 	pub effect_input_id: String,
 	/// Clip inputs by name.
 	pub inputs: Vec<OfxInputRef>,
+	/// Original clip metadata, independent of the transport's F32 buffers.
+	pub metadata: crate::eval::ClipMetadata,
 	/// Param overrides (input id -> value).
 	pub values: Vec<WireEffectParam>,
 	/// Keyframe tracks for animated inputs (empty for static jobs).
@@ -991,6 +998,7 @@ impl OfxJobMsg {
 			"time": self.time,
 			"effect_input_id": self.effect_input_id,
 			"inputs": self.inputs,
+			"metadata": self.metadata,
 			"values": self.values,
 			"animations": self.animations,
 			"project": self.project,

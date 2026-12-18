@@ -449,6 +449,14 @@ impl Instance {
 						&& min <= max
 						&& (max - min).is_finite() =>
 				{
+					// Explicit General domains are already in OFX frames.
+					// ReplyDefault leaves the job's Output interval intact.
+					if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+						output.props.define(
+							crate::host::PROP_FRAME_RANGE,
+							vec![Value::Double(min), Value::Double(max)],
+						);
+					}
 					OfxRangeD { min, max }
 				}
 				_ => OfxRangeD {
@@ -645,7 +653,9 @@ impl Instance {
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
-		let rate = match self.props.get(PROP_FRAME_RATE, 0) {
+		// SetableFrameRate is false. Keep the job grid even if the plugin
+		// attempts to override the rate in the preferences action.
+		let frame_rate = match self.props.get(PROP_FRAME_RATE, 0) {
 			Some(Value::Double(d)) => d,
 			_ => 24.,
 		};
@@ -653,13 +663,19 @@ impl Instance {
 			Some(Value::Double(d)) => d,
 			_ => 1.,
 		};
-		out.set_one(PROP_FRAME_RATE, Value::Double(rate));
+		out.set_one(PROP_FRAME_RATE, Value::Double(frame_rate));
 		out.set_one(
 			PROP_PREMULT,
 			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
 		);
 		out.set_one(PROP_FIELD_ORDER, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(0));
+		let continuous = self
+			.clips
+			.iter()
+			.find(|clip| clip.name == "Output")
+			.map(|clip| Value::Int(clip.continuous_default))
+			.unwrap_or(Value::Int(0));
+		out.set_one(PROP_CONTINUOUS_SAMPLES, continuous);
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
 
 		// 2. per-clip presets (HS:1717-1727; phase 1 is F32+RGBA end to end).
@@ -758,14 +774,13 @@ impl Instance {
 			}
 		}
 
-		let frame_rate = out
-			.get(PROP_FRAME_RATE, 0)
-			.and_then(|v| match v {
-				Value::Double(d) => Some(d),
-				_ => None,
-			})
-			.filter(|v| v.is_finite() && *v > 0.)
-			.unwrap_or(rate);
+		let continuous = i32::from(matches!(
+			out.get(PROP_CONTINUOUS_SAMPLES, 0),
+			Some(Value::Int(1))
+		));
+		if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+			output.set_output_preferences(frame_rate, continuous);
+		}
 		let field = out
 			.get(PROP_FIELD_ORDER, 0)
 			.map(|v| match v {

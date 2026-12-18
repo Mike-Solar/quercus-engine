@@ -129,6 +129,7 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 		project: quercus_render::eval::ProjectMetadata::default(),
 	}
@@ -168,6 +169,7 @@ fn animated_spec(
 		.value_at(Rational::from_double(time))
 		.expect("animated value");
 	JobSpec::Plugin {
+		metadata: Default::default(),
 		project: Default::default(),
 		instance,
 		type_id: "org.quercus.test-plugin".to_string(),
@@ -456,6 +458,7 @@ fn host_cancels_an_in_flight_slow_render() {
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 		project: quercus_render::eval::ProjectMetadata::default(),
 	};
@@ -617,6 +620,7 @@ fn host_renders_source_free_generator_across_project_changes() {
 			..Default::default()
 		};
 		let spec = JobSpec::Plugin {
+			metadata: Default::default(),
 			instance: 0,
 			type_id: "org.quercus.test-plugin.metadata.generator".into(),
 			time: 3. / rate,
