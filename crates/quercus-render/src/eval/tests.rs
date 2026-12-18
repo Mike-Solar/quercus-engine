@@ -4963,7 +4963,7 @@ fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
 #[test]
 fn stacked_temporal_requests_share_a_byte_limit() {
 	let size = (3840, 2160);
-	assert_eq!(adjustment_sample_limit(size), 31);
+	assert_eq!(adjustment_sample_limit(size), 3);
 	assert_eq!(adjustment_sample_limit((16, 16)), 256);
 	let mut memo = quercus_node::traverser::EvaluationMemo::default();
 	let mut graph = quercus_node::graph::Graph::new();
@@ -4985,7 +4985,7 @@ fn oversized_temporal_plan_is_rejected_before_sampling() {
 	crate::ofxhost::install_client(None);
 	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
 	set_plugin_frames_needed(Some(Arc::new(|_, _, _, _| {
-		Ok(vec![("Source".into(), vec![(1.0, 256.0)])])
+		Ok(vec![("Source".into(), vec![(1.0, 64.0)])])
 	})));
 	let effect =
 		montage_params_with_effect("", "com.example.temporal").montage[0].effects[0].clone();

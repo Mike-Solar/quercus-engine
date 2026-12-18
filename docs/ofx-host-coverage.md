@@ -22,18 +22,18 @@ Legend:
 
 1. **Random temporal access is implemented.** The host advertises `kOfxImageEffectPropTemporalClipAccess = 1`, asks for `GetFramesNeeded`, evaluates the requested upstream times, and stores each job's input textures in a time-keyed clip cache. The same frames cross the isolated-worker protocol, and the cache is released after rendering.
 2. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
-3. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
-4. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
+3. **Spatial rendering** supports scaled CPU windows and canonical region fetches. Input RoI is advisory.
+4. **Custom parameter interacts** are available through the host, C ABI and Rust SDK.
 
 ## 2. Capability advertisement vs. implementation
 
 | Host property | Declared | Actual behaviour | Risk |
 | --- | --- | --- | --- |
 | `kOfxImageEffectPropTemporalClipAccess` | `1` | Time-keyed input snapshots honour non-current `clipGetImage` and `GetFramesNeeded` ranges | OK |
-| `kOfxImageEffectPropSupportsMultiResolution` | `1` (`src/host.rs:1688`) | Render scale is pinned to 1 in the production driver (`src/render_driver.rs:433/469/491/512`); input fetch ignores scale (`src/clip.rs:260`) | Medium — proxy/multi-res rendering not available |
-| `kOfxImageEffectPropSupportsTiles` | `1` | Full CPU frames for valid regions. GL still requires full frames. | Medium |
-| `kOfxImageEffectPropSupportsMultipleClipPARs` | `1` (`src/host.rs:1690`) | CPU images hard-code `OfxImagePropPixelAspectRatio = 1.0` (`src/image.rs:317`) even when the clip negotiated another PAR | Medium — wrong geometry for anamorphic clips |
-| `kOfxParamHostPropSupportsCustomInteract` | `1` (`src/host.rs:1682`) | Only overlay interacts are created; custom parameter UIs are not | **High** — custom-parameter plug-ins get no UI |
+| `kOfxImageEffectPropSupportsMultiResolution` | 1 | CPU proxy render with independently sized inputs | GPU renders stay at full scale |
+| `kOfxImageEffectPropSupportsTiles` | 1 | CPU tile window and cropped input fetch | Full output backing |
+| `kOfxImageEffectPropSupportsMultipleClipPARs` | 1 | Per-clip PAR in CPU and GL images and canonical geometry | Invalid preferences use project PAR |
+| `kOfxParamHostPropSupportsCustomInteract` | 1 | Per-parameter interact controls and independent viewer overlay | Drawing needs GL |
 | `kOfxImageEffectPropSupportsOverlays` | `1` | Overlay interacts and the Draw suite are implemented | OK |
 | `kOfxImageEffectPropOpenGLRenderSupported` | `"true"` (`src/host.rs:1728`) | GL render path exists on all three supported platforms | OK (platform-dependent) |
 | `kOfxImageEffectPropRenderQualityDraft` | `1` (`src/host.rs:1709`) | Render in-args always pass `0` (`src/instance.rs:693`) | Low — capability unused |
@@ -78,7 +78,7 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 - `paramEditBegin`/`paramEditEnd` remain the undo-transaction boundary and are distinct from the editor-open InstanceEdit bracket. One interactive param edit transaction produces one undo entry.
 - Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData skips null placeholder handles. A stale nonzero handle or a failed sync aborts serialization. Synchronous parameter writes during sync update the saved values without adding undo entries or sending nested InstanceChanged actions.
 - Cache clearing, budget pruning and explicit prune notify both the in-process host and the isolated OFX host through `plugin_purge_caches`. A normal isolated-host shutdown performs the same DestroyInstance/Unload sequence.
-- InstanceEdit currently covers overlay interacts. Custom parameter interacts remain unsupported (#37); tracker/paint workspaces and their additional UI requirements are covered by #10.
+- InstanceEdit covers overlays and parameter controls. Tracker and paint workspaces remain separate.
 - `tests/lifecycle_test.rs` and the engine persistence/worker tests use the real C fixture to verify Load/Purge/Sync/Unload ordering. Rust fixtures additionally cover multiple effects per binary, post-Load Describe failure, nested edits, recursion suppression, undo grouping, post-Unload guards and isolated-host control messages.
 
 ### 3.2 Image-effect actions
@@ -139,7 +139,7 @@ Only the General context receives `GetTimeDomain`, as required by the bundled Op
 | StrChoice | Full | Type, values and keyframes not animatable |
 | String | Full | |
 | RGB / RGBA | Full | |
-| Custom | Partial | Value stored as binary; no custom GUI (see §4.3) |
+| Custom | Partial | Binary values with custom GUI support (see §4.3). No custom interpolation. |
 | Bytes | Partial | Value stored; no variadic get/set |
 | Group / Page | Full | Page/group hierarchy is built in `src/node_factory.rs` |
 | PushButton | Full | Fires `InstanceChanged` |
@@ -172,7 +172,9 @@ Host capability flags declare string, choice, boolean and custom animation as un
   path still uses `instance = 0` and does not forward animation tracks, so this guarantee does
   not cover montage jobs.
 - **Overlay interacts** are implemented (`RefBox<Instance>::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
-- **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
+- **Custom parameter interacts** use the descriptor's `kOfxParamPropInteractV1` entry. Open one control per parameter with `Instance::create_parameter_interact` or `quercus_ofx_param_interact_create`. A missing entry leaves the normal editor in place.
+- Read `parameter_size()` or `quercus_ofx_param_interact_size` before allocating a viewport. Preferred dimensions are constrained by the minimum size and aspect. Zero aspect permits independent dimensions. Bind the GL framebuffer and use the ordinary interact draw and event functions. A draw updates the parameter's reported size. A viewport that violates the minimum or aspect returns ErrValue and leaves the previous size and scale intact.
+- Pen-down through pen-up groups plugin parameter writes into one undo entry. Focus loss and destruction close an unfinished gesture. Each control is destroyed before its owner. Close controls explicitly when leaving the editor.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
 
 ## 5. Clips and images
@@ -192,7 +194,7 @@ The clip instance property set is built by cloning the descriptor (`src/clip.rs:
 | `kOfxImageClipPropFieldOrder` | Yes | — |
 | `kOfxImageEffectPropTemporalClipAccess` / `Optional` / `IsMask` / `SupportsTiles` / `Connected` | Yes | — |
 | `kOfxImageClipPropContinuousSamples` | Yes | Available before render and refreshed for each job |
-| `kOfxImagePropPixelAspectRatio` | Yes (after prefs) | CPU images still report 1.0 |
+| `kOfxImagePropPixelAspectRatio` | Yes | Negotiated per clip |
 | `kOfxImageEffectPropFrameRate` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropFrameRange` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | Yes | Available before render and refreshed for each job |
@@ -201,9 +203,11 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 ### 5.2 Time and space
 
-- `clipGetImage(time, region)` looks up `time` in the job's time-keyed cache and returns `kOfxStatFailed` when it is absent. Valid CPU region requests receive the full frame.
+- Input requests are canonical. The host converts to scaled pixel coordinates with each negotiated PAR and clips to the source raster.
+- A tile has its own pixel bounds and stride. The image RoD covers the full scaled raster.
+- `clipGetImage(time, region)` looks up `time` in the job's time-keyed cache and returns `kOfxStatFailed` when it is absent. Region requests crop the selected sample when tiles are supported.
+- Temporal preview uses graph evaluation for ordinary clips and adjustments so upstream animation follows each sample. The host estimates seven retained copies per CPU frame across the memo, job and isolated rendering stages and accounts for additional upstream tables. Requests over the 4 GiB estimate fail before rendering. This is a planning limit, not an operating system memory guarantee.
 - Graph jobs reuse upstream samples within a traversal. Montage clips and adjustment layers replay the lower stack at requested times. Isolated graph and montage jobs ask the worker for ranges before dispatching frames. Graph adjustments re-evaluate lower tracks across cuts. Montage snapshots can only sample clips included in the snapshot. Missing samples fail explicitly. Each clip request is capped at 256 samples. Graph traversal also limits additional upstream pulls to 256 and nested temporal depth to 32. Graph adjustment sampling stops after eight nested sweeps. Each temporal plan, graph adjustment stack, graph traversal memo and worker pool payload has its own 4 GiB budget. These limits do not cap total process memory. An oversized job leaves the worker crash budget intact.
-- Input images are always allocated at `0,0..width,height` (`src/clip.rs:292-300`); project offsets and negative bounds are not represented.
 - The region of definition is stored in a single slot per clip; `set_region_of_definition` ignores its `time` argument (`src/clip.rs:162-173`), so time-varying RoDs collapse to the last write.
 - `set_input_frames` replaces the clip's snapshot for each render job; the render guard releases all time-keyed input textures on every exit path.
 - Clip preferences are re-negotiated on every render, so `ClipPreferencesSlaveParam` has no practical effect.
@@ -212,7 +216,7 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`, `RoD`, `Components`, `PixelDepth`, `PreMultiplication`, `Field`, `PAR`, `UniqueIdentifier`, `RenderScale`) — see `src/image.rs:278-340`. Two caveats:
 
-- `OfxImagePropPixelAspectRatio` is hard-coded to 1.0 on the CPU path.
+- CPU and GL image properties use the negotiated clip pixel aspect ratio. The host rejects mixed ratios for effects without multiple-PAR support. CPU outputs and OFX shared-memory slots retain the ratio across effects.
 - All images are float RGBA/RGB/Alpha; the source texture is converted to F32 on fetch (`src/clip.rs:269-340`).
 
 ## 6. Rendering pipeline
@@ -225,17 +229,17 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 `render_in_args` (`src/instance.rs:656-668`) supplies `kOfxPropTime`, `kOfxImageEffectPropRenderScale`, `kOfxImageEffectPropRenderWindow`, `kOfxImageEffectPropFieldToRender`, sequential/interactive/draft status, and `kOfxImageEffectPropOpenGLEnabled` on the GL path. In production:
 
-- render scale is always `1,1` (`src/render_driver.rs:433`);
-- the render window is always the full frame (`src/render_driver.rs:402-407`);
+- `render_driver::render_frame_region` accepts full-resolution inputs, a destination at the requested proxy resolution and an optional half-open integer window. Input sampling uses nearest pixel centres.
+- CPU proxy renders run outside active sequences. Effects that opt out of tiles get full images and the host copies only the requested window. The standard entry point keeps the full-frame path.
 - `kOfxImageEffectPropFieldToRender` is always `OfxFieldNone` (field rendering is not implemented);
 - interactive status comes from the render entry point and per-job project snapshot; draft status is always `0`;
-- the render output is allocated full-frame; sub-window rendering is not exercised.
+- The host supplies a full output backing and preserves pixels outside the window. Input RoI is advisory because upstream textures are already available.
 
 ### 6.3 Sequence and sequential rendering
 
 - `BeginSequenceRender`/`EndSequenceRender` are called with a frame range and step 1.
-- `BeginSequenceRender` declares `kOfxImageEffectPropSequentialRenderStatus = 1` (`src/instance.rs:1116`), but each per-frame `Render` declares `0` (`src/instance.rs:691`). A plug-in that checks the per-frame status sees an inconsistent picture.
-- A plug-in's own `kOfxImageEffectInstancePropSequentialRender` requirement is never read; the host may render frames in any order. Temporal plug-ins that require sequential rendering can produce wrong results.
+- The host reports sequential capability 2. An explicit begin/end bracket for an effect requiring order (1) reports status 1 throughout. The same instance must receive every frame from the start in unit steps at a fixed rate. A one-frame bracket is valid. End and restart before seeking or retrying a failed action. Cancellation before dispatch consumes no frame.
+- Optional and non-sequential effects report status 0 and may seek. Requirement changes take effect before dispatch. Independent graph and worker tickets cannot maintain ordered state across restarts and explicitly reject required effects.
 - Host-frame threading is not performed even though `kOfxImageEffectPluginPropHostFrameThreading` defaults to 1 (performance only).
 
 ### 6.4 Pixel formats and fields
@@ -264,7 +268,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 - `OfxDrawSuiteV1` implements `getColour`, `setColour`, `setLineWidth`, `setLineStipple`, `draw`; `drawText` returns `kOfxStatErrUnsupported` because there is no font rasterizer (`src/suites/draw.rs:48-52`, `:487-504`).
 - `KeyRepeat` is not sent.
 - Viewport size is exposed as the vendor-prefixed `QuercusOfxInteractPropViewportSize` extension.
-- Custom parameter interacts are missing (see §4.3).
+- Parameter controls and overlays share draw and event dispatch (see §4.3).
 
 ## 9. Auxiliary suites
 
@@ -289,15 +293,15 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 1. Random temporal access is implemented.
 2. Clip instance metadata is implemented (see §5).
-3. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
+3. Spatial requests are supported by the CPU driver (see §6).
 
 **P1 — missing capability that is currently advertised or commonly used**
 
-5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
-6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. General effects support GetTimeDomain.
+5. Custom parameter controls are implemented (see §4.3).
+6. Explicit ordered sequences are supported (see §6.3).
+7. Temporal access is implemented.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
-9. Make CPU images carry the negotiated PAR.
+9. CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**
 

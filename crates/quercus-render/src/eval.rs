@@ -633,6 +633,21 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		}
 	}
 
+	fn retained_bytes(&self, table: &NodeValueTable) -> u64 {
+		table
+			.rows
+			.iter()
+			.filter_map(|(_, v, _)| {
+				let NodeValue::Texture(handle) = v else {
+					return None;
+				};
+				// SAFETY: the table retains the handle and get_checked verifies its type.
+				unsafe { quercus_node::handle::get_checked::<Texture>(handle) }
+					.map(|texture| crate::ofxhost::texture_bytes(texture) as u64)
+			})
+			.fold(0, u64::saturating_add)
+	}
+
 	fn resolve_in_graph(
 		&mut self,
 		graph: &quercus_node::graph::Graph,
@@ -2080,6 +2095,7 @@ fn adjustment_chain_head(
 /// All descendants share the sample budget, even across separate traversers.
 #[derive(Clone)]
 struct StackSample {
+	only_track: Option<quercus_node::id::NodeId>,
 	interactive: bool,
 	viewer: quercus_node::id::NodeId,
 	stop_before: Option<quercus_node::id::NodeId>,
@@ -2102,7 +2118,7 @@ fn adjustment_sample_limit(size: (i32, i32)) -> usize {
 	let bytes = (size.0 as u64)
 		.saturating_mul(size.1 as u64)
 		.saturating_mul(16);
-	(crate::ofxhost::MAX_POOL_BYTES / bytes.max(1))
+	(crate::ofxhost::MAX_POOL_BYTES / bytes.max(1) / crate::ofxhost::TEMPORAL_COPIES)
 		.saturating_sub(1)
 		.min(256) as usize
 }
@@ -2249,6 +2265,29 @@ pub fn render_graph_frame_with_interactive(
 	if format != PixelFormat::F32 {
 		return Err(Error::Invalid);
 	}
+	render_selected_tracks(project, viewer, None, time, size, interactive)
+}
+
+/// Render a single video track through the graph for temporal angle previews.
+/// The track filter also applies to pulls at adjacent sample times.
+pub fn render_graph_track_frame(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	track: quercus_node::id::NodeId,
+	time: Rational,
+	size: (i32, i32),
+) -> Result<Texture> {
+	render_selected_tracks(project, viewer, Some(track), time, size, true)
+}
+
+fn render_selected_tracks(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	only_track: Option<quercus_node::id::NodeId>,
+	time: Rational,
+	size: (i32, i32),
+	interactive: bool,
+) -> Result<Texture> {
 	let (w, h) = size;
 	if w <= 0 || h <= 0 {
 		return Err(Error::Invalid);
@@ -2259,6 +2298,7 @@ pub fn render_graph_frame_with_interactive(
 		time,
 		size,
 		StackSample {
+			only_track,
 			interactive,
 			viewer,
 			stop_before: None,
@@ -2307,6 +2347,9 @@ fn render_graph_stack(
 				continue;
 			}
 			for track_id in &tl.tracks {
+				if stack.only_track.is_some_and(|id| id != *track_id) {
+					continue;
+				}
 				if stack.stop_before == Some(*track_id) {
 					break 'lists;
 				}

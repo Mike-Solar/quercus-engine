@@ -48,6 +48,11 @@ use crate::value::{NodeValue, NodeValueRow, NodeValueTable, ValueType};
 /// Backend hooks supplied by the consumer (quercusrender). Default no-ops
 /// give the C++ "offline evaluation" behavior.
 pub trait RenderHooks {
+	/// Estimated storage retained by a resolved temporal node, including intermediates.
+	fn retained_bytes(&self, _table: &NodeValueTable) -> u64 {
+		0
+	}
+
 	/// Supply virtual inputs, such as the composite below an adjustment layer,
 	/// at the actual sample time in both the main sweep and temporal pulls.
 	fn prepare_inputs(
@@ -97,6 +102,7 @@ pub struct EvaluationMemo {
 	tables: HashMap<(NodeId, Rational), NodeValueTable>,
 	pulls: usize,
 	reserved_bytes: u64,
+	byte_limit: Option<u64>,
 	depth: usize,
 }
 impl EvaluationMemo {
@@ -108,11 +114,12 @@ impl EvaluationMemo {
 		bytes: u64,
 		limit: u64,
 	) -> crate::error::Result<()> {
+		self.byte_limit = Some(self.byte_limit.map_or(limit, |old| old.min(limit)));
 		if !self.tables.contains_key(&(node, time)) {
 			self.reserved_bytes = self
 				.reserved_bytes
 				.checked_add(bytes)
-				.filter(|total| *total <= limit)
+				.filter(|total| *total <= self.byte_limit.unwrap_or(limit))
 				.ok_or(crate::error::Error::NoMem)?;
 		}
 		Ok(())
@@ -434,6 +441,13 @@ fn walk_dfs(
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
 				hooks.resolve_in_graph(graph, node, &row, &mut table, cache);
+				if cache.depth > 0 {
+					cache.reserved_bytes = cache
+						.reserved_bytes
+						.checked_add(hooks.retained_bytes(&table))
+						.filter(|total| *total <= cache.byte_limit.unwrap_or(u64::MAX))
+						.ok_or(crate::error::Error::NoMem)?;
+				}
 				cache.tables.insert((node, time), table);
 			}
 		}

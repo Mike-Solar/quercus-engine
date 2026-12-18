@@ -503,3 +503,28 @@ fn frame_range_defaults_to_a_single_frame() {
 	let range = c.frame_range().unwrap();
 	assert_eq!((range.min, range.max), (0.0, 0.0));
 }
+
+#[test]
+fn odd_raster_clips_before_rounding_and_respects_tile_opt_out() {
+	let clip = test_clip("Source");
+	connect(&clip, f32_frame(3, 3, 1.));
+	let scale = RenderScale { x: 0.5, y: 0.5 };
+	let outside = OfxRectD {
+		x1: 3.,
+		x2: 4.,
+		y1: 0.,
+		y2: 2.,
+	};
+	assert!(clip.fetch_image(0., scale, Some(outside)).is_err());
+	let part = OfxRectD { x1: 2., ..outside };
+	assert_eq!(
+		clip.fetch_image(0., scale, Some(part)).unwrap().bounds().x1,
+		1.
+	);
+	clip.props.set_one(
+		crate::host::PROP_SUPPORTS_TILES,
+		crate::property::Value::Int(0),
+	);
+	let full = clip.fetch_image(0., scale, Some(part)).unwrap().bounds();
+	assert_eq!((full.x1, full.y1, full.x2, full.y2), (0., 0., 2., 2.));
+}

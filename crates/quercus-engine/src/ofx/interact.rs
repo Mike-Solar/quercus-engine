@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use quercus_ofx_plugin::node_factory;
 use quercus_ofx_plugin::suites::interact::Interact;
@@ -18,10 +18,10 @@ use quercus_ofx_plugin::suites::status;
 
 use crate::codec::str_arg;
 
-static INTERACTS: OnceLock<Mutex<HashMap<u64, Arc<Interact>>>> = OnceLock::new();
+static INTERACTS: OnceLock<Mutex<HashMap<u64, Weak<Interact>>>> = OnceLock::new();
 static NEXT_INTERACT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn interacts() -> &'static Mutex<HashMap<u64, Arc<Interact>>> {
+fn interacts() -> &'static Mutex<HashMap<u64, Weak<Interact>>> {
 	INTERACTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -30,14 +30,17 @@ fn interact(id: u64) -> Option<Arc<Interact>> {
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.get(&id)
-		.cloned()
+		.and_then(Weak::upgrade)
 }
 
 /// Destroys every live interact before the plugin host shuts down.
 pub(crate) fn shutdown() {
 	let live: Vec<Arc<Interact>> = {
 		let mut registry = interacts().lock().unwrap_or_else(|e| e.into_inner());
-		registry.drain().map(|(_, interact)| interact).collect()
+		registry
+			.drain()
+			.filter_map(|(_, interact)| interact.upgrade())
+			.collect()
 	};
 	for interact in live {
 		interact.destroy();
@@ -68,12 +71,52 @@ pub extern "C" fn quercus_ofx_interact_create(instance: u64) -> u64 {
 		interact.destroy();
 		return 0;
 	}
+	register(&interact)
+}
+
+fn register(control: &Arc<Interact>) -> u64 {
 	let id = NEXT_INTERACT_ID.fetch_add(1, Ordering::Relaxed);
-	interacts()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.insert(id, interact);
+	let mut registry = interacts().lock().unwrap_or_else(|e| e.into_inner());
+	registry.retain(|_, weak| weak.strong_count() != 0);
+	registry.insert(id, Arc::downgrade(control));
 	id
+}
+
+/// Opens the named parameter's custom control. Returns 0 for a standard
+/// control or failure. Use the ordinary interact draw, event and destroy APIs.
+///
+/// # Safety
+/// `name` must point to `name_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_ofx_param_interact_create(
+	instance: u64,
+	name: *const u8,
+	name_len: usize,
+) -> u64 {
+	let Some(owner) = node_factory::instance_from_id(instance) else {
+		return 0;
+	};
+	let Some(name) = (unsafe { str_arg(name, name_len) }) else {
+		return 0;
+	};
+	owner
+		.new_parameter_interact(name)
+		.map_or(0, |control| register(&control))
+}
+
+/// Returns the current parameter viewport width (axis 0) or height (axis 1)
+/// in pixels. Before the first draw this is the preferred size. Returns 0
+/// for an invalid axis, an overlay or an expired control.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_param_interact_size(id: u64, axis: i32) -> f64 {
+	let Some((w, h)) = interact(id).and_then(|c| c.parameter_size()) else {
+		return 0.;
+	};
+	match axis {
+		0 => w,
+		1 => h,
+		_ => 0.,
+	}
 }
 
 /// Destroys the interact (the kOfxActionDestroyInstanceInteract
@@ -85,6 +128,7 @@ pub extern "C" fn quercus_ofx_interact_destroy(id: u64) {
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.remove(&id)
+		.and_then(|weak| weak.upgrade())
 	else {
 		return;
 	};

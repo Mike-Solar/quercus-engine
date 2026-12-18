@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 62 POD structs, 15 enums, 755 functions. */
+/* 62 POD structs, 15 enums, 757 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1322,6 +1322,8 @@ int32_t quercus_ofx_param_get_curves_json(uint64_t id, const uint8_t* name, size
 int32_t quercus_ofx_param_get_double(uint64_t id, const uint8_t* name, size_t name_len, double* out, size_t cap);
 int32_t quercus_ofx_param_get_int(uint64_t id, const uint8_t* name, size_t name_len, int32_t* out, size_t cap);
 int32_t quercus_ofx_param_get_string(uint64_t id, const uint8_t* name, size_t name_len, uint8_t* buf, size_t buf_len);
+uint64_t quercus_ofx_param_interact_create(uint64_t instance, const uint8_t* name, size_t name_len);
+double quercus_ofx_param_interact_size(uint64_t id, int32_t axis);
 int32_t quercus_ofx_param_label_at(uint64_t id, int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_ofx_param_name_at(uint64_t id, int32_t index, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_param_set_bool(uint64_t id, const uint8_t* name, size_t name_len, bool value);

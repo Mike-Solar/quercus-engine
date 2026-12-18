@@ -374,11 +374,10 @@ fn region_of_definition_and_roi_paths() {
 		(rois[0].x1, rois[0].y1, rois[0].x2, rois[0].y2),
 		(1.0, 2.0, 3.0, 4.0)
 	);
-	// A clip the plugin does not write back keeps the preset zero values from
-	// the out args (per-clip predefinition).
+	// Untouched clips retain the requested canonical region.
 	assert_eq!(
 		(rois[1].x1, rois[1].y1, rois[1].x2, rois[1].y2),
-		(0.0, 0.0, 0.0, 0.0)
+		(10., 11., 12., 13.)
 	);
 	let inst = make_instance(entry_err, vec![clip("Source")]);
 	assert!(inst.get_regions_of_interest(0.0, scale(), region).is_err());
@@ -1868,13 +1867,13 @@ fn trace_probe_branches() {
 	);
 
 	// The plugin leaves the pre-defined per-clip ROI properties alone:
-	// the result is those zero defaults, not the input region.
+	// unmodified inputs inherit the requested canonical region.
 	let rois = rois.expect("getRoI answers OK");
 	assert_eq!(rois.len(), 2, "one RoI per clip");
 	assert!(
 		rois.iter()
-			.all(|r| (r.x1, r.y1, r.x2, r.y2) == (0.0, 0.0, 0.0, 0.0)),
-		"untouched RoIs stay at the pre-defined zeros: {rois:?}"
+			.all(|r| (r.x1, r.y1, r.x2, r.y2) == (1.0, 2.0, 3.0, 4.0)),
+		"untouched RoIs inherit the requested region: {rois:?}"
 	);
 
 	// entry_ok leaves kOfxPropName empty: an OK action

@@ -582,9 +582,10 @@ fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 		ofx::TYPE_CUSTOM => {
 			// C++ also reads the default as a string (plugin.cpp:83-87); node
 			// inputs are binary, preserved byte-for-byte.
-			Some(NodeValue::Binary(
-				prop_str(props, ofx::P_DEFAULT, 0).into_bytes(),
-			))
+			Some(NodeValue::Binary(match props.get(ofx::P_DEFAULT, 0) {
+				Some(crate::property::Value::String(text)) => text.as_bytes().to_vec(),
+				_ => Vec::new(),
+			}))
 		}
 		ofx::TYPE_RGB | ofx::TYPE_RGBA => {
 			let count = if def.ofx_type == ofx::TYPE_RGBA { 4 } else { 3 };
@@ -1353,6 +1354,55 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 	}
 }
 
+// Both temporal planning and execution read these values under the instance lock.
+fn install_non_pod(inst: &Instance, key: &str, nv: &NodeValue) {
+	match nv {
+		NodeValue::Binary(_) => {
+			if let Some(param) = inst.params.find(key) {
+				if let Some(value) = param.value_from_node_value(nv) {
+					param.set_ofx(value);
+				}
+			}
+		}
+		NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(inst, key, s),
+		_ => {}
+	}
+}
+
+fn plugin_frames_needed(
+	payload: &quercus_node::nodes::plugin::PluginJobPayload,
+	project: quercus_render::eval::ProjectMetadata,
+	metadata: &quercus_render::eval::ClipMetadata,
+	inputs: &[(String, crate::render::Texture)],
+) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let inst = instance_from_id(payload.instance.0)
+		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
+	if !inst.value.uses_temporal_access() {
+		return Ok(Vec::new());
+	}
+	let mut values = Vec::new();
+	for (key, value) in payload.values.iter() {
+		if let Some(value) = crate::node::Value::from_node_value(value) {
+			values.push((key.clone(), value));
+		}
+	}
+	let _sequence_lock = crate::param::lock_instance_action(&inst.value, true)
+		.map_err(|_| quercus_render::error::Error::State)?;
+	for (key, nv) in &payload.values {
+		install_non_pod(&inst.value, key, nv);
+	}
+	crate::render_driver::frames_needed_for_job(
+		&inst.value,
+		&values,
+		&payload.animations,
+		payload.time.to_f64(),
+		project,
+		metadata,
+		inputs,
+	)
+	.map_err(|error| quercus_render::error::Error::Failed(error.to_string()))
+}
+
 /// Render-executor slot implementation: hands a `PluginJobRequest` to the
 /// plugin render path.
 ///
@@ -1377,42 +1427,6 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 /// * `Error::Failed`: the instance is not registered (already released), the
 ///   input is a dummy, output frame allocation fails, or the plugin render
 ///   fails.
-fn plugin_frames_needed(
-	payload: &quercus_node::nodes::plugin::PluginJobPayload,
-	project: quercus_render::eval::ProjectMetadata,
-	metadata: &quercus_render::eval::ClipMetadata,
-	inputs: &[(String, crate::render::Texture)],
-) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
-	let inst = instance_from_id(payload.instance.0)
-		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
-	if !inst.value.uses_temporal_access() {
-		return Ok(Vec::new());
-	}
-	let mut values = Vec::new();
-	for (key, value) in payload.values.iter() {
-		if let Some(value) = crate::node::Value::from_node_value(value) {
-			values.push((key.clone(), value));
-		}
-	}
-	let _sequence_lock = crate::param::lock_instance_action(&inst.value, true)
-		.map_err(|_| quercus_render::error::Error::State)?;
-	for (key, nv) in &payload.values {
-		if let NodeValue::Text(s) | NodeValue::StrCombo(s) = nv {
-			set_text_param(&inst.value, key, s);
-		}
-	}
-	crate::render_driver::frames_needed_for_job(
-		&inst.value,
-		&values,
-		&payload.animations,
-		payload.time.to_f64(),
-		project,
-		metadata,
-		inputs,
-	)
-	.map_err(|error| quercus_render::error::Error::Failed(error.to_string()))
-}
-
 fn execute_plugin_job(
 	req: &quercus_render::eval::PluginJobRequest<'_>,
 ) -> quercus_render::error::Result<quercus_core::texture::Texture> {
@@ -1552,15 +1566,19 @@ fn execute_plugin_job(
 	// action. Replace it only after excluding every other render on this
 	// instance, and keep the lock through begin/render/end.
 	for (key, nv) in values {
-		match nv {
-			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
-			_ => {}
-		}
+		install_non_pod(&inst.value, key, nv);
 	}
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
 	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
+	// Independent tickets (including restarted workers) have no ordered
+	// session. Bracketing each one separately cannot preserve effect state.
+	if inst.value.requires_order() {
+		return Err(Error::Failed(
+			"sequential OFX effects require an explicit ordered sequence on one instance".into(),
+		));
+	}
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

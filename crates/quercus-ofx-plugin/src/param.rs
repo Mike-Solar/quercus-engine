@@ -240,7 +240,7 @@ pub(crate) fn kind_of_type(ofx_type: &str) -> Option<(ParamKind, usize)> {
 		TYPE_DOUBLE3D => Some((ParamKind::Double3, 3)),
 		TYPE_BOOLEAN => Some((ParamKind::Bool, 1)),
 		TYPE_CHOICE => Some((ParamKind::Choice, 1)),
-		TYPE_STRING => Some((ParamKind::Str, 1)),
+		TYPE_STRING | TYPE_CUSTOM => Some((ParamKind::Str, 1)),
 		TYPE_STRCHOICE => Some((ParamKind::StrChoice, 1)),
 		TYPE_RGB => Some((ParamKind::Rgb, 3)),
 		TYPE_RGBA => Some((ParamKind::Rgba, 4)),
@@ -287,6 +287,7 @@ fn type_default(ofx_type: &str) -> ParamValue {
 		Some((ParamKind::Rgb, d)) | Some((ParamKind::Rgba, d)) => ParamValue::Color([0.0; 4], d),
 		Some((ParamKind::Bool, _)) => ParamValue::Bool(false),
 		Some((ParamKind::Choice, _)) => ParamValue::Choice(0),
+		Some((ParamKind::Str, _)) if ofx_type == TYPE_CUSTOM => ParamValue::Bytes(Vec::new()),
 		Some((ParamKind::Str, _)) => ParamValue::String(cs("")),
 		Some((ParamKind::StrChoice, _)) => ParamValue::StrChoice(cs("")),
 		None => match ofx_type {
@@ -593,6 +594,7 @@ fn default_values(kind: ParamKind, dim: usize) -> Vec<Value> {
 pub struct ParamInstance {
 	/// Instance-level properties (the current-value mirror, etc.).
 	pub props: PropertySet,
+	pub(crate) control: std::sync::Mutex<Option<std::sync::Arc<crate::suites::interact::Interact>>>,
 	/// The corresponding definition.
 	pub def: ParamDef,
 	/// The current value (the synchronization point between the node bridge and the OFX side).
@@ -610,11 +612,15 @@ impl ParamInstance {
 	/// copy of the definition props (HS: SetInstance::makeParam's descriptor-property
 	/// copy semantics — plugins read label/min/max etc. at instance time).
 	pub fn from_def(def: ParamDef) -> Self {
-		let value = def.default.clone();
+		let value = match (def.ofx_type.as_str(), def.props.get(P_DEFAULT, 0)) {
+			(TYPE_CUSTOM, Some(Value::String(text))) => ParamValue::Bytes(text.as_bytes().to_vec()),
+			_ => def.default.clone(),
+		};
 		let props = def.props.clone();
 		Self {
 			props,
 			def,
+			control: std::sync::Mutex::new(None),
 			value: std::sync::Mutex::new(value),
 			animation: std::sync::Mutex::new(None),
 			render_animation: std::sync::Mutex::new(None),
@@ -689,6 +695,9 @@ impl ParamInstance {
 			return param_value_from_node(&pod, &self.def.ofx_type);
 		}
 		match (nv, self.def.ofx_type.as_str()) {
+			(quercus_node::value::NodeValue::Binary(bytes), TYPE_CUSTOM) if !bytes.contains(&0) => {
+				Some(ParamValue::Bytes(bytes.clone()))
+			}
 			(quercus_node::value::NodeValue::Text(s), TYPE_STRING) => {
 				CString::new(s.as_str()).ok().map(ParamValue::String)
 			}
@@ -722,6 +731,9 @@ impl ParamInstance {
 	pub(crate) fn string_ptr(&self) -> Option<*const std::ffi::c_char> {
 		let v = self.value.lock().unwrap_or_else(|e| e.into_inner());
 		let text = match &*v {
+			ParamValue::Bytes(bytes) if self.def.ofx_type == TYPE_CUSTOM => {
+				CString::new(bytes.as_slice()).ok()?
+			}
 			ParamValue::String(s) | ParamValue::StrChoice(s) => s.clone(),
 			_ => return None,
 		};
@@ -953,7 +965,16 @@ pub(crate) fn write_plugin_value_to_node(
 						.map_err(node_bridge_status)?;
 					instance.submit_undo_command(cmd, &label);
 				}
-				_ => {} // Value-less / Bytes: no node counterpart
+				ParamValue::Bytes(bytes) if param.def.ofx_type == TYPE_CUSTOM => {
+					let cmd = node::set_standard_undoable(
+						&node_ref,
+						param_name,
+						quercus_node::value::NodeValue::Binary(bytes.clone()),
+					)
+					.map_err(node_bridge_status)?;
+					instance.submit_undo_command(cmd, &label);
+				}
+				_ => {}
 			},
 		}
 	}
@@ -1026,6 +1047,18 @@ pub(crate) fn lock_instance_action(
 	Ok(InstanceActionGuard {
 		_guard: guard,
 		_scope: scope,
+	})
+}
+
+/// The UI may already hold the GL context. Never wait for a renderer that
+/// can itself be waiting for GL while holding the instance lock.
+pub(crate) fn try_control_action(
+	instance: &crate::instance::Instance,
+) -> Result<InstanceActionGuard<'_>, ()> {
+	let guard = instance.render_lock.try_lock().map_err(|_| ())?;
+	Ok(InstanceActionGuard {
+		_guard: guard,
+		_scope: InstanceLockScope::enter(&instance.props as *const _ as usize, false),
 	})
 }
 

@@ -1533,6 +1533,57 @@ static OfxStatus mainEntryInteract(const char *action, const void *handle,
 /* Effect-side main entry of the interact variant: describe creates the
  * parameters/clips and declares the overlay interact V2 entry (pointing at
  * mainEntryInteract); other effect actions delegate to base mainEntry. */
+static OfxStatus gainControl(const char *action, const void *handle,
+                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    interact_record("control %s\n", action);
+    if (strcmp(action, kOfxInteractActionDraw) == 0) {
+        void *ctx = NULL;
+        if (propGetPointer(inArgs, kOfxInteractPropDrawContext, 0, &ctx) != kOfxStatOK || !ctx)
+            return kOfxStatFailed;
+        glClearColor(0.25f, 0.5f, 0.75f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxInteractActionPenDown) == 0 ||
+        strcmp(action, kOfxInteractActionPenMotion) == 0) {
+        void *effect = NULL;
+        OfxParamHandle param = NULL;
+        double x = 0., pressure = 0.;
+        if (strcmp(action, kOfxInteractActionPenMotion) == 0 &&
+            (g_propSuite->propGetDouble(inArgs, kOfxInteractPropPenPressure, 0, &pressure) != kOfxStatOK || pressure <= 0.))
+            return kOfxStatReplyDefault;
+        if (propGetPointer(inArgs, kOfxPropEffectInstance, 0, &effect) != kOfxStatOK ||
+            g_paramSuite->paramGetHandle((OfxParamSetHandle)effect, "gain", &param, NULL) != kOfxStatOK ||
+            g_propSuite->propGetDouble(inArgs, kOfxInteractPropPenPosition, 0, &x) != kOfxStatOK)
+            return kOfxStatFailed;
+        if (x < 0.)
+            return kOfxStatReplyDefault;
+        return g_paramSuite->paramSetValue(param, x / 100.);
+    }
+    return mainEntryInteract(action, handle, inArgs, outArgs);
+}
+
+static OfxStatus customControl(const char *action, const void *handle,
+                               OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    if (strcmp(action, kOfxInteractActionPenDown) == 0) {
+        void *effect = NULL;
+        OfxParamHandle param = NULL;
+        char *value = NULL;
+        if (propGetPointer(inArgs, kOfxPropEffectInstance, 0, &effect) != kOfxStatOK ||
+            g_paramSuite->paramGetHandle((OfxParamSetHandle)effect, "shape", &param, NULL) != kOfxStatOK ||
+            g_paramSuite->paramSetValue(param, "circle") != kOfxStatOK ||
+            g_paramSuite->paramGetValue(param, &value) != kOfxStatOK ||
+            !value || strcmp(value, "circle") != 0)
+            return kOfxStatFailed;
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxInteractActionDraw) == 0)
+        return gainControl(action, handle, inArgs, outArgs);
+    return mainEntryInteract(action, handle, inArgs, outArgs);
+}
+
 static OfxStatus mainEntryInteractEffect(const char *action, const void *handle,
                                          OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
 {
@@ -1541,8 +1592,27 @@ static OfxStatus mainEntryInteractEffect(const char *action, const void *handle,
         OfxStatus st = actionDescribe(handle, 0);
         if (st != kOfxStatOK)
             return st;
+        OfxParamHandle gain = NULL;
+        OfxPropertySetHandle props = NULL;
+        if (g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "gain", &gain, &props) != kOfxStatOK)
+            return kOfxStatFailed;
+        propSetPointer(props, kOfxParamPropInteractV1, 0, (void *)gainControl);
+        g_propSuite->propSetDouble(props, kOfxParamPropInteractSizeAspect, 0, 2.);
+        g_propSuite->propSetDouble(props, kOfxParamPropInteractMinimumSize, 0, 40.);
+        g_propSuite->propSetInt(props, kOfxParamPropInteractPreferedSize, 0, 120);
+        g_propSuite->propSetInt(props, kOfxParamPropInteractPreferedSize, 1, 60);
+        if (g_paramSuite->paramDefine((OfxParamSetHandle)handle, kOfxParamTypeCustom, "shape", &props) != kOfxStatOK)
+            return kOfxStatFailed;
+        propSetString(props, kOfxParamPropDefault, 0, "square");
+        propSetPointer(props, kOfxParamPropInteractV1, 0, (void *)customControl);
+        g_propSuite->propSetDouble(props, kOfxParamPropInteractSizeAspect, 0, 0.);
         return propSetPointer(handle, kOfxImageEffectPluginPropOverlayInteractV2, 0,
                               (void *)mainEntryInteract);
+    }
+    if (strcmp(action, kOfxActionInstanceChanged) == 0) {
+        double t = 0.;
+        propGetDouble(inArgs, kOfxPropTime, 0, &t);
+        interact_record("control changed %g\n", t);
     }
     return mainEntry(action, handle, inArgs, outArgs);
 }
@@ -1683,7 +1753,7 @@ static void temporal_record(const char *stage, double a, double b)
     fclose(f);
 }
 
-static OfxStatus actionTemporalFramesNeeded(OfxPropertySetHandle inArgs,
+static OfxStatus actionTemporalFramesNeeded(const void *handle, OfxPropertySetHandle inArgs,
                                             OfxPropertySetHandle outArgs)
 {
     double time = 0.0;
@@ -1691,7 +1761,20 @@ static OfxStatus actionTemporalFramesNeeded(OfxPropertySetHandle inArgs,
     if (st != kOfxStatOK)
         return st;
     const double current = time;
-    const double range[2] = { current - 1.0, current + 1.0 };
+    OfxParamHandle mode = NULL;
+    char *value = NULL;
+    if (g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "sampling", &mode, NULL) != kOfxStatOK ||
+        g_paramSuite->paramGetValue(mode, &value) != kOfxStatOK || !value)
+        return kOfxStatFailed;
+    double radius = 1.0;
+    if (strcmp(value, "aspect") == 0) {
+        OfxImageClipHandle clip = NULL;
+        OfxPropertySetHandle props = NULL;
+        if (g_imageEffectSuite->clipGetHandle((OfxImageEffectHandle)handle, "Source", &clip, &props) != kOfxStatOK ||
+            propGetDouble(props, kOfxImagePropPixelAspectRatio, 0, &radius) != kOfxStatOK)
+            return kOfxStatFailed;
+    }
+    const double range[2] = { current - radius, current + radius };
     temporal_record("getFramesNeeded", range[0], range[1]);
     return propSetDoubleN(outArgs, "OfxImageClipPropFrameRange_Source", 2, range);
 }
@@ -1771,9 +1854,18 @@ static OfxStatus mainEntryTemporal(const char *action, const void *handle,
 {
     /* Opt in only in the context descriptor, leaving the root at its default. */
     if (strcmp(action, kOfxImageEffectActionDescribeInContext) == 0)
-        return describeFilter(handle, 0, 1);
+    {
+        OfxStatus st = describeFilter(handle, 0, 1);
+        OfxPropertySetHandle props = NULL;
+        if (st != kOfxStatOK)
+            return st;
+        st = g_paramSuite->paramDefine((OfxParamSetHandle)handle, kOfxParamTypeCustom, "sampling", &props);
+        if (st != kOfxStatOK)
+            return st;
+        return propSetString(props, kOfxParamPropDefault, 0, "unit");
+    }
     if (strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
-        return actionTemporalFramesNeeded(inArgs, outArgs);
+        return actionTemporalFramesNeeded(handle, inArgs, outArgs);
     if (strcmp(action, kOfxImageEffectActionRender) == 0)
         return actionRenderTemporal((OfxImageEffectHandle)handle, inArgs);
     return mainEntry(action, handle, inArgs, outArgs);
@@ -1916,6 +2008,8 @@ static OfxStatus mainEntryMetadata(const char *action, const void *handle,
     (void)inArgs;
     if (strcmp(action, kOfxActionDescribe) == 0 ||
         strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        /* Metadata tests intentionally mix square source frames and anamorphic projects. */
+        g_propSuite->propSetInt(handle, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 1);
         return actionDescribeMetadata(handle, transition);
     }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {

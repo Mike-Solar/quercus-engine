@@ -355,6 +355,26 @@ impl Image {
 		props
 	}
 
+	pub(crate) fn set_geometry(
+		&self,
+		par: f64,
+		scale: crate::instance::RenderScale,
+		rod: OfxRectD,
+	) {
+		self.props
+			.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
+		self.props.define(
+			"OfxImageEffectPropRenderScale",
+			vec![Value::Double(scale.x), Value::Double(scale.y)],
+		);
+		self.props.define(
+			K_IMAGE_PROP_ROD,
+			[rod.x1, rod.y1, rod.x2, rod.y2]
+				.map(|v| Value::Int(v as i32))
+				.to_vec(),
+		);
+	}
+
 	/// Pixel bounds (canonical coordinates; the Image keeps bounds and
 	/// ROD unified).
 	pub fn bounds(&self) -> OfxRectD {

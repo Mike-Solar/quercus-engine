@@ -374,6 +374,7 @@ pub fn render_frame(
 	let _lock =
 		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
+	inst.check_frame_order(job.time)?;
 	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
 }
@@ -427,6 +428,7 @@ pub(crate) fn frames_needed_for_job(
 			.find(|(name, t)| name == &clip.name && usable(t))
 			.map(|(_, t)| t);
 		clip.apply_metadata(metadata, input, time, rate);
+		prepare_aspect(clip, input, project);
 		if clip.name != "Output" {
 			clip.props.set_one(
 				crate::host::PROP_CLIP_CONNECTED,
@@ -452,6 +454,27 @@ pub(crate) fn frames_needed_for_job(
 		})
 		.collect())
 }
+fn prepare_aspect(
+	clip: &crate::clip::ClipInstance,
+	texture: Option<&Texture>,
+	project: quercus_render::eval::ProjectMetadata,
+) {
+	let par = match texture {
+		Some(Texture::Cpu(frame))
+			if clip.name != "Output"
+				&& frame.params.pixel_aspect_num > 0
+				&& frame.params.pixel_aspect_den > 0 =>
+		{
+			pixel_aspect(&frame.params)
+		}
+		_ => project.sanitized().pixel_aspect_ratio,
+	};
+	clip.props.set_one(
+		"OfxImagePropPixelAspectRatio",
+		crate::property::Value::Double(par),
+	);
+}
+
 pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
@@ -463,7 +486,10 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 			input.as_ref()
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
+		prepare_aspect(clip, texture, job.project);
 		if clip.name != "Output" {
+			// Only publish connection state before Begin. The guarded render
+			// scope owns the actual textures, including all temporal samples.
 			clip.props.set_one(
 				crate::host::PROP_CLIP_CONNECTED,
 				crate::property::Value::Int(i32::from(input.is_some())),
@@ -476,6 +502,78 @@ pub(crate) fn render_frame_locked(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	render_request_locked(inst, job, RenderScale { x: 1., y: 1. }, None)
+}
+
+/// Render a CPU proxy or tile. The destination is the full scaled raster.
+/// Inputs are full resolution. The optional window uses half-open pixel
+/// coordinates on the destination. Pixels outside it retain their values.
+/// Scale components must be in (0, 1]. Use outside an active sequence.
+pub fn render_frame_region(
+	inst: &Instance,
+	job: &RenderJob,
+	scale: RenderScale,
+	window: Option<OfxRectD>,
+) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	let _lock =
+		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
+	if !(scale.x > 0. && scale.x <= 1. && scale.y > 0. && scale.y <= 1.)
+		|| inst.sequence_mode().is_some()
+	{
+		return Err(crate::error::Error::Invalid);
+	}
+	let (w, h) = job.dst.size();
+	if !(w as f64 / scale.x).is_finite() || !(h as f64 / scale.y).is_finite() {
+		return Err(crate::error::Error::Invalid);
+	}
+	if window.is_some_and(|r| {
+		![r.x1, r.y1, r.x2, r.y2]
+			.iter()
+			.all(|v| v.is_finite() && v.fract() == 0.)
+			|| r.x1 < 0.
+			|| r.y1 < 0.
+			|| r.x2 > w as f64
+			|| r.y2 > h as f64
+			|| r.x2 <= r.x1
+			|| r.y2 <= r.y1
+	}) {
+		return Err(crate::error::Error::Invalid);
+	}
+	prepare_clips(inst, job);
+	render_request_locked(inst, job, scale, window)
+}
+
+fn render_request_locked(
+	inst: &Instance,
+	job: &RenderJob,
+	scale: RenderScale,
+	window: Option<OfxRectD>,
+) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	let (mut output, rois) = render_pixels_locked(inst, job, scale, window)?;
+	if let Texture::Cpu(frame) = &mut output {
+		let clip = inst
+			.clips
+			.iter()
+			.find(|c| c.name == "Output")
+			.ok_or(crate::error::Error::NotFound)?;
+		let ratio = quercus_core::Rational::from_double(clip.pixel_aspect());
+		if ratio.numerator() <= 0 || ratio.denominator() <= 0 {
+			return Err(crate::error::Error::Invalid);
+		}
+		frame.params.pixel_aspect_num = ratio.numerator() as i32;
+		frame.params.pixel_aspect_den = ratio.denominator() as i32;
+	}
+	Ok((output, rois))
+}
+
+fn render_pixels_locked(
+	inst: &Instance,
+	job: &RenderJob,
+	scale: RenderScale,
+	window: Option<OfxRectD>,
+) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	let spatial = window.is_some() || scale.x != 1. || scale.y != 1.;
 	use crate::error::Error;
 
 	// Cancel check must precede any plugin call (entry points are unloaded after shutdown).
@@ -504,7 +602,7 @@ pub(crate) fn render_frame_locked(
 	// destination texture has a valid GL name (= bridge can create a real GL
 	// texture for the destination frame ⟺ offscreen context available, [`crate::gl_bridge`]).
 	// Any unmet condition → fall back to CPU path (GL branch does the actual render below).
-	let mut use_opengl = should_use_opengl(inst, &job.renderer);
+	let mut use_opengl = !spatial && should_use_opengl(inst, &job.renderer);
 	let gl_available_for_fallback = use_opengl;
 	// `Host::global()` initializes and probes CUDA only once. These operations
 	// merely read the cached host property set on subsequent frames.
@@ -512,7 +610,7 @@ pub(crate) fn render_frame_locked(
 
 	// Read the current instance values on every frame: they may differ from the
 	// descriptor after describeInContext or a later instance-level update.
-	let mut cuda_requested = host_cuda.render && instance_supports_cuda(inst);
+	let mut cuda_requested = !spatial && host_cuda.render && instance_supports_cuda(inst);
 	// Match begin_sequence_locked's GL-over-CUDA precedence for direct,
 	// unbracketed renders. The selected backend must also select the depth.
 	if use_opengl {
@@ -550,15 +648,6 @@ pub(crate) fn render_frame_locked(
 	// value-type textures: assembly writes back to the copy and returns it (job.dst read-only).
 	let (dst_params, w, h) = read_dst(&job.dst)?;
 	let mut dst = job.dst.clone();
-	let par = pixel_aspect(&dst_params);
-	// RoI/RoD in canonical coordinates (pluginrenderer.cpp:1595-1603: x2 = width × PAR).
-	let region_of_interest = OfxRectD {
-		x1: 0.0,
-		y1: 0.0,
-		x2: w * par,
-		y2: h,
-	};
-
 	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
 	for clip in &inst.clips {
 		if clip.name == "Output" {
@@ -590,7 +679,26 @@ pub(crate) fn render_frame_locked(
 	inst.set_interactive(job.project.interactive || job.interactive);
 	apply_param_overrides(inst, &job.values);
 
-	notify_animated_params(inst, &job.animations, job.time)?;
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in &job.animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
+		}
+	}
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, job.time, scale) {
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
+	}
+	inst.check_frame_order(job.time)?;
 	inst.get_time_domain()?;
 
 	// Fetching an image outside the ranges requested here is an explicit error;
@@ -652,7 +760,53 @@ pub(crate) fn render_frame_locked(
 		.iter()
 		.find(|c| c.name == "Output")
 		.ok_or_else(|| Error::Failed("instance has no Output clip".into()))?;
-	output_clip.set_region_of_definition(region_of_interest, job.time);
+	let par = output_clip.pixel_aspect();
+	if !matches!(
+		inst.plugin
+			.descriptor
+			.props
+			.get("OfxImageEffectPropSupportsMultipleClipPARs", 0),
+		Some(crate::property::Value::Int(1))
+	) && inst.clips.iter().any(|c| {
+		c.name != "Output"
+			&& matches!(
+				c.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+				Some(crate::property::Value::Int(1))
+			)
+			&& (c.pixel_aspect() - par).abs() > 1e-9 * par
+	}) {
+		return Err(Error::Failed(
+			"OFX effect does not support mixed clip pixel aspect ratios".into(),
+		));
+	}
+	let full = OfxRectD {
+		x1: 0.,
+		y1: 0.,
+		x2: w,
+		y2: h,
+	};
+	let tile_enabled = !matches!(
+		inst.props.get(crate::host::PROP_SUPPORTS_TILES, 0),
+		Some(crate::property::Value::Int(0))
+	);
+	let requested = window.unwrap_or(full);
+	let render_window = if tile_enabled && output_clip.supports_tiles() {
+		requested
+	} else {
+		full
+	};
+	let canonical = |r: OfxRectD| OfxRectD {
+		x1: r.x1 * par / scale.x,
+		y1: r.y1 / scale.y,
+		x2: r.x2 * par / scale.x,
+		y2: r.y2 / scale.y,
+	};
+	let region_of_interest = canonical(render_window);
+	let rod = canonical(full);
+	if !rod.x2.is_finite() || !rod.y2.is_finite() || rod.x2 <= 0. || rod.y2 <= 0. {
+		return Err(Error::Invalid);
+	}
+	output_clip.set_region_of_definition(canonical(full), job.time);
 	output_clip.set_output_texture(Some(dst.clone()), job.time);
 
 	// 6. Input clips: RoD and format (pluginrenderer.cpp:1627-1665; depth per
@@ -661,8 +815,22 @@ pub(crate) fn render_frame_locked(
 		if clip.name == "Output" {
 			continue;
 		}
-		if pick_input(&clip.name, job).is_some_and(|t| usable(&t)) {
-			clip.set_region_of_definition(region_of_interest, job.time);
+		clip.effect_tiles
+			.store(tile_enabled, std::sync::atomic::Ordering::Relaxed);
+		if let Some(input) = pick_input(&clip.name, job).filter(usable) {
+			if !(input.size().0 as f64 * clip.pixel_aspect()).is_finite() {
+				return Err(Error::Invalid);
+			}
+			let (iw, ih) = input.size();
+			clip.set_region_of_definition(
+				OfxRectD {
+					x1: 0.,
+					y1: 0.,
+					x2: iw as f64 * clip.pixel_aspect(),
+					y2: ih as f64,
+				},
+				job.time,
+			);
 			clip.set_video_params(depth_format, 4);
 		}
 	}
@@ -671,29 +839,22 @@ pub(crate) fn render_frame_locked(
 	// on failure continue with the default full frame (C++ does the same for BadHandle; this pipeline
 	// supplies full-frame inputs, RoI is recorded only).
 	let rois = inst
-		.get_regions_of_interest(job.time, RenderScale { x: 1.0, y: 1.0 }, region_of_interest)
+		.get_regions_of_interest(job.time, scale, region_of_interest)
 		.unwrap_or_else(|_| inst.clips.iter().map(|_| region_of_interest).collect());
 
 	// 8. Output clip format (pluginrenderer.cpp:1686-1697; depth per negotiation).
 	output_clip.set_video_params(depth_format, components.channel_count() as i32);
 
-	// Render window (pixel coordinates; pluginrenderer.cpp:1699-1704).
-	let render_window = OfxRectD {
-		x1: 0.0,
-		y1: 0.0,
-		x2: w,
-		y2: h,
-	};
-
-	// 9. isIdentity short-circuit (ofxRendering "Identity Effects"): plugin declares
-	// this frame equivalent to some input clip → pass through that clip's frame at the pass-through time.
-	if let Some((t, clip_name)) = inst.is_identity(job.time)? {
-		passthrough(inst, &clip_name, t, &mut dst)?;
-		return Ok((dst, zip_rois(inst, &rois)));
+	// Ordered effects need every action, and spatial requests need the requested window.
+	if !spatial && !inst.ordered_sequence() && !inst.requires_order() {
+		if let Some((t, clip_name)) = inst.is_identity(job.time)? {
+			passthrough(inst, &clip_name, t, &mut dst)?;
+			return Ok((dst, zip_rois(inst, &rois)));
+		}
 	}
-
 	// Parameter overrides were applied before GetTimeDomain.
 
+	inst.check_frame_order(job.time)?;
 	// 11. render action.
 	let mut cuda_error = None;
 	if cuda_requested {
@@ -749,6 +910,9 @@ pub(crate) fn render_frame_locked(
 				)));
 			}
 		}
+		if inst.ordered_sequence() && cuda_error.is_some() {
+			return Err(cuda_error.unwrap());
+		}
 		if cuda_error.is_some() {
 			if let Err(transition_error) = transition_cuda_fallback(inst, gl_available_for_fallback)
 			{
@@ -779,6 +943,9 @@ pub(crate) fn render_frame_locked(
 			render_cpu_frame(
 				inst,
 				job.time,
+				scale,
+				par,
+				requested,
 				render_window,
 				depth,
 				components,
@@ -804,6 +971,9 @@ pub(crate) fn render_frame_locked(
 					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
 					Ok(false) => {}
 					Err(err) => {
+						if inst.ordered_sequence() {
+							return Err(err);
+						}
 						eprintln!("[ofx] GPU zero-copy render failed, falling back: {err}");
 					}
 				}
@@ -825,6 +995,9 @@ pub(crate) fn render_frame_locked(
 			) {
 				Ok(image) => write_output_frame(&mut dst, &image)?,
 				Err(gl_err) => {
+					if inst.ordered_sequence() {
+						return Err(gl_err);
+					}
 					if !allow_cpu_render {
 						return Err(Error::Failed(format!(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
@@ -837,6 +1010,9 @@ pub(crate) fn render_frame_locked(
 					render_cpu_frame(
 						inst,
 						job.time,
+						scale,
+						par,
+						requested,
 						render_window,
 						depth,
 						components,
@@ -952,6 +1128,9 @@ fn set_backend_formats(
 fn render_cpu_frame(
 	inst: &Instance,
 	time: f64,
+	scale: RenderScale,
+	par: f64,
+	requested: OfxRectD,
 	render_window: OfxRectD,
 	depth: crate::image::BitDepth,
 	components: crate::image::Components,
@@ -969,12 +1148,8 @@ fn render_cpu_frame(
 			y2: h,
 		},
 	));
-	inst.render_locked(
-		time,
-		RenderScale { x: 1.0, y: 1.0 },
-		render_window,
-		output.clone(),
-	)?;
+	output.set_geometry(par, scale, output.bounds());
+	inst.render_locked(time, scale, render_window, output.clone())?;
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() && depth == crate::image::BitDepth::Float {
 		let p = output.data.as_slice();
 		let dump: Vec<f32> = p
@@ -994,7 +1169,7 @@ fn render_cpu_frame(
 		f32_output = output.convert_depth(crate::image::BitDepth::Float);
 		&f32_output
 	};
-	write_output_frame(dst, output_f32)
+	write_output_window(dst, output_f32, requested)
 }
 
 fn prepare_cuda_output(
@@ -1022,6 +1197,12 @@ fn prepare_cuda_output(
 	let output = Arc::new(crate::image::CudaImage::allocate(
 		depth, components, bounds, raw_stream,
 	)?);
+	if let Some(clip) = inst.clips.iter().find(|c| c.name == "Output") {
+		output.props.set_one(
+			"OfxImagePropPixelAspectRatio",
+			crate::property::Value::Double(clip.pixel_aspect()),
+		);
+	}
 	Ok((output, stream))
 }
 
@@ -1576,6 +1757,14 @@ fn prop_double(props: &crate::property::PropertySet, name: &str, index: usize) -
 /// destination textures are written back through the backend upload
 /// (`Texture::Gpu` branch).
 pub(crate) fn write_output_frame(dst: &mut Texture, image: &Image) -> crate::error::Result<()> {
+	write_output_window(dst, image, image.bounds())
+}
+
+fn write_output_window(
+	dst: &mut Texture,
+	image: &Image,
+	window: OfxRectD,
+) -> crate::error::Result<()> {
 	use crate::error::Error;
 	// CPU texture: write in place; GPU texture: modify the downloaded frame then upload it back.
 	let mut frame = render::texture_get_frame(dst)?;
@@ -1592,18 +1781,39 @@ pub(crate) fn write_output_frame(dst: &mut Texture, image: &Image) -> crate::err
 			"image size does not match the output frame".into(),
 		));
 	}
-	let dst_ptr = frame.data_mut();
-	if dst_ptr.is_null() {
-		return Err(Error::Failed("output frame has no data".into()));
-	}
 	let row = frame.linesize_bytes();
-	let row = if row > 0 { row } else { tight };
-	let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst_ptr, row * h) };
+	let channels = image.components().channel_count();
+	if frame.channels != 4
+		|| row.checked_mul(h).is_none_or(|len| len > frame.data.len())
+		|| window.x2 > w as f64
+		|| window.y2 > h as f64
+	{
+		return Err(Error::Invalid);
+	}
 	let pixels = image.data.as_slice();
-	for y in 0..h {
-		let d = y * row;
-		let s = y * tight;
-		dst_bytes[d..d + tight].copy_from_slice(&pixels[s..s + tight]);
+	for y in window.y1 as usize..window.y2 as usize {
+		if channels == 4 {
+			let a = window.x1 as usize * 16;
+			let b = window.x2 as usize * 16;
+			frame.data[y * row + a..y * row + b]
+				.copy_from_slice(&pixels[y * tight + a..y * tight + b]);
+			continue;
+		}
+		for x in window.x1 as usize..window.x2 as usize {
+			let d = y * row + x * 16;
+			let s = y * tight + x * channels * 4;
+			let pixel = &mut frame.data[d..d + 16];
+			match channels {
+				3 => {
+					pixel[..12].copy_from_slice(&pixels[s..s + 12]);
+					pixel[12..].copy_from_slice(&1f32.to_le_bytes());
+				}
+				_ => {
+					pixel[..12].fill(0);
+					pixel[12..].copy_from_slice(&pixels[s..s + 4]);
+				}
+			}
+		}
 	}
 	match dst {
 		// Write back in place (value-type CPU texture: to_frame is a copy, must write back into the original).

@@ -291,6 +291,27 @@ fn host_honours_temporal_input_times() {
 	{
 		temporal_inputs.clear();
 	}
+	// A fresh worker must install both the custom parameter and per-input
+	// aspect before asking the plugin for temporal dependencies.
+	let mut wide_source = current.clone();
+	if let Texture::Cpu(frame) = &mut wide_source {
+		frame.params.pixel_aspect_num = 2;
+	}
+	let mut wide = probe.clone();
+	if let JobSpec::Plugin { values, inputs, .. } = &mut wide {
+		values.push((
+			"sampling".into(),
+			quercus_node::value::NodeValue::Binary(b"aspect".to_vec()),
+		));
+		let Texture::Cpu(frame) = &mut inputs[0].1 else {
+			panic!()
+		};
+		frame.params.pixel_aspect_num = 2;
+	}
+	assert_eq!(
+		client.plan(&wide, &wide_source).unwrap(),
+		vec![("Source".to_string(), vec![(28., 32.)])]
+	);
 	assert_eq!(
 		client.plan(&probe, &current).unwrap(),
 		vec![("Source".to_string(), vec![(29., 31.)])]
@@ -694,7 +715,7 @@ fn isolated_graph_adjustment_samples_both_sides_of_a_cut() {
 	let dir = bundle_parent("adjustment").unwrap();
 	let client = host(bin, &dir, Vec::new(), 1);
 	let project = quercus_node::project::Project::new();
-	let viewer = {
+	let (viewer, lower) = {
 		let mut guard = project.lock().unwrap();
 		let graph = &mut guard.graph;
 		let (core, mut lower) = TrackBehavior::create();
@@ -781,8 +802,15 @@ fn isolated_graph_adjustment_samples_both_sides_of_a_cut() {
 			.unwrap()
 			.track_lists
 			.push(list);
-		graph.add_node(core, seq)
+		(graph.add_node(core, seq), lower)
 	};
+	let angle =
+		eval::render_graph_track_frame(&project, viewer, lower, Rational::new(1, 1), (2, 2))
+			.unwrap();
+	assert_eq!(
+		first_pixel(&angle.to_frame().unwrap()),
+		[0.75, 0.75, 0.75, 1.]
+	);
 	assert!(crate::preview_video::montage::requires_graph_mode(
 		&project.lock().unwrap(),
 		viewer,
@@ -844,6 +872,10 @@ fn host_renders_source_free_generator_across_project_changes() {
 		};
 		let out = client.submit(&spec, &Texture::dummy()).unwrap();
 		assert_eq!((out.width, out.height), (2, 2));
+		assert_eq!(
+			out.params.pixel_aspect_num as f64 / out.params.pixel_aspect_den as f64,
+			par
+		);
 		assert_eq!(
 			first_pixel(&out),
 			[

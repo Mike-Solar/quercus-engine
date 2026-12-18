@@ -494,7 +494,8 @@ impl RenderEvalHooks {
 			memo.reserve_sample(
 				source,
 				at,
-				crate::ofxhost::texture_bytes(current) as u64,
+				(crate::ofxhost::texture_bytes(current) as u64)
+					.saturating_mul(crate::ofxhost::TEMPORAL_COPIES - 1),
 				crate::ofxhost::MAX_POOL_BYTES,
 			)
 			.map_err(|_| Error::NoMem)?;

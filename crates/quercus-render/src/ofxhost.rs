@@ -234,6 +234,10 @@ fn pool_layout(config: &OfxHostConfig, inputs: u32, bytes: usize) -> Result<(u32
 	Ok((slots, stride))
 }
 
+// Budget the memo, submitted job, host readback, shared slot, worker input,
+// render job and clip snapshot together. CPU Texture::clone copies pixels.
+pub(crate) const TEMPORAL_COPIES: u64 = 7;
+
 /// Preflight the complete request before evaluating any neighbor. In-process
 /// jobs also retain the source textures until the plugin finishes rendering.
 pub(crate) fn check_temporal_capacity(
@@ -259,7 +263,12 @@ pub(crate) fn check_temporal_capacity(
 		.unwrap_or(0);
 	if let Some(host) = client() {
 		pool_layout(&host.config, count, bytes)?;
-	} else if (count as u64).saturating_mul(bytes as u64) > MAX_POOL_BYTES {
+	}
+	if (count as u64)
+		.saturating_mul(bytes as u64)
+		.saturating_mul(TEMPORAL_COPIES)
+		> MAX_POOL_BYTES
+	{
 		return Err(Error::NoMem);
 	}
 	Ok(())
@@ -842,6 +851,7 @@ fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u3
 		ptr::copy_nonoverlapping(frame.data.as_ptr(), pool.slot_data(slot), bytes);
 		let meta = &mut *pool.meta(slot);
 		*meta = Default::default();
+		meta.set_ofx_aspect(frame.params.pixel_aspect_num, frame.params.pixel_aspect_den);
 		meta.width = frame.width;
 		meta.height = frame.height;
 		meta.format = PixelFormat::F32 as i32;
@@ -885,7 +895,8 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 			"OFX host output slot mismatch: expected {slot}, got {consumed}"
 		));
 	}
-	let meta = region.meta_copy(slot);
+	// SAFETY: the consumed slot is owned until release below.
+	let meta = unsafe { *pool.meta_const(slot) };
 	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
 		unsafe {
 			pool.release(slot);
@@ -899,6 +910,7 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 	}
 	let mut frame = Frame::new();
 	let mut pod = VideoParamsPod::default();
+	(pod.pixel_aspect_num, pod.pixel_aspect_den) = meta.ofx_aspect();
 	pod.width = meta.width;
 	pod.height = meta.height;
 	pod.format = PixelFormat::F32 as i32;

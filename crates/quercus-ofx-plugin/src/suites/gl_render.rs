@@ -481,12 +481,11 @@ unsafe extern "C" fn clip_load_texture(
 			return Ok(());
 		}
 
-		// Input clip: phase 2 only supports full frames (phase-1 constraint of fetch_image).
-		if !region.is_null() {
-			return Err(status::FAILED);
-		}
+		// SAFETY: a non-null region points to a canonical OFX rectangle for this call.
+		let request =
+			(!region.is_null()).then(|| unsafe { *region.cast::<crate::instance::OfxRectD>() });
 		let image = c
-			.fetch_image(crate::suites::seconds(time), scale, None)
+			.fetch_image(crate::suites::seconds(time), scale, request)
 			.map_err(|_| status::FAILED)?;
 		let components = image.components();
 		let premult = clip_string(
@@ -527,6 +526,12 @@ unsafe extern "C" fn clip_load_texture(
 			image.row_bytes() as i32,
 			gl_tex.unwrap_or(0),
 		);
+		rect_props(&props, crate::image::K_IMAGE_PROP_BOUNDS, image.bounds());
+		for index in 0..4 {
+			if let Some(v) = image.props.get(crate::image::K_IMAGE_PROP_ROD, index) {
+				let _ = props.set_at(crate::image::K_IMAGE_PROP_ROD, index, v);
+			}
+		}
 		let addr = register(Box::new(props), tex, false, gl_tex);
 		unsafe { *out = tag::make(addr as *const PropertySet, tag::PROPERTY_SET) };
 		Ok(())
@@ -566,13 +571,7 @@ fn image_height(image: &Image) -> f64 {
 /// PAR and is written verbatim into `OfxImagePropPixelAspectRatio` by
 /// [`make_texture_props`].
 fn clip_par(c: &ClipInstance) -> f64 {
-	c.props
-		.get("OfxImagePropPixelAspectRatio", 0)
-		.and_then(|v| match v {
-			Value::Double(d) => Some(d),
-			_ => None,
-		})
-		.unwrap_or(1.0)
+	c.pixel_aspect()
 }
 
 /// clipFreeTexture: releases a texture (for an input clip it drops the

@@ -803,6 +803,14 @@ pub fn set_input_undoable(
 	let nv = value
 		.to_node_value()
 		.ok_or(NodeBridgeError::InvalidValue(value.r#type))?;
+	set_standard_undoable(node, input, nv)
+}
+
+pub(crate) fn set_standard_undoable(
+	node: &NodeRef,
+	input: &str,
+	nv: quercus_node::value::NodeValue,
+) -> Result<UndoCommand, NodeBridgeError> {
 	// Validate the node and input exist + snapshot the old value (creation-time
 	// state; redo/undo replay from it; the declared type is not validated—stored
 	// as-is by POD kind, consistent with ops.rs).
@@ -814,6 +822,11 @@ pub fn set_input_undoable(
 			.ok_or(NodeBridgeError::StaleNode)?;
 		if entry.core.input_data_type(input).is_none() {
 			return Err(NodeBridgeError::UnknownInput(input.to_string()));
+		}
+		if matches!(nv, quercus_node::value::NodeValue::Binary(_))
+			&& entry.core.input_data_type(input) != Some(quercus_node::value::ValueType::Binary)
+		{
+			return Err(NodeBridgeError::NotStringInput(input.to_string()));
 		}
 		entry.core.standard_value(input, -1)
 	};
