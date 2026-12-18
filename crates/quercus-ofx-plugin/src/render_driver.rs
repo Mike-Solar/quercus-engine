@@ -87,6 +87,7 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Additional named inputs with sample times in seconds.
 	pub temporal_inputs: Vec<(String, f64, Texture)>,
 	/// Composition interval and original clip parameters.
 	pub metadata: quercus_render::eval::ClipMetadata,

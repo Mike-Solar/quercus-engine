@@ -67,6 +67,7 @@ pub trait RenderHooks {
 		node: NodeId,
 		row: &NodeValueRow,
 		table: &mut NodeValueTable,
+		_memo: &mut EvaluationMemo,
 	) {
 		let _ = graph;
 		self.resolve(node, row, table);
@@ -75,6 +76,37 @@ pub trait RenderHooks {
 	/// Cancel-check polled between nodes (C++ `IsCancelled`).
 	fn is_cancelled(&self) -> bool {
 		false
+	}
+}
+
+/// Per-output memo shared by ordinary and temporal upstream pulls.
+#[derive(Default)]
+pub struct EvaluationMemo {
+	tables: HashMap<(NodeId, Rational), NodeValueTable>,
+	pulls: usize,
+	depth: usize,
+}
+impl EvaluationMemo {
+	/// Evaluate an additional upstream sample within the current traversal.
+	pub fn sample(
+		&mut self,
+		graph: &Graph,
+		node: NodeId,
+		time: Rational,
+		hooks: &mut dyn RenderHooks,
+	) -> crate::error::Result<&NodeValueTable> {
+		use crate::error::Error;
+		if !self.tables.contains_key(&(node, time)) {
+			if self.pulls >= 256 || self.depth >= 32 {
+				return Err(Error::Failed("temporal evaluation limit exceeded".into()));
+			}
+			self.pulls += 1;
+			self.depth += 1;
+			let result = walk_dfs(graph, self, node, time, hooks);
+			self.depth -= 1;
+			result?;
+		}
+		self.tables.get(&(node, time)).ok_or(Error::NotFound)
 	}
 }
 
@@ -150,9 +182,10 @@ impl Traverser {
 
 		// Per-pass memo: (node, time) -> evaluated output table. A shared
 		// upstream evaluates once per requested time (C++ value_cache_).
-		let mut cache: HashMap<(NodeId, Rational), NodeValueTable> = HashMap::new();
+		let mut cache = EvaluationMemo::default();
 		walk_dfs(graph, &mut cache, request.root, request.time, hooks)?;
 		Ok(cache
+			.tables
 			.remove(&(request.root, request.time))
 			.unwrap_or_default())
 	}
@@ -220,7 +253,7 @@ impl Traverser {
 			.map(|(node, _)| *node)
 			.collect();
 
-		let mut cache: HashMap<(NodeId, Rational), NodeValueTable> = HashMap::new();
+		let mut cache = EvaluationMemo::default();
 		let mut done = 0usize;
 		while let Some(node) = ready.iter().next().copied() {
 			ready.remove(&node);
@@ -236,12 +269,12 @@ impl Traverser {
 			// `time` (a pull deeper down evaluated it out of order) — in
 			// that case it is not evaluated (and resolved) twice.
 			pull_adjusted_upstreams(graph, &mut cache, entry, node, time, hooks)?;
-			if !cache.contains_key(&(node, time)) {
-				let row = build_row(graph, &cache, entry, node, time);
+			if !cache.tables.contains_key(&(node, time)) {
+				let row = build_row(graph, &cache.tables, entry, node, time);
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
-				hooks.resolve_in_graph(graph, node, &row, &mut table);
-				cache.insert((node, time), table);
+				hooks.resolve_in_graph(graph, node, &row, &mut table, &mut cache);
+				cache.tables.insert((node, time), table);
 			}
 			for (to, _, _) in graph.output_connections(node) {
 				if !live.contains(&to) {
@@ -261,7 +294,7 @@ impl Traverser {
 			return Err(Error::Failed(format!("graph contains a cycle: {cycle:?}")));
 		}
 
-		let Some(table) = cache.remove(&(output, time)) else {
+		let Some(table) = cache.tables.remove(&(output, time)) else {
 			return Err(Error::Failed(
 				"graph output is not reachable from the graph input".to_string(),
 			));
@@ -321,7 +354,7 @@ impl Default for Traverser {
 /// Errors: `State` on cancellation.
 fn walk_dfs(
 	graph: &Graph,
-	cache: &mut HashMap<(NodeId, Rational), NodeValueTable>,
+	cache: &mut EvaluationMemo,
 	root: NodeId,
 	time: Rational,
 	hooks: &mut dyn RenderHooks,
@@ -337,7 +370,7 @@ fn walk_dfs(
 		}
 		match frame {
 			Frame::Enter(node, time) => {
-				if cache.contains_key(&(node, time)) {
+				if cache.tables.contains_key(&(node, time)) {
 					continue;
 				}
 				let Some(entry) = graph.get(node) else {
@@ -352,23 +385,23 @@ fn walk_dfs(
 						.unwrap_or(from);
 					let adjusted = adjusted_time(entry, &input, element, time);
 					let key = (from, adjusted);
-					if !cache.contains_key(&key) && queued.insert(key) {
+					if !cache.tables.contains_key(&key) && queued.insert(key) {
 						stack.push(Frame::Enter(from, adjusted));
 					}
 				}
 			}
 			Frame::Exit(node, time) => {
-				if cache.contains_key(&(node, time)) {
+				if cache.tables.contains_key(&(node, time)) {
 					continue;
 				}
 				let Some(entry) = graph.get(node) else {
 					continue;
 				};
-				let row = build_row(graph, cache, entry, node, time);
+				let row = build_row(graph, &cache.tables, entry, node, time);
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
-				hooks.resolve_in_graph(graph, node, &row, &mut table);
-				cache.insert((node, time), table);
+				hooks.resolve_in_graph(graph, node, &row, &mut table, cache);
+				cache.tables.insert((node, time), table);
 			}
 		}
 	}
@@ -384,7 +417,7 @@ fn walk_dfs(
 /// Errors: `State` on cancellation (propagated from the pull).
 fn pull_adjusted_upstreams(
 	graph: &Graph,
-	cache: &mut HashMap<(NodeId, Rational), NodeValueTable>,
+	cache: &mut EvaluationMemo,
 	entry: &crate::graph::NodeEntry,
 	node: NodeId,
 	time: Rational,
@@ -399,7 +432,7 @@ fn pull_adjusted_upstreams(
 		if adjusted == time || !graph.is_valid(from) {
 			continue;
 		}
-		if !cache.contains_key(&(from, adjusted)) {
+		if !cache.tables.contains_key(&(from, adjusted)) {
 			walk_dfs(graph, cache, from, adjusted, hooks)?;
 		}
 	}

@@ -200,7 +200,11 @@ impl RenderEvalHooks {
 		value: &mut NodeValue,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) {
 		/// Job-nesting recursion ceiling (defensive; real graphs nest a
 		/// generator job inside a merge job and stop there).
@@ -235,7 +239,11 @@ impl RenderEvalHooks {
 		job: &Job,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) -> Option<NodeValue> {
 		match job {
 			Job::FootageJob(payload) => self.process_footage_job_value(payload),
@@ -321,6 +329,7 @@ impl RenderEvalHooks {
 		inputs: &[(String, Texture)],
 		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
+		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) -> Result<Vec<(String, f64, Texture)>> {
 		let Some(planner) = plugin_frames_needed() else {
 			return Ok(Vec::new());
@@ -344,10 +353,8 @@ impl RenderEvalHooks {
 				if frames.contains_key(&key) {
 					continue;
 				}
-				let request =
-					quercus_node::traverser::EvalRequest::new(*source, Rational::from_double(time));
-				let table = quercus_node::traverser::Traverser::new()
-					.evaluate(graph, &request, self)
+				let table = memo
+					.sample(graph, *source, Rational::from_double(time), self)
 					.map_err(|error| Error::Failed(error.to_string()))?;
 				let Some(NodeValue::Texture(handle)) =
 					table.get(quercus_node::value::ValueType::Texture)
@@ -389,7 +396,11 @@ impl RenderEvalHooks {
 		payload: &PluginJobPayload,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) -> Option<NodeValue> {
 		let mut payload = payload.clone();
 		for value in payload.values.values_mut() {
@@ -425,10 +436,14 @@ impl RenderEvalHooks {
 		let src = effect_src
 			.or_else(|| inputs.first().map(|(_, t)| t.clone()))
 			.unwrap_or_else(Texture::dummy);
-		let metadata = ClipMetadata::for_graph(self.frame_rate, self.clip_interval, context);
+		let metadata = ClipMetadata::for_graph(
+			self.frame_rate,
+			self.clip_interval,
+			context.as_ref().map(|(g, n, _)| (*g, *n)),
+		);
 		let temporal_inputs = match context {
-			Some((graph, node)) => {
-				match self.expand_temporal_inputs(&payload, &metadata, &inputs, graph, node) {
+			Some((graph, node, memo)) => {
+				match self.expand_temporal_inputs(&payload, &metadata, &inputs, graph, node, memo) {
 					Ok(frames) => frames,
 					Err(error) => {
 						eprintln!("temporal input evaluation failed: {error:#}");

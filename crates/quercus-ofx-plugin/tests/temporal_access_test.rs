@@ -125,6 +125,7 @@ fn previous_and_next_frames_render_and_release_repeatedly() {
 	});
 }
 
+static PULLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 struct TimeSource;
 
 impl NodeBehavior for TimeSource {
@@ -147,6 +148,7 @@ impl NodeBehavior for TimeSource {
 		time: Rational,
 		table: &mut NodeValueTable,
 	) {
+		PULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let seconds = time.to_f64();
 		let level = 0.5 + ((seconds - 1.0) * 30.0 * 0.25) as f32;
 		table.push(
@@ -211,6 +213,40 @@ fn graph_evaluates_requested_upstream_times() {
 		let log = fs::read_to_string(&marker).unwrap();
 		assert!(log.contains("getFramesNeeded 29 31"));
 		assert!(log.contains("render 0.25 0.75"));
+		// Two stacked filters need five unique source samples, not nine.
+		let second = {
+			let mut guard = project.lock().unwrap();
+			let graph = &mut guard.graph;
+			let mut core = NodeCore::new();
+			core.add_input(Input::new("Source", ValueType::Texture, NodeValue::None));
+			core.effect_input = "Source".into();
+			let second = graph.add_node(
+				core,
+				Box::new(PluginNode::new(
+					PluginInstanceHandle(instance_id),
+					"Temporal".into(),
+					TEMPORAL_PLUGIN.into(),
+					String::new(),
+					"Filter".into(),
+				)),
+			);
+			graph.connect(root, second, "Source", -1).unwrap();
+			second
+		};
+		PULLS.store(0, std::sync::atomic::Ordering::Relaxed);
+		let stacked = quercus_node::traverser::Traverser::new()
+			.evaluate(
+				&project.lock().unwrap().graph,
+				&quercus_node::traverser::EvalRequest::new(second, Rational::new(1, 1)),
+				&mut hooks,
+			)
+			.unwrap();
+		assert_eq!(PULLS.load(std::sync::atomic::Ordering::Relaxed), 5);
+		let NodeValue::Texture(handle) = stacked.get(ValueType::Texture).unwrap() else {
+			panic!("missing stacked output")
+		};
+		let output = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }.unwrap();
+		assert_eq!(first_pixel(output), [0.75, 0.75, 0.75, 1.]);
 		node_factory::unregister_instance(instance_id);
 		Host::global().shutdown();
 		unsafe { env::remove_var(MARKER_ENV) };

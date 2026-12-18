@@ -164,7 +164,7 @@ Graph jobs carry the block interval in seconds and source metadata from unambigu
 ### 5.2 Time and space
 
 - `clipGetImage(time, region)` looks up `time` in the job's time-keyed cache and returns `kOfxStatFailed` when it is absent. Valid CPU region requests receive the full frame.
-- Graph jobs and local footage stacks can plan upstream samples. Worker-only montage and adjustment stacks lack an upstream planner. Missing samples fail explicitly. Each clip request is capped at 256 samples.
+- Graph jobs reuse upstream samples within a traversal. Montage clips and adjustment layers replay the lower stack at requested times. Isolated montage jobs ask the worker for ranges before dispatching frames. Missing samples fail explicitly. Each clip request is capped at 256 samples. Graph traversal also limits additional upstream pulls to 256 and nested temporal depth to 32.
 - Input images are always allocated at `0,0..width,height` (`src/clip.rs:292-300`); project offsets and negative bounds are not represented.
 - The region of definition is stored in a single slot per clip; `set_region_of_definition` ignores its `time` argument (`src/clip.rs:162-173`), so time-varying RoDs collapse to the last write.
 - `set_input_frames` replaces the clip's snapshot for each render job; the render guard releases all time-keyed input textures on every exit path.

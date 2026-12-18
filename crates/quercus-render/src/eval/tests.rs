@@ -2869,7 +2869,15 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 	// Opacity-only: the fast in-place scale.
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(0, 2, 0, vec![opacity_effect(true, 0.5)]);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	let px = read_f32_px(&dst, stride, 0, 0);
 	assert!((px[0] - 0.4).abs() < 1e-6, "{px:?}");
 	assert!((px[3] - 0.5).abs() < 1e-6, "{px:?}");
@@ -2889,14 +2897,30 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 			unknown_effect("com.example.eval-unknown"),
 		],
 	);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	assert_eq!(read_f32_px(&dst, stride, 0, 0), [0.8, 0.4, 0.2, 1.0]);
 	set_plugin_instance_factory(None);
 
 	// A span that does not cover the time is inert.
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(5, 6, 0, vec![opacity_effect(true, 0.5)]);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	assert_eq!(read_f32_px(&dst, stride, 0, 0), [0.8, 0.4, 0.2, 1.0]);
 }
 
@@ -4707,12 +4731,12 @@ fn adjustment_span_degenerate_geometry_is_inert() {
 
 	// w == 0: the staging frame cannot be generated.
 	let mut dst = vec![0xABu8; 16];
-	apply_adjustment_span(&mut dst, 16, 0, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(&mut dst, 16, 0, 1, &span, Rational::new(0, 1), None);
 	assert!(dst.iter().all(|&b| b == 0xAB), "zero width is inert");
 
 	// The destination is shorter than the staged frame geometry.
 	let mut dst = vec![0xCDu8; 8];
-	apply_adjustment_span(&mut dst, 8, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(&mut dst, 8, 2, 1, &span, Rational::new(0, 1), None);
 	assert!(dst.iter().all(|&b| b == 0xCD), "a short buffer is inert");
 }
 
@@ -4781,10 +4805,22 @@ fn montage_plans_neighbors_from_media_time() {
 	params.montage[0].effects[0].metadata.frame_rate = 10.;
 	let mut dst = vec![0; 16 * 16 * 16];
 	let result = render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
+	let effects = std::mem::take(&mut params.montage[0].effects);
+	let clip_seen = observed.swap(false, std::sync::atomic::Ordering::Relaxed);
+	params.adjustments.push(crate::ticket::AdjustmentSpan {
+		track_index: 1,
+		in_time: Rational::new(0, 1),
+		out_time: Rational::new(1, 1),
+		effects,
+	});
+	let adjustment_result =
+		render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
 	set_plugin_frames_needed(None);
 	set_plugin_executor(None);
 	set_plugin_instance_factory(None);
 	let _ = std::fs::remove_file(path);
 	result.unwrap();
+	adjustment_result.unwrap();
+	assert!(clip_seen);
 	assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
 }

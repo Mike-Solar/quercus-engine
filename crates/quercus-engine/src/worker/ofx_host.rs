@@ -373,6 +373,10 @@ fn write_output_frame(pool: &FrameSlotPool, frame: &Frame) -> Result<i32, String
 /// missing factory or executor, an unknown plugin, a render/readback failure or a
 /// full output pool.
 fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
+	let plan = msg
+		.get("plan_only")
+		.and_then(|v| v.as_bool())
+		.unwrap_or(false);
 	let job: OfxJobMsg = match serde_json::from_value(msg) {
 		Ok(job) => job,
 		Err(err) => return error_message(&format!("invalid ofx_job: {err}"), None),
@@ -427,6 +431,48 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			job.type_id
 		));
 	};
+	if plan {
+		let Some(planner) = eval::plugin_frames_needed() else {
+			return fail("no temporal planner installed".into());
+		};
+		let name = if job.effect_input_id.is_empty() {
+			"Source".to_string()
+		} else {
+			job.effect_input_id.clone()
+		};
+		if !src.is_dummy() && !inputs.iter().any(|(clip, _)| clip == &name) {
+			inputs.push((name.clone(), src));
+		}
+		let payload = quercus_node::nodes::plugin::PluginJobPayload {
+			instance: quercus_node::nodes::plugin::PluginInstanceHandle(instance),
+			type_id: job.type_id.clone(),
+			time: quercus_core::Rational::from_double(job.time),
+			effect_input_id: name,
+			values: job
+				.values
+				.iter()
+				.map(|p| (p.input.clone(), p.value.to_node_value()))
+				.collect(),
+			animations: job
+				.animations
+				.iter()
+				.map(crate::worker::ipc::WireEffectAnimation::to_track)
+				.collect(),
+		};
+		return match planner(&payload, &job.metadata, &inputs) {
+			Ok(ranges) => {
+				let mut reply = OfxResultMsg {
+					job: job.job,
+					slot: -1,
+					error: String::new(),
+				}
+				.to_json();
+				reply["frames_needed"] = serde_json::json!(ranges);
+				reply
+			}
+			Err(err) => fail(err.to_string()),
+		};
+	}
 	let Some(executor) = eval::plugin_executor() else {
 		return fail("no plugin executor installed in the OFX host".to_string());
 	};

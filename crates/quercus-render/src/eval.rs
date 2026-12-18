@@ -164,6 +164,7 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
+		/// Additional named inputs with sample times in seconds.
 		temporal_inputs: Vec<(String, f64, Texture)>,
 		/// Clip timing and original media formats before OFX negotiation.
 		metadata: ClipMetadata,
@@ -480,6 +481,7 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		node: quercus_node::id::NodeId,
 		_row: &NodeValueRow,
 		table: &mut NodeValueTable,
+		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) {
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
@@ -487,7 +489,7 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
-			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node)));
+			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node, &mut *memo)));
 		}
 	}
 }
@@ -2546,7 +2548,7 @@ fn render_montage_frame_gpu(
 					acc_owned = false;
 					initialized = true;
 				}
-				current = apply_effect_list(current, &span.effects, time);
+				current = apply_adjustment_effects(current, span, time, params, &mut 256, 0);
 			}
 		}
 		if time < clip.in_time || time >= clip.out_time {
@@ -2583,7 +2585,7 @@ fn render_montage_frame_gpu(
 				acc_owned = false;
 				initialized = true;
 			}
-			current = apply_effect_list(current, &span.effects, time);
+			current = apply_adjustment_effects(current, span, time, params, &mut 256, 0);
 		}
 	}
 	if !initialized {
@@ -2703,6 +2705,18 @@ pub fn render_montage_frame_into(
 	dst: &mut [u8],
 	dst_stride: i32,
 ) -> Result<()> {
+	render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0)
+}
+
+fn render_montage_sample(
+	time: Rational,
+	params: &crate::ticket::VideoTicketParams,
+	size: (i32, i32),
+	dst: &mut [u8],
+	dst_stride: i32,
+	budget: &mut usize,
+	depth: usize,
+) -> Result<()> {
 	let (w, h) = size;
 	let need = (h as usize).saturating_mul(dst_stride as usize);
 	if w <= 0 || h <= 0 || dst.len() < need {
@@ -2717,7 +2731,15 @@ pub fn render_montage_frame_into(
 		// so far grades the accumulated frame before this clip lands.
 		while spans.peek().is_some_and(|span| span.track_index <= index) {
 			let span = spans.next().expect("peeked");
-			apply_adjustment_span(dst, dst_stride, w, h, span, time);
+			apply_adjustment_span(
+				dst,
+				dst_stride,
+				w,
+				h,
+				span,
+				time,
+				Some((params, budget, depth)),
+			);
 		}
 		if time < clip.in_time || time >= clip.out_time {
 			continue;
@@ -2759,7 +2781,15 @@ pub fn render_montage_frame_into(
 	// Layers above every clip (their boundary is the montage end): they
 	// grade the final composite.
 	for span in spans {
-		apply_adjustment_span(dst, dst_stride, w, h, span, time);
+		apply_adjustment_span(
+			dst,
+			dst_stride,
+			w,
+			h,
+			span,
+			time,
+			Some((params, budget, depth)),
+		);
 	}
 	Ok(())
 }
@@ -2787,6 +2817,7 @@ fn apply_adjustment_span(
 	h: i32,
 	span: &crate::ticket::AdjustmentSpan,
 	time: Rational,
+	context: Option<(&crate::ticket::VideoTicketParams, &mut usize, usize)>,
 ) {
 	// Spans are baked for the ticket's own time; one that does not cover
 	// it (a stale or foreign list) is inert, matching the graph path's
@@ -2834,7 +2865,13 @@ fn apply_adjustment_span(
 	) {
 		return;
 	}
-	let tex = apply_effect_list(Texture::wrap_frame(frame), &span.effects, time);
+	let src = Texture::wrap_frame(frame);
+	let tex = match context {
+		Some((params, budget, depth)) => {
+			apply_adjustment_effects(src, span, time, params, budget, depth)
+		}
+		None => apply_effect_list(src, &span.effects, time),
+	};
 	if let Texture::Cpu(out) = &tex {
 		copy_rows(
 			dst,
@@ -3082,6 +3119,47 @@ fn apply_clip_prefix(
 	src
 }
 
+// Reconstruct the lower composite at the requested time. Exclude later
+// spans and the requesting effect itself, even at a shared track boundary.
+fn apply_adjustment_effects(
+	mut src: Texture,
+	span: &crate::ticket::AdjustmentSpan,
+	time: Rational,
+	params: &crate::ticket::VideoTicketParams,
+	budget: &mut usize,
+	depth: usize,
+) -> Texture {
+	let Some(index) = params
+		.adjustments
+		.iter()
+		.position(|s| std::ptr::eq(s, span))
+	else {
+		return src;
+	};
+	for (fx, effect) in span.effects.iter().enumerate() {
+		if !effect.enabled {
+			continue;
+		}
+		let size = src.size();
+		let mut sample = |at: Rational| -> Result<Texture> {
+			if depth >= 32 {
+				return Err(Error::Invalid);
+			}
+			*budget = budget.checked_sub(1).ok_or(Error::Invalid)?;
+			let mut lower = params.clone();
+			lower.montage.truncate(span.track_index);
+			lower.adjustments.truncate(index + 1);
+			lower.adjustments[index].effects.truncate(fx);
+			let mut frame = generate_frame(at, size, PixelFormat::F32)?;
+			let stride = frame.linesize_bytes() as i32;
+			render_montage_sample(at, &lower, size, &mut frame.data, stride, budget, depth + 1)?;
+			Ok(Texture::wrap_frame(frame))
+		};
+		src = apply_effect_with_source(src, effect, time, Some(&mut sample));
+	}
+	src
+}
+
 /// Run an effect stack (source-first) over `src`; the clip stacks and the
 /// adjustment-layer stacks share this evaluator.
 fn apply_effect_list(
@@ -3266,62 +3344,73 @@ fn apply_effect_with_source(
 		instance
 	};
 	// Never load a worker-only plug-in in the parent for planning.
-	let mut temporal_inputs = Vec::new();
-	if instance != 0 {
-		if let (Some(planner), Some(sample)) = (plugin_frames_needed(), source) {
-			let name = effect
-				.effect_input_id
-				.clone()
-				.unwrap_or_else(|| "Source".into());
-			let payload = PluginJobPayload {
-				instance: quercus_node::nodes::plugin::PluginInstanceHandle(instance),
-				type_id: effect.type_id.clone(),
-				time,
-				effect_input_id: name.clone(),
-				values: effect.params.iter().cloned().collect(),
-				animations: Vec::new(),
-			};
-			let plan = || -> Result<Vec<f64>> {
-				let requests = planner(&payload, &effect.metadata, &[(name.clone(), src.clone())])?;
-				temporal_samples(
-					requests
-						.into_iter()
-						.filter(|(clip, _)| clip == &name)
-						.flat_map(|(_, ranges)| ranges),
-				)
-			};
-			let rate = effect.metadata.frame_rate;
-			let result = plan().and_then(|frames| {
-				for frame in frames {
-					if (frame - time.to_f64() * rate).abs() < 1e-9 {
-						continue;
-					}
-					let seconds = frame / rate;
-					temporal_inputs.push((
-						name.clone(),
-						seconds,
-						sample(Rational::from_double(seconds))?,
-					));
-				}
-				Ok(())
-			});
-			if let Err(err) = result {
-				eprintln!("montage frame request failed: {err}");
-				return purple_frame(time, src.size());
-			}
-		}
-	}
-	let spec = JobSpec::Plugin {
+	let mut spec = JobSpec::Plugin {
 		instance,
 		type_id: effect.type_id.clone(),
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
-		temporal_inputs,
+		temporal_inputs: Vec::new(),
 		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
 	};
+	let mut temporal_inputs = Vec::new();
+	if let Some(sample) = source {
+		let name = effect
+			.effect_input_id
+			.clone()
+			.unwrap_or_else(|| "Source".into());
+		let payload = PluginJobPayload {
+			instance: quercus_node::nodes::plugin::PluginInstanceHandle(instance),
+			type_id: effect.type_id.clone(),
+			time,
+			effect_input_id: name.clone(),
+			values: effect.params.iter().cloned().collect(),
+			animations: Vec::new(),
+		};
+		let plan = || -> Result<Vec<f64>> {
+			let requests = if let Some(host) = crate::ofxhost::client() {
+				host.plan(&spec, &src)?
+			} else if let Some(planner) = plugin_frames_needed() {
+				planner(&payload, &effect.metadata, &[(name.clone(), src.clone())])?
+			} else {
+				return Ok(Vec::new());
+			};
+			temporal_samples(
+				requests
+					.into_iter()
+					.filter(|(clip, _)| clip == &name)
+					.flat_map(|(_, ranges)| ranges),
+			)
+		};
+		let rate = effect.metadata.frame_rate;
+		let result = plan().and_then(|frames| {
+			for frame in frames {
+				if (frame - time.to_f64() * rate).abs() < 1e-9 {
+					continue;
+				}
+				let seconds = frame / rate;
+				temporal_inputs.push((
+					name.clone(),
+					seconds,
+					sample(Rational::from_double(seconds))?,
+				));
+			}
+			Ok(())
+		});
+		if let Err(err) = result {
+			eprintln!("montage frame request failed: {err}");
+			return purple_frame(time, src.size());
+		}
+	}
+	if let JobSpec::Plugin {
+		temporal_inputs: frames,
+		..
+	} = &mut spec
+	{
+		*frames = temporal_inputs;
+	}
 	let size = src.size();
 	match RenderEvalHooks::new().process_plugin_job(src, &spec) {
 		Ok(texture) => texture,

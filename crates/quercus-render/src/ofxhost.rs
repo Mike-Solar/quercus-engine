@@ -141,8 +141,15 @@ struct HostInner {
 	restarts: u64,
 }
 
+/// Inclusive frame ranges requested per input clip.
+pub type FrameRequests = Vec<(String, Vec<(f64, f64)>)>;
+enum HostReply {
+	Rendered(Frame),
+	Planned(FrameRequests),
+}
+
 struct WaitState {
-	results: HashMap<u64, result::Result<Frame, String>>,
+	results: HashMap<u64, result::Result<HostReply, String>>,
 	dead: bool,
 }
 
@@ -251,11 +258,26 @@ impl OfxHost {
 	/// Transparently re-posts the job across host crashes until the
 	/// crash budget is exhausted.
 	pub fn submit(&self, spec: &JobSpec, src: &Texture) -> Result<Frame> {
+		match self.request(spec, src, false)? {
+			HostReply::Rendered(frame) => Ok(frame),
+			_ => Err(Error::Invalid),
+		}
+	}
+
+	/// Query the isolated instance without loading its plug-in in the parent.
+	pub fn plan(&self, spec: &JobSpec, src: &Texture) -> Result<FrameRequests> {
+		match self.request(spec, src, true)? {
+			HostReply::Planned(ranges) => Ok(ranges),
+			_ => Err(Error::Invalid),
+		}
+	}
+
+	fn request(&self, spec: &JobSpec, src: &Texture, plan: bool) -> Result<HostReply> {
 		let _submit = lock(&self.submit_lock);
 		let frames = Self::read_job_frames(spec, src)?;
 		let job = self.next_job.fetch_add(1, Ordering::Relaxed);
 		loop {
-			match self.attempt(job, &frames) {
+			match self.attempt(job, &frames, plan) {
 				Ok(frame) => {
 					lock(&self.inner).consecutive_failures = 0;
 					return Ok(frame);
@@ -319,7 +341,12 @@ impl OfxHost {
 	/// [`SubmitError::Failed`] for a permanently dead host, an unwritable input
 	/// or a failed result; [`SubmitError::Died`] when no host/pool/stdin is
 	/// available, the stdin write fails, or the host exits while waiting.
-	fn attempt(&self, job: u64, frames: &HostJobFrames) -> result::Result<Frame, SubmitError> {
+	fn attempt(
+		&self,
+		job: u64,
+		frames: &HostJobFrames,
+		plan: bool,
+	) -> result::Result<HostReply, SubmitError> {
 		let mut inner = lock(&self.inner);
 		if inner.permanently_dead {
 			return Err(SubmitError::Failed(
@@ -380,7 +407,11 @@ impl OfxHost {
 			animations: frames.animations.clone(),
 			src_slot,
 		};
-		if let Err(err) = write_message(stdin, &msg.to_json()).and_then(|_| stdin.flush()) {
+		let mut request = msg.to_json();
+		if plan {
+			request["plan_only"] = true.into();
+		}
+		if let Err(err) = write_message(stdin, &request).and_then(|_| stdin.flush()) {
 			return Err(SubmitError::Died(format!("OFX host stdin: {err}")));
 		}
 		drop(inner);
@@ -760,9 +791,14 @@ fn spawn_reader(
 				};
 				match value.get("type").and_then(|t| t.as_str()) {
 					Some(TYPE_OFX_RESULT) => {
+						let ranges = value.get("frames_needed").cloned();
 						let msg: OfxResultMsg = serde_json::from_value(value).unwrap_or_default();
-						let result = if msg.slot >= 0 {
-							read_output_frame(&output, msg.slot as u32)
+						let result = if let Some(ranges) = ranges {
+							serde_json::from_value(ranges)
+								.map(HostReply::Planned)
+								.map_err(|e| e.to_string())
+						} else if msg.slot >= 0 {
+							read_output_frame(&output, msg.slot as u32).map(HostReply::Rendered)
 						} else {
 							Err(msg.error)
 						};
@@ -909,7 +945,7 @@ mod tests {
 		assert!(!wait.dead);
 		// A result wakes a waiter.
 		let frame = Frame::dummy();
-		wait.results.insert(7, Ok(frame));
+		wait.results.insert(7, Ok(HostReply::Rendered(frame)));
 		let (guard, _) = cv
 			.wait_timeout(wait, std::time::Duration::from_millis(10))
 			.unwrap();

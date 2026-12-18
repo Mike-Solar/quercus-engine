@@ -186,6 +186,17 @@ fn host_honours_temporal_input_times() {
 		values: Vec::new(),
 		animations: Vec::new(),
 	};
+	let mut probe = spec.clone();
+	if let JobSpec::Plugin {
+		temporal_inputs, ..
+	} = &mut probe
+	{
+		temporal_inputs.clear();
+	}
+	assert_eq!(
+		client.plan(&probe, &current).unwrap(),
+		vec![("Source".to_string(), vec![(23., 25.)])]
+	);
 	let output = client
 		.submit(&spec, &current)
 		.expect("worker renders previous and next input frames");
