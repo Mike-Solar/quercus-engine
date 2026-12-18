@@ -996,6 +996,18 @@ impl RenderTask {
 				t = t + timebase;
 			}
 		}
+		// Ordered frames stay on this task thread. Independent spans still
+		// submit parallel tickets through the configured worker pool.
+		let plan = quercus_ofx_plugin::ordered::Plan::scan(
+			&self.viewer.0.lock().unwrap_or_else(|e| e.into_inner()),
+			self.viewer.1,
+			None,
+		);
+		let ordered = quercus_ofx_plugin::ordered::Run::new(
+			plan,
+			self.export_range.out(),
+			task.cancel_atom.clone(),
+		);
 		let video_end = self.video_end.unwrap_or(self.export_range.out());
 		let live_frames = frame_times.iter().take_while(|t| **t < video_end).count();
 		self.total_frames = frame_times.len() as i64;
@@ -1078,6 +1090,13 @@ impl RenderTask {
 		// `in_flight.len() - consumed` is the live window.
 		let mut in_flight: Vec<TicketId> = Vec::new();
 		let mut consumed = 0usize;
+		let release_unused = |ticket: TicketResult| {
+			if let Ok(TicketPayload::ShmFrame(frame)) = ticket {
+				if let Some(m) = manager::RenderManager::global() {
+					m.release_frame(&frame);
+				}
+			}
+		};
 		// Next frame timestamp to submit and next delivery slot.
 		let mut next_frame_index = 0usize;
 		let mut next_slot = 0usize;
@@ -1105,6 +1124,10 @@ impl RenderTask {
 		// Start the initial frame window.
 		if result.is_ok() {
 			while in_flight.len() < window && next_frame_index < live_frames {
+				if ordered.contains(frame_times[next_frame_index]) {
+					next_frame_index += 1;
+					continue;
+				}
 				if let Err(e) = self.start_video_ticket(
 					&arena,
 					frame_times[next_frame_index],
@@ -1128,6 +1151,7 @@ impl RenderTask {
 						pending.insert(slot_index, (id, ticket_result));
 					}
 					None => {
+						release_unused(ticket_result);
 						result = Err(Error::Failed(
 							"Render ticket reported an unexpected timestamp".to_string(),
 						));
@@ -1141,6 +1165,49 @@ impl RenderTask {
 
 			// Deliver contiguous results in the observable (timestamp) order.
 			while next_slot < total_slots {
+				let slot = &slots[next_slot];
+				if slot.kind == TICKET_VIDEO && ordered.contains(slot.time) {
+					let size = self
+						.force_size()
+						.or_else(|| self.video_params.as_ref().map(|v| (v.width, v.height)))
+						.unwrap_or_default();
+					let frame = ordered.frame(slot.time, || {
+						eval::render_graph_frame_with_interactive(
+							&self.viewer.0,
+							self.viewer.1,
+							slot.time,
+							size,
+							PixelFormat::F32,
+							false,
+						)
+					});
+					match frame {
+						Ok(texture) if !task.is_cancelled() => {
+							if let Err(e) = behavior.frame_downloaded(task, &texture) {
+								result = Err(e);
+								break;
+							}
+							if self.native_progress_signalling {
+								progress_counter += 1.;
+								task.emit_progress(progress_counter / total_length);
+							}
+						}
+						_ if task.is_cancelled() => {
+							result = Err(Error::Cancelled);
+							break;
+						}
+						Err(e) => {
+							result = Err(Error::Failed(e.to_string()));
+							break;
+						}
+						_ => {
+							result = Err(Error::Cancelled);
+							break;
+						}
+					}
+					next_slot += 1;
+					continue;
+				}
 				if slots[next_slot].kind == TICKET_BLACK {
 					match self.black_texture(slots[next_slot].time) {
 						Some(texture) => {
@@ -1220,12 +1287,12 @@ impl RenderTask {
 							// the encoder needs an owned F32 buffer), then
 							// release the slot.
 							let texture = shm_frame_to_texture(&frame);
+							if let Some(m) = manager::RenderManager::global() {
+								m.release_frame(&frame);
+							}
 							if let Err(e) = behavior.frame_downloaded(task, &texture) {
 								result = Err(e);
 								break;
-							}
-							if let Some(m) = manager::RenderManager::global() {
-								m.release_frame(&frame);
 							}
 							if self.native_progress_signalling {
 								progress_counter += 1.0;
@@ -1255,6 +1322,10 @@ impl RenderTask {
 			while in_flight.len().saturating_sub(consumed) < window
 				&& next_frame_index < live_frames
 			{
+				if ordered.contains(frame_times[next_frame_index]) {
+					next_frame_index += 1;
+					continue;
+				}
 				if let Err(e) = self.start_video_ticket(
 					&arena,
 					frame_times[next_frame_index],
@@ -1318,6 +1389,11 @@ impl RenderTask {
 			result = Err(Error::Cancelled);
 		}
 
+		if let Err(e) = ordered.finish() {
+			if result.is_ok() {
+				result = Err(Error::Failed(e.to_string()))
+			}
+		}
 		// Tear down. On cancellation or error, cancel and wait every ticket
 		// still in flight (the C++ abort path), so their completions still
 		// fire exactly once. Then wait until every callback has returned
@@ -1326,10 +1402,17 @@ impl RenderTask {
 		if result.is_err() || task.is_cancelled() {
 			for &id in &in_flight {
 				arena.cancel(id);
-				let _ = arena.wait(id);
+				// wait_idle below pumps pending process completions.
 			}
 		}
 		dispatch_ref.wait_idle(&pump);
+		// Ordered rendering can fail while later worker tickets already own slots.
+		for (_, ticket) in pending.into_values() {
+			release_unused(ticket);
+		}
+		while let Some((_, ticket)) = dispatch_ref.pop_finished() {
+			release_unused(ticket);
+		}
 		unsafe {
 			drop(Box::from_raw(dispatch));
 		}

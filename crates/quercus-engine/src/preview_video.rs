@@ -570,6 +570,7 @@ fn frame_from_shared(
 /// Renders through an existing manager or the inline evaluator and returns an
 /// owned frame. Shared-memory slots are copied and released before returning.
 pub(crate) fn render_video(
+	cancel: std::sync::Arc<quercus_core::cancelatom::CancelAtom>,
 	project: std::sync::Arc<std::sync::Mutex<Project>>,
 	viewer: NodeId,
 	track: Option<NodeId>,
@@ -596,6 +597,48 @@ pub(crate) fn render_video(
 			(width, height)
 		}
 	};
+	// Independent worker tickets cannot retain ordered OFX state. Replay a
+	// bounded span on this task thread using the live graph and one bracket.
+	let plan = quercus_ofx_plugin::ordered::Plan::scan(
+		&project.lock().unwrap_or_else(|e| e.into_inner()),
+		viewer,
+		track,
+	);
+	if plan.contains(time) {
+		let step = plan.step();
+		let start = plan.start(time);
+		let distance = (time - start).to_f64() / step.to_f64();
+		if !distance.is_finite() || distance >= 240. {
+			return Err("Sequential OFX preview requires more than 240 frames. Export a range from its start.".into());
+		}
+		let run = quercus_ofx_plugin::ordered::Run::new(plan, time + step, cancel);
+		let mut last = None;
+		for i in (0..=(distance + 1e-8).floor() as i64).rev() {
+			let t = time - step * Rational::new(i, 1);
+			last = Some(
+				run.frame(t, || match track {
+					Some(id) => {
+						eval::render_graph_track_frame(&project, viewer, id, t, (width, height))
+					}
+					None => eval::render_graph_frame_with_interactive(
+						&project,
+						viewer,
+						t,
+						(width, height),
+						PixelFormat::F32,
+						true,
+					),
+				})
+				.map_err(|e| e.to_string())?,
+			);
+		}
+		run.finish().map_err(|e| e.to_string())?;
+		let frame = last
+			.ok_or("No ordered preview frames")?
+			.to_frame()
+			.map_err(|e| e.to_string())?;
+		return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
+	}
 	if let Some(id) = track {
 		let temporal =
 			montage::temporal_angle(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);

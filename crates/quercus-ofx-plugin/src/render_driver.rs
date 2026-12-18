@@ -150,9 +150,9 @@ impl<'a> AnimationSnapshotGuard<'a> {
 			let Some(param) = inst.params.find(name) else {
 				continue;
 			};
-			if !animations.iter().any(|(anim_name, _)| anim_name == name)
-				&& param.animation_track().is_some()
-			{
+			// Static values are snapshots too. Falling back to a bound node
+			// during inline evaluation would re-lock the live project.
+			if !animations.iter().any(|(anim_name, _)| anim_name == name) && param.can_animate() {
 				let prev_override = param.render_animation_override();
 				let prev_anim = param.props.get(crate::param::P_IS_ANIMATING, 0);
 				param.set_render_animation_override(Some(None));

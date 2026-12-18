@@ -91,6 +91,44 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 mod audio;
 mod clip_metadata;
 mod job_hooks;
+
+thread_local! {
+ static ORDERED_FAILURE: std::cell::RefCell<Option<String>> = const {std::cell::RefCell::new(None)};
+}
+
+/// Evaluate a stateful span on its owning thread. Graph hooks may substitute
+/// a diagnostic texture deep inside a nested input. Never publish that frame
+/// as a successful ordered result, even if a downstream effect consumes it.
+pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
+	if crate::ofxhost::client().is_some() {
+		return Err(Error::Failed(
+			"Sequential OFX is unavailable with a separate OFX host".into(),
+		));
+	}
+	struct Reset;
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			ORDERED_FAILURE.take();
+		}
+	}
+	let _reset = Reset;
+	ORDERED_FAILURE.set(Some(String::new()));
+	let result = render();
+	match ORDERED_FAILURE.take() {
+		Some(message) if !message.is_empty() => Err(Error::Failed(message)),
+		_ => result,
+	}
+}
+
+fn plugin_failure(message: impl std::fmt::Display) {
+	ORDERED_FAILURE.with_borrow_mut(|slot| {
+		if let Some(s) = slot {
+			if s.is_empty() {
+				*s = format!("Ordered OFX render failed: {message}");
+			}
+		}
+	});
+}
 pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
 #[cfg(test)]
@@ -3788,6 +3826,7 @@ fn apply_effect_with_source(
 			Ok(())
 		});
 		if let Err(err) = result {
+			plugin_failure(&err);
 			eprintln!("montage frame request failed: {err}");
 			return purple_frame(time, src.size());
 		}

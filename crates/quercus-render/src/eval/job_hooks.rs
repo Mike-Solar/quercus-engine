@@ -157,12 +157,14 @@ impl RenderEvalHooks {
 			};
 		}
 		let Some(executor) = plugin_executor() else {
+			plugin_failure("OFX executor unavailable");
 			return Ok(purple_frame(Rational::from_double(*time), size));
 		};
 		let _ = (instance, type_id, effect_input_id, inputs, values);
 		match executor(&PluginJobRequest { spec, src }) {
 			Ok(texture) => Ok(texture),
 			Err(err) => {
+				plugin_failure(&err);
 				eprintln!("plugin instance {instance} render at t={time}s failed: {err:#}");
 				Ok(purple_frame(Rational::from_double(*time), size))
 			}
@@ -608,6 +610,7 @@ impl RenderEvalHooks {
 					}
 				}
 				Err(error) => {
+					plugin_failure(&error);
 					eprintln!("temporal input evaluation failed: {error:#}");
 					return Some(texture_value(purple_frame(payload.time, src.size())));
 				}

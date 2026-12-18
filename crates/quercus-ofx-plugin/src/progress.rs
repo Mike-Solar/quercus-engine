@@ -197,8 +197,42 @@ impl ProgressReporter {
 	/// progressEnd hook: forwards to the UI reporter (no-op when there is no reporter).
 	pub(crate) fn end_ui(&self) {
 		let mut slot = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(ui) = slot.as_mut() {
+		let ui = slot.take();
+		drop(slot);
+		if let Some(mut ui) = ui {
 			ui.end();
 		}
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn partial_v2_progress_closes_once_on_end_or_action_teardown() {
+	use crate::suites::progress::{set_current, suite_v2};
+	use std::sync::{atomic::AtomicUsize, Arc};
+	struct Counter(Arc<AtomicUsize>);
+	impl UiProgressReporter for Counter {
+		fn update(&mut self, p: f64) -> bool {
+			p == 0.2
+		}
+		fn end(&mut self) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+	for explicit in [true, false] {
+		let n = Arc::new(AtomicUsize::new(0));
+		let reporter = ProgressReporter::silent();
+		*reporter.ui.lock().unwrap() = Some(Box::new(Counter(n.clone())));
+		set_current(Some(reporter));
+		let h = std::ptr::null_mut();
+		unsafe {
+			assert_eq!((suite_v2().update)(h, 0.2), crate::suites::status::OK);
+			if explicit {
+				(suite_v2().end)(h);
+			}
+		}
+		assert_eq!(n.load(Ordering::SeqCst), explicit as usize);
+		set_current(None);
+		assert_eq!(n.load(Ordering::SeqCst), 1);
 	}
 }

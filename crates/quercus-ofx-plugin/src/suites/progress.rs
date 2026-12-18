@@ -43,13 +43,18 @@ thread_local! {
 /// storage (TLS), so there is no global state and parallel render threads do not
 /// affect each other. It is public because the render driver lives at the host
 /// layer and tests inject it directly. Ownership of `reporter` moves into TLS;
-/// replacing or clearing it drops the old value without notifying the UI.
+/// replacing or clearing it closes any outstanding UI bracket.
 pub fn set_current(reporter: Option<ProgressReporter>) {
-	CURRENT.with(|c| *c.borrow_mut() = reporter);
+	if let Some(old) = CURRENT.replace(reporter) {
+		old.end_ui();
+	}
 }
 
 /// Reads the current reporter's cancellation state (used for the image effect suite's abort).
 pub(crate) fn is_cancelled() -> bool {
+	if crate::ordered::cancelled() {
+		return true;
+	}
 	CURRENT.with(|c| c.borrow().as_ref().is_some_and(|r| r.is_cancelled()))
 }
 
@@ -64,6 +69,9 @@ pub(crate) fn is_cancelled() -> bool {
 ///
 /// Cancelled → kOfxStatReplyNo (the plugin then aborts), otherwise kOfxStatOK.
 fn progress_update(progress: f64) -> c_int {
+	if crate::ordered::cancelled() {
+		return status::REPLY_NO;
+	}
 	let cancelled = CURRENT.with(|c| match c.borrow().as_ref() {
 		Some(r) => !r.update(progress),
 		None => false,
@@ -241,16 +249,12 @@ unsafe extern "C" fn progress_update_v2(_handle: *mut c_void, progress: c_double
 
 /// progressEnd (v2): closes the progress bracket and always returns kOfxStatOK.
 ///
-/// Unlike v1, v2's end does not call [`ProgressReporter::end_ui`]; this
-/// implementation only provides the panic fallback (failure → kOfxStatFailed) and
-/// does not touch the UI.
-///
 /// # Safety
 ///
 /// `_handle` is the plugin's progress handle, ignored by this implementation (TLS
 /// lookup), and may be NULL; there are no other preconditions.
 unsafe extern "C" fn progress_end_v2(_handle: *mut c_void) -> c_int {
-	caught(|| status::OK)
+	unsafe { progress_end_v1(_handle) }
 }
 
 /// Static function-table instance (v1).

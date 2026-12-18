@@ -440,6 +440,7 @@ impl TaskBehavior for VideoRenderBehavior {
 			return Err(error::Error::Cancelled);
 		}
 		let frame = preview_video::render_video(
+			task.cancel_atom.clone(),
 			self.project.clone(),
 			self.viewer,
 			self.track,
