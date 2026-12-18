@@ -636,9 +636,8 @@ pub(crate) fn render_video(
 			} else {
 				viewer.identity()
 			},
-			// Media-only sequences keep the semantic montage path. Generated
-			// clips need the graph evaluator: they have no media filename and
-			// would otherwise be skipped as an empty montage.
+			// Generated clips and temporal adjustments need the full
+			// sequence, including media outside the current montage.
 			project: graph_project.unwrap_or_default(),
 			time,
 			force_size: Some((width, height)),

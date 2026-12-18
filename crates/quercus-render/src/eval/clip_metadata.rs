@@ -37,48 +37,18 @@ pub struct SourceMetadata {
 }
 
 /// A block's half-open interval (seconds) and the original media for each input.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipMetadata {
-	/// Frames per second.
-	pub frame_rate: f64,
 	/// Half-open interval in seconds, when available.
 	pub interval: Option<[f64; 2]>,
 	/// Original media by input name.
 	pub sources: BTreeMap<String, SourceMetadata>,
 }
 
-impl Default for ClipMetadata {
-	fn default() -> Self {
-		Self {
-			frame_rate: 24.0,
-			interval: None,
-			sources: BTreeMap::new(),
-		}
-	}
-}
-
 impl ClipMetadata {
-	/// Frame grid shared by action times and mapped clip properties.
-	pub fn effective_frame_rate(&self) -> f64 {
-		if self.frame_rate.is_finite() && self.frame_rate > 0.0 {
-			self.frame_rate
-		} else {
-			24.0
-		}
-	}
-
-	pub(super) fn for_graph(
-		rate: f64,
-		interval: Option<[f64; 2]>,
-		context: Option<(&Graph, NodeId)>,
-	) -> Self {
+	pub(super) fn for_graph(interval: Option<[f64; 2]>, context: Option<(&Graph, NodeId)>) -> Self {
 		let mut job = Self {
-			frame_rate: if rate.is_finite() && rate > 0.0 {
-				rate
-			} else {
-				24.0
-			},
 			interval,
 			..Self::default()
 		};
@@ -99,18 +69,21 @@ impl ClipMetadata {
 		block: NodeId,
 		sequence: &quercus_node::sequence::SequenceBehavior,
 	) -> Self {
-		let rate = sequence
-			.video_params
-			.first()
-			.map(|p| p.frame_rate.to_f64())
-			.unwrap_or(24.0);
 		let interval = graph
 			.get(block)
 			.and_then(|entry| entry.behavior.as_any())
 			.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
 			.map(|clip| [clip.core.in_().to_f64(), clip.core.out().to_f64()])
-			.or_else(|| block_interval(graph, block, rate));
-		Self::for_graph(rate, interval, Some((graph, effect)))
+			.or_else(|| {
+				block_interval(
+					graph,
+					block,
+					super::ProjectMetadata::for_sequence(sequence, false)
+						.sanitized()
+						.frame_rate,
+				)
+			});
+		Self::for_graph(interval, Some((graph, effect)))
 	}
 }
 
@@ -167,7 +140,7 @@ pub(super) fn block_interval(graph: &Graph, id: NodeId, rate: f64) -> Option<[f6
 }
 
 #[test]
-fn graph_preserves_original_stream_and_sequence_rates() {
+fn graph_preserves_original_stream_rate_and_interval() {
 	use quercus_core::Rational;
 	use quercus_node::{block, footage::StreamInfo, value::VideoParams};
 	let project = quercus_node::project::Project::new();
@@ -197,15 +170,15 @@ fn graph_preserves_original_stream_and_sequence_rates() {
 	graph
 		.connect(source, clip, block::clip_input::TEXTURE_INPUT, -1)
 		.unwrap();
-	let metadata = ClipMetadata::for_graph(30., Some([1., 3.]), Some((graph, clip)));
+	let metadata = ClipMetadata::for_graph(Some([1., 3.]), Some((graph, clip)));
 	let stream = &metadata.sources[block::clip_input::TEXTURE_INPUT];
 	assert_eq!(
 		(
-			metadata.frame_rate,
+			metadata.interval,
 			stream.frame_rate,
 			stream.duration_seconds
 		),
-		(30., 25., 5.)
+		(Some([1., 3.]), 25., 5.)
 	);
 }
 

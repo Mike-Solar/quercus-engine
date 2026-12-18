@@ -18,6 +18,24 @@ fn generated_frame_rejects_bad_size() {
 }
 
 #[test]
+fn transition_block_duration_is_the_ofx_effect_duration() {
+	let mut graph = quercus_node::graph::Graph::new();
+	let (core, behavior) = quercus_node::block::transition_create();
+	let block = graph.add_node(core, behavior);
+	graph
+		.get_mut(block)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<quercus_node::block::TransitionBlockBehavior>()
+		.unwrap()
+		.core
+		.range = quercus_core::TimeRange::new(Rational::new(2, 1), Rational::new(6, 1));
+	assert_eq!(block_effect_duration(&graph, block, 1.0), 4.0);
+}
+
+#[test]
 fn produced_frame_honors_ticket_params() {
 	let params = crate::ticket::VideoTicketParams {
 		viewer: 1,
@@ -269,6 +287,7 @@ fn plugin_spec() -> JobSpec {
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
+		project: ProjectMetadata::default(),
 	}
 }
 
@@ -542,6 +561,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
 		metadata: Default::default(),
+		project: Default::default(),
 		type_id: OPACITY_EFFECT_TYPE_ID.to_string(),
 		enabled,
 		effect_input_id: Some("tex_in".to_string()),
@@ -814,6 +834,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
 		metadata: Default::default(),
+		project: Default::default(),
 		type_id: "com.example.darken".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -838,6 +859,7 @@ fn montage_unknown_effect_passes_through() {
 	set_plugin_instance_factory(None);
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
 		metadata: Default::default(),
+		project: Default::default(),
 		type_id: "com.example.missing".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -2893,6 +2915,7 @@ fn adjustment_span(
 fn unknown_effect(type_id: &str) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
 		metadata: Default::default(),
+		project: Default::default(),
 		type_id: type_id.to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -4816,7 +4839,7 @@ fn montage_plans_neighbors_from_media_time() {
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).unwrap();
 	crate::ofxhost::install_client(None);
 	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
-	set_plugin_frames_needed(Some(Arc::new(|payload, _, _| {
+	set_plugin_frames_needed(Some(Arc::new(|payload, _, _, _| {
 		Ok(vec![(payload.effect_input_id.clone(), vec![(4., 6.)])])
 	})));
 	let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4839,7 +4862,7 @@ fn montage_plans_neighbors_from_media_time() {
 		Ok(req.src.clone())
 	})));
 	let mut params = montage_params_with_effect(&path.to_string_lossy(), "com.example.temporal");
-	params.montage[0].effects[0].metadata.frame_rate = 10.;
+	params.montage[0].effects[0].project.frame_rate = 10.;
 	let mut dst = vec![0; 16 * 16 * 16];
 	let result = render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
 	let effects = std::mem::take(&mut params.montage[0].effects);
@@ -4903,13 +4926,20 @@ fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
 	let seen = Arc::new(Mutex::new(None));
 	let capture = seen.clone();
 	set_plugin_executor(Some(Arc::new(move |req: &PluginJobRequest<'_>| {
-		if let JobSpec::Plugin { time, metadata, .. } = req.spec {
-			*capture.lock().unwrap() = Some((*time, metadata.interval));
+		if let JobSpec::Plugin {
+			time,
+			metadata,
+			project,
+			..
+		} = req.spec
+		{
+			*capture.lock().unwrap() = Some((*time, metadata.interval, *project));
 		}
 		Ok(req.src.clone())
 	})));
 	let mut hooks = RenderEvalHooks::new();
-	hooks.frame_rate = 24.0;
+	hooks.project.frame_rate = 25.0;
+	hooks.project.effect_duration = 2.0;
 	hooks.clip_interval = Some([4.0, 6.0]);
 	let mut traverser = quercus_node::traverser::Traverser::new();
 	let result = evaluate_block_frame(
@@ -4921,10 +4951,12 @@ fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
 	);
 	set_plugin_executor(None);
 	assert!(result.unwrap().is_some());
-	let (time, interval) = seen.lock().unwrap().expect("plugin ran");
+	let (time, interval, project) = seen.lock().unwrap().expect("plugin ran");
 	let [start, end] = interval.expect("clip media interval");
 	assert_eq!((time, start), (14.5, 10.0));
 	assert!((end - 15.0).abs() < 1e-12);
+	assert_eq!((project.frame_rate, project.effect_duration), (25.0, 5.0));
+	assert_eq!(hooks.project.effect_duration, 2.0);
 	assert_eq!(hooks.clip_interval, Some([4.0, 6.0]));
 }
 
@@ -4952,7 +4984,7 @@ fn oversized_temporal_plan_is_rejected_before_sampling() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	crate::ofxhost::install_client(None);
 	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
-	set_plugin_frames_needed(Some(Arc::new(|_, _, _| {
+	set_plugin_frames_needed(Some(Arc::new(|_, _, _, _| {
 		Ok(vec![("Source".into(), vec![(1.0, 256.0)])])
 	})));
 	let effect =

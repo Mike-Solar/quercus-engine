@@ -101,12 +101,24 @@ fn ofx_job_wire_roundtrip() {
 			value: WireNodeValue::Float(0.25),
 		}],
 		metadata: crate::eval::ClipMetadata {
-			frame_rate: 30.0,
 			interval: Some([0.5, 3.0]),
 			..Default::default()
 		},
 		animations: Vec::new(),
 		src_slot: Some(3),
+		project: crate::eval::ProjectMetadata {
+			render_size: Some((2, 2)),
+			width: 3840.0,
+			height: 2160.0,
+			offset_x: 10.0,
+			offset_y: 20.0,
+			extent_width: 3840.0,
+			extent_height: 2160.0,
+			pixel_aspect_ratio: 1.5,
+			frame_rate: 25.0,
+			effect_duration: 4.0,
+			interactive: true,
+		},
 	};
 	let value = job.to_json();
 	assert_eq!(value["type"], TYPE_OFX_JOB);
@@ -118,6 +130,13 @@ fn ofx_job_wire_roundtrip() {
 
 	assert_eq!(value["values"][0]["input"], "gain");
 	assert_eq!(value["src_slot"], 3);
+	assert_eq!(value["project"]["width"], 3840.0);
+	assert_eq!(value["project"]["frame_rate"], 25.0);
+	assert_eq!(value["project"]["interactive"], true);
+	assert_eq!(
+		job.project,
+		serde_json::from_value(value["project"].clone()).unwrap()
+	);
 
 	// The typed form parses the same line (the type tag is ignored by
 	// serde's default unknown-field handling).
@@ -241,6 +260,7 @@ fn render_batch_wire_roundtrip() {
 		batch_id: 7,
 		tickets: vec![
 			BatchTicketSpec {
+				interactive: true,
 				ticket: 41,
 				slot: 0,
 				time_num: 3,
@@ -257,6 +277,7 @@ fn render_batch_wire_roundtrip() {
 				project_key: String::new(),
 			},
 			BatchTicketSpec {
+				interactive: false,
 				ticket: 42,
 				slot: 1,
 				time_num: 4,
@@ -292,6 +313,7 @@ fn render_batch_wire_roundtrip() {
 					}],
 					effects: vec![WireMontageEffect {
 						metadata: Default::default(),
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -309,6 +331,7 @@ fn render_batch_wire_roundtrip() {
 					track_index: 1,
 					effects: vec![WireMontageEffect {
 						metadata: Default::default(),
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -1202,6 +1225,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
 
 		src_slot: Some(0),
+		project: crate::eval::ProjectMetadata::default(),
 	};
 	let val = msg.to_json();
 	let round: OfxJobMsg = serde_json::from_value(val).unwrap();

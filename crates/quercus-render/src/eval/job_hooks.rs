@@ -4,8 +4,8 @@ impl RenderEvalHooks {
 	/// A hook set with every optional hook unset (`use_cache` off).
 	pub fn new() -> Self {
 		Self {
-			frame_rate: 24.0,
 			clip_interval: None,
+			project: ProjectMetadata::default(),
 			use_cache: false,
 			ticket: None,
 			frame_size: None,
@@ -139,6 +139,7 @@ impl RenderEvalHooks {
 			metadata: _,
 			values,
 			animations: _,
+			project: _,
 		} = spec
 		else {
 			return Err(Error::Invalid);
@@ -434,7 +435,10 @@ impl RenderEvalHooks {
 		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) -> Result<Vec<(String, f64, Texture)>> {
 		let JobSpec::Plugin {
-			inputs, metadata, ..
+			inputs,
+			metadata,
+			project,
+			..
 		} = spec
 		else {
 			return Err(Error::Invalid);
@@ -442,14 +446,14 @@ impl RenderEvalHooks {
 		let needed = if let Some(host) = crate::ofxhost::client() {
 			host.plan(spec, src)?
 		} else if let Some(planner) = plugin_frames_needed() {
-			planner(payload, metadata, inputs)?
+			planner(payload, *project, metadata, inputs)?
 		} else {
 			return Ok(Vec::new());
 		};
 		let connections = graph.input_connections(node);
 		let mut requests = Vec::new();
 		let mut seen = HashSet::new();
-		let rate = metadata.effective_frame_rate();
+		let rate = project.sanitized().frame_rate;
 		for (clip, ranges) in needed {
 			let source = connections
 				.iter()
@@ -573,7 +577,6 @@ impl RenderEvalHooks {
 			.or_else(|| inputs.first().map(|(_, t)| t.clone()))
 			.unwrap_or_else(Texture::dummy);
 		let metadata = ClipMetadata::for_graph(
-			self.frame_rate,
 			self.clip_interval,
 			context.as_ref().map(|(g, n, _)| (*g, *n)),
 		);
@@ -591,6 +594,7 @@ impl RenderEvalHooks {
 			metadata,
 			values,
 			animations: payload.animations.clone(),
+			project: self.project.sanitized(),
 		};
 		if let Some((graph, node, memo)) = context {
 			match self.expand_temporal_inputs(&payload, &spec, &src, graph, node, memo) {

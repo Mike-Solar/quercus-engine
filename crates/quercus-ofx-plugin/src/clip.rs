@@ -106,7 +106,6 @@ pub struct ClipInstance {
 	current_time: std::sync::Mutex<f64>,
 	/// Frame rate used to expose the cached time domain in OFX frame units.
 	input_frame_rate: std::sync::Mutex<f64>,
-	interval: std::sync::Mutex<[f64; 2]>,
 	pub(crate) continuous_default: i32,
 	/// Linux zero-copy: the GL texture imported from the input's
 	/// `OPAQUE_FD` memory (same pixels, no CPU download/upload).
@@ -185,7 +184,6 @@ impl ClipInstance {
 			Some(Value::Int(1))
 		));
 		let clip = Self {
-			interval: std::sync::Mutex::new([0.0; 2]),
 			continuous_default,
 			props,
 			name,
@@ -196,7 +194,7 @@ impl ClipInstance {
 			input_gl_texture: std::sync::Mutex::new(None),
 			output_texture: std::sync::Mutex::new(None),
 		};
-		clip.apply_metadata(&ClipMetadata::default(), None, 0.0);
+		clip.apply_metadata(&ClipMetadata::default(), None, 0.0, 24.0);
 		clip
 	}
 
@@ -207,8 +205,8 @@ impl ClipInstance {
 		job: &ClipMetadata,
 		texture: Option<&crate::render::Texture>,
 		time: f64,
+		rate: f64,
 	) {
-		let rate = job.effective_frame_rate();
 		let source = texture.and_then(|_| job.sources.get(&self.name));
 		let raw_rate = source
 			.map(|s| s.frame_rate)
@@ -222,7 +220,6 @@ impl ClipInstance {
 			.filter(|[a, b]| a.is_finite() && b.is_finite() && a <= b)
 			.or_else(|| duration.map(|d| [0.0, d]))
 			.unwrap_or([time, time]);
-		*self.interval.lock().unwrap_or_else(|e| e.into_inner()) = interval;
 		self.props
 			.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(self.continuous_default));
 		let mapped = frame_bounds(interval, rate);
@@ -251,8 +248,6 @@ impl ClipInstance {
 	}
 
 	pub(crate) fn set_output_preferences(&self, rate: f64, continuous: i32) {
-		let interval = *self.interval.lock().unwrap_or_else(|e| e.into_inner());
-		set_range(&self.props, PROP_FRAME_RANGE, frame_bounds(interval, rate));
 		self.props.set_one(PROP_FRAME_RATE, Value::Double(rate));
 		self.props
 			.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(continuous));

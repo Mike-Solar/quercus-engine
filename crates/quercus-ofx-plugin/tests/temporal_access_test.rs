@@ -68,8 +68,11 @@ fn direct_job(time: f64) -> render_driver::RenderJob {
 				solid(time + 1.0 / 30.0, 0.75),
 			),
 		],
-		metadata: eval::ClipMetadata {
+		project: eval::ProjectMetadata {
 			frame_rate: 30.,
+			..Default::default()
+		},
+		metadata: eval::ClipMetadata {
 			interval: Some([0., 2.]),
 			..Default::default()
 		},
@@ -194,7 +197,7 @@ fn graph_evaluates_requested_upstream_times() {
 			(root, instance_id)
 		};
 		let mut hooks = eval::RenderEvalHooks::new();
-		hooks.frame_rate = 30.;
+		hooks.project.frame_rate = 30.;
 		hooks.clip_interval = Some([0., 2.]);
 		let table = quercus_node::traverser::Traverser::new()
 			.evaluate(

@@ -751,7 +751,7 @@ fn user_and_time_change_notifications_reach_plugin() {
 			log.lines().collect::<Vec<_>>(),
 			[
 				"OfxActionBeginInstanceChanged",
-				"instanceChanged name=gain reason=OfxChangeUserEdited time=1.25",
+				"instanceChanged name=gain reason=OfxChangeUserEdited time=30",
 				"OfxActionEndInstanceChanged",
 			]
 		);

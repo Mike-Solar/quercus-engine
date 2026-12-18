@@ -112,7 +112,7 @@ unsafe extern "C" fn multi_thread(
 		// integer-passing semantics).
 		let arg = thread_arg as usize;
 		let render_ctx = crate::suites::render_ctx();
-		let rate = super::FRAME_RATE.get();
+		let rate = super::frame_time(1.);
 		let current_output = crate::suites::current_output();
 		#[cfg(test)]
 		let cuda_test_factory = crate::host::test_factory();

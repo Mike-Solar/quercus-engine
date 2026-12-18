@@ -645,6 +645,8 @@ pub(crate) const ACTION_DESCRIBE_IN_CONTEXT: &str = "OfxImageEffectActionDescrib
 pub(crate) const ACTION_GET_CLIP_PREFERENCES: &str = "OfxImageEffectActionGetClipPreferences";
 /// kOfxImageEffectActionGetFramesNeeded.
 pub(crate) const ACTION_GET_FRAMES_NEEDED: &str = "OfxImageEffectActionGetFramesNeeded";
+/// kOfxImageEffectActionGetTimeDomain.
+pub(crate) const ACTION_GET_TIME_DOMAIN: &str = "OfxImageEffectActionGetTimeDomain";
 /// kOfxImageEffectActionGetRegionOfDefinition.
 pub(crate) const ACTION_GET_ROD: &str = "OfxImageEffectActionGetRegionOfDefinition";
 /// kOfxImageEffectActionGetRegionsOfInterest.
@@ -1967,6 +1969,7 @@ impl Host {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			creation_project: current_project_metadata(),
 			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
@@ -1976,6 +1979,14 @@ impl Host {
 			interact: std::sync::Mutex::new(None),
 		};
 		init_instance_props(&instance.props, &instance, &ctx_desc.props);
+		for clip in &instance.clips {
+			clip.apply_metadata(
+				&Default::default(),
+				None,
+				0.0,
+				instance.creation_project.frame_rate,
+			);
+		}
 
 		let arc = Arc::new(RefBox {
 			refs: std::sync::atomic::AtomicU32::new(1),
@@ -1983,6 +1994,7 @@ impl Host {
 		});
 
 		// createInstance action (HS: ofxhImageEffect.cpp:675-688).
+		let _clock = crate::suites::FrameClock::enter(arc.value.creation_project.frame_rate)?;
 		let inst_handle = crate::suites::tag::make(
 			&arc.value.props as *const PropertySet,
 			crate::suites::tag::INSTANCE,
@@ -2231,14 +2243,14 @@ fn init_host_props(props: &PropertySet) {
 ///
 /// `props` is the new instance's property set; `instance` supplies the context name
 /// (OfxPropContext) and the plugin handle (OfxImageEffectPropPluginHandle). Project
-/// size/offset/extent are written as 1920×1080, PAR 1.0, frame rate 24, duration
-/// 1.0—currently fixed placeholder values; the code tree has no path that
-/// overwrites them from the actual project. Colour management is fixed to OCIO mode
-/// + the native config (ofxColour.h: style/config/OCIOConfig must be set on the
-/// instance by the host).
+/// size/offset/extent come from the current project snapshot (legacy defaults
+/// are 1920×1080, PAR 1.0, frame rate 24, duration 1.0). Render jobs overwrite
+/// them again with their own project metadata. Colour management is fixed to
+/// OCIO mode + the native config.
 fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &PropertySet) {
 	props.set_one(PROP_TYPE, Value::String(cs("OfxTypeImageEffectInstance")));
 	for name in [
+		crate::descriptor::CLIP_TEMPORAL_ACCESS,
 		PROP_CPU_RENDER_SUPPORTED,
 		PROP_CUDA_RENDER_SUPPORTED,
 		PROP_CUDA_STREAM_SUPPORTED,
@@ -2252,29 +2264,57 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 		PROP_PLUGIN_HANDLE,
 		Value::Pointer(instance.plugin.ofx_plugin),
 	);
-	props.define(
-		PROP_PROJECT_SIZE,
-		vec![Value::Double(1920.0), Value::Double(1080.0)],
-	);
-	props.define(
-		PROP_PROJECT_OFFSET,
-		vec![Value::Double(0.0), Value::Double(0.0)],
-	);
-	props.define(
-		PROP_PROJECT_EXTENT,
-		vec![Value::Double(1920.0), Value::Double(1080.0)],
-	);
-	props.set_one(PROP_PROJECT_PAR, Value::Double(1.0));
-	props.set_one(PROP_EFFECT_DURATION, Value::Double(1.0));
 	props.set_one(PROP_SEQUENTIAL, Value::Int(0));
-	props.set_one(PROP_FRAME_RATE, Value::Double(24.0));
-	props.set_one("OfxPropIsInteractive", Value::Int(0));
 	props.set_one(PROP_SUPPORTS_TILES, Value::Int(1));
 	// ofxColour instance-time negotiation result (M11 §4; ofxColour.h: the host
 	// must set style/config/OCIOConfig on the instance).
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));
 	props.set_one(PROP_COLOUR_CONFIG, Value::String(cs(NATIVE_CONFIG_ID)));
 	props.set_one(PROP_OCIO_CONFIG, Value::String(cs(OCIO_CONFIG_URI)));
+	instance.set_project_metadata(instance.creation_project);
+}
+
+static PROJECT_METADATA: OnceLock<Mutex<quercus_render::eval::ProjectMetadata>> = OnceLock::new();
+
+fn project_metadata_slot() -> &'static Mutex<quercus_render::eval::ProjectMetadata> {
+	PROJECT_METADATA.get_or_init(|| Mutex::new(quercus_render::eval::ProjectMetadata::default()))
+}
+
+/// Sets the metadata used for instances created outside a render job (for
+/// example inspector instances). Render jobs carry their own snapshot and do
+/// not rely on this process-global fallback.
+pub fn set_project_metadata(metadata: quercus_render::eval::ProjectMetadata) {
+	*project_metadata_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = metadata.sanitized();
+}
+
+thread_local! {
+ static CREATION_PROJECT:std::cell::Cell<Option<quercus_render::eval::ProjectMetadata>>=const{std::cell::Cell::new(None)};
+}
+/// Scope lazy instance creation to a worker job without replacing inspector defaults.
+pub fn with_project_metadata<T>(
+	project: quercus_render::eval::ProjectMetadata,
+	create: impl FnOnce() -> T,
+) -> T {
+	struct Restore(Option<quercus_render::eval::ProjectMetadata>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			CREATION_PROJECT.set(self.0);
+		}
+	}
+	let _restore = Restore(CREATION_PROJECT.replace(Some(project.sanitized())));
+	create()
+}
+
+/// Returns the metadata used for the next non-render instance creation.
+pub fn current_project_metadata() -> quercus_render::eval::ProjectMetadata {
+	if let Some(project) = CREATION_PROJECT.get() {
+		return project;
+	}
+	*project_metadata_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

@@ -451,6 +451,9 @@ impl RenderTask {
 					metadata: quercus_render::eval::ClipMetadata::for_montage(
 						graph, fx, host, sequence,
 					),
+					project: quercus_render::eval::ProjectMetadata::for_block(
+						graph, host, sequence, false,
+					),
 					type_id: entry.behavior.type_id().to_string(),
 					enabled,
 					effect_input_id,

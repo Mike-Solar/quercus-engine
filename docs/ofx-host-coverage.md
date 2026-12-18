@@ -4,8 +4,8 @@ This document records how much of the OpenFX 1.5.1 image-effect protocol the Que
 
 | Item | Value |
 | --- | --- |
-| Audit date | 2026-12-15 |
-| Engine revision | `6934758+` (workspace `0.7.2`) |
+| Audit date | 2026-12-18 |
+| Engine revision | `82d0369+` (workspace `0.7.2`) |
 | Implementation | `crates/quercus-ofx-plugin` (host side, `src/host.rs`, `src/instance.rs`, `src/clip.rs`, `src/render_driver.rs`, `src/suites/*`) |
 | Specification | *OpenFX, Release 1.5.1* (readthedocs PDF, 2026-11-11) |
 | Companion | [ofx-abi-audit.md](ofx-abi-audit.md) |
@@ -21,10 +21,10 @@ Legend:
 ## 1. Headline findings
 
 1. **Random temporal access is implemented.** The host advertises `kOfxImageEffectPropTemporalClipAccess = 1`, asks for `GetFramesNeeded`, evaluates the requested upstream times, and stores each job's input textures in a time-keyed clip cache. The same frames cross the isolated-worker protocol, and the cache is released after rendering.
-2. **Project metadata is hard-coded.** Every instance reports a 1920×1080 project at 24 fps with a 1-second duration (`src/host.rs:1758-1772`). Nothing updates these values from the actual project. Plug-ins that derive time or geometry from the instance see the wrong project.
-3. **Clip metadata is available.** Mapped and unmapped properties come from the job and source media, independently of the cache.
-4. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while regions use full frames, render scale is pinned to 1 and CPU images always report PAR 1.0.
-5. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
+2. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
+3. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
+4. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
+
 ## 2. Capability advertisement vs. implementation
 
 | Host property | Declared | Actual behaviour | Risk |
@@ -92,13 +92,25 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 | `kOfxImageEffectActionRender` | Full | CPU and GL paths |
 | `kOfxImageEffectActionBeginSequenceRender` | Full | |
 | `kOfxImageEffectActionEndSequenceRender` | Full | |
-| `kOfxImageEffectActionGetFramesNeeded` | Full | Sent before rendering; requested ranges drive upstream evaluation and worker input slots |
-| `kOfxImageEffectActionGetTimeDomain` | Missing | Effect duration stays at the hard-coded 1 second |
+| `kOfxImageEffectActionGetFramesNeeded` | Full | Sent before rendering for effects declaring temporal access. Requested ranges drive upstream evaluation and worker input slots |
+| `kOfxImageEffectActionGetTimeDomain` | Partial | General context only, before clip preferences. Valid ranges replace the default duration. |
 | `kOfxImageEffectActionGetOutputColourspace` | Full | ofxColour path |
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
 | `kOfxActionOpenGLContextDetached` | Full | Called around GL renders (`src/instance.rs:860`) |
 
 Contexts: the loader keeps only Filter, Generator, Transition and General (`src/host.rs:1193-1199`), matching the host's supported-context declaration (`src/host.rs:1669-1672`). **Paint and Retimer are not supported**; plug-ins that declare only those contexts are dropped at load.
+
+Project/composition metadata is populated at three points:
+
+- **Creation**: inspector/other non-render instances use the snapshot supplied by `quercus_ofx_set_project_metadata` (or `quercus_ofx_set_project_extent` for width/height only).
+- **Every render**: `JobSpec::Plugin` and `OfxJobMsg` carry an independent snapshot, so a shared isolated worker cannot reuse another project's values. The instance is updated before input collection, General-context `GetTimeDomain` and `GetClipPreferences`.
+- **Graph evaluation**: sequence width/height, offset, extent, PAR and frame rate come from `SequenceBehavior::video_params`; interactive/background status comes from the render entry point. Clip, transition and adjustment durations come from the current block range, with sequence duration as fallback.
+
+Sequence width in raster pixels is multiplied by PAR for OFX canonical size and extent. A 3840×2160 raster at PAR 1.5 reports 5760×2160 even for a proxy render. Explicit API coordinates are already canonical. The output raster for a source-free generator comes from the render target. Montage effects retain native geometry and their block duration across worker dispatch.
+
+Geometry, PAR, frame rate and duration must be finite and positive; invalid values use the documented defaults (1920×1080, PAR 1.0, 24 fps, one second). Offsets may be any finite value. `quercus_node::value::VideoParams` persists optional PAR and offset attributes without changing the legacy XML shape when they are 1:1 and zero.
+
+Only the General context receives `GetTimeDomain`, as required by the bundled OpenFX header. The host controls duration for Generator, Filter and Transition. On `ReplyDefault` or an invalid range the General action uses the instance fallback `[0, EffectDuration]` requested in #34. The full OFX default based on mandatory input ranges or an infinite domain is still pending. A valid plugin-provided `OfxImageEffectPropFrameRange` replaces the instance range and duration. Project/block durations cross the render API in seconds and are converted to the frame units required by OFX using the project frame rate. Tests cover 1920×1080@24, 3840×2160@25 with PAR 1.5, project and per-block transition durations, graph rendering and interactive status (`tests/project_metadata_test.rs`).
 
 ### 3.3 Interact actions
 
@@ -207,11 +219,7 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 ### 6.1 Project metadata
 
-`init_instance_props` writes fixed values (`src/host.rs:1758-1772`): project size and extent 1920×1080, offset 0,0, PAR 1.0, effect duration 1.0 s, frame rate 24, interactive 0. Neither the project nor the composition updates them. Consequences:
-
-- Generators size themselves from a 1920×1080 project even when rendering 4K.
-- Time-to-frame conversion inside plug-ins assumes 24 fps.
-- Transitions and duration-driven effects see a 1-second effect.
+`init_instance_props` uses the current project snapshot, falling back to 1920×1080, offset 0,0, PAR 1.0, 24 fps, one second and non-interactive status only when no project values are available. Each render job reapplies its own snapshot before any plug-in action. Graph evaluation derives geometry and frame rate from the sequence and effect duration from the active block (or the sequence as fallback). The public metadata setter covers instances created outside render jobs, including inspector instances.
 
 ### 6.2 Render request
 
@@ -220,7 +228,7 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 - render scale is always `1,1` (`src/render_driver.rs:433`);
 - the render window is always the full frame (`src/render_driver.rs:402-407`);
 - `kOfxImageEffectPropFieldToRender` is always `OfxFieldNone` (field rendering is not implemented);
-- interactive and draft status are always `0`;
+- interactive status comes from the render entry point and per-job project snapshot; draft status is always `0`;
 - the render output is allocated full-frame; sub-window rendering is not exercised.
 
 ### 6.3 Sequence and sequential rendering
@@ -279,15 +287,15 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 **P0 — wrong output for conforming plug-ins**
 
-1. Populate instance metadata from the real project/composition before rendering (size, offset, extent, PAR, frame rate, duration), or explicitly document the supported fixed format and reject others.
-2. Keep clip metadata synchronized with project metadata as project timing evolves.
+1. Random temporal access is implemented.
+2. Clip instance metadata is implemented (see §5).
 3. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
 
 **P1 — missing capability that is currently advertised or commonly used**
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
 6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. Add `GetTimeDomain`.
+7. General effects support GetTimeDomain.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
 9. Make CPU images carry the negotiated PAR.
 
@@ -307,7 +315,7 @@ The functional gaps above are tracked in the upstream repository:
 | --- | --- |
 | Random temporal access / `GetFramesNeeded` implemented | [#32](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/32) |
 | Clip instance metadata implemented | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
-| Project metadata / `GetTimeDomain` | [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
+| Project metadata / `GetTimeDomain` | Implemented for [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
 | Tiles / multi-resolution / multiple-clip PAR / RoI | [#35](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/35) |
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |
 | Custom parameter interacts | [#37](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/37) |

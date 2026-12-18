@@ -174,6 +174,7 @@ struct HostJobFrames {
 	effect_input_id: String,
 	inputs: Vec<(String, Option<f64>, Frame)>,
 	metadata: crate::eval::ClipMetadata,
+	project: crate::eval::ProjectMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
 	src: Option<Frame>,
@@ -183,10 +184,20 @@ struct HostJobFrames {
 
 impl HostJobFrames {
 	fn max_bytes(&self) -> usize {
+		let output_size = if self.src.is_none() && self.inputs.is_empty() {
+			Some(self.project.generator_size())
+		} else {
+			self.project.render_size
+		};
 		self.inputs
 			.iter()
 			.map(|(_, _, f)| f.data.len())
 			.chain(self.src.iter().map(|f| f.data.len()))
+			.chain(output_size.map(|(w, h)| {
+				(w.max(0) as usize)
+					.saturating_mul(h.max(0) as usize)
+					.saturating_mul(16)
+			}))
 			.max()
 			.unwrap_or(0)
 	}
@@ -213,7 +224,11 @@ fn pool_layout(config: &OfxHostConfig, inputs: u32, bytes: usize) -> Result<(u32
 		.checked_mul(stride as u64)
 		.ok_or(Error::NoMem)?;
 	// Reserve address space for both rings and metadata on 32-bit hosts.
-	if total > MAX_POOL_BYTES || total > isize::MAX as u64 {
+	if total > MAX_POOL_BYTES
+		|| total > isize::MAX as u64
+		|| !crate::ipc::FrameSlotPool::fits_mapping(slots, stride)
+		|| !crate::ipc::FrameSlotPool::fits_mapping(outputs, stride)
+	{
 		return Err(Error::NoMem);
 	}
 	Ok((slots, stride))
@@ -501,6 +516,7 @@ impl OfxHost {
 			metadata: frames.metadata.clone(),
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
+			project: frames.project,
 			src_slot,
 		};
 		let mut request = msg.to_json();
@@ -545,6 +561,7 @@ impl OfxHost {
 			metadata,
 			values,
 			animations,
+			project,
 			..
 		} = spec
 		else {
@@ -601,6 +618,7 @@ impl OfxHost {
 			instance_key: *instance,
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
+			project: *project,
 			inputs: frames,
 			metadata: metadata.clone(),
 			src,
@@ -961,6 +979,7 @@ fn spawn_reader(
 mod tests {
 	use super::*;
 	use crate::eval::generate_frame;
+	use crate::eval::ProjectMetadata;
 	use quercus_core::Rational;
 
 	fn plugin_spec(type_id: &str) -> JobSpec {
@@ -975,6 +994,7 @@ mod tests {
 			values: Vec::new(),
 			metadata: Default::default(),
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		}
 	}
 
@@ -1051,6 +1071,41 @@ mod tests {
 	}
 
 	#[test]
+	fn reject_oversized_pool_before_starting_worker() {
+		let config = OfxHostConfig {
+			slots: 2,
+			slot_bytes: (isize::MAX as usize / 2) + 1,
+			..Default::default()
+		};
+		assert!(OfxHost::new(config).is_err());
+		assert!(!crate::ipc::FrameSlotPool::fits_mapping(2, usize::MAX));
+	}
+
+	#[test]
+	fn generator_pool_uses_project_pixels_without_a_render_size() {
+		let mut job = HostJobFrames {
+			metadata: Default::default(),
+			instance_key: 0,
+			type_id: String::new(),
+			time: 0.0,
+			effect_input_id: String::new(),
+			inputs: vec![],
+			src: None,
+			values: vec![],
+			animations: vec![],
+			project: crate::eval::ProjectMetadata {
+				width: 100.0,
+				height: 40.0,
+				pixel_aspect_ratio: 2.0,
+				..Default::default()
+			},
+		};
+		assert_eq!(job.max_bytes(), 50 * 40 * 16);
+		job.project.render_size = Some((10, 8));
+		assert_eq!(job.max_bytes(), 10 * 8 * 16);
+	}
+
+	#[test]
 	fn read_job_frames_keeps_the_source_mapping() {
 		let mut source = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
 		source.data[0] = 0x7F;
@@ -1070,6 +1125,7 @@ mod tests {
 			)],
 			metadata: Default::default(),
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		};
 		let frames = OfxHost::read_job_frames(&OfxHostConfig::default(), &spec, &source).unwrap();
 		assert!(frames.src.is_some(), "a real source is sent separately");

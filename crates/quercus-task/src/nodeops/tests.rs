@@ -215,6 +215,9 @@ fn sequence_params_default_and_read_back() {
 			pixel_format: quercus_core::ocioutils::PixelFormat::F32.code(),
 			channels: 4,
 			interlaced: true,
+			pixel_aspect_ratio: Rational::new(3, 2),
+			offset_x: 10.0,
+			offset_y: 20.0,
 		}];
 		s.audio_params = vec![AudioParams {
 			sample_rate: 44100,
@@ -226,6 +229,8 @@ fn sequence_params_default_and_read_back() {
 	assert_eq!((v.width, v.height), (1280, 720));
 	assert_eq!(v.frame_rate, (24, 1));
 	assert_eq!(v.channel_count, 4);
+	assert_eq!(v.pixel_aspect_ratio, (3, 2));
+	assert_eq!((v.x, v.y), (10.0, 20.0));
 	assert_eq!(sequence_audio_params(&p, seq), (44100, 0x3));
 }
 

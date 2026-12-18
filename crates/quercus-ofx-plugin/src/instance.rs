@@ -270,6 +270,8 @@ pub struct Instance {
 	/// Time domain of beginSequenceRender (used by the timeline
 	/// getTimeBounds; cleared by endSequenceRender).
 	pub sequence_range: std::sync::Mutex<Option<OfxRangeD>>,
+	/// Inspector and direct-render defaults captured before createInstance.
+	pub creation_project: quercus_render::eval::ProjectMetadata,
 	/// CUDA stream and ownership state for the current render sequence.
 	pub cuda_sequence: std::sync::Mutex<Option<CudaSequence>>,
 	/// Progress callback registered by the facade
@@ -338,6 +340,158 @@ impl RefBox<Instance> {
 }
 
 impl Instance {
+	/// Applies one project/composition metadata snapshot to the instance
+	/// properties. Called before createInstance when possible and before every
+	/// render-time negotiation so shared workers cannot leak another project's
+	/// values into the current job.
+	pub fn set_project_metadata(&self, metadata: quercus_render::eval::ProjectMetadata) {
+		let metadata = metadata.sanitized();
+		self.props.define(
+			crate::host::PROP_PROJECT_SIZE,
+			vec![
+				Value::Double(metadata.width),
+				Value::Double(metadata.height),
+			],
+		);
+		self.props.define(
+			crate::host::PROP_PROJECT_OFFSET,
+			vec![
+				Value::Double(metadata.offset_x),
+				Value::Double(metadata.offset_y),
+			],
+		);
+		self.props.define(
+			crate::host::PROP_PROJECT_EXTENT,
+			vec![
+				Value::Double(metadata.extent_width),
+				Value::Double(metadata.extent_height),
+			],
+		);
+		self.props.set_one(
+			crate::host::PROP_PROJECT_PAR,
+			Value::Double(metadata.pixel_aspect_ratio),
+		);
+		self.props.set_one(
+			crate::host::PROP_EFFECT_DURATION,
+			Value::Double(metadata.effect_duration * metadata.frame_rate),
+		);
+		self.props.set_one(
+			crate::host::PROP_FRAME_RATE,
+			Value::Double(metadata.frame_rate),
+		);
+		self.props.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![
+				Value::Double(0.),
+				Value::Double(metadata.effect_duration * metadata.frame_rate),
+			],
+		);
+		self.set_interactive(metadata.interactive);
+	}
+
+	/// Updates both the instance property and the render-action interactive
+	/// status from the current render kind.
+	pub fn set_interactive(&self, interactive: bool) {
+		self.props
+			.set_one("OfxPropIsInteractive", Value::Int(i32::from(interactive)));
+	}
+
+	/// Asks the effect for its time domain before clip negotiation/rendering.
+	///
+	/// `kOfxStatReplyDefault` or an invalid/missing range falls back to
+	/// `[0, EffectDuration]`. A valid returned range replaces the instance's
+	/// frame-range property and effect duration.
+	pub fn get_time_domain(&self) -> crate::error::Result<OfxRangeD> {
+		let default_duration = match self.props.get(crate::host::PROP_EFFECT_DURATION, 0) {
+			Some(Value::Double(value)) if value.is_finite() && value > 0.0 => value,
+			_ => 1.0,
+		};
+		// OFX 1.5 limits this action to the General context.
+		if self.context != "OfxImageEffectContextGeneral" {
+			return Ok(OfxRangeD {
+				min: 0.,
+				max: default_duration,
+			});
+		}
+		let out = PropertySet::new();
+		out.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![Value::Double(0.0), Value::Double(default_duration)],
+		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
+		let stat = unsafe {
+			self.plugin.call_action(
+				crate::host::ACTION_GET_TIME_DOMAIN,
+				inst_handle,
+				None,
+				Some(&out),
+			)
+		};
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
+			return Err(crate::error::Error::OfxAction {
+				action: crate::host::ACTION_GET_TIME_DOMAIN,
+				status: stat,
+			});
+		}
+		let range = if stat == status::REPLY_DEFAULT {
+			OfxRangeD {
+				min: 0.0,
+				max: default_duration,
+			}
+		} else {
+			match (
+				out.get(crate::host::PROP_FRAME_RANGE, 0),
+				out.get(crate::host::PROP_FRAME_RANGE, 1),
+			) {
+				(Some(Value::Double(min)), Some(Value::Double(max)))
+					if min.is_finite()
+						&& max.is_finite()
+						&& min <= max
+						&& (max - min).is_finite() =>
+				{
+					// Explicit General domains are already in OFX frames.
+					// ReplyDefault leaves the job's Output interval intact.
+					if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+						output.props.define(
+							crate::host::PROP_FRAME_RANGE,
+							vec![Value::Double(min), Value::Double(max)],
+						);
+					}
+					OfxRangeD { min, max }
+				}
+				_ => OfxRangeD {
+					min: 0.0,
+					max: default_duration,
+				},
+			}
+		};
+		self.props.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![Value::Double(range.min), Value::Double(range.max)],
+		);
+		self.props.set_one(
+			crate::host::PROP_EFFECT_DURATION,
+			Value::Double(range.max - range.min),
+		);
+		Ok(range)
+	}
+
+	fn render_domain(&self) -> OfxRangeD {
+		if let (Some(Value::Double(min)), Some(Value::Double(max))) = (
+			self.props.get(crate::host::PROP_FRAME_RANGE, 0),
+			self.props.get(crate::host::PROP_FRAME_RANGE, 1),
+		) {
+			return OfxRangeD {
+				min: crate::suites::seconds(min),
+				max: crate::suites::seconds(max),
+			};
+		}
+		self.sequence_range
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.unwrap_or(OfxRangeD { min: 0., max: 0. })
+	}
+
 	pub(crate) fn sequence_mode(&self) -> Option<RenderMode> {
 		self.cuda_sequence
 			.lock()
@@ -473,6 +627,16 @@ impl Instance {
 		}
 	}
 
+	/// Whether the effect descriptor opts into non-current input frames.
+	pub fn uses_temporal_access(&self) -> bool {
+		use crate::descriptor::CLIP_TEMPORAL_ACCESS;
+		let flag = self
+			.props
+			.get(CLIP_TEMPORAL_ACCESS, 0)
+			.or_else(|| self.plugin.descriptor.props.get(CLIP_TEMPORAL_ACCESS, 0));
+		matches!(flag, Some(Value::Int(1)))
+	}
+
 	/// Asks which input frame ranges the effect needs for `time` (in seconds).
 	/// Returned ranges use OFX frame units, converted with `frame_rate`.
 	pub fn get_frames_needed(
@@ -482,6 +646,9 @@ impl Instance {
 	) -> crate::error::Result<Vec<(String, Vec<OfxRangeD>)>> {
 		if !time.is_finite() || !frame_rate.is_finite() || frame_rate <= 0.0 {
 			return Err(crate::error::Error::Invalid);
+		}
+		if !self.uses_temporal_access() {
+			return Ok(Vec::new());
 		}
 		let current_frame = time * frame_rate;
 		let in_args = PropertySet::new();
@@ -569,16 +736,14 @@ impl Instance {
 		let out = PropertySet::new();
 		// SetableFrameRate is false. Keep the job grid even if the plugin
 		// attempts to override the rate in the preferences action.
-		let frame_rate = self
-			.clips
-			.iter()
-			.find(|clip| clip.name == "Output")
-			.and_then(|clip| clip.props.get(PROP_FRAME_RATE, 0))
-			.and_then(|v| match v {
-				Value::Double(rate) if rate.is_finite() && rate > 0.0 => Some(rate),
-				_ => None,
-			})
-			.unwrap_or(24.0);
+		let frame_rate = match self.props.get(PROP_FRAME_RATE, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 24.,
+		};
+		let par = match self.props.get(crate::host::PROP_PROJECT_PAR, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 1.,
+		};
 		out.set_one(PROP_FRAME_RATE, Value::Double(frame_rate));
 		out.set_one(
 			PROP_PREMULT,
@@ -606,7 +771,7 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
-				Value::Double(1.0),
+				Value::Double(par),
 			);
 		}
 
@@ -724,6 +889,7 @@ impl Instance {
 		use crate::host::{ACTION_GET_ROD, PROP_RENDER_SCALE, PROP_ROD, PROP_TIME};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
 		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
@@ -949,6 +1115,7 @@ impl Instance {
 	/// too, so [`Instance::render`]/[`Instance::render_gl`] can hand the args
 	/// straight to the plugin.
 	fn render_in_args(
+		&self,
 		time: f64,
 		scale: RenderScale,
 		window: OfxRectD,
@@ -985,7 +1152,11 @@ impl Instance {
 			Value::String(CString::new("OfxFieldNone").unwrap()),
 		);
 		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
-		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(0));
+		let interactive = match self.props.get("OfxPropIsInteractive", 0) {
+			Some(Value::Int(value)) if value != 0 => 1,
+			_ => 0,
+		};
+		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(interactive));
 		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(0));
 		in_args.set_one(PROP_NO_SPATIAL_AWARENESS, Value::Int(0));
 		// Natron support library strongly reads NatronOfxPropNativeOverlays
@@ -1157,7 +1328,7 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
-		let in_args = Self::render_in_args(time, scale, window, mode, cuda_stream);
+		let in_args = self.render_in_args(time, scale, window, mode, cuda_stream);
 
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
@@ -1172,11 +1343,7 @@ impl Instance {
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let render_id = crate::suites::next_render_id();
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: render_id,
 			time,
@@ -1296,17 +1463,13 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
-		let in_args = Self::render_in_args(time, scale, window, RenderMode::OpenGl, None);
+		let in_args = self.render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
 
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: crate::suites::next_render_id(),
 			time,
@@ -2092,6 +2255,7 @@ impl Instance {
 		};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
 		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
 		in_args.set_one(

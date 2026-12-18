@@ -388,6 +388,7 @@ fn render_real_plugin_smoke(identifier: &str) {
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	};
 	let out = execute_plugin_job(&quercus_render::eval::PluginJobRequest {
 		spec: &spec,
@@ -451,6 +452,7 @@ fn instance_with_push_button() -> u64 {
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -560,6 +562,7 @@ fn instance_with_parametric() -> u64 {
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -960,6 +963,7 @@ fn fake_instance(
 		node_identity: AtomicUsize::new(0),
 		destroyed: AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: AtomicBool::new(false),
@@ -1507,6 +1511,7 @@ fn execute_plugin_job_spec_and_source_branches() {
 			values,
 			metadata: Default::default(),
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 		}
 	}
 

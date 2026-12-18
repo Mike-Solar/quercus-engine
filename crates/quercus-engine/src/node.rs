@@ -468,6 +468,7 @@ impl NativeMirror for QuercusStreamVideoParams {
 			pixel_format: self.pixel_format,
 			channels: self.channels,
 			interlaced: self.interlaced != 0,
+			..Default::default()
 		}
 	}
 }
@@ -2035,6 +2036,7 @@ pub unsafe extern "C" fn quercus_sequence_set_video_params(
 				pixel_format: quercus_core::PixelFormat::F32 as i32,
 				channels: 4,
 				interlaced: false,
+				..Default::default()
 			});
 		} else {
 			let v = &mut s.video_params[0];

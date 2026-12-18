@@ -430,8 +430,6 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String
 // (plugin.cpp:45-50); this crate has no project context, so the app injects it
 // via set_project_extent; if not injected, the HD default is used.
 
-static PROJECT_EXTENT: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
-
 /// Injects the project extent, used to convert default values of normalised
 /// coordinates into canonical values.
 ///
@@ -446,19 +444,17 @@ static PROJECT_EXTENT: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
 ///
 /// * `width` / `height` - Project canvas size (pixels, i.e. canonical units).
 pub fn set_project_extent(width: f64, height: f64) {
-	*project_extent_slot()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner()) = (width, height);
-}
-
-fn project_extent_slot() -> &'static Mutex<(f64, f64)> {
-	PROJECT_EXTENT.get_or_init(|| Mutex::new((1920.0, 1080.0)))
+	let mut project = crate::host::current_project_metadata();
+	project.width = width;
+	project.height = height;
+	project.extent_width = width;
+	project.extent_height = height;
+	crate::host::set_project_metadata(project);
 }
 
 fn project_extent() -> (f64, f64) {
-	*project_extent_slot()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
+	let project = crate::host::current_project_metadata();
+	(project.extent_width, project.extent_height)
 }
 
 /// Converts normalised coordinates (0..1 values relative to the extent) into
@@ -740,7 +736,7 @@ fn defaults_slot() -> &'static Mutex<HashMap<String, HashMap<String, NodeValue>>
 /// Returns the parameter default-value table for a plugin (process-level
 /// cache), built on first access.
 ///
-/// The cache key is the plugin identifier; when building, Group/Page/PushButton
+/// The cache key includes the plugin identifier and project extent; when building, Group/Page/PushButton
 /// and empty-name parameters are skipped and all others are written through
 /// [`default_value_for_param`] as `parameter name → NodeValue`. Returns a clone,
 /// which the caller may modify freely. Concurrent first access is serialised by
@@ -755,9 +751,12 @@ fn cached_defaults(
 	plugin_id: &str,
 	params: &crate::param::ParamSetInstance,
 ) -> HashMap<String, NodeValue> {
+	let (width, height) = project_extent();
+	let key = format!("{plugin_id}:{}:{}", width.to_bits(), height.to_bits());
+
 	{
 		let cache = defaults_slot().lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(hit) = cache.get(plugin_id) {
+		if let Some(hit) = cache.get(&key) {
 			return hit.clone();
 		}
 	}
@@ -780,7 +779,7 @@ fn cached_defaults(
 	defaults_slot()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(plugin_id.to_string(), defaults.clone());
+		.insert(key, defaults.clone());
 	defaults
 }
 
@@ -966,7 +965,9 @@ fn input_type_for(ofx_type: &str) -> Option<ValueType> {
 fn build_core(inst: &Instance) -> NodeCore {
 	let mut core = NodeCore::new();
 
-	let defaults = cached_defaults(&inst.plugin.identifier, &inst.params);
+	let defaults = crate::host::with_project_metadata(inst.creation_project, || {
+		cached_defaults(&inst.plugin.identifier, &inst.params)
+	});
 
 	// Pass 1: group/page labels and param→page mapping (plugin.cpp:300-330).
 	let mut group_labels: HashMap<String, String> = HashMap::new();
@@ -1378,11 +1379,15 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 ///   fails.
 fn plugin_frames_needed(
 	payload: &quercus_node::nodes::plugin::PluginJobPayload,
+	project: quercus_render::eval::ProjectMetadata,
 	metadata: &quercus_render::eval::ClipMetadata,
 	inputs: &[(String, crate::render::Texture)],
 ) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
 	let inst = instance_from_id(payload.instance.0)
 		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
+	if !inst.value.uses_temporal_access() {
+		return Ok(Vec::new());
+	}
 	let mut values = Vec::new();
 	for (key, value) in payload.values.iter() {
 		if let Some(value) = crate::node::Value::from_node_value(value) {
@@ -1401,6 +1406,7 @@ fn plugin_frames_needed(
 		&values,
 		&payload.animations,
 		payload.time.to_f64(),
+		project,
 		metadata,
 		inputs,
 	)
@@ -1422,6 +1428,7 @@ fn execute_plugin_job(
 		metadata,
 		values,
 		animations,
+		project,
 	} = req.spec
 	else {
 		return Err(Error::Invalid);
@@ -1433,7 +1440,8 @@ fn execute_plugin_job(
 		))
 	})?;
 
-	if req.src.is_dummy() {
+	let generator = inst.value.context == "OfxImageEffectContextGenerator" && req.src.is_dummy();
+	if req.src.is_dummy() && !generator {
 		return Err(Error::Failed(
 			"plugin job has no available input texture".into(),
 		));
@@ -1460,7 +1468,11 @@ fn execute_plugin_job(
 	// OpenFX GL zero-copy support, the output must also be a GPU texture on the
 	// same GpuContext; otherwise keep CPU F32 (the old path). Creation failure
 	// falls back to CPU without blocking the plugin.
-	let (w, h) = req.src.size();
+	let (w, h) = if generator {
+		project.generator_size()
+	} else {
+		req.src.size()
+	};
 	let dst = match &req.src {
 		quercus_core::texture::Texture::Gpu { ctx, .. } => {
 			let gpu = ctx
@@ -1512,13 +1524,14 @@ fn execute_plugin_job(
 	let job = crate::render_driver::RenderJob {
 		time: *time,
 		dst,
-		src: Some(req.src.clone()),
+		src: (!generator).then(|| req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
 		temporal_inputs: temporal_inputs.clone(),
 		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
+		project: *project,
 		// GL render path: OpenGL-only plugins (CImg suite) return
 		// kOfxStatErrMissingHostFeature directly in isIdentity on the CPU path
 		// (the purple-frame root cause). The marker context only serves
@@ -1527,7 +1540,7 @@ fn execute_plugin_job(
 		// quercus-worker process).
 		renderer: Some(std::sync::Arc::new(crate::render::GlKindMarker)),
 		clear_destination: false,
-		interactive: false,
+		interactive: project.interactive,
 	};
 	let range = crate::instance::OfxRangeD {
 		min: *time,
@@ -1544,8 +1557,9 @@ fn execute_plugin_job(
 			_ => {}
 		}
 	}
-	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
+	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())

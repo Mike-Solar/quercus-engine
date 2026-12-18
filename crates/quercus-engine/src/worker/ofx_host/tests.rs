@@ -543,7 +543,16 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 
 	// The custom executor asserts the resolved spec and returns a
 	// 1x1 frame; the host publishes it into the output pool.
-	let exec: Arc<eval::PluginExecutor> = Arc::new(|req: &PluginJobRequest<'_>| {
+	let project = quercus_render::eval::ProjectMetadata {
+		render_size: None,
+		width: 3840.0,
+		height: 2160.0,
+		frame_rate: 25.0,
+		effect_duration: 8.0,
+		interactive: true,
+		..Default::default()
+	};
+	let exec: Arc<eval::PluginExecutor> = Arc::new(move |req: &PluginJobRequest<'_>| {
 		match req.spec {
 			JobSpec::Plugin {
 				instance,
@@ -555,7 +564,9 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 				values,
 				metadata: _,
 				animations: _,
+				project: actual_project,
 			} => {
+				assert_eq!(*actual_project, project);
 				assert_eq!(*instance, 7);
 				assert_eq!(type_id, "org.quercus.test");
 				assert!((*time - 0.5).abs() < 1e-9);
@@ -574,7 +585,14 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 		Ok(Texture::wrap_frame(frame))
 	});
 	let factory: Arc<eval::PluginInstanceFactory> =
-		Arc::new(|_type_id: &str, _instance_key: u64| Some(7));
+		Arc::new(move |_type_id: &str, _instance_key: u64| {
+			assert_eq!(
+				quercus_ofx_plugin::host::current_project_metadata(),
+				project,
+				"metadata is available before lazy createInstance"
+			);
+			Some(7)
+		});
 	eval::set_plugin_instance_factory(Some(factory));
 	eval::set_plugin_executor(Some(exec));
 
@@ -586,6 +604,7 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 			"effect_input_id": "Source",
 			"inputs": [{ "name": "Source", "slot": 0 }],
 			"values": [{ "input": "brightness", "value": { "t": "float", "v": 0.5 } }],
+			"project": project,
 		}),
 		&pools,
 	);
@@ -596,6 +615,7 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 
 	// Executor failure is reported as a job failure; this one arrives
 	// through the explicit `src_slot` path.
+	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str, _instance_key: u64| Some(7))));
 	// SAFETY: live region created by host_pools.
 	unsafe { publish_input(&in_region, 0, 1, 1, 16) };
 	let failing: Arc<eval::PluginExecutor> = Arc::new(|_req: &PluginJobRequest<'_>| {

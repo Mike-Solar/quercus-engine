@@ -95,6 +95,8 @@ pub struct RenderJob {
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
 	pub animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+	/// Project/composition metadata for this render.
+	pub project: quercus_render::eval::ProjectMetadata,
 	/// GL renderer (`None` → CPU path; `Some` → subject to the use_opengl decision).
 	pub renderer: Option<Renderer>,
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
@@ -117,6 +119,7 @@ impl Default for RenderJob {
 			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 			renderer: None,
 			clear_destination: false,
 			interactive: false,
@@ -207,6 +210,8 @@ pub fn begin_sequence(
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
+	inst.set_project_metadata(inst.creation_project);
 	begin_sequence_locked(inst, range, gl)
 }
 
@@ -334,6 +339,7 @@ pub fn end_sequence(
 	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
 	end_sequence_locked(inst, range)
 }
 
@@ -367,7 +373,7 @@ pub fn render_frame(
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock =
 		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
-	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())?;
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
 	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
 }
@@ -408,16 +414,19 @@ pub(crate) fn frames_needed_for_job(
 	values: &[(String, crate::node::Value)],
 	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
 	time: f64,
+	project: quercus_render::eval::ProjectMetadata,
 	metadata: &quercus_render::eval::ClipMetadata,
 	inputs: &[(String, Texture)],
 ) -> crate::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
-	let _clock = crate::suites::FrameClock::enter(metadata.effective_frame_rate())?;
+	let rate = project.sanitized().frame_rate;
+	let _clock = crate::suites::FrameClock::enter(rate)?;
+	inst.set_project_metadata(project);
 	for clip in &inst.clips {
 		let input = inputs
 			.iter()
 			.find(|(name, t)| name == &clip.name && usable(t))
 			.map(|(_, t)| t);
-		clip.apply_metadata(metadata, input, time);
+		clip.apply_metadata(metadata, input, time, rate);
 		if clip.name != "Output" {
 			clip.props.set_one(
 				crate::host::PROP_CLIP_CONNECTED,
@@ -428,8 +437,9 @@ pub(crate) fn frames_needed_for_job(
 	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
 	apply_param_overrides(inst, values);
 	notify_animated_params(inst, animations, time)?;
+	inst.get_time_domain()?;
 	Ok(inst
-		.get_frames_needed(time, metadata.effective_frame_rate())?
+		.get_frames_needed(time, rate)?
 		.into_iter()
 		.map(|(clip, ranges)| {
 			(
@@ -443,6 +453,7 @@ pub(crate) fn frames_needed_for_job(
 		.collect())
 }
 pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
 	for clip in &inst.clips {
 		let input = pick_input(&clip.name, job).filter(usable);
@@ -451,7 +462,7 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 		} else {
 			input.as_ref()
 		};
-		clip.apply_metadata(&job.metadata, texture, job.time);
+		clip.apply_metadata(&job.metadata, texture, job.time, rate);
 		if clip.name != "Output" {
 			clip.props.set_one(
 				crate::host::PROP_CLIP_CONNECTED,
@@ -564,23 +575,29 @@ pub(crate) fn render_frame_locked(
 				.filter(|(name, _, texture)| name == &clip.name && usable(texture))
 				.map(|(_, time, texture)| (*time, texture.clone())),
 		);
-		clip.set_input_frames(frames, job.metadata.effective_frame_rate(), job.time);
+		clip.set_input_frames(frames, job.project.sanitized().frame_rate, job.time);
 	}
 	let _input_frames = InputFramesGuard { clips: &inst.clips };
 
 	// Install render-time keyframe snapshots before any plugin actions
-	// (getFramesNeeded, getClipPreferences, getRoI, isIdentity, render) and
+	// (getTimeDomain, getFramesNeeded, getClipPreferences, getRoI, isIdentity, render) and
 	// restore on drop.
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+
+	// Apply this job's metadata before any plugin action or input fetch. The
+	// same instance may be reused by another project on a shared worker.
+	inst.set_project_metadata(job.project);
+	inst.set_interactive(job.project.interactive || job.interactive);
 	apply_param_overrides(inst, &job.values);
 
 	notify_animated_params(inst, &job.animations, job.time)?;
+	inst.get_time_domain()?;
 
 	// Fetching an image outside the ranges requested here is an explicit error;
 	// missing frames in a requested range are a job construction error, never a
 	// silent substitution of the current frame.
 	for (clip_name, ranges) in
-		inst.get_frames_needed(job.time, job.metadata.effective_frame_rate())?
+		inst.get_frames_needed(job.time, job.project.sanitized().frame_rate)?
 	{
 		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
 			continue;
@@ -595,7 +612,7 @@ pub(crate) fn render_frame_locked(
 			quercus_render::eval::temporal_samples(ranges.into_iter().map(|r| (r.min, r.max)))
 				.map_err(|e| Error::Failed(e.to_string()))?
 		{
-			let time = frame / job.metadata.effective_frame_rate();
+			let time = frame / job.project.sanitized().frame_rate;
 			if !clip.has_input_time(time) {
 				return Err(Error::Failed(format!(
 					"missing input frame {frame} for clip {clip_name} (time {time})"
@@ -674,6 +691,8 @@ pub(crate) fn render_frame_locked(
 		passthrough(inst, &clip_name, t, &mut dst)?;
 		return Ok((dst, zip_rois(inst, &rois)));
 	}
+
+	// Parameter overrides were applied before GetTimeDomain.
 
 	// 11. render action.
 	let mut cuda_error = None;

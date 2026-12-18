@@ -587,7 +587,7 @@ fn lerp_arr4(a: &[f64; 4], b: &[f64; 4], t: f64) -> [f64; 4] {
 
 /// Video parameters (plain data; mirrors quercus_core `VideoParams` C++
 /// fields — the C ABI marshals field-by-field).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoParams {
 	/// Width.
 	pub width: i32,
@@ -601,6 +601,28 @@ pub struct VideoParams {
 	pub channels: i32,
 	/// Whether the stream is interlaced.
 	pub interlaced: bool,
+	/// Pixel aspect ratio; defaults to square pixels (1:1).
+	pub pixel_aspect_ratio: Rational,
+	/// X offset of the project subwindow in canonical pixels.
+	pub offset_x: f64,
+	/// Y offset of the project subwindow in canonical pixels.
+	pub offset_y: f64,
+}
+
+impl Default for VideoParams {
+	fn default() -> Self {
+		Self {
+			width: 0,
+			height: 0,
+			frame_rate: Rational::default(),
+			pixel_format: 0,
+			channels: 0,
+			interlaced: false,
+			pixel_aspect_ratio: Rational::new(1, 1),
+			offset_x: 0.0,
+			offset_y: 0.0,
+		}
+	}
 }
 
 /// Audio parameters (plain data).
