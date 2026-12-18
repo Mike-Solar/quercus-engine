@@ -1841,6 +1841,7 @@ fn build_audio_ticket_spec_carries_montage() {
 			pan: 0.0,
 			fade_in: quercus_core::Rational::new(0, 1),
 			fade_out: quercus_core::Rational::new(0, 1),
+			gain_keyframes: Default::default(),
 			effects: Vec::new(),
 			audio_effects: Vec::new(),
 		}],
@@ -1851,6 +1852,7 @@ fn build_audio_ticket_spec_carries_montage() {
 				"ceiling_db".into(),
 				quercus_node::value::NodeValue::Float(-1.0),
 			)],
+			..Default::default()
 		}],
 		unclipped: true,
 	};

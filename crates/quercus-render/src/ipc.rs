@@ -281,6 +281,10 @@ pub struct HelloCapsMsg {
 	pub max_slot_bytes: i64,
 	/// Whether the worker honors `AudioTicketSpec::unclipped` (additive v2 cap).
 	pub unclipped_audio: bool,
+	/// Whether the worker evaluates clip-level audio keyframes (`gain_keyframes`
+	/// and animated `audio_effects` tracks) (additive v2 cap).
+	#[serde(default)]
+	pub clip_audio_keyframes: bool,
 }
 
 /// A node value on the wire (protocol v2, montage effect parameters).
@@ -505,6 +509,10 @@ pub struct WireMontageAudioEffect {
 	pub enabled: bool,
 	/// Static parameter values.
 	pub params: Vec<WireEffectParam>,
+	/// Animated parameter keyframe tracks (protocol v2 additive: older
+	/// peers omit the field and it defaults to an empty list).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub keyframes: Vec<WireEffectAnimation>,
 }
 
 /// One montage clip on the wire (rationals flattened to num/den pairs).
@@ -539,6 +547,10 @@ pub struct WireMontageClip {
 	pub fade_out_num: i64,
 	/// Fade-out denominator (0 in older payloads; read as "no fade").
 	pub fade_out_den: i64,
+	/// Animated clip gain keyframe track (protocol v2 additive: older peers
+	/// omit the field and it defaults to `None` / static gain).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub gain_keyframes: Option<WireEffectAnimation>,
 	/// The clip's audio effect chain (protocol v2 additive: older peers
 	/// omit the field and it defaults to an empty chain).
 	pub audio_effects: Vec<WireMontageAudioEffect>,
@@ -595,6 +607,14 @@ pub fn wire_audio_effect_from(
 				})
 			})
 			.collect(),
+		keyframes: effect
+			.keyframes
+			.iter()
+			.filter_map(|(input, track)| {
+				let anim = WireEffectAnimation::from_track(input, track);
+				(!anim.keys.is_empty()).then_some(anim)
+			})
+			.collect(),
 	}
 }
 
@@ -610,6 +630,14 @@ pub fn montage_audio_effect_from(
 			.iter()
 			.map(|p| (p.input.clone(), p.value.to_node_value()))
 			.collect(),
+		keyframes: wire
+			.keyframes
+			.iter()
+			.filter_map(|anim| {
+				let (input, track) = anim.to_track();
+				(!input.is_empty() && !track.is_empty()).then_some((input, track))
+			})
+			.collect(),
 	}
 }
 
@@ -623,6 +651,13 @@ pub fn montage_audio_effect_from(
 pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageClip {
 	let (fade_in_num, fade_in_den) = wire_rational_parts(clip.fade_in);
 	let (fade_out_num, fade_out_den) = wire_rational_parts(clip.fade_out);
+	let gain_keyframes = {
+		let anim = WireEffectAnimation::from_track(
+			quercus_node::block::AUDIO_GAIN_INPUT,
+			&clip.gain_keyframes,
+		);
+		(!anim.keys.is_empty()).then_some(anim)
+	};
 	WireMontageClip {
 		filename: clip.filename.clone(),
 		stream_index: clip.stream_index,
@@ -638,6 +673,7 @@ pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageC
 		fade_in_den,
 		fade_out_num,
 		fade_out_den,
+		gain_keyframes,
 		audio_effects: clip
 			.audio_effects
 			.iter()
@@ -666,6 +702,11 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 		pan: wire.pan,
 		fade_in: rational_from_wire_parts(wire.fade_in_num, wire.fade_in_den),
 		fade_out: rational_from_wire_parts(wire.fade_out_num, wire.fade_out_den),
+		gain_keyframes: wire
+			.gain_keyframes
+			.as_ref()
+			.map(|anim| anim.to_track().1)
+			.unwrap_or_default(),
 		effects: wire.effects.iter().map(montage_effect_from).collect(),
 		audio_effects: wire
 			.audio_effects

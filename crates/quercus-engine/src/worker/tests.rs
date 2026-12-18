@@ -1423,6 +1423,7 @@ fn audio_ticket_params_maps_montage_and_effects() {
 			fade_in_den: 1,
 			fade_out_num: 0,
 			fade_out_den: 1,
+			gain_keyframes: None,
 			audio_effects: vec![],
 			effects: vec![WireMontageEffect {
 				project: Default::default(),
@@ -1462,6 +1463,143 @@ fn audio_ticket_params_maps_montage_and_effects() {
 	assert_eq!(
 		clip.effects[0].params[0].1,
 		quercus_node::value::NodeValue::Float(2.0)
+	);
+	assert!(clip.gain_keyframes.is_empty());
+}
+
+#[test]
+fn audio_ticket_params_maps_audio_keyframes_and_legacy_defaults() {
+	use crate::worker::ipc::{WireEffectAnimation, WireMontageAudioEffect};
+	use quercus_node::block::{AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_GAIN_INPUT, AUDIO_VOLUME_INPUT};
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_node::value::NodeValue;
+
+	let s = WorkerSession::create("none").unwrap();
+
+	let mut gain_track = KeyframeTrack::new();
+	gain_track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.25),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	gain_track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.25),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.2, 0.3),
+		bezier_out: (0.4, -0.5),
+	});
+
+	let mut vol_track = KeyframeTrack::new();
+	vol_track.set_key(Keyframe {
+		time: Rational::new(1, 4),
+		value: NodeValue::Float(0.5),
+		interpolation: Interpolation::Hold,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let spec = AudioTicketSpec {
+		ticket: 9,
+		slot: 0,
+		time_num: 0,
+		time_den: 1,
+		duration_num: 1,
+		duration_den: 2,
+		sample_rate: 48000,
+		channel_layout: 0x3,
+		channels: 2,
+		montage: vec![WireMontageClip {
+			filename: "clip.wav".to_string(),
+			stream_index: 0,
+			in_num: 0,
+			in_den: 1,
+			out_num: 2,
+			out_den: 1,
+			media_in_num: 0,
+			media_in_den: 1,
+			gain: 0.75,
+			pan: -0.25,
+			fade_in_num: 0,
+			fade_in_den: 1,
+			fade_out_num: 0,
+			fade_out_den: 1,
+			gain_keyframes: Some(WireEffectAnimation::from_track(
+				AUDIO_GAIN_INPUT,
+				&gain_track,
+			)),
+			audio_effects: vec![WireMontageAudioEffect {
+				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![WireEffectParam {
+					input: AUDIO_VOLUME_INPUT.to_string(),
+					value: WireNodeValue::Float(0.8),
+				}],
+				keyframes: vec![WireEffectAnimation::from_track(
+					AUDIO_VOLUME_INPUT,
+					&vol_track,
+				)],
+			}],
+			effects: Vec::new(),
+		}],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+
+	// Simulate NDJSON wire delivery from main process to worker.
+	let json = serde_json::to_string(&spec).unwrap();
+	let parsed_spec: AudioTicketSpec = serde_json::from_str(&json).unwrap();
+	let params = s
+		.audio_ticket_params(&parsed_spec)
+		.expect("valid audio ticket");
+	assert_eq!(params.montage.len(), 1);
+	let clip = &params.montage[0];
+	assert_eq!(clip.gain, 0.75);
+	assert_eq!(clip.pan, -0.25);
+	assert_eq!(clip.gain_keyframes, gain_track);
+	assert_eq!(clip.audio_effects.len(), 1);
+	assert_eq!(
+		clip.audio_effects[0].keyframe_track(AUDIO_VOLUME_INPUT),
+		Some(&vol_track)
+	);
+
+	// Legacy JSON payload without keyframe fields parses cleanly to empty tracks.
+	let legacy_spec: AudioTicketSpec = serde_json::from_value(json!({
+		"ticket": 10,
+		"slot": 0,
+		"time_num": 0,
+		"time_den": 1,
+		"duration_num": 1,
+		"duration_den": 4,
+		"sample_rate": 48000,
+		"channel_layout": 0x3,
+		"channels": 2,
+		"montage": [{
+			"filename": "old.wav",
+			"stream_index": 0,
+			"in_num": 0, "in_den": 1,
+			"out_num": 1, "out_den": 1,
+			"media_in_num": 0, "media_in_den": 1,
+			"gain": 0.5,
+			"audio_effects": [{
+				"type_id": AUDIO_EFFECT_VOLUME_TYPE_ID,
+				"enabled": true,
+				"params": [{"input": AUDIO_VOLUME_INPUT, "value": {"t": "float", "v": 1.2}}]
+			}]
+		}]
+	}))
+	.unwrap();
+	let legacy_params = s
+		.audio_ticket_params(&legacy_spec)
+		.expect("legacy audio ticket");
+	assert_eq!(legacy_params.montage[0].gain, 0.5);
+	assert!(legacy_params.montage[0].gain_keyframes.is_empty());
+	assert!(
+		legacy_params.montage[0].audio_effects[0]
+			.keyframes
+			.is_empty()
 	);
 }
 

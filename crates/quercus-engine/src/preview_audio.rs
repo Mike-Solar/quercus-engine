@@ -301,6 +301,7 @@ fn audio_montage(project: &Project, sequence: NodeId, range: TimeRange) -> Vec<M
 					pan: audio.pan,
 					fade_in: audio.fade_in,
 					fade_out: audio.fade_out,
+					gain_keyframes: audio.gain_keyframes,
 					effects: Vec::new(),
 					audio_effects: audio.effects,
 				});
@@ -367,6 +368,7 @@ fn render_audio_with_clamp(
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						gain_keyframes: audio.gain_keyframes,
 						effects: Vec::new(),
 						audio_effects: audio.effects,
 					}],
@@ -542,6 +544,7 @@ pub(crate) fn render_clip_audio(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
 				audio_effects: audio.effects,
 			}],

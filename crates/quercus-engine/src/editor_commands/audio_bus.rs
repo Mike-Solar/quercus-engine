@@ -141,7 +141,7 @@ pub fn add_audio_bus_effect(
 	let effect = MontageAudioEffect {
 		type_id: type_id.to_string(),
 		enabled: true,
-		params: Vec::new(),
+		..Default::default()
 	};
 	update_bus_effects(project, sequence, "Add Master Audio Effect", |effects| {
 		let index = index.min(effects.len());
@@ -330,6 +330,7 @@ pub fn apply_audio_bus_gain(
 				type_id: volume_type.to_string(),
 				enabled: true,
 				params: vec![(volume_input.to_string(), NodeValue::Float(linear_gain))],
+				..Default::default()
 			});
 			Ok(true)
 		},

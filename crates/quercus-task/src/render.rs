@@ -540,6 +540,7 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						gain_keyframes: audio.gain_keyframes,
 						effects: Self::clip_effects(&guard.graph, seq, *block_id, time),
 						audio_effects: audio.effects,
 					});
@@ -697,6 +698,7 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						gain_keyframes: audio.gain_keyframes,
 						// Audio clips carry no video effect stack; the
 						// clip's audio chain is `audio_effects` below.
 						effects: Vec::new(),

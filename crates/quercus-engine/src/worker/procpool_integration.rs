@@ -497,6 +497,7 @@ fn montage_effects_render_through_the_worker() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		gain_keyframes: Default::default(),
 		effects,
 		audio_effects: Vec::new(),
 	};
