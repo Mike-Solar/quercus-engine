@@ -494,6 +494,28 @@ pub(crate) fn apply_audio_effect(
 	rate: f64,
 	sidechain: Option<&[f32]>,
 ) {
+	apply_effect_with_output(
+		buf,
+		frames,
+		channels,
+		effect,
+		rate,
+		sidechain,
+		finite_f32_sample,
+	)
+}
+
+// Saturate intermediate clip samples, preserving the signal for later
+// effects. A track bus instead silences overflow before summing tracks.
+fn apply_effect_with_output(
+	buf: &mut [f32],
+	frames: usize,
+	channels: usize,
+	effect: &crate::ticket::MontageAudioEffect,
+	rate: f64,
+	sidechain: Option<&[f32]>,
+	convert: fn(f64) -> f32,
+) {
 	if !effect.enabled {
 		return;
 	}
@@ -568,9 +590,7 @@ pub(crate) fn apply_audio_effect(
 	behavior.process_samples(&core, &inputs, range, &mut output);
 	for channel in 0..channels {
 		for frame in 0..frames {
-			// Static node overflow must not produce a full-scale output spike.
-			let sample = output.sample_value(channel, frame) as f32;
-			buf[frame * channels + channel] = if sample.is_finite() { sample } else { 0.0 };
+			buf[frame * channels + channel] = convert(output.sample_value(channel, frame));
 		}
 	}
 }
@@ -809,13 +829,21 @@ fn mix_audio_window(
 			// chunk, so an empty track buffer is mathematically silent.
 			if wrote_any {
 				for effect in effects {
-					apply_audio_effect(
+					apply_effect_with_output(
 						&mut track_buf,
 						total_frames,
 						ch,
 						effect,
 						rate as f64,
 						Some(acc),
+						|v| {
+							let sample = v as f32;
+							if sample.is_finite() {
+								sample
+							} else {
+								0.
+							}
+						},
 					);
 				}
 				for (dst, src) in acc.iter_mut().zip(track_buf.iter()) {
