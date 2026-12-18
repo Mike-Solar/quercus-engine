@@ -695,6 +695,7 @@ pub(crate) const ACTION_INTERACT_PEN_DOWN: &str = "OfxInteractActionPenDown";
 pub(crate) const ACTION_INTERACT_PEN_UP: &str = "OfxInteractActionPenUp";
 /// kOfxInteractActionKeyDown (ofxInteract.h:410).
 pub(crate) const ACTION_INTERACT_KEY_DOWN: &str = "OfxInteractActionKeyDown";
+pub(crate) const ACTION_INTERACT_KEY_REPEAT: &str = "OfxInteractActionKeyRepeat";
 /// kOfxInteractActionKeyUp (ofxInteract.h:443).
 pub(crate) const ACTION_INTERACT_KEY_UP: &str = "OfxInteractActionKeyUp";
 /// kOfxInteractActionGainFocus (ofxInteract.h:501).

@@ -104,6 +104,7 @@ pub struct Interact {
 	created: AtomicBool,
 	parameter: Option<String>,
 	drag: AtomicBool,
+	held: std::sync::Mutex<std::collections::HashSet<(i32, Vec<u8>)>>,
 }
 
 // SAFETY: effect_handle is an opaque token (like [`crate::property::Value::Pointer`],
@@ -139,6 +140,7 @@ impl Interact {
 			created: AtomicBool::new(false),
 			parameter: None,
 			drag: AtomicBool::new(false),
+			held: Default::default(),
 		});
 		init_interact_props(&i.props);
 		i.props
@@ -173,6 +175,42 @@ impl Interact {
 	}
 
 	fn dispatch(&self, action: &str, in_args: &PropertySet, out_args: &PropertySet) -> i32 {
+		let action = match action {
+			crate::host::ACTION_INTERACT_KEY_DOWN | crate::host::ACTION_INTERACT_KEY_UP => {
+				let Some(Value::Int(sym)) = in_args.get(crate::host::PROP_KEY_SYM, 0) else {
+					return status::ERR_VALUE;
+				};
+				if !matches!(in_args.get(crate::host::PROP_TIME,0),Some(Value::Double(t)) if t.is_finite())
+				{
+					return status::ERR_VALUE;
+				}
+				let sym = (
+					sym,
+					if sym == 0 {
+						match in_args.get(crate::host::PROP_KEY_STRING, 0) {
+							Some(Value::String(s)) => s.into_bytes(),
+							_ => return status::ERR_VALUE,
+						}
+					} else {
+						Vec::new()
+					},
+				);
+				let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+				if action == crate::host::ACTION_INTERACT_KEY_UP {
+					held.remove(&sym);
+					action
+				} else if held.insert(sym) {
+					action
+				} else {
+					crate::host::ACTION_INTERACT_KEY_REPEAT
+				}
+			}
+			crate::host::ACTION_INTERACT_LOSE_FOCUS => {
+				self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+				action
+			}
+			_ => action,
+		};
 		unsafe {
 			self.plugin
 				.call_entry(self.entry, action, self.handle(), in_args, out_args)
@@ -444,6 +482,11 @@ impl Interact {
 			crate::host::PROP_EFFECT_INSTANCE,
 			self.effect_instance_prop(),
 		);
+		let (x, y) = self.pixel_scale();
+		in_args.define(
+			crate::host::PROP_INTERACT_PIXEL_SCALE,
+			vec![Value::Double(x), Value::Double(y)],
+		);
 		in_args.set_one(crate::host::PROP_KEY_SYM, Value::Int(key_sym));
 		in_args.set_one(crate::host::PROP_KEY_STRING, Value::String(cs(key_string)));
 		in_args.set_one(crate::host::PROP_TIME, Value::Double(time));
@@ -454,6 +497,7 @@ impl Interact {
 		in_args
 	}
 
+	/// Forward OS auto-repeat downs here until key_up or focus loss.
 	/// key_down (ofxInteract.h:410). `key_sym` is a key code from ofxKeySyms.h;
 	/// `key_string` is the UTF-8 character (keys without a UTF-8 encoding are the
 	/// empty string).

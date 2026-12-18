@@ -132,7 +132,29 @@ fn interact_lifecycle_and_events() {
 		assert_eq!(interact.pen_down((30.0, 40.0), 5.0), status::OK);
 		assert_eq!(interact.pen_up((30.0, 40.0), 5.0), status::OK);
 		assert_eq!(interact.key_down(host::KEY_A, "a", 5.0), status::OK);
-		assert_eq!(interact.key_up(host::KEY_A, "a", 5.0), status::OK);
+		assert_eq!(interact.key_down(host::KEY_A, "a", 5.25), status::OK);
+		assert_eq!(interact.key_up(host::KEY_A, "a", 5.5), status::OK);
+		assert_eq!(interact.key_down(host::KEY_A, "a", 6.), status::OK);
+		interact.lose_focus(6.1);
+		interact.gain_focus(6.2);
+		assert_eq!(interact.key_down(host::KEY_A, "a", 7.), status::OK);
+		assert_eq!(interact.key_up(host::KEY_A, "a", 7.), status::OK);
+		for (down, label) in [
+			(true, "你"),
+			(true, "好"),
+			(false, "你"),
+			(true, "好"),
+			(false, "好"),
+		] {
+			assert_eq!(
+				if down {
+					interact.key_down(0, label, 8.)
+				} else {
+					interact.key_up(0, label, 8.)
+				},
+				status::OK
+			);
+		}
 		assert_eq!(interact.idle(), status::OK);
 		interact.destroy();
 
@@ -140,6 +162,26 @@ fn interact_lifecycle_and_events() {
 		let lines = read_marker(&marker);
 		let _ = fs::remove_file(&marker);
 
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| l.as_str() == "key_down sym=97 str=a")
+				.count(),
+			3
+		);
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| l.starts_with("repeat"))
+				.map(String::as_str)
+				.collect::<Vec<_>>(),
+			[
+				"repeat sym=97 str=a",
+				"repeat t=5.25 scale=1x1",
+				"repeat sym=0 str=好",
+				"repeat t=8 scale=1x1"
+			]
+		);
 		// Lifecycle sequence (in order).
 		let seq = ["describe", "create", "destroy"];
 		let pos: Vec<Option<usize>> = seq
@@ -474,7 +516,10 @@ fn parameter_control_edits_once_and_dies_with_owner() {
 			assert_eq!(result, status::ERR_VALUE);
 			assert!(!inst.value.in_edit());
 		}
+		assert_eq!(control.key_down(65, "A", f64::MAX), status::ERR_VALUE);
 		assert_eq!(control.key_down(65, "A", 0.), status::OK);
+		assert_eq!(control.key_down(65, "A", 2.), status::OK);
+		assert!(!inst.value.in_edit());
 		assert_eq!(control.lose_focus(0.), status::REPLY_DEFAULT);
 		control.destroy();
 		assert_eq!(control.parameter_size(), None);
@@ -482,6 +527,18 @@ fn parameter_control_edits_once_and_dies_with_owner() {
 		drop(inst);
 		assert_eq!(other.pen_down((10., 10.), 0.), status::ERR_BAD_HANDLE);
 		let lines = read_marker(&marker);
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| l.starts_with("control OfxInteractActionKey"))
+				.map(String::as_str)
+				.collect::<Vec<_>>(),
+			[
+				"control OfxInteractActionKeyDown",
+				"control OfxInteractActionKeyRepeat"
+			]
+		);
+		assert!(lines.iter().any(|l| l.starts_with("repeat t=48 scale=")));
 		assert_eq!(
 			lines
 				.iter()
@@ -619,5 +676,73 @@ fn custom_value_round_trips_and_undo_restores_binary_input() {
 		quercus_undo::global::clear().unwrap();
 		drop(inst);
 		host::Host::global().shutdown();
+	});
+}
+
+#[test]
+fn interact_draw_visible_text() {
+	common::with_host(|| {
+		if !common::gpu_available() {
+			common::skip("GL tests require QUERCUS_GPU_TESTS");
+			return;
+		}
+		if !gl_bridge::gl_available() {
+			common::skip("no usable GL context on this machine");
+			return;
+		}
+		if !scan_and_register() {
+			return;
+		}
+		let marker = marker_path("draw");
+		let _ = fs::remove_file(&marker);
+		unsafe { env::set_var(MARKER_ENV, &marker) };
+
+		let inst = host::Host::global()
+			.create_instance(INTERACT_PLUGIN_ID, None)
+			.expect("interact variant instance should be creatable");
+		let interact = inst.new_interact().expect("interact should be creatable");
+		assert_eq!(interact.describe(), status::OK);
+		assert_eq!(interact.create_instance(), status::OK);
+
+		let (w, h) = (64i32, 64i32);
+		let params = render::VideoParams {
+			width: w,
+			height: h,
+			format: render::PIXEL_FORMAT_F32,
+			..Default::default()
+		};
+		// One acquire covers FBO setup → draw (nested acquire inside) → read-back.
+		let _guard = gl_bridge::acquire().expect("acquire should succeed");
+		let tex = gl_bridge::create_output_texture(w, h, &params)
+			.expect("output texture should be creatable");
+		let fbo = gl_bridge::create_fbo(tex, w, h).expect("FBO should be complete");
+		gl_bridge::bind_fbo(fbo);
+		gl_bridge::set_viewport(w, h);
+
+		gl_bridge::gl_clear_color(0., 0., 0., 1.);
+		gl_bridge::gl_clear();
+		unsafe { env::set_var("QUERCUS_TEST_LABEL", "1") };
+		let st = interact.draw((64.0, 64.0), (1.0, 1.0), 5.0, None);
+		unsafe { env::remove_var("QUERCUS_TEST_LABEL") };
+		assert_eq!(st, status::OK, "draw should return OK from the plugin");
+
+		let img = gl_bridge::read_pixels_to_image(w, h, &params).expect("read-back should succeed");
+		gl_bridge::delete_fbo(fbo);
+		gl_bridge::delete_gl_texture(tex);
+		drop(_guard);
+
+		unsafe { env::remove_var(MARKER_ENV) };
+		let lines = read_marker(&marker);
+		let _ = fs::remove_file(&marker);
+
+		assert!(lines.iter().any(|l| l == "label=0"), "{lines:?}");
+		let ink = img
+			.data
+			.as_slice()
+			.chunks_exact(16)
+			.enumerate()
+			.filter(|(i, p)| i % 64 >= 34 && f32::from_ne_bytes(p[0..4].try_into().unwrap()) > 0.8)
+			.count();
+		assert!((10..400).contains(&ink), "label pixels {ink}");
 	});
 }

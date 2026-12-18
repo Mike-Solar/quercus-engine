@@ -261,9 +261,8 @@ processes (OFX allows multiple instances of the same plugin).
   outside draw → kOfxStatFailed). GL drawing is **real rendering**: gl_bridge's
   CGL context is 3.2 core (no fixed pipeline), so draw uses a minimal shader
   + VAO/VBO to draw lines/rectangles/polygons/ellipses under an orthographic
-  projection, with non-opaque colors composited "over". drawText has no font
-  rasterizer → returns kOfxStatErrUnsupported as-is. Non-macOS has no GL
-  bridge → kOfxStatFailed.
+  projection, with non-opaque colors composited "over". GL drawText uses the shared
+  text engine for opaque labels. Forward OS auto-repeat through key_down until key_up.
 - **GL context model**: before calling draw, the host keeps the context
   current for the whole action via `gl_bridge::acquire` (same model as the
   WG1 render path); `acquire` supports same-thread reentrancy (test: "one
@@ -345,7 +344,7 @@ destroy, props, swap_requested, redraw_requested}`, `host::KEY_*` key codes,
   conventional `Display` + `std::error::Error` impls for the crate error
   enum (src/error.rs); other modules in the project (quercusotio etc.)
   already use the same version ("2"), avoiding hand-written boilerplate.
-- **Dependency registration**: `libloading` + `libc` (Linux target only) —
+- **Dependency registration**: `libloading` (GL label entry points on all platforms) + `libc` (Linux only) —
   real GPU zero-copy for OpenFX GL needs EGL/GL dynamic loading (avoiding
   hard links in build environments without GL headers/libraries) and
   `dup(2)` to export fds; both compile only on Linux, without affecting

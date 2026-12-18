@@ -21,11 +21,12 @@ quercus-node = { version = "=0.7.2", path = "../quercus-node" }
 quercus-render = { version = "=0.7.2", path = "../quercus-render" }
 # Error derive (Display + std::error::Error, see src/error.rs); the rationale is registered in the README.
 thiserror = "2"
+# Resolve the platform GL 1.1 entry points for overlay labels.
+libloading = "0.8"
 
 # Linux OpenFX GL zero-copy: EGL/GL are loaded dynamically so the crate
 # still builds on hosts without libEGL/libGL.
 [target.'cfg(target_os = "linux")'.dependencies]
-libloading = "0.8"
 libc = "0.2"
 
 # Windows OpenFX GL zero-copy: WGL context + GL_EXT_memory_object_win32.

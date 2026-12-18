@@ -47,9 +47,8 @@
 //!
 //! ## drawText
 //!
-//! This host has no font rasterizer (drawing glyphs in GL needs a font or
-//! curve sampling, beyond Phase 1), so it faithfully returns
-//! kOfxStatErrUnsupported rather than pretending to draw text.
+//! Plain opaque labels use the shared text engine and clipped GL spans.
+mod text;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_float, c_int, c_void, CStr};
@@ -473,17 +472,7 @@ unsafe extern "C" fn draw(
 	})
 }
 
-/// Vtable `drawText`: validates the arguments and faithfully reports
-/// "unsupported".
-///
-/// This host has no font rasterizer (drawing glyphs in GL needs a font or
-/// curve sampling, beyond Phase 1), so even valid text is not drawn: `text`
-/// must be NUL-terminated valid UTF-8 (CStr validation failure ->
-/// kOfxStatErrValue), `pos` must be a canonical coordinate point and `ctx`
-/// must be a live context; after that [`status::ERR_UNSUPPORTED`] is
-/// returned. `_alignment` is ignored (with nothing drawn, alignment is
-/// meaningless).
-///
+/// Draw a plain label in the current viewport.
 /// # Safety
 ///
 /// `ctx` must be a handle returned by the host's [`make_context`] that has
@@ -496,18 +485,17 @@ unsafe extern "C" fn draw_text(
 	ctx: *mut c_void,
 	text: *const c_char,
 	pos: *const OfxPointD,
-	_alignment: c_int,
+	alignment: c_int,
 ) -> c_int {
 	caught(|| {
 		if text.is_null() || pos.is_null() {
 			return Err(status::ERR_VALUE);
 		}
-		let _ = resolve(ctx)?;
-		// Validate the text (UTF-8), then faithfully reject (no font rasterizer).
-		let _ = unsafe { CStr::from_ptr(text) }
+		let c = resolve(ctx)?;
+		let label = unsafe { CStr::from_ptr(text) }
 			.to_str()
 			.map_err(|_| status::ERR_VALUE)?;
-		Err(status::ERR_UNSUPPORTED)
+		text::draw(c, label, unsafe { *pos }, alignment)
 	})
 }
 
@@ -525,7 +513,7 @@ pub struct DrawSuiteV1 {
 	pub set_line_stipple: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
 	/// draw: draws a primitive (array of points, canonical coordinates).
 	pub draw: unsafe extern "C" fn(*mut c_void, c_int, *const OfxPointD, c_int) -> c_int,
-	/// drawText: draws text (Phase 1 returns kOfxStatErrUnsupported).
+	/// drawText: draws an opaque label.
 	pub draw_text:
 		unsafe extern "C" fn(*mut c_void, *const c_char, *const OfxPointD, c_int) -> c_int,
 }

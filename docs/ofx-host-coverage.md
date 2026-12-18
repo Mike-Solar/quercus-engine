@@ -128,10 +128,10 @@ Only the General context receives `GetTimeDomain`, as required by the bundled Op
 | `kOfxActionDescribeInteract` | Full | Sent through the aliased generic `kOfxActionDescribe` |
 | `kOfxActionCreateInstanceInteract` | Full | Aliased generic `kOfxActionCreateInstance` |
 | `kOfxActionDestroyInstanceInteract` | Full | Aliased generic `kOfxActionDestroyInstance` |
-| `kOfxInteractActionDraw` | Partial | Draw suite `drawText` is unsupported (§7) |
+| `kOfxInteractActionDraw` | Partial | Opaque GL labels and platform-specific primitives |
 | `kOfxInteractActionPenMotion` / `PenDown` / `PenUp` | Full | |
 | `kOfxInteractActionKeyDown` / `KeyUp` | Full | |
-| `kOfxInteractActionKeyRepeat` | Missing | Not defined or sent |
+| `kOfxInteractActionKeyRepeat` | Supported | Forward OS auto-repeat via key down |
 | `kOfxInteractActionGainFocus` / `LoseFocus` | Full | |
 | `kOfxInteractActionIdle` | Non-standard | Host extension; not an OFX action |
 
@@ -274,8 +274,8 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 ## 8. Interact and Draw
 
 - Overlay interacts (V1 OpenGL and V2 Draw) are implemented; the host sends describe/create/draw/pen/key/focus/destroy actions.
-- `OfxDrawSuiteV1` implements `getColour`, `setColour`, `setLineWidth`, `setLineStipple`, `draw`; `drawText` returns `kOfxStatErrUnsupported` because there is no font rasterizer (`src/suites/draw.rs:48-52`, `:487-504`).
-- `KeyRepeat` is not sent.
+- `drawText` uses plain, monochrome 10 pt labels in a current GL viewport (1024 UTF-8 bytes, up to 8192 × 512 pixels). Baseline positioning is approximate. Translucent labels return Unsupported.
+- Forward each OS auto-repeat as a key down. The interact sends KeyRepeat until key up or focus loss.
 - Viewport size is exposed as the vendor-prefixed `QuercusOfxInteractPropViewportSize` extension.
 - Parameter controls and overlays share draw and event dispatch (see §4.3).
 
@@ -293,7 +293,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 | `OfxOpenCLProgramSuite` | Missing | Not advertised |
 | `OfxImageEffectOpenGLRenderSuite` | Full | See §7 |
 | `OfxInteractSuite` | Full | |
-| `OfxDrawSuite` | Partial | `drawText` unsupported |
+| `OfxDrawSuite` | Partial | Opaque labels |
 | `OfxParametricParameterSuite` | Full | |
 
 ## 10. Prioritized remediation
@@ -315,8 +315,6 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P2 — feature breadth**
 
 10. Native non-Float GL textures.
-11. `KeyRepeat`.
-12. `drawText`.
 13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
 14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
@@ -335,7 +333,7 @@ The functional gaps above are tracked in the upstream repository:
 | Lifecycle actions | Implemented for [#38](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/38) |
 | Retimer context | Implemented for [#39](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/39) |
 | Byte/Short/Half pixel depths | Implemented for [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
-| `KeyRepeat` / `drawText` | [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
+| `KeyRepeat` / `drawText` | Implemented for [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
 | OpenCL render / `OfxOpenCLProgramSuite` | [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |

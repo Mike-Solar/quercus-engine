@@ -135,15 +135,15 @@ fn draw_primitive_argument_validation() {
 	drop_context(ctx);
 }
 
-/// drawText: valid arguments -> Unsupported (faithful refusal); null
+/// drawText: without a current GL context -> Failed; null
 /// pointer -> ErrValue.
 #[test]
-fn draw_text_is_honest_unsupported() {
+fn draw_text_requires_current_context() {
 	let ctx = make_context((10.0, 10.0), (1.0, 1.0));
 	let s = std::ffi::CString::new("hello").unwrap();
 	let pos = OfxPointD { x: 1.0, y: 2.0 };
 	unsafe {
-		assert_eq!(draw_text(ctx, s.as_ptr(), &pos, 0), status::ERR_UNSUPPORTED);
+		assert_eq!(draw_text(ctx, s.as_ptr(), &pos, 0), status::FAILED);
 		assert_eq!(draw_text(ctx, std::ptr::null(), &pos, 0), status::ERR_VALUE);
 	}
 	drop_context(ctx);

@@ -1461,6 +1461,10 @@ static OfxStatus actionInteractDraw(OfxPropertySetHandle inArgs)
     (void)0;
 #endif
 
+    if (marker_env("QUERCUS_TEST_LABEL") && g_drawSuite && drawCtx) {
+        OfxPointD anchor = {34, 32};
+        interact_record("label=%d\n", g_drawSuite->drawText(drawCtx, "OFX", &anchor, kOfxDrawTextAlignmentLeft | kOfxDrawTextAlignmentBottom));
+    }
     interact_record("draw vp=%gx%g scale=%gx%g t=%g bg=%p setcol_st=%d setcol=%g,%g,%g,%g "
                     "getcol_st=%d getcol=%g,%g,%g,%g draw_st=%d\n",
                     vp[0], vp[1], scale[0], scale[1], t, bg, setcol_st, setcol[0], setcol[1],
@@ -1518,6 +1522,14 @@ static OfxStatus mainEntryInteract(const char *action, const void *handle,
          * view). */
         if (sym == kOfxKey_Escape)
             return kOfxStatReplyDefault;
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxInteractActionKeyRepeat) == 0) {
+        double t = -1, scale[2] = {0, 0};
+        record_key("repeat", inArgs);
+        g_propSuite->propGetDouble(inArgs,kOfxPropTime,0,&t);
+        g_propSuite->propGetDoubleN(inArgs,kOfxInteractPropPixelScale,2,scale);
+        interact_record("repeat t=%g scale=%gx%g\n", t, scale[0], scale[1]);
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxInteractActionKeyUp) == 0) {
