@@ -240,6 +240,28 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		if inst_props.get("test.probe_inputs", 0).is_some() {
+			// SAFETY: this action receives the live fixture instance.
+			let inst =
+				unsafe { &*(crate::suites::tag::strip(handle.cast_mut()) as *const Instance) };
+			for clip in inst.clips.iter().filter(|c| c.name != "Output") {
+				let attached = clip.input_texture_value().is_some();
+				let connected = matches!(
+					clip.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+					Some(Value::Int(1))
+				);
+				let fetched = clip.fetch_image(0., RenderScale { x: 1., y: 1. }, None);
+				let consistent = if connected {
+					attached && fetched.is_ok()
+				} else {
+					!attached && matches!(fetched, Err(Error::NotFound))
+				};
+				inst_props.set_one(
+					&format!("test.live.{}", clip.name),
+					Value::Int(if consistent { i32::from(connected) } else { -1 }),
+				);
+			}
+		}
 		if inst_props.get("test.source_par", 0).is_some() {
 			// Request the right half in canonical coordinates, crossing the RoD.
 			let region = OfxRectD {
@@ -1399,6 +1421,54 @@ fn render_frame_propagates_time_changed_failure() {
 			action: crate::host::ACTION_INSTANCE_CHANGED,
 			status: crate::suites::status::FAILED,
 		})
+	));
+}
+
+#[test]
+fn input_state_follows_each_job_even_after_early_exit() {
+	let inst = make_instance(
+		vec![],
+		vec![("test.probe_inputs", Value::Int(1))],
+		&["Source", "Matte", "Output"],
+		vec![],
+	);
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.5)));
+	let matte = &inst.clips[1];
+	for supplied in [true, false, true] {
+		j.inputs.clear();
+		if supplied {
+			j.inputs.push(("Matte".into(), f32_texture(2, 2, 0.75)));
+		}
+		// Read live texture state inside Render. The temporal guard releases
+		// every snapshot as soon as the action completes.
+		inst.props.set_one("test.live.Matte", Value::Int(-1));
+		inst.props.set_one("test.live.Source", Value::Int(-1));
+		render_frame(&inst, &j).unwrap();
+		assert!(matches!(
+			inst.props.get("test.live.Source", 0),
+			Some(Value::Int(1))
+		));
+		assert!(
+			matches!(inst.props.get("test.live.Matte",0),Some(Value::Int(n)) if n==i32::from(supplied))
+		);
+		assert!(
+			matches!(matte.props.get(crate::host::PROP_CLIP_CONNECTED,0),Some(Value::Int(n)) if n==i32::from(supplied))
+		);
+		assert!(matte.input_texture_value().is_none());
+		assert!(matches!(
+			matte.fetch_image(0., RenderScale { x: 1., y: 1. }, None),
+			Err(Error::NotFound)
+		));
+	}
+	matte.set_input_texture(Some(f32_texture(2, 2, 1.)), 0.);
+	j.inputs.clear();
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	assert!(render_frame(&inst, &j).is_err());
+	assert!(!matte.has_input_time(0.));
+	assert!(matches!(
+		matte.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+		Some(Value::Int(0))
 	));
 }
 

@@ -488,6 +488,9 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
 		prepare_aspect(clip, texture, job.project);
 		if clip.name != "Output" {
+			// Drop any pre-bound snapshot even when cancellation or sequence
+			// negotiation prevents this job from reaching the render guard.
+			clip.clear_input_frames();
 			// Only publish connection state before Begin. The guarded render
 			// scope owns the actual textures, including all temporal samples.
 			clip.props.set_one(
