@@ -162,6 +162,21 @@ unsafe extern "C" fn test_entry(
 				"unknown"
 			} else {
 				let args = unsafe { &*(in_args as *const PropertySet) };
+				if let Some(Value::Int(flag)) = args.get(crate::host::PROP_SEQUENTIAL_RENDER, 0) {
+					let mut history = match inst_props.get("test.order", 0) {
+						Some(Value::String(v)) => v.to_string_lossy().into_owned(),
+						_ => String::new(),
+					};
+					let frame = match args.get(crate::host::PROP_TIME, 0) {
+						Some(Value::Double(t)) => t.to_string(),
+						_ => String::new(),
+					};
+					history.push_str(&format!("{label}{frame}={flag} "));
+					inst_props.set_one(
+						"test.order",
+						Value::String(std::ffi::CString::new(history).unwrap()),
+					);
+				}
 				if matches!(
 					args.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0),
 					Some(Value::Int(1))
@@ -221,6 +236,29 @@ unsafe extern "C" fn test_entry(
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
 		if let Some(time) = in_args.get(crate::host::PROP_TIME, 0) {
 			inst_props.set_one("test.time", time);
+		}
+		if matches!(
+			inst_props.get("test.cancel_on_render", 0),
+			Some(Value::Int(1))
+		) {
+			unsafe {
+				(crate::suites::progress::suite_v1().update)(std::ptr::null_mut(), 0.5);
+			}
+		}
+		if matches!(
+			inst_props.get("test.transient_abort", 0),
+			Some(Value::Int(1))
+		) {
+			// SAFETY: the render action receives our tagged live Instance.
+			let inst =
+				unsafe { &*(crate::suites::tag::strip(handle.cast_mut()) as *const Instance) };
+			inst.cancel
+				.store(true, std::sync::atomic::Ordering::Relaxed);
+			unsafe {
+				(crate::suites::image_effect::suite_v1().abort)(handle.cast_mut());
+			}
+			inst.cancel
+				.store(false, std::sync::atomic::Ordering::Relaxed);
 		}
 		let render_calls = match inst_props.get("test.render_calls", 0) {
 			Some(Value::Int(value)) => value + 1,
@@ -1714,4 +1752,102 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
 		Some(Value::Int(0))
 	));
+}
+
+#[test]
+fn sequential_effect_rejects_seeks_and_resets_order_on_end() {
+	use crate::host::PROP_SEQUENTIAL;
+	let inst = make_instance(
+		vec![],
+		vec![
+			(PROP_SEQUENTIAL, Value::Int(1)),
+			("test.record_actions", Value::Int(1)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 1.)));
+	let range = OfxRangeD {
+		min: 0.,
+		max: 2. / 24.,
+	};
+	assert!(render_frame(&inst, &j).is_err());
+	begin_sequence(&inst, range, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 2. / 24.;
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 1. / 24.;
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	assert!(render_frame(&inst, &j).is_err());
+	inst.cancel
+		.store(false, std::sync::atomic::Ordering::Relaxed);
+	render_frame(&inst, &j).unwrap();
+	j.time = 0.;
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 2. / 24.;
+	render_frame(&inst, &j).unwrap();
+	end_sequence(&inst, range, None).unwrap();
+	let single = OfxRangeD {
+		min: j.time,
+		max: j.time,
+	};
+	begin_sequence(&inst, single, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	end_sequence(&inst, single, None).unwrap();
+
+	inst.props.set_one(PROP_SEQUENTIAL, Value::Int(2));
+	begin_sequence(&inst, range, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	j.time = 0.;
+	render_frame(&inst, &j).unwrap();
+	inst.props.set_one(PROP_SEQUENTIAL, Value::Int(1));
+	assert!(render_frame(&inst, &j).is_err());
+	end_sequence(&inst, range, None).unwrap();
+	assert!(
+		matches!(inst.props.get("test.order",0), Some(Value::String(v)) if v.to_str().unwrap()==concat!(
+		"begin=1 render0=1 render1=1 render2=1 end=1 ",
+		"begin=1 render2=1 end=1 ",
+		"begin=0 render2=0 render0=0 end=0 "))
+	);
+}
+
+#[test]
+fn interrupted_ordered_frame_requires_new_sequence() {
+	unsafe extern "C" fn cancel(_: f64, _: *mut std::ffi::c_void) -> i32 {
+		1
+	}
+	for (key, value) in [
+		("test.transient_abort", 1),
+		("test.cancel_on_render", 1),
+		("test.render_status", crate::suites::status::FAILED),
+	] {
+		let inst = make_instance(
+			vec![],
+			vec![
+				(crate::host::PROP_SEQUENTIAL, Value::Int(1)),
+				(key, Value::Int(value)),
+			],
+			&["Source", "Output"],
+			vec![],
+		);
+		*inst.progress_cb.lock().unwrap() = Some((cancel, 0));
+		let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 1.)));
+		let range = OfxRangeD {
+			min: 0.,
+			max: 1. / 24.,
+		};
+		begin_sequence(&inst, range, None).unwrap();
+		assert!(render_frame(&inst, &j).is_err());
+		inst.props.set_one(key, Value::Int(0));
+		assert!(render_frame(&inst, &j).is_err());
+		j.time = range.max;
+		assert!(render_frame(&inst, &j).is_err());
+		end_sequence(&inst, range, None).unwrap();
+		j.time = 0.;
+		begin_sequence(&inst, range, None).unwrap();
+		render_frame(&inst, &j).unwrap();
+		end_sequence(&inst, range, None).unwrap();
+	}
 }

@@ -612,6 +612,11 @@ unsafe extern "C" fn abort(effect: *mut c_void) -> c_int {
 				let cancelled = inst.cancel.load(std::sync::atomic::Ordering::Relaxed)
 					|| crate::suites::progress::is_cancelled();
 				if cancelled {
+					// A caller can clear the facade flag before Render returns.
+					// Remember an observed abort across all threads of this action.
+					if crate::suites::render_ctx().is_some() {
+						inst.finish_ordered_frame(false);
+					}
 					1
 				} else {
 					0
