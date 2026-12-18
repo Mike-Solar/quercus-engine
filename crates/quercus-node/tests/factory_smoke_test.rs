@@ -97,6 +97,12 @@ const EXPECTED_ORDER: &[&str] = &[
 	"org.olivevideoeditor.Olive.colorbars",
 	"org.olivevideoeditor.Olive.ramp",
 	"org.olivevideoeditor.Olive.multicam",
+	// Built-in Quercus audio effect nodes beyond Olive's Volume/Pan.
+	"org.olivevideoeditor.Olive.eq",
+	"org.olivevideoeditor.Olive.compressor",
+	"org.olivevideoeditor.Olive.limiter",
+	"org.olivevideoeditor.Olive.gate",
+	"org.olivevideoeditor.Olive.ducking",
 	// Quercus-only virtual graph endpoints (no C++ counterpart; appended
 	// after the C++ menu order by `nodes::register_all`, hidden from
 	// every create menu).
@@ -142,4 +148,37 @@ fn find_pan_entry() {
 		.expect("pan is a built-in node");
 	assert_eq!(meta.name, "Pan");
 	assert_eq!(meta.categories, &[Category::Filter]);
+}
+
+/// All seven built-in audio effect nodes resolve in the factory and construct
+/// with `AUDIO_EFFECT` set and `samples_in` as their effect input.
+#[test]
+fn find_and_create_audio_effect_nodes() {
+	let factory = Factory::global();
+	let expected = [
+		(quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID, "Volume"),
+		(quercus_node::block::AUDIO_EFFECT_PAN_TYPE_ID, "Pan"),
+		(quercus_node::block::AUDIO_EFFECT_EQ_TYPE_ID, "EQ"),
+		(
+			quercus_node::block::AUDIO_EFFECT_COMPRESSOR_TYPE_ID,
+			"Compressor",
+		),
+		(quercus_node::block::AUDIO_EFFECT_LIMITER_TYPE_ID, "Limiter"),
+		(quercus_node::block::AUDIO_EFFECT_GATE_TYPE_ID, "Gate"),
+		(quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID, "Ducking"),
+	];
+	for (type_id, name) in expected {
+		let meta = factory
+			.find(type_id)
+			.unwrap_or_else(|| panic!("{type_id} must be registered"));
+		assert_eq!(meta.name, name);
+		assert_eq!(meta.categories, &[Category::Filter]);
+		let (core, behavior) = factory
+			.create_any(type_id)
+			.unwrap_or_else(|| panic!("{type_id} must construct"));
+		assert_eq!(behavior.type_id(), type_id);
+		assert_eq!(behavior.name(), name);
+		assert_ne!(core.flags & quercus_node::node::flags::AUDIO_EFFECT, 0);
+		assert_eq!(core.effect_input, "samples_in");
+	}
 }

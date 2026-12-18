@@ -247,7 +247,7 @@ pub struct AdjustmentSpan {
 
 /// Audio ticket parameters (M12 P1): the output format plus the audio
 /// montage to mix over the requested range.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AudioTicketParams {
 	/// Node graph context (copied project identity).
 	pub viewer: u64,
@@ -265,6 +265,11 @@ pub struct AudioTicketParams {
 	/// after every clip and before the final full-scale clamp. Additive
 	/// field: older callers leave it empty (no bus processing).
 	pub bus_effects: Vec<MontageAudioEffect>,
+	/// Skip the final `[-1, 1]` delivery clamp when `true`. Defaults to
+	/// `false` so playback and export clamp identically; loudness
+	/// normalization enables this so true-peak measurement sees unclipped
+	/// post-bus floats.
+	pub unclipped: bool,
 }
 
 /// Ticket parameters (Rust view of `quercusrender_video_ticket_params`).

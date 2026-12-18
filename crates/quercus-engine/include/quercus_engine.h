@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 61 POD structs, 15 enums, 749 functions. */
+/* 62 POD structs, 15 enums, 751 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -258,6 +258,7 @@ typedef struct QuercusEditParams QuercusEditParams;
 typedef struct QuercusEditResult QuercusEditResult;
 typedef struct QuercusLevelStats QuercusLevelStats;
 typedef struct QuercusLoudness QuercusLoudness;
+typedef struct QuercusLoudnessNormalization QuercusLoudnessNormalization;
 typedef struct QuercusMediaIoError QuercusMediaIoError;
 typedef struct QuercusMediaIoVTable QuercusMediaIoVTable;
 typedef struct QuercusMessage QuercusMessage;
@@ -606,6 +607,14 @@ struct QuercusLevelStats {
 struct QuercusLoudness {
     double integrated_lufs;
     double peak_dbfs;
+};
+struct QuercusLoudnessNormalization {
+    double measured_lufs;
+    double measured_peak_dbfs;
+    double gain_db;
+    double linear_gain;
+    bool peak_clamped;
+    bool applied;
 };
 struct QuercusMediaIoError {
     int32_t code;
@@ -1151,6 +1160,8 @@ int32_t quercus_editor_multicam_source_name(const void* session, uint64_t multic
 uint64_t quercus_editor_multicam_source_track(const void* session, uint64_t multicam, int32_t source);
 bool quercus_editor_multicam_state(const void* session, uint64_t clip, RawMulticamState* out);
 void* quercus_editor_new(void);
+bool quercus_editor_normalize_clip_loudness(const void* session, uint64_t clip, double target_lufs, bool has_peak_ceiling, double max_true_peak_dbfs, QuercusLoudnessNormalization* out);
+bool quercus_editor_normalize_loudness(const void* session, const TimeRange* range, double target_lufs, bool has_peak_ceiling, double max_true_peak_dbfs, QuercusLoudnessNormalization* out);
 void* quercus_editor_open(const uint8_t* uri, size_t uri_len, int32_t* version_info);
 void* quercus_editor_open_project_from_library(const uint8_t* uuid, size_t uuid_len, int32_t* error);
 void* quercus_editor_open_project_from_library_uri(const uint8_t* library_uri, size_t library_uri_len, const uint8_t* uuid, size_t uuid_len, int32_t* error);

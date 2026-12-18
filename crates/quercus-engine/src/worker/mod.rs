@@ -616,6 +616,7 @@ impl WorkerSession {
 			"protocol_version": PROTOCOL_VERSION,
 			"formats": [PixelFormat::F32 as i32, SLOT_FORMAT_BGRA8, SLOT_FORMAT_AUDIO_F32],
 			"max_slot_bytes": hs.slot_data_bytes,
+			"unclipped_audio": true,
 		}))
 	}
 
@@ -1181,6 +1182,7 @@ impl WorkerSession {
 			channel_layout: spec.channel_layout,
 			montage,
 			bus_effects,
+			unclipped: spec.unclipped,
 		})
 	}
 

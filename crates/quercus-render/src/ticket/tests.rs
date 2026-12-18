@@ -155,6 +155,7 @@ fn audio_ticket_meta_and_kind() {
 			channel_layout: 0x3,
 			montage: Vec::new(),
 			bus_effects: Vec::new(),
+			..Default::default()
 		},
 		Box::new(move |r: TicketResult| {
 			let _ = tx.send(r.is_err());

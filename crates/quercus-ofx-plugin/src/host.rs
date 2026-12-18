@@ -53,6 +53,7 @@
 use crate::clip;
 use crate::error;
 use crate::param;
+use std::collections::HashMap;
 use std::env;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs;
@@ -61,7 +62,7 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use crate::descriptor::EffectDescriptor;
 use crate::handle::RefBox;
@@ -165,6 +166,7 @@ mod win32 {
 	/// module's dependent DLLs from the module's own directory first, so a
 	/// plugin bundle's sibling DLLs are found next to the binary.
 	const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+	const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 	#[link(name = "kernel32")]
 	unsafe extern "C" {
@@ -194,6 +196,21 @@ mod win32 {
 		} else {
 			Some(h)
 		}
+	}
+
+	/// Loads a Windows system DLL without searching the application or current
+	/// directory. Unlike `LOAD_WITH_ALTERED_SEARCH_PATH`, this flag is defined
+	/// for a bare system-library filename such as `nvcuda.dll`.
+	pub(super) fn dl_open_system(path: &Path) -> Option<*mut c_void> {
+		let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+		let h = unsafe {
+			LoadLibraryExW(
+				wide.as_ptr(),
+				std::ptr::null_mut(),
+				LOAD_LIBRARY_SEARCH_SYSTEM32,
+			)
+		};
+		(!h.is_null()).then_some(h)
 	}
 
 	/// Look up an exported symbol by name; `None` on failure. The symbol
@@ -237,6 +254,281 @@ mod win32 {
 
 #[cfg(target_os = "windows")]
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
+
+mod cuda;
+#[cfg(test)]
+pub(crate) use cuda::test_factory;
+pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
+#[cfg(test)]
+pub(crate) use cuda::{CudaTestFactory, CudaTestFactoryGuard};
+
+/// Result of probing the host's CUDA Driver API capabilities.
+///
+/// `render` maps to `kOfxImageEffectPropCudaRenderSupported`: device,
+/// context, allocation and host/device copies must all work. `stream` maps
+/// to `kOfxImageEffectPropCudaStreamSupported` and is probed independently,
+/// but is only meaningful when `render` is also available.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CudaCapabilities {
+	/// Whether the host can provide CUDA image buffers.
+	pub render: bool,
+	/// Whether the host can provide a CUDA stream for render actions.
+	pub stream: bool,
+}
+
+/// Owns a dynamically loaded library handle.
+///
+/// Function pointers obtained from the library must not be called after this
+/// guard is dropped. Construction through [`CudaApi::from_handle`] also
+/// ensures that a missing required symbol cannot leak the library handle.
+struct DynamicLibrary(*mut c_void);
+
+impl Drop for DynamicLibrary {
+	fn drop(&mut self) {
+		unsafe {
+			dlclose(self.0);
+		}
+	}
+}
+
+// CUDA Driver API signatures used by the capability probe.
+//
+// These declarations deliberately avoid a build-time dependency on the CUDA
+// Toolkit. `CUresult` and `CUdevice` are C ints; `CUdeviceptr` is 64-bit on
+// the 64-bit Linux and Windows targets supported by this host.
+type CuInit = unsafe extern "C" fn(c_uint) -> c_int;
+type CuDeviceGetCount = unsafe extern "C" fn(*mut c_int) -> c_int;
+type CuDeviceGet = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type CuCtxGetCurrent = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+type CuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
+type CuDevicePrimaryCtxRelease = unsafe extern "C" fn(c_int) -> c_int;
+type CuCtxSetCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CuCtxSynchronize = unsafe extern "C" fn() -> c_int;
+type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
+type CuMemsetD32Async = unsafe extern "C" fn(u64, c_uint, usize, *mut c_void) -> c_int;
+type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
+type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type CuMemcpyHtoDAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+type CuMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
+type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+type CuStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+/// CUDA symbols required for OFX CUDA buffer rendering, plus optional streams.
+///
+/// The library guard keeps every function pointer valid for the lifetime of
+/// this object. Failure to resolve any required render symbol rejects the
+/// whole driver; stream symbols are optional and negotiated separately.
+struct CudaApi {
+	_library: DynamicLibrary,
+	init: CuInit,
+	device_get_count: CuDeviceGetCount,
+	device_get: CuDeviceGet,
+	ctx_get_current: CuCtxGetCurrent,
+	device_primary_ctx_retain: CuDevicePrimaryCtxRetain,
+	device_primary_ctx_release: CuDevicePrimaryCtxRelease,
+	ctx_set_current: CuCtxSetCurrent,
+	ctx_synchronize: CuCtxSynchronize,
+	mem_alloc: CuMemAlloc,
+	mem_free: CuMemFree,
+	mem_set_d32_async: CuMemsetD32Async,
+	memcpy_htod: CuMemcpyHtoD,
+	memcpy_dtoh: CuMemcpyDtoH,
+	memcpy_htod_async: Option<CuMemcpyHtoDAsync>,
+	memcpy_dtoh_async: Option<CuMemcpyDtoHAsync>,
+	stream_create: Option<CuStreamCreate>,
+	stream_synchronize: Option<CuStreamSynchronize>,
+	stream_destroy: Option<CuStreamDestroy>,
+}
+
+#[cfg(target_os = "linux")]
+const CUDA_DRIVER_LIBRARIES: &[&str] = &["libcuda.so.1", "libcuda.so"];
+#[cfg(target_os = "windows")]
+const CUDA_DRIVER_LIBRARIES: &[&str] = &["nvcuda.dll"];
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+const CUDA_DRIVER_LIBRARIES: &[&str] = &[];
+
+impl CudaApi {
+	/// Loads the platform's CUDA driver and resolves the required symbols.
+	///
+	/// Linux tries the versioned soname before the unversioned fallback.
+	/// Unsupported platforms have an empty candidate list and therefore
+	/// report no CUDA capability without attempting a dynamic load.
+	fn load() -> Option<Self> {
+		for name in CUDA_DRIVER_LIBRARIES {
+			#[cfg(target_os = "windows")]
+			let handle = win32::dl_open_system(Path::new(name));
+			#[cfg(not(target_os = "windows"))]
+			let handle = dl_open(Path::new(name));
+			let Some(handle) = handle else {
+				continue;
+			};
+			if let Some(api) = Self::from_handle(handle) {
+				return Some(api);
+			}
+		}
+		None
+	}
+
+	/// Resolves one candidate library.
+	///
+	/// The guard is created before symbol lookup, so every early return caused
+	/// by a missing required symbol closes the library automatically.
+	fn from_handle(handle: *mut c_void) -> Option<Self> {
+		let library = DynamicLibrary(handle);
+		unsafe {
+			Some(Self {
+				_library: library,
+				init: dlsym_fn(handle, "cuInit")?,
+				device_get_count: dlsym_fn(handle, "cuDeviceGetCount")?,
+				device_get: dlsym_fn(handle, "cuDeviceGet")?,
+				ctx_get_current: dlsym_fn(handle, "cuCtxGetCurrent")?,
+				device_primary_ctx_retain: dlsym_fn(handle, "cuDevicePrimaryCtxRetain")?,
+				device_primary_ctx_release: dlsym_fn(handle, "cuDevicePrimaryCtxRelease")?,
+				ctx_set_current: dlsym_fn(handle, "cuCtxSetCurrent")?,
+				ctx_synchronize: dlsym_fn(handle, "cuCtxSynchronize")?,
+				mem_alloc: dlsym_fn(handle, "cuMemAlloc_v2")?,
+				mem_free: dlsym_fn(handle, "cuMemFree_v2")?,
+				mem_set_d32_async: dlsym_fn(handle, "cuMemsetD32Async")?,
+				memcpy_htod: dlsym_fn(handle, "cuMemcpyHtoD_v2")?,
+				memcpy_dtoh: dlsym_fn(handle, "cuMemcpyDtoH_v2")?,
+				memcpy_htod_async: dlsym_fn(handle, "cuMemcpyHtoDAsync_v2"),
+				memcpy_dtoh_async: dlsym_fn(handle, "cuMemcpyDtoHAsync_v2"),
+				stream_create: dlsym_fn(handle, "cuStreamCreate"),
+				stream_synchronize: dlsym_fn(handle, "cuStreamSynchronize"),
+				stream_destroy: dlsym_fn(handle, "cuStreamDestroy_v2"),
+			})
+		}
+	}
+
+	/// Probes actual render and stream functionality rather than merely
+	/// checking that the CUDA driver library exists.
+	///
+	/// Probes on the device handle returned by `cuDeviceGet` and retains its
+	/// primary context once. A successful probe transfers that retained
+	/// reference to the runtime; every failure path releases it.
+	fn probe(&self) -> Option<CudaProbe> {
+		unsafe {
+			// Initialization and device discovery are mandatory. A machine
+			// without a usable driver or device gets the all-false result.
+			if (self.init)(0) != 0 {
+				return None;
+			}
+			let mut count = 0;
+			if (self.device_get_count)(&mut count) != 0 || count <= 0 {
+				return None;
+			}
+			let mut actual_device = 0;
+			if (self.device_get)(&mut actual_device, 0) != 0 {
+				return None;
+			}
+			// Preserve the caller's CUDA state before replacing its current
+			// context. Host initialization must not silently change the
+			// surrounding application's CUDA context.
+			let mut previous_context = ptr::null_mut();
+			if (self.ctx_get_current)(&mut previous_context) != 0 {
+				return None;
+			}
+			let mut context = ptr::null_mut();
+			if (self.device_primary_ctx_retain)(&mut context, actual_device) != 0 {
+				return None;
+			}
+			// Buffer access is the base render capability. Stream support is
+			// queried only after that base path has succeeded, so the result
+			// cannot be `render=false, stream=true`.
+			let mut capabilities = CudaCapabilities::default();
+			if (self.ctx_set_current)(context) == 0 {
+				capabilities.render = self.probe_buffer();
+				if capabilities.render {
+					capabilities.stream = self.probe_stream();
+				}
+			}
+			// A usable probe transfers the retained reference to CudaRuntime.
+			// Failed probes restore the caller and balance the retain here.
+			let restored = (self.ctx_set_current)(previous_context) == 0;
+			if !restored || !capabilities.render {
+				(self.device_primary_ctx_release)(actual_device);
+				return None;
+			}
+			Some(CudaProbe {
+				device: actual_device,
+				context,
+				capabilities,
+			})
+		}
+	}
+
+	/// Verifies a deterministic host→device→host allocation round trip.
+	///
+	/// These are synchronous Driver API copies, so no stream is needed for
+	/// this check. Once allocation succeeds, the allocation is released on
+	/// every path and a failed free also makes the probe fail.
+	fn probe_buffer(&self) -> bool {
+		unsafe {
+			let mut device_ptr = 0_u64;
+			if (self.mem_alloc)(&mut device_ptr, mem::size_of::<u32>()) != 0 {
+				return false;
+			}
+			let source = 0x1234_5678_u32;
+			let mut roundtrip = 0_u32;
+			let uploaded = (self.memcpy_htod)(
+				device_ptr,
+				&source as *const u32 as *const c_void,
+				mem::size_of::<u32>(),
+			) == 0;
+			let downloaded = (self.memcpy_dtoh)(
+				&mut roundtrip as *mut u32 as *mut c_void,
+				device_ptr,
+				mem::size_of::<u32>(),
+			) == 0;
+			let copied = uploaded && downloaded;
+			let freed = (self.mem_free)(device_ptr) == 0;
+			copied && roundtrip == source && freed
+		}
+	}
+
+	/// Verifies stream creation, synchronization and destruction.
+	///
+	/// All three optional symbols must exist. Failure here disables only
+	/// `CudaStreamSupported`; the caller may still advertise CUDA rendering
+	/// with `CudaEnabled=1` and no `CudaStream` property.
+	fn probe_stream(&self) -> bool {
+		let (Some(create), Some(synchronize), Some(destroy), Some(_), Some(_)) = (
+			self.stream_create,
+			self.stream_synchronize,
+			self.stream_destroy,
+			self.memcpy_htod_async,
+			self.memcpy_dtoh_async,
+		) else {
+			return false;
+		};
+		unsafe {
+			let mut stream = ptr::null_mut();
+			if create(&mut stream, 1) != 0 {
+				return false;
+			}
+			let synchronized = synchronize(stream) == 0;
+			let destroyed = destroy(stream) == 0;
+			synchronized && destroyed
+		}
+	}
+}
+
+struct CudaProbe {
+	device: c_int,
+	context: *mut c_void,
+	capabilities: CudaCapabilities,
+}
+
+/// Probes the capabilities published by [`init_host_props`].
+///
+/// Any loading, symbol-resolution, device, context, allocation, copy or
+/// cleanup failure degrades conservatively to "unsupported" rather than
+/// advertising an OFX path that the host cannot actually provide.
+fn detect_cuda_capabilities() -> CudaCapabilities {
+	cuda::detect()
+}
 
 // ---- OFX host-side structs (ofxCore.h; field order verbatim per the SDK) ----
 
@@ -578,6 +870,19 @@ pub(crate) const PROP_TYPE: &str = "OfxPropType";
 /// kOfxPropLabel.
 pub(crate) const PROP_LABEL: &str = "OfxPropLabel";
 
+/// kOfxImageEffectPropCPURenderSupported
+pub(crate) const PROP_CPU_RENDER_SUPPORTED: &str = "OfxImageEffectPropCPURenderSupported";
+pub(crate) const PROP_RENDER_THREAD_SAFETY: &str = "OfxImageEffectPluginRenderThreadSafety";
+pub(crate) const RENDER_UNSAFE: &str = "OfxImageEffectRenderUnsafe";
+/// kOfxImageEffectPropCudaRenderSupported (ofxGPURender.h:539).
+pub(crate) const PROP_CUDA_RENDER_SUPPORTED: &str = "OfxImageEffectPropCudaRenderSupported";
+/// kOfxImageEffectPropCudaStreamSupported (ofxGPURender.h:572).
+pub(crate) const PROP_CUDA_STREAM_SUPPORTED: &str = "OfxImageEffectPropCudaStreamSupported";
+/// kOfxImageEffectPropCudaEnabled
+pub(crate) const PROP_CUDA_RENDER_ENABLED: &str = "OfxImageEffectPropCudaEnabled";
+/// kOfxImageEffectPropCudaStream (ofxGPURender.h:601).
+pub(crate) const PROP_CUDA_STREAM: &str = "OfxImageEffectPropCudaStream";
+
 // ---- GL capability and negotiation properties (ofxGPURender.h, M11 phase 2) ----
 
 /// kOfxImageEffectPropOpenGLRenderSupported (ofxGPURender.h:62): the host descriptor
@@ -634,6 +939,28 @@ pub(crate) const CLIP_PREF_PAR: &str = "OfxImageClipPropPAR";
 
 fn cs(s: &str) -> CString {
 	CString::new(s).unwrap()
+}
+
+fn ofx_enum_bool(value: bool) -> Value {
+	Value::String(cs(if value { "true" } else { "false" }))
+}
+
+fn string_prop_is(props: &PropertySet, name: &str, expected: &str) -> bool {
+	matches!(
+		props.get(name, 0),
+		Some(Value::String(value)) if value.to_bytes() == expected.as_bytes()
+	)
+}
+
+fn write_cuda_capability_props(props: &PropertySet, capabilities: CudaCapabilities) {
+	props.set_one(
+		PROP_CUDA_RENDER_SUPPORTED,
+		ofx_enum_bool(capabilities.render),
+	);
+	props.set_one(
+		PROP_CUDA_STREAM_SUPPORTED,
+		ofx_enum_bool(capabilities.stream),
+	);
 }
 
 // ---- Plugin --------------------------------------------------------------
@@ -706,6 +1033,27 @@ pub(crate) fn overlay_interact_entry(props: &PropertySet) -> Option<EntryPoint> 
 }
 
 impl Plugin {
+	/// Returns the per-effect lock required by `OfxImageEffectRenderUnsafe`.
+	/// The weak registry avoids retaining effect identifiers after unloading.
+	pub(crate) fn render_unsafe_lock(&self) -> Option<Arc<Mutex<()>>> {
+		let is_unsafe = matches!(
+			self.descriptor.props.get(PROP_RENDER_THREAD_SAFETY, 0),
+			Some(Value::String(value)) if value.to_bytes() == RENDER_UNSAFE.as_bytes()
+		);
+		if !is_unsafe {
+			return None;
+		}
+		static LOCKS: LazyLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+			LazyLock::new(|| Mutex::new(HashMap::new()));
+		let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(lock) = locks.get(&self.identifier).and_then(Weak::upgrade) {
+			return Some(lock);
+		}
+		let lock = Arc::new(Mutex::new(()));
+		locks.insert(self.identifier.clone(), Arc::downgrade(&lock));
+		Some(lock)
+	}
+
 	/// Calls a plugin action. `handle` depends on the action (the descriptor for
 	/// describe, the instance for render). `in_args`/`out_args` are property sets
 	/// assembled per the OFX spec.
@@ -1336,6 +1684,9 @@ fn init_descriptor_props(props: &PropertySet, bundle: &Path) {
 		PROP_PLUGIN_FILE_PATH,
 		Value::String(cs(bundle.to_str().unwrap_or(""))),
 	);
+
+	props.set_one(PROP_CPU_RENDER_SUPPORTED, ofx_enum_bool(true));
+	write_cuda_capability_props(props, CudaCapabilities::default());
 	// GL capability declaration (M11 §4; ofxGPURender.h): the descriptor
 	// predefines OpenGLRenderSupported (default "false") and
 	// kOfxOpenGLPropPixelDepth (empty array) — the plugin writes them via the
@@ -1405,6 +1756,19 @@ impl Host {
 				instances: Mutex::new(Vec::new()),
 			}
 		})
+	}
+
+	/// Returns the host-level CUDA buffer and stream capabilities published to
+	/// plug-ins through the OFX host property set.
+	pub fn cuda_capabilities(&self) -> CudaCapabilities {
+		#[cfg(test)]
+		if let Some(capabilities) = cuda::test_capabilities() {
+			return capabilities;
+		}
+		CudaCapabilities {
+			render: string_prop_is(&self.props, PROP_CUDA_RENDER_SUPPORTED, "true"),
+			stream: string_prop_is(&self.props, PROP_CUDA_STREAM_SUPPORTED, "true"),
+		}
 	}
 
 	/// Context selection + instantiation (filter first; on failure, fall back in the
@@ -1521,13 +1885,14 @@ impl Host {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
 			render_lock: std::sync::Mutex::new(()),
 			interact: std::sync::Mutex::new(None),
 		};
-		init_instance_props(&instance.props, &instance);
+		init_instance_props(&instance.props, &instance, &ctx_desc.props);
 
 		let arc = Arc::new(RefBox {
 			refs: std::sync::atomic::AtomicU32::new(1),
@@ -1724,6 +2089,8 @@ fn init_host_props(props: &PropertySet) {
 	);
 	// Sequential render: the plugin may choose freely (0 = not forced by the host).
 	props.set_one("OfxImageEffectPropSequentialRenderStatus", Value::Int(0));
+	props.set_one(PROP_CPU_RENDER_SUPPORTED, ofx_enum_bool(true));
+	write_cuda_capability_props(props, detect_cuda_capabilities());
 	// GL capability declaration (M11 §4; ofxGPURender.h "OpenGL House Keeping":
 	// the host sets "true" in the descriptor).
 	props.set_one(PROP_GL_RENDER_SUPPORTED, Value::String(cs("true")));
@@ -1748,8 +2115,17 @@ fn init_host_props(props: &PropertySet) {
 /// overwrites them from the actual project. Colour management is fixed to OCIO mode
 /// + the native config (ofxColour.h: style/config/OCIOConfig must be set on the
 /// instance by the host).
-fn init_instance_props(props: &PropertySet, instance: &Instance) {
+fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &PropertySet) {
 	props.set_one(PROP_TYPE, Value::String(cs("OfxTypeImageEffectInstance")));
+	for name in [
+		PROP_CPU_RENDER_SUPPORTED,
+		PROP_CUDA_RENDER_SUPPORTED,
+		PROP_CUDA_STREAM_SUPPORTED,
+	] {
+		if let Some(value) = descriptor.get(name, 0) {
+			props.set_one(name, value);
+		}
+	}
 	props.set_one(PROP_CONTEXT, Value::String(cs(&instance.context)));
 	props.set_one(
 		PROP_PLUGIN_HANDLE,

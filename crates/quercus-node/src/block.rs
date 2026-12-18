@@ -33,24 +33,24 @@ pub const AUDIO_EFFECT_VOLUME_TYPE_ID: &str = "org.olivevideoeditor.Olive.volume
 /// Pan effect type id (matches `nodes::pan::PanNode::type_id`).
 pub const AUDIO_EFFECT_PAN_TYPE_ID: &str = "org.olivevideoeditor.Olive.pan";
 
-/// Three-band EQ effect type id (built into the clip mixer).
+/// Three-band EQ effect type id (matches `nodes::eq::EqNode::type_id`).
 pub const AUDIO_EFFECT_EQ_TYPE_ID: &str = "org.olivevideoeditor.Olive.eq";
 
-/// Dynamics compressor effect type id (built into the clip mixer).
+/// Dynamics compressor effect type id (matches
+/// `nodes::compressor::CompressorNode::type_id`).
 pub const AUDIO_EFFECT_COMPRESSOR_TYPE_ID: &str = "org.olivevideoeditor.Olive.compressor";
 
-/// Brick-wall limiter effect type id (built into the clip mixer and the
-/// sequence master bus).
+/// Brick-wall limiter effect type id (matches
+/// `nodes::limiter::LimiterNode::type_id`).
 pub const AUDIO_EFFECT_LIMITER_TYPE_ID: &str = "org.olivevideoeditor.Olive.limiter";
 
-/// Noise gate effect type id (built into the clip mixer and the sequence
-/// master bus).
+/// Noise gate effect type id (matches `nodes::gate::GateNode::type_id`).
 pub const AUDIO_EFFECT_GATE_TYPE_ID: &str = "org.olivevideoeditor.Olive.gate";
 
-/// Sidechain ducker effect type id. Unlike the other built-ins this one is
-/// only meaningful on a clip: its sidechain is the already-mixed sequence
-/// accumulator at that clip's position (see [`ClipAudioEffect`] and the
-/// renderer docs).
+/// Sidechain ducker effect type id (matches
+/// `nodes::ducking::DuckingNode::type_id`). In clip mixing its sidechain is
+/// the already-mixed sequence accumulator at that clip's position (see
+/// [`ClipAudioEffect`] and the renderer docs).
 pub const AUDIO_EFFECT_DUCKING_TYPE_ID: &str = "org.olivevideoeditor.Olive.ducking";
 
 /// Volume effect parameter input id (`volume_in`).

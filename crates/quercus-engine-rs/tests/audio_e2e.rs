@@ -631,3 +631,255 @@ fn preview_render_audio_and_wav_m4a_exports_match_and_unknown_effect_bypasses() 
 	assert!(diff_render_u < 1e-6);
 	assert!(diff_wav_u < 1e-3);
 }
+
+#[test]
+fn loudness_normalization_targets_lufs_guards_peak_and_roundtrips_undo() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	// Silence and invalid inputs fail cleanly without mutating the bus or undo stack.
+	let empty_session = EditorSession::new().expect("empty session");
+	let _empty_seq = empty_session.create_sequence("Silence").expect("empty seq");
+	quercus_engine_rs::node::undo_clear();
+	let baseline_undo = quercus_engine_rs::node::undo_count();
+	assert_eq!(
+		empty_session.normalize_loudness(one_sec(), -14.0, Some(-1.0)),
+		None
+	);
+	assert_eq!(
+		empty_session.normalize_loudness(one_sec(), f64::NAN, Some(-1.0)),
+		None
+	);
+	assert_eq!(
+		empty_session.normalize_loudness(one_sec(), -14.0, Some(f64::INFINITY)),
+		None
+	);
+	assert!(empty_session.audio_bus_effects().is_empty());
+	assert_eq!(quercus_engine_rs::node::undo_count(), baseline_undo);
+
+	// Sequence normalization: quiet 1 kHz sine -> -14 LUFS, then re-normalize to -23 LUFS.
+	let quiet = write_wav_fixture("norm_quiet", 48_000, 0x3, 1_000.0, 0.1);
+	let (session, sequence, clip) = setup_audio_sequence("NormalizeSeq", &quiet.0);
+	quercus_engine_rs::node::undo_clear();
+
+	let before = session.measure_loudness(one_sec()).expect("before");
+	assert!(before.integrated_lufs < -18.0);
+
+	assert_eq!(
+		session.normalize_loudness(one_sec(), f64::NAN, None),
+		None,
+		"non-finite target must be rejected"
+	);
+	assert_eq!(
+		session.normalize_loudness(one_sec(), -14.0, Some(f64::NAN)),
+		None,
+		"non-finite ceiling must be rejected"
+	);
+
+	let norm_14 = session
+		.normalize_loudness(one_sec(), -14.0, Some(-1.0))
+		.expect("normalize to -14 LUFS");
+	assert!(!norm_14.peak_clamped);
+	assert!(norm_14.applied);
+	assert!((norm_14.measured_lufs - before.integrated_lufs).abs() < 1e-6);
+	assert!(norm_14.gain_db > 0.0);
+	assert_eq!(session.audio_bus_effects().len(), 1);
+
+	let after_14 = session.measure_loudness(one_sec()).expect("after -14");
+	assert!(
+		(after_14.integrated_lufs - (-14.0)).abs() < 0.2,
+		"expected ~-14 LUFS, got {}",
+		after_14.integrated_lufs
+	);
+	assert!(after_14.peak_dbfs <= -1.0 + 0.1);
+
+	// Re-normalizing to -23 LUFS updates the trailing Volume in place.
+	let norm_23 = session
+		.normalize_loudness(one_sec(), -23.0, Some(-1.0))
+		.expect("normalize to -23 LUFS");
+	assert!(!norm_23.peak_clamped);
+	assert!(norm_23.gain_db < 0.0);
+	assert_eq!(session.audio_bus_effects().len(), 1);
+	let after_23 = session.measure_loudness(one_sec()).expect("after -23");
+	assert!(
+		(after_23.integrated_lufs - (-23.0)).abs() < 0.2,
+		"expected ~-23 LUFS, got {}",
+		after_23.integrated_lufs
+	);
+
+	// Undo/redo round-trip for sequence normalization (before decode_audio_file
+	// pushes an unrelated Import Footage row onto the global undo stack).
+	assert!(quercus_engine_rs::node::undo());
+	let undone_14 = session.measure_loudness(one_sec()).expect("undone to -14");
+	assert!((undone_14.integrated_lufs - (-14.0)).abs() < 0.2);
+
+	assert!(quercus_engine_rs::node::undo());
+	assert!(session.audio_bus_effects().is_empty());
+	let undone_orig = session.measure_loudness(one_sec()).expect("undone to orig");
+	assert!((undone_orig.integrated_lufs - before.integrated_lufs).abs() < 0.1);
+
+	assert!(quercus_engine_rs::node::redo());
+	let redone_14 = session.measure_loudness(one_sec()).expect("redone to -14");
+	assert!((redone_14.integrated_lufs - (-14.0)).abs() < 0.2);
+
+	// Two-pass export inherits the normalized master bus automatically.
+	let exported =
+		export_and_decode_wav(&session.project(), sequence, "norm_14_wav", 48_000, 0x3).samples();
+	let expected_amp = (0.1 * norm_14.linear_gain) as f32;
+	let exported_peak = channel_peak(&exported, 2, 0, 4_800, 43_200);
+	assert!(
+		(exported_peak - expected_amp).abs() < 0.02,
+		"exported peak {exported_peak:.4} != expected {expected_amp:.4}"
+	);
+
+	// Clear the master bus before testing true-peak ceiling clamping.
+	assert!(session.remove_audio_bus_effect(0));
+	assert!(session.audio_bus_effects().is_empty());
+	quercus_engine_rs::node::undo_clear();
+
+	// True-peak ceiling clamping: pushing toward 0 LUFS with -6 dBFS ceiling clamps boost.
+	let clamped = session
+		.normalize_loudness(one_sec(), 0.0, Some(-6.0))
+		.expect("peak-clamped normalize");
+	assert!(clamped.peak_clamped);
+	let after_clamped = session.measure_loudness(one_sec()).expect("after clamped");
+	assert!(
+		after_clamped.peak_dbfs <= -6.0 + 0.2,
+		"expected true peak <= -6 dBFS, got {}",
+		after_clamped.peak_dbfs
+	);
+	assert!(quercus_engine_rs::node::undo());
+
+	// Clip-level loudness normalization updates clip gain and round-trips undo/redo.
+	assert_eq!(
+		session.normalize_clip_loudness(clip, f64::NEG_INFINITY, None),
+		None
+	);
+	let clip_norm = session
+		.normalize_clip_loudness(clip, -14.0, Some(-1.0))
+		.expect("normalize clip to -14 LUFS");
+	assert!(!clip_norm.peak_clamped);
+	assert!(clip_norm.applied);
+	let normalized_gain = session.clip_audio(clip).expect("clip audio").gain;
+	assert!((normalized_gain - clip_norm.linear_gain).abs() < 1e-6);
+	let after_clip = session
+		.measure_loudness(one_sec())
+		.expect("after clip norm");
+	assert!(
+		(after_clip.integrated_lufs - (-14.0)).abs() < 0.2,
+		"expected clip norm ~-14 LUFS, got {}",
+		after_clip.integrated_lufs
+	);
+
+	assert!(quercus_engine_rs::node::undo());
+	assert!((session.clip_audio(clip).expect("clip undo").gain - 1.0).abs() < 1e-9);
+	assert!(quercus_engine_rs::node::redo());
+	assert!((session.clip_audio(clip).expect("clip redo").gain - normalized_gain).abs() < 1e-9);
+}
+
+#[test]
+fn loudness_normalization_regression_overloaded_mix_nonlinear_effects_and_noop() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	// 1. Overloaded mix (two in-phase 0.8 tracks summing to 1.6 > 1.0) must measure
+	//    unclipped post-bus peak so peak-ceiling protection stays accurate.
+	let hot = write_wav_fixture("norm_hot", 48_000, 0x3, 1_000.0, 0.8);
+	let (session, _seq, clip0) = setup_audio_sequence("OverloadedMix", &hot.0);
+	let footage2 = session
+		.project()
+		.import_footage(hot.0.to_str().expect("utf-8 hot path"))
+		.expect("import second hot track");
+	let fps = session
+		.snapshot()
+		.sequences
+		.first()
+		.map(|s| s.frame_rate)
+		.unwrap_or(Rational::new(25, 1));
+	let one_sec_ticks = (fps.num as f64 / fps.den.max(1) as f64).round().max(1.0) as i64;
+	let _clip1 = session
+		.execute(EditCommand::PlaceFootageClip {
+			footage: footage2,
+			kind: TrackKind::Audio,
+			track_index: 1,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place second hot clip")
+		.primary
+		.expect("second clip id");
+	quercus_engine_rs::node::undo_clear();
+
+	let overloaded = session
+		.normalize_loudness(one_sec(), -2.0, Some(-6.0))
+		.expect("normalize overloaded mix");
+	assert!(overloaded.applied);
+	assert!(overloaded.peak_clamped);
+	// True peak of amplitude 1.6 is ~+4.08 dBFS (> 0 dBFS), proving unclipped measurement.
+	assert!(
+		overloaded.measured_peak_dbfs > 3.5,
+		"expected unclipped measured peak > 3.5 dBFS, got {}",
+		overloaded.measured_peak_dbfs
+	);
+	let after_overloaded = session
+		.measure_loudness(one_sec())
+		.expect("after overloaded");
+	assert!(
+		after_overloaded.peak_dbfs <= -6.0 + 0.2,
+		"expected post-normalization peak <= -6 dBFS, got {}",
+		after_overloaded.peak_dbfs
+	);
+
+	// 2. f32 underflow / overflow targets (including scaled sample peak overflow) are rejected cleanly.
+	let undo_before = quercus_engine_rs::node::undo_count();
+	assert_eq!(session.normalize_loudness(one_sec(), -950.0, None), None);
+	assert_eq!(session.normalize_loudness(one_sec(), 800.0, None), None);
+	assert_eq!(session.normalize_clip_loudness(clip0, -950.0, None), None);
+	assert_eq!(quercus_engine_rs::node::undo_count(), undo_before);
+
+	// 3. No-op normalization returns applied == false and pushes 0 undo rows.
+	let exact_target = session
+		.measure_loudness(one_sec())
+		.expect("exact measure")
+		.integrated_lufs;
+	let noop_seq = session
+		.normalize_loudness(one_sec(), exact_target, None)
+		.expect("unity no-op");
+	assert!(!noop_seq.applied);
+	assert_eq!(noop_seq.gain_db, 0.0);
+	assert_eq!(noop_seq.linear_gain, 1.0);
+	assert_eq!(quercus_engine_rs::node::undo_count(), undo_before);
+
+	// 4. Clip already at 4.0 ceiling normalized toward a louder target is a no-op (applied == false).
+	let quiet = write_wav_fixture("norm_cap4", 48_000, 0x3, 1_000.0, 0.02);
+	let (cap_session, _cap_seq, cap_clip) = setup_audio_sequence("ClipCap4", &quiet.0);
+	assert!(cap_session.set_clip_gain(cap_clip, 4.0));
+	quercus_engine_rs::node::undo_clear();
+	let cap_undo = quercus_engine_rs::node::undo_count();
+	let capped_noop = cap_session
+		.normalize_clip_loudness(cap_clip, -6.0, None)
+		.expect("already capped clip");
+	assert!(!capped_noop.applied);
+	assert!((capped_noop.gain_db).abs() < 1e-9);
+	assert!((capped_noop.linear_gain - 1.0).abs() < 1e-9);
+	assert_eq!(quercus_engine_rs::node::undo_count(), cap_undo);
+
+	// 5. Clip with enabled Limiter is rejected without pushing an undo row;
+	//    disabling the Limiter allows clip normalization to succeed.
+	assert!(cap_session.set_clip_gain(cap_clip, 1.0));
+	assert!(cap_session.add_clip_audio_effect(cap_clip, AUDIO_LIMITER_ID, 0));
+	quercus_engine_rs::node::undo_clear();
+	let lim_undo = quercus_engine_rs::node::undo_count();
+	assert_eq!(
+		cap_session.normalize_clip_loudness(cap_clip, -14.0, Some(-1.0)),
+		None
+	);
+	assert_eq!(quercus_engine_rs::node::undo_count(), lim_undo);
+
+	assert!(cap_session.set_clip_audio_effect_enabled(cap_clip, 0, false));
+	let enabled_after_disable = cap_session
+		.normalize_clip_loudness(cap_clip, -20.0, Some(-1.0))
+		.expect("disabled limiter allows clip normalization");
+	assert!(enabled_after_disable.applied);
+}

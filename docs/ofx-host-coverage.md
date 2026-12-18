@@ -227,7 +227,10 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 - **OpenGL**: `OfxImageEffectOpenGLRenderSuiteV1` is implemented, with `clipLoadTexture`, `clipFreeTexture` and `flushResources`; GL context attach/detach actions are sent; the host advertises `OpenGLRenderSupported = "true"`.
 - **GL `format`**: the suite accepts NULL and `OfxBitDepthFloat`; other standardized depths return `kOfxStatErrUnsupported`, and unknown names return `kOfxStatErrValue`.
-- **Metal / CUDA / OpenCL**: not implemented and not advertised. `OfxOpenCLProgramSuiteV1` is not provided.
+- **CUDA**: OFX 1.5 CUDA render properties and device-backed images are implemented on 64-bit Linux and Windows. The host advertises CUDA only after the NVIDIA Driver API, a device primary context, and an allocation/copy round trip succeed. Stream support is advertised separately only when non-blocking streams and asynchronous copies are available.
+- **CUDA formats**: Byte, Short, Half and Float depths with RGBA, RGB or Alpha components are supported and assembled back into the engine's F32 frames. Input upload, output initialization/readback, and released-image retention use the active sequence stream when one was negotiated. Recoverable CUDA render failures can retry on OpenGL or CPU when the plug-in permits them.
+- **CUDA limitations**: the host currently selects device ordinal 0 and its primary context, has no CUDA/Vulkan zero-copy interop, and reads the result back to CPU memory. CUDA is not provided on macOS; device pointers and stream state are valid only for the negotiated render action/sequence lifetime. Real-device tests remain opt-in through `QUERCUS_CUDA_TESTS=1`.
+- **Metal / OpenCL**: not implemented and not advertised. `OfxOpenCLProgramSuiteV1` is not provided.
 - **Colour management (ofxColour)**: host/instance/clip properties are set, and `GetOutputColourspace` is implemented (`src/instance.rs:893-970`). This crate records the negotiated space; pixel conversion is outside the OFX host layer.
 
 ## 8. Interact and Draw
@@ -278,7 +281,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 11. Byte/Short/Half pixel-depth support.
 12. `KeyRepeat`.
 13. `drawText`.
-14. Dialog and OpenCL program suites; Metal/CUDA/OpenCL rendering.
+14. Dialog and OpenCL program suites; Metal/OpenCL rendering.
 15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking

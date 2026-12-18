@@ -816,6 +816,7 @@ impl RenderTask {
 			channel_layout,
 			montage,
 			bus_effects,
+			..Default::default()
 		})
 	}
 

@@ -163,14 +163,7 @@ fn effect_param(effect: &crate::ticket::MontageAudioEffect, input: &str, default
 		.unwrap_or(default)
 }
 
-/// Three-band EQ: one-pole low/high split with per-band dB gains.
-///
-/// `buf` holds `frames * channels` interleaved F32 samples and is modified
-/// in place; `rate` is the sample rate in Hz (clamped to at least 1). The
-/// low band is a one-pole low-pass at 200 Hz, the high band is the residual
-/// above a 4 kHz low-pass, and the mid band is what remains. `effect`
-/// supplies the low/mid/high gains in dB, each clamped to `[-24, 24]` and
-/// defaulting to 0.
+/// Three-band EQ: delegates to [`quercus_node::nodes::audio_dsp::process_eq_interleaved`].
 fn apply_eq(
 	buf: &mut [f32],
 	frames: usize,
@@ -178,40 +171,17 @@ fn apply_eq(
 	effect: &crate::ticket::MontageAudioEffect,
 	rate: f64,
 ) {
-	let rate = rate.max(1.0);
-	let gain =
-		|input: &str| 10f64.powf(effect_param(effect, input, 0.0).clamp(-24.0, 24.0) / 20.0) as f32;
-	let low_gain = gain(quercus_node::block::AUDIO_EQ_LOW_GAIN_INPUT);
-	let mid_gain = gain(quercus_node::block::AUDIO_EQ_MID_GAIN_INPUT);
-	let high_gain = gain(quercus_node::block::AUDIO_EQ_HIGH_GAIN_INPUT);
-	let low_alpha = (1.0 - (-std::f64::consts::TAU * 200.0 / rate).exp()) as f32;
-	let high_alpha = (1.0 - (-std::f64::consts::TAU * 4_000.0 / rate).exp()) as f32;
-	let mut low = vec![0.0f32; channels];
-	let mut high_lp = vec![0.0f32; channels];
-	for frame in 0..frames {
-		for channel in 0..channels {
-			let x = buf[frame * channels + channel];
-			low[channel] += low_alpha * (x - low[channel]);
-			high_lp[channel] += high_alpha * (x - high_lp[channel]);
-			let low_band = low[channel];
-			let high_band = x - high_lp[channel];
-			let mid_band = x - low_band - high_band;
-			buf[frame * channels + channel] =
-				low_band * low_gain + mid_band * mid_gain + high_band * high_gain;
-		}
-	}
+	use quercus_node::nodes::audio_dsp::{self, EqParams};
+	let params = EqParams {
+		low_gain_db: effect_param(effect, quercus_node::block::AUDIO_EQ_LOW_GAIN_INPUT, 0.0),
+		mid_gain_db: effect_param(effect, quercus_node::block::AUDIO_EQ_MID_GAIN_INPUT, 0.0),
+		high_gain_db: effect_param(effect, quercus_node::block::AUDIO_EQ_HIGH_GAIN_INPUT, 0.0),
+	};
+	audio_dsp::process_eq_interleaved(buf, frames, channels, rate, params);
 }
 
-/// Feed-forward compressor with a sample-peak detector and exponential
-/// attack/release smoothing.
-///
-/// `buf` holds `frames * channels` interleaved F32 samples and is modified
-/// in place; `rate` is the sample rate in Hz (clamped to at least 1); the
-/// detector peak is linked across channels. `effect` supplies threshold
-/// (dB, clamped to `[-80, 0]`, default -24), ratio (clamped to `[1, 40]`,
-/// default 4), attack (ms, clamped to `[0.1, 1000]`, default 10), release
-/// (ms, clamped to `[1, 5000]`, default 100) and makeup gain (dB, clamped
-/// to `[-24, 24]`, default 0), applied after the envelope.
+/// Feed-forward compressor: delegates to
+/// [`quercus_node::nodes::audio_dsp::process_compressor_interleaved`].
 fn apply_compressor(
 	buf: &mut [f32],
 	frames: usize,
@@ -219,58 +189,40 @@ fn apply_compressor(
 	effect: &crate::ticket::MontageAudioEffect,
 	rate: f64,
 ) {
-	let rate = rate.max(1.0);
-	let threshold = effect_param(
-		effect,
-		quercus_node::block::AUDIO_COMP_THRESHOLD_INPUT,
-		-24.0,
-	)
-	.clamp(-80.0, 0.0);
-	let ratio =
-		effect_param(effect, quercus_node::block::AUDIO_COMP_RATIO_INPUT, 4.0).clamp(1.0, 40.0);
-	let attack_ms = effect_param(effect, quercus_node::block::AUDIO_COMP_ATTACK_INPUT, 10.0)
-		.clamp(0.1, 1_000.0);
-	let release_ms = effect_param(effect, quercus_node::block::AUDIO_COMP_RELEASE_INPUT, 100.0)
-		.clamp(1.0, 5_000.0);
-	let makeup = 10f64.powf(
-		effect_param(effect, quercus_node::block::AUDIO_COMP_MAKEUP_INPUT, 0.0).clamp(-24.0, 24.0)
-			/ 20.0,
-	) as f32;
-	let attack = (-1.0f64 / (rate * attack_ms / 1_000.0)).exp() as f32;
-	let release = (-1.0f64 / (rate * release_ms / 1_000.0)).exp() as f32;
-	let mut envelope = 1.0f32;
-	for frame in 0..frames {
-		let mut peak = 0.0f32;
-		for channel in 0..channels {
-			peak = peak.max(buf[frame * channels + channel].abs());
-		}
-		let peak_db = 20.0 * (peak.max(1e-9) as f64).log10();
-		let target_db = if peak_db > threshold {
-			threshold + (peak_db - threshold) / ratio
-		} else {
-			peak_db
-		};
-		let target = 10f32.powf(((target_db - peak_db) / 20.0) as f32);
-		let coeff = if target < envelope { attack } else { release };
-		envelope = coeff * envelope + (1.0 - coeff) * target;
-		let gain = envelope * makeup;
-		for channel in 0..channels {
-			buf[frame * channels + channel] *= gain;
-		}
-	}
+	use quercus_node::nodes::audio_dsp::{self, CompressorParams};
+	let defaults = CompressorParams::default();
+	let params = CompressorParams {
+		threshold_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_COMP_THRESHOLD_INPUT,
+			defaults.threshold_db,
+		),
+		ratio: effect_param(
+			effect,
+			quercus_node::block::AUDIO_COMP_RATIO_INPUT,
+			defaults.ratio,
+		),
+		attack_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_COMP_ATTACK_INPUT,
+			defaults.attack_ms,
+		),
+		release_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_COMP_RELEASE_INPUT,
+			defaults.release_ms,
+		),
+		makeup_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_COMP_MAKEUP_INPUT,
+			defaults.makeup_db,
+		),
+	};
+	audio_dsp::process_compressor_interleaved(buf, frames, channels, rate, params);
 }
 
-/// Brick-wall peak limiter with an instantaneous attack and an
-/// exponential release. The envelope gain is the minimum of the gain
-/// needed to put the current sample frame under the ceiling and the
-/// released previous gain, so the output never exceeds `ceiling_db`
-/// (a final sample clamp guarantees the bound even after f32 rounding).
-///
-/// `buf` holds `frames * channels` interleaved F32 samples and is modified
-/// in place; `rate` is the sample rate in Hz (clamped to at least 1). The
-/// detector is linked across channels. `effect` supplies `ceiling` (dB,
-/// clamped to `[-60, 0]`, default -1) and `release` (ms, clamped to
-/// `[1, 5000]`, default 50).
+/// Brick-wall peak limiter: delegates to
+/// [`quercus_node::nodes::audio_dsp::process_limiter_interleaved`].
 fn apply_limiter(
 	buf: &mut [f32],
 	frames: usize,
@@ -278,48 +230,25 @@ fn apply_limiter(
 	effect: &crate::ticket::MontageAudioEffect,
 	rate: f64,
 ) {
-	let rate = rate.max(1.0);
-	let ceiling_db = effect_param(
-		effect,
-		quercus_node::block::AUDIO_LIMITER_CEILING_INPUT,
-		-1.0,
-	)
-	.clamp(-60.0, 0.0);
-	let release_ms = effect_param(
-		effect,
-		quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT,
-		50.0,
-	)
-	.clamp(1.0, 5_000.0);
-	let ceiling = 10f64.powf(ceiling_db / 20.0) as f32;
-	let release = (-1.0f64 / (rate * release_ms / 1_000.0)).exp() as f32;
-	let mut envelope = 1.0f32;
-	for frame in 0..frames {
-		let mut peak = 0.0f32;
-		for channel in 0..channels {
-			peak = peak.max(buf[frame * channels + channel].abs());
-		}
-		let required = if peak > ceiling { ceiling / peak } else { 1.0 };
-		if required < envelope {
-			// Instant attack: reduce the gain on this sample.
-			envelope = required;
-		} else {
-			envelope = release * envelope + (1.0 - release) * 1.0;
-		}
-		for channel in 0..channels {
-			let index = frame * channels + channel;
-			buf[index] = (buf[index] * envelope).clamp(-ceiling, ceiling);
-		}
-	}
+	use quercus_node::nodes::audio_dsp::{self, LimiterParams};
+	let defaults = LimiterParams::default();
+	let params = LimiterParams {
+		ceiling_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_LIMITER_CEILING_INPUT,
+			defaults.ceiling_db,
+		),
+		release_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT,
+			defaults.release_ms,
+		),
+	};
+	audio_dsp::process_limiter_interleaved(buf, frames, channels, rate, params);
 }
 
-/// Sample-peak noise gate with attack/release smoothing and a hold time.
-///
-/// The detector is linked across channels (the frame peak). A frame at or
-/// above `threshold_db` opens the gate and resets the hold counter; frames
-/// below threshold stay open until the hold expires, then the gain
-/// releases toward silence. The gate starts open so the first transient is
-/// not swallowed.
+/// Sample-peak noise gate: delegates to
+/// [`quercus_node::nodes::audio_dsp::process_gate_interleaved`].
 fn apply_gate(
 	buf: &mut [f32],
 	frames: usize,
@@ -327,50 +256,35 @@ fn apply_gate(
 	effect: &crate::ticket::MontageAudioEffect,
 	rate: f64,
 ) {
-	let rate = rate.max(1.0);
-	let threshold_db = effect_param(
-		effect,
-		quercus_node::block::AUDIO_GATE_THRESHOLD_INPUT,
-		-40.0,
-	)
-	.clamp(-100.0, 0.0);
-	let attack_ms =
-		effect_param(effect, quercus_node::block::AUDIO_GATE_ATTACK_INPUT, 5.0).clamp(0.1, 1_000.0);
-	let release_ms = effect_param(effect, quercus_node::block::AUDIO_GATE_RELEASE_INPUT, 100.0)
-		.clamp(1.0, 5_000.0);
-	let hold_ms =
-		effect_param(effect, quercus_node::block::AUDIO_GATE_HOLD_INPUT, 20.0).clamp(0.0, 5_000.0);
-	let threshold = 10f64.powf(threshold_db / 20.0) as f32;
-	let attack = (-1.0f64 / (rate * attack_ms / 1_000.0)).exp() as f32;
-	let release = (-1.0f64 / (rate * release_ms / 1_000.0)).exp() as f32;
-	let hold_frames = (rate * hold_ms / 1_000.0).round() as usize;
-	let mut hold = 0usize;
-	let mut gain = 1.0f32;
-	for frame in 0..frames {
-		let mut peak = 0.0f32;
-		for channel in 0..channels {
-			peak = peak.max(buf[frame * channels + channel].abs());
-		}
-		let target = if peak >= threshold {
-			hold = hold_frames;
-			1.0
-		} else if hold > 0 {
-			hold -= 1;
-			1.0
-		} else {
-			0.0
-		};
-		let coeff = if target > gain { attack } else { release };
-		gain = coeff * gain + (1.0 - coeff) * target;
-		for channel in 0..channels {
-			buf[frame * channels + channel] *= gain;
-		}
-	}
+	use quercus_node::nodes::audio_dsp::{self, GateParams};
+	let defaults = GateParams::default();
+	let params = GateParams {
+		threshold_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_GATE_THRESHOLD_INPUT,
+			defaults.threshold_db,
+		),
+		attack_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_GATE_ATTACK_INPUT,
+			defaults.attack_ms,
+		),
+		release_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_GATE_RELEASE_INPUT,
+			defaults.release_ms,
+		),
+		hold_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_GATE_HOLD_INPUT,
+			defaults.hold_ms,
+		),
+	};
+	audio_dsp::process_gate_interleaved(buf, frames, channels, rate, params);
 }
 
-/// Sidechain ducker: when the detector (the already-mixed sequence
-/// accumulator) is at or above `threshold_db`, the clip is attenuated by
-/// `amount_db` with attack/release smoothing.
+/// Sidechain ducker: delegates to
+/// [`quercus_node::nodes::audio_dsp::process_ducking_interleaved`].
 ///
 /// The sidechain is the montage accumulator at the clip's position, not
 /// the clip's own signal and not a future clip. It is therefore only
@@ -391,60 +305,42 @@ fn apply_ducking(
 		);
 		return;
 	};
-	let rate = rate.max(1.0);
-	let threshold_db = effect_param(
-		effect,
-		quercus_node::block::AUDIO_DUCKING_THRESHOLD_INPUT,
-		-30.0,
-	)
-	.clamp(-100.0, 0.0);
-	let amount_db = effect_param(
-		effect,
-		quercus_node::block::AUDIO_DUCKING_AMOUNT_INPUT,
-		-12.0,
-	)
-	.clamp(-60.0, 0.0);
-	let attack_ms = effect_param(
-		effect,
-		quercus_node::block::AUDIO_DUCKING_ATTACK_INPUT,
-		50.0,
-	)
-	.clamp(0.1, 5_000.0);
-	let release_ms = effect_param(
-		effect,
-		quercus_node::block::AUDIO_DUCKING_RELEASE_INPUT,
-		300.0,
-	)
-	.clamp(1.0, 10_000.0);
-	let threshold = 10f64.powf(threshold_db / 20.0) as f32;
-	let amount = 10f64.powf(amount_db / 20.0) as f32;
-	let attack = (-1.0f64 / (rate * attack_ms / 1_000.0)).exp() as f32;
-	let release = (-1.0f64 / (rate * release_ms / 1_000.0)).exp() as f32;
-	let mut envelope = 1.0f32;
-	for frame in 0..frames {
-		let mut detector = 0.0f32;
-		for channel in 0..channels {
-			if let Some(value) = sidechain.get(frame * channels + channel) {
-				detector = detector.max(value.abs());
-			}
-		}
-		let target = if detector >= threshold { amount } else { 1.0 };
-		let coeff = if target < envelope { attack } else { release };
-		envelope = coeff * envelope + (1.0 - coeff) * target;
-		for channel in 0..channels {
-			buf[frame * channels + channel] *= envelope;
-		}
-	}
+	use quercus_node::nodes::audio_dsp::{self, DuckingParams};
+	let defaults = DuckingParams::default();
+	let params = DuckingParams {
+		threshold_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_DUCKING_THRESHOLD_INPUT,
+			defaults.threshold_db,
+		),
+		amount_db: effect_param(
+			effect,
+			quercus_node::block::AUDIO_DUCKING_AMOUNT_INPUT,
+			defaults.amount_db,
+		),
+		attack_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_DUCKING_ATTACK_INPUT,
+			defaults.attack_ms,
+		),
+		release_ms: effect_param(
+			effect,
+			quercus_node::block::AUDIO_DUCKING_RELEASE_INPUT,
+			defaults.release_ms,
+		),
+	};
+	audio_dsp::process_ducking_interleaved(buf, frames, channels, rate, params, sidechain);
 }
 
 /// Apply one built-in audio effect to an interleaved chunk in place.
 ///
 /// Dispatch is by `effect.type_id`: `EQ`, `Compressor`, `Limiter`, `Gate`
-/// and `Ducking` have dedicated kernels; `Volume`/`Pan` drive the existing
-/// node behavior through the factory, so the mixer reuses the node graph's
-/// `process_samples` kernels instead of duplicating them. A disabled
-/// effect is bypassed, and an unknown type id passes the chunk through
-/// with a one-shot warning ([`warn_unsupported_once`]).
+/// and `Ducking` call the shared DSP kernels in
+/// [`quercus_node::nodes::audio_dsp`]; `Volume`/`Pan` drive their node
+/// behavior through the factory, so the mixer and node graph share one
+/// implementation for every built-in audio effect. A disabled effect is
+/// bypassed, and an unknown type id passes the chunk through with a
+/// one-shot warning ([`warn_unsupported_once`]).
 ///
 /// `buf` holds `frames * channels` interleaved F32 samples and is modified
 /// in place; `frames` is a frame count (not a sample count); `rate` is the
@@ -607,9 +503,12 @@ pub(crate) fn mix_audio_montage(
 	apply_bus_effects(acc, channels as usize, &params.bus_effects, rate as f64);
 	// Clamp to [-1, 1]: overlapping clips sum linearly and can exceed
 	// full scale, and the playback sink (cpal) forwards samples without
-	// any clamping of its own.
-	for sample in acc.iter_mut() {
-		*sample = sample.clamp(-1.0, 1.0);
+	// any clamping of its own. Loudness normalization sets `unclipped`
+	// to measure true peak on post-bus, pre-delivery-clamp floats.
+	if !params.unclipped {
+		for sample in acc.iter_mut() {
+			*sample = sample.clamp(-1.0, 1.0);
+		}
 	}
 	Ok(())
 }
