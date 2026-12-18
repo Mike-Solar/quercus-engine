@@ -4,6 +4,7 @@ impl RenderEvalHooks {
 	/// A hook set with every optional hook unset (`use_cache` off).
 	pub fn new() -> Self {
 		Self {
+			project: ProjectMetadata::default(),
 			use_cache: false,
 			ticket: None,
 			frame_size: None,
@@ -133,6 +134,7 @@ impl RenderEvalHooks {
 			inputs,
 			values,
 			animations: _,
+			project: _,
 		} = spec
 		else {
 			return Err(Error::Invalid);
@@ -454,6 +456,7 @@ impl RenderEvalHooks {
 			inputs,
 			values,
 			animations: payload.animations.clone(),
+			project: self.project.sanitized(),
 		};
 		match self.process_plugin_job(src, &spec) {
 			Ok(texture) => Some(texture_value(texture)),

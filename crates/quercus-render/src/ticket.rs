@@ -46,6 +46,8 @@ use quercus_core::texture::Texture;
 /// applies them in sequence after decode, before compositing.
 #[derive(Clone, Debug)]
 pub struct MontageEffect {
+	/// Native sequence geometry and effect duration.
+	pub project: crate::eval::ProjectMetadata,
 	/// Node type id: the built-in factory type id (e.g.
 	/// `org.olivevideoeditor.Olive.opacity`) or the OFX plugin identifier.
 	pub type_id: String,

@@ -88,6 +88,7 @@ fn make_instance_with(
 		node_identity: AtomicUsize::new(0),
 		destroyed: AtomicBool::new(false),
 		sequence_range: Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: Mutex::new(None),
 		progress_cb: Mutex::new(None),
 		cancel: AtomicBool::new(false),
@@ -236,8 +237,8 @@ fn clip_preferences_default_and_reply_default_paths() {
 	assert_eq!(prefs.output_components, "OfxImageComponentRGBA");
 	assert_eq!(prefs.output_bit_depth, "OfxBitDepthFloat");
 	assert_eq!(prefs.pixel_aspect_ratio, 1.0);
-	// The plugin writes nothing back → the out args preset frame rate 1.0.
-	assert_eq!(prefs.frame_rate, 1.0);
+	// The plugin writes nothing back → the default project frame rate is 24.
+	assert_eq!(prefs.frame_rate, 24.0);
 	assert_eq!(prefs.field, "");
 	// per-clip feed-back (components/bit depth/PAR).
 	let source = inst.clips.iter().find(|c| c.name == "Source").unwrap();
@@ -620,12 +621,12 @@ fn render_paths_and_progress_reporters() {
 	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
 
 	// in-args: both GL switch states.
-	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
+	let gl = inst.render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
 	assert!(matches!(
 		gl.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(1))
 	));
-	let cpu = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, None);
+	let cpu = inst.render_in_args(0.0, scale(), window(), RenderMode::Cpu, None);
 	assert!(matches!(
 		cpu.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(0))
@@ -732,9 +733,10 @@ fn assert_render_mode_args(
 
 #[test]
 fn cuda_render_args_follow_ofx_contract() {
+	let inst = make_instance(entry_ok, vec![]);
 	let stream = 0x1234_usize as *mut c_void;
 	for args in [
-		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, Some(stream)),
+		inst.render_in_args(0.0, scale(), window(), RenderMode::Cpu, Some(stream)),
 		Instance::sequence_in_args(
 			OfxRangeD { min: 1.0, max: 2.0 },
 			RenderMode::Cpu,
@@ -744,13 +746,13 @@ fn cuda_render_args_follow_ofx_contract() {
 		assert_render_mode_args(&args, 0, 0, None);
 	}
 	for args in [
-		Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None),
+		inst.render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None),
 		Instance::sequence_in_args(OfxRangeD { min: 1.0, max: 2.0 }, RenderMode::OpenGl, None),
 	] {
 		assert_render_mode_args(&args, 1, 0, None);
 	}
 	for args in [
-		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, Some(stream)),
+		inst.render_in_args(0.0, scale(), window(), RenderMode::Cuda, Some(stream)),
 		Instance::sequence_in_args(
 			OfxRangeD { min: 1.0, max: 2.0 },
 			RenderMode::Cuda,
@@ -760,7 +762,7 @@ fn cuda_render_args_follow_ofx_contract() {
 		assert_render_mode_args(&args, 0, 1, Some(stream));
 	}
 
-	let without_stream = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, None);
+	let without_stream = inst.render_in_args(0.0, scale(), window(), RenderMode::Cuda, None);
 	assert_render_mode_args(&without_stream, 0, 1, None);
 	let null_stream = Instance::sequence_in_args(
 		OfxRangeD { min: 1.0, max: 2.0 },
@@ -1855,7 +1857,7 @@ fn trace_probe_branches() {
 	assert_eq!(prefs.output_components, "OfxImageComponentRGBA");
 	assert_eq!(prefs.output_bit_depth, "OfxBitDepthFloat");
 	assert_eq!(prefs.pixel_aspect_ratio, 1.0);
-	assert_eq!(prefs.frame_rate, 1.0);
+	assert_eq!(prefs.frame_rate, 24.0);
 	assert_eq!(prefs.field, "");
 
 	let rod = rod.expect("getRoD answers OK");

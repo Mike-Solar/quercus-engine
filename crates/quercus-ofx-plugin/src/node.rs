@@ -1541,6 +1541,7 @@ mod tests {
 				node_identity: AtomicUsize::new(0),
 				destroyed: AtomicBool::new(false),
 				sequence_range: Mutex::new(None),
+				creation_project: Default::default(),
 				lifecycle: Default::default(),
 				cuda_sequence: Mutex::new(None),
 				progress_cb: Mutex::new(None),

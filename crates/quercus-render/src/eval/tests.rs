@@ -18,6 +18,24 @@ fn generated_frame_rejects_bad_size() {
 }
 
 #[test]
+fn transition_block_duration_is_the_ofx_effect_duration() {
+	let mut graph = quercus_node::graph::Graph::new();
+	let (core, behavior) = quercus_node::block::transition_create();
+	let block = graph.add_node(core, behavior);
+	graph
+		.get_mut(block)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<quercus_node::block::TransitionBlockBehavior>()
+		.unwrap()
+		.core
+		.range = quercus_core::TimeRange::new(Rational::new(2, 1), Rational::new(6, 1));
+	assert_eq!(block_effect_duration(&graph, block, 1.0), 4.0);
+}
+
+#[test]
 fn produced_frame_honors_ticket_params() {
 	let params = crate::ticket::VideoTicketParams {
 		viewer: 1,
@@ -266,6 +284,7 @@ fn plugin_spec() -> JobSpec {
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: Vec::new(),
+		project: ProjectMetadata::default(),
 	}
 }
 
@@ -538,6 +557,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: OPACITY_EFFECT_TYPE_ID.to_string(),
 		enabled,
 		effect_input_id: Some("tex_in".to_string()),
@@ -809,6 +829,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Ok(Texture::Cpu(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: "com.example.darken".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -832,6 +853,7 @@ fn montage_unknown_effect_passes_through() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	set_plugin_instance_factory(None);
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: "com.example.missing".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -2886,6 +2908,7 @@ fn adjustment_span(
 
 fn unknown_effect(type_id: &str) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: type_id.to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),

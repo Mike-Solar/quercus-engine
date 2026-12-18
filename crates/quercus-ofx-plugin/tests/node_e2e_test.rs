@@ -751,7 +751,7 @@ fn user_and_time_change_notifications_reach_plugin() {
 			log.lines().collect::<Vec<_>>(),
 			[
 				"OfxActionBeginInstanceChanged",
-				"instanceChanged name=gain reason=OfxChangeUserEdited time=1.25",
+				"instanceChanged name=gain reason=OfxChangeUserEdited time=30",
 				"OfxActionEndInstanceChanged",
 			]
 		);
@@ -770,7 +770,7 @@ fn user_and_time_change_notifications_reach_plugin() {
 			vec![("animatedGain".to_string(), track)],
 		);
 		let log = std::fs::read_to_string(&marker).expect("change trace");
-		assert!(log.contains("instanceChanged name=animatedGain reason=OfxChangeTime time=1.25"));
+		assert!(log.contains("instanceChanged name=animatedGain reason=OfxChangeTime time=30"));
 		assert_eq!(log.matches("reason=OfxChangeTime").count(), 1);
 
 		let gain = instance.value.params.find("gain").unwrap();

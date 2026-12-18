@@ -227,6 +227,7 @@ pub fn create_sequence_with_params(
 					pixel_format: 4, // f32
 					channels: 4,
 					interlaced,
+					..Default::default()
 				});
 			} else {
 				let v = &mut seq.video_params[0];
@@ -458,6 +459,7 @@ pub fn set_sequence_parameters(
 			pixel_format: 4, // f32
 			channels: 4,
 			interlaced,
+			..Default::default()
 		});
 	} else {
 		let v = &mut s.video_params[0];

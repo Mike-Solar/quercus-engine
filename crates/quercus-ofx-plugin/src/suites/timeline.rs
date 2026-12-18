@@ -152,6 +152,7 @@ unsafe extern "C" fn timeline_get_time(handle: *mut c_void, time: *mut c_double)
 			*time = render_ctx()
 				.map(|c| c.time)
 				.or_else(|| active_viewer().map(|v| v.time))
+				.map(crate::suites::frame_time)
 				.unwrap_or(0.0);
 			status::OK
 		})
@@ -221,8 +222,8 @@ unsafe extern "C" fn timeline_get_time_bounds(
 				.map(|c| (c.range.min, c.range.max))
 				.or_else(|| active_viewer().map(|v| (v.range_min, v.range_max)))
 				.unwrap_or((0.0, 0.0));
-			*min = r.0;
-			*max = r.1;
+			*min = crate::suites::frame_time(r.0);
+			*max = crate::suites::frame_time(r.1);
 			status::OK
 		})
 	}
@@ -280,6 +281,25 @@ mod tests {
 			assert_eq!((s.goto_time)(handle, 99.0), status::OK);
 		}
 		set_render_ctx(None);
+
+		// Viewer data stays in seconds outside plugin actions.
+		set_active_viewer_provider(Some(Arc::new(|| {
+			Some(ViewerTimeInfo {
+				time: 2.0,
+				range_min: -1.0,
+				range_max: 4.0,
+			})
+		})));
+		for rate in [Some(25.0), None] {
+			let _clock = rate.map(|fps| crate::suites::FrameClock::enter(fps).unwrap());
+			unsafe {
+				assert_eq!((s.get_time)(handle, &mut t), status::OK);
+				assert_eq!((s.get_time_bounds)(handle, &mut min, &mut max), status::OK);
+			}
+			let scale = rate.unwrap_or(1.0);
+			assert_eq!((t, min, max), (2.0 * scale, -scale, 4.0 * scale));
+		}
+		set_active_viewer_provider(None);
 
 		// Null handle / null out.
 		unsafe {

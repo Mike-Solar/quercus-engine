@@ -115,6 +115,7 @@ fn make_instance_with_entry(entry: crate::host::EntryPoint) -> (Arc<Instance>, *
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -495,6 +496,24 @@ fn linear_derivative_integral_and_reverse_suite() {
 			status::OK
 		);
 		assert_eq!(value, 4.0);
+		{
+			let _clock = crate::suites::FrameClock::enter(24.0).unwrap();
+			assert_eq!(
+				(suite.param_get_derivative)(opacity, 12.0, &mut value),
+				status::OK
+			);
+			assert!((value - 1.0 / 24.0).abs() < 1e-12);
+			assert_eq!(
+				(suite.param_get_integral)(opacity, -24.0, 24.0, &mut value),
+				status::OK
+			);
+			assert_eq!(value, 48.0);
+			assert_eq!(
+				(suite.param_get_integral)(opacity, 24.0, 0.0, &mut value),
+				status::OK
+			);
+			assert_eq!(value, -36.0);
+		}
 
 		value = -9.0;
 		assert_eq!(
@@ -1250,6 +1269,7 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -1563,4 +1583,71 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 	unregister_params_of(inst_props);
 	crate::node::unregister_node(identity);
 	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn inspector_keys_use_project_seconds_and_inherit_nested_render_clock() {
+	unsafe extern "C" fn edit(
+		action: *const c_char,
+		handle: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> c_int {
+		if unsafe { std::ffi::CStr::from_ptr(action) }.to_bytes()
+			!= crate::host::ACTION_INSTANCE_CHANGED.as_bytes()
+		{
+			return status::REPLY_DEFAULT;
+		}
+		let suite = suite_v1();
+		let mut param = std::ptr::null_mut();
+		let result = unsafe {
+			(suite.param_get_handle)(
+				handle.cast_mut(),
+				cs("opacity").as_ptr(),
+				&mut param,
+				std::ptr::null_mut(),
+			)
+		};
+		if result != status::OK {
+			return result;
+		}
+		unsafe { (suite.param_set_value_at_time)(param, 25., 0.75) }
+	}
+	let (mut instance, handle) = make_instance();
+	let inst = Arc::get_mut(&mut instance).unwrap();
+	inst.creation_project.frame_rate = 25.;
+	Arc::get_mut(&mut inst.plugin).unwrap().entry = edit;
+	let notify = || {
+		inst.instance_changed(
+			"opacity",
+			crate::param::ChangeReason::UserEdited,
+			0.,
+			crate::instance::RenderScale { x: 1., y: 1. },
+		)
+		.unwrap()
+	};
+	notify();
+	let _render = crate::suites::FrameClock::enter(50.).unwrap();
+	notify();
+	let suite = suite_v1();
+	let mut param = std::ptr::null_mut();
+	let mut key = 0.;
+	unsafe {
+		assert_eq!(
+			(suite.param_get_handle)(
+				handle,
+				cs("opacity").as_ptr(),
+				&mut param,
+				std::ptr::null_mut()
+			),
+			status::OK
+		);
+		for (index, expected) in [(0, 25.), (1, 50.)] {
+			assert_eq!(
+				(suite.param_get_key_time)(param, index, &mut key),
+				status::OK
+			);
+			assert_eq!(key, expected);
+		}
+	}
 }

@@ -324,6 +324,7 @@ fn make_instance(
 		// Lifecycle callbacks require a live instance, including TimeChanged.
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -340,6 +341,7 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		dst,
 		src,
 		effect_input_id: Some("Source".into()),
+		project: quercus_render::eval::ProjectMetadata::default(),
 		inputs: Vec::new(),
 		values: Vec::new(),
 		animations: Vec::new(),
@@ -1076,7 +1078,7 @@ fn render_frame_serializes_work_on_the_same_instance() {
 	);
 	let mut observed = state.observed.clone();
 	observed.sort_by(f64::total_cmp);
-	assert_eq!(observed, [1.0, 2.0]);
+	assert_eq!(observed, [24.0, 48.0]);
 }
 
 /// render_frame CPU full chain: input collection, negotiation, RoD/RoI,

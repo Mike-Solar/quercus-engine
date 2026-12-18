@@ -158,6 +158,7 @@ impl SequenceBehavior {
 			pixel_format: 4, // f32
 			channels: 4,
 			interlaced: false,
+			..Default::default()
 		}];
 		self.audio_params = vec![AudioParams {
 			sample_rate,
@@ -339,6 +340,15 @@ impl NodeBehavior for SequenceBehavior {
 			writer.attribute("format", &v.pixel_format.to_string());
 			writer.attribute("channels", &v.channels.to_string());
 			writer.attribute("interlaced", if v.interlaced { "1" } else { "0" });
+			if v.pixel_aspect_ratio != quercus_core::Rational::new(1, 1) {
+				write_rational_attributes(writer, "pixelaspect", v.pixel_aspect_ratio);
+			}
+			if v.offset_x != 0.0 {
+				writer.attribute("offsetx", &v.offset_x.to_string());
+			}
+			if v.offset_y != 0.0 {
+				writer.attribute("offsety", &v.offset_y.to_string());
+			}
 			writer.end_element(); // videoparams
 		}
 		// Audio parameter streams, same convention.
@@ -389,6 +399,21 @@ impl NodeBehavior for SequenceBehavior {
 						pixel_format: read_i32_attribute(reader, "format", 0),
 						channels: read_i32_attribute(reader, "channels", 0),
 						interlaced: read_bool_attribute(reader, "interlaced"),
+						pixel_aspect_ratio: if reader.attribute("pixelaspect_num").is_some()
+							|| reader.attribute("pixelaspect_den").is_some()
+						{
+							read_rational_attributes(reader, "pixelaspect")
+						} else {
+							Rational::new(1, 1)
+						},
+						offset_x: reader
+							.attribute("offsetx")
+							.and_then(|v| v.trim().parse().ok())
+							.unwrap_or(0.0),
+						offset_y: reader
+							.attribute("offsety")
+							.and_then(|v| v.trim().parse().ok())
+							.unwrap_or(0.0),
 					});
 					reader.skip_current_element();
 				}
@@ -448,6 +473,7 @@ mod tests {
 			pixel_format: 4,
 			channels: 4,
 			interlaced: false,
+			..Default::default()
 		}];
 		seq.audio_params = vec![AudioParams {
 			sample_rate: 48000,
@@ -493,10 +519,43 @@ mod tests {
 			pixel_format: 4,
 			channels: 4,
 			interlaced: true,
+			..Default::default()
 		}];
 		assert!(seq.load_custom(&mut NodeCore::new(), &mut reader));
 		assert_eq!(seq.video_params.len(), 1);
 		assert_eq!(seq.video_params[0].width, 1280);
 		assert!(seq.video_params[0].interlaced);
 	}
+}
+
+#[test]
+fn nondefault_par_and_offsets_round_trip_without_changing_legacy_shape() {
+	use crate::serializer::{XmlRead, XmlWrite};
+
+	let mut seq = SequenceBehavior::new();
+	seq.video_params = vec![VideoParams {
+		width: 3840,
+		height: 2160,
+		frame_rate: quercus_core::Rational::new(25, 1),
+		pixel_format: 4,
+		channels: 4,
+		interlaced: false,
+		pixel_aspect_ratio: quercus_core::Rational::new(3, 2),
+		offset_x: 10.0,
+		offset_y: 20.0,
+	}];
+	let mut writer = crate::serializer::XmlWriterBridge::new().expect("XML writer");
+	writer.start_element("custom");
+	seq.save_custom(&NodeCore::new(), &mut writer);
+	writer.end_element();
+	let xml = writer.output();
+	assert!(xml.contains("pixelaspect_num=\"3\""));
+	assert!(xml.contains("pixelaspect_den=\"2\""));
+	assert!(xml.contains("offsetx=\"10\""));
+	assert!(xml.contains("offsety=\"20\""));
+	let mut reader = crate::serializer::XmlReaderBridge::new(&xml).expect("XML reader");
+	assert!(reader.next_start_element());
+	let mut loaded = SequenceBehavior::new();
+	assert!(loaded.load_custom(&mut NodeCore::new(), &mut reader));
+	assert_eq!(loaded.video_params, seq.video_params);
 }

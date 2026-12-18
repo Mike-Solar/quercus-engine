@@ -43,6 +43,7 @@ fn cuda_plugin_renders_deterministic_device_buffer() {
 		let dst = eval::generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap();
 		let src = eval::generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap();
 		let job = render_driver::RenderJob {
+			project: quercus_render::eval::ProjectMetadata::default(),
 			time: 0.0,
 			dst: Texture::wrap_frame(dst),
 			src: Some(Texture::wrap_frame(src)),

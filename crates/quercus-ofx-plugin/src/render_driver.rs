@@ -91,6 +91,8 @@ pub struct RenderJob {
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
 	pub animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+	/// Project/composition metadata for this render.
+	pub project: quercus_render::eval::ProjectMetadata,
 	/// GL renderer (`None` → CPU path; `Some` → subject to the use_opengl decision).
 	pub renderer: Option<Renderer>,
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
@@ -111,6 +113,7 @@ impl Default for RenderJob {
 			inputs: Vec::new(),
 			values: Vec::new(),
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 			renderer: None,
 			clear_destination: false,
 			interactive: false,
@@ -189,6 +192,8 @@ pub fn begin_sequence(
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
+	inst.set_project_metadata(inst.creation_project);
 	begin_sequence_locked(inst, range, gl)
 }
 
@@ -316,6 +321,7 @@ pub fn end_sequence(
 	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
 	end_sequence_locked(inst, range)
 }
 
@@ -349,6 +355,7 @@ pub fn render_frame(
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock =
 		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
 	render_frame_locked(inst, job)
 }
 
@@ -439,22 +446,24 @@ pub(crate) fn render_frame_locked(
 		y2: h,
 	};
 
+	// Install render-time keyframe snapshots before any plugin actions
+	// (getTimeDomain, getClipPreferences, getRoI, isIdentity, render) and
+	// restore on drop.
+	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+
+	// Apply this job's metadata before any plugin action or input fetch. The
+	// same instance may be reused by another project on a shared worker.
+	inst.set_project_metadata(job.project);
+	inst.set_interactive(job.project.interactive || job.interactive);
+	apply_param_overrides(inst, &job.values);
+
 	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
 	for clip in &inst.clips {
 		if clip.name == "Output" {
 			continue;
 		}
-		if let Some(tex) = pick_input(&clip.name, job) {
-			if usable(&tex) {
-				clip.set_input_texture(Some(tex), job.time);
-			}
-		}
+		clip.set_input_texture(pick_input(&clip.name, job).filter(usable), job.time);
 	}
-
-	// Install render-time keyframe snapshots before any plugin actions
-	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
-	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
-	apply_param_overrides(inst, &job.values);
 	let mut time_params: Vec<&str> = Vec::new();
 	for (name, track) in &job.animations {
 		let name = name.as_str();
@@ -475,6 +484,7 @@ pub(crate) fn render_frame_locked(
 			return Err(error);
 		}
 	}
+	inst.get_time_domain()?;
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
@@ -547,6 +557,8 @@ pub(crate) fn render_frame_locked(
 		passthrough(inst, &clip_name, t, &mut dst)?;
 		return Ok((dst, zip_rois(inst, &rois)));
 	}
+
+	// Parameter overrides were applied before GetTimeDomain.
 
 	// 11. render action.
 	let mut cuda_error = None;
