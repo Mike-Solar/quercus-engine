@@ -1588,21 +1588,17 @@ impl PluginCache {
 
 		// Supported contexts (a describe product; HS reads them from props).
 		let contexts = read_contexts(&plugin.descriptor.props);
-		// Accept only standard contexts (besides Filter/Generator/Transition
-		// there is General — kOfxImageEffectContextGeneral is equally canonical;
-		// Roto/AppendClip/STMap and friends declare only that).
-		let contexts: Vec<String> = contexts
+		// An interactive-only effect needs a callable overlay before it can be offered.
+		let available = read_contexts(&Host::global().props);
+		let mut contexts: Vec<String> = contexts
 			.into_iter()
 			.filter(|c| {
-				matches!(
-					c.as_str(),
-					"OfxImageEffectContextFilter"
-						| "OfxImageEffectContextGenerator"
-						| "OfxImageEffectContextTransition"
-						| "OfxImageEffectContextGeneral"
-				)
+				available.contains(c)
+					&& (!interactive_context(c)
+						|| overlay_interact_entry(&plugin.descriptor.props).is_some())
 			})
 			.collect();
+		contexts.sort_by_key(|c| interactive_context(c));
 		if contexts.is_empty() {
 			eprintln!(
 				"[ofx] {}: no standard contexts after describe",
@@ -1856,7 +1852,7 @@ impl Host {
 	}
 
 	/// Context selection + instantiation (filter first; on failure, fall back in the
-	/// order general → tracker → paint → the remaining supported contexts—plugins such
+	/// order general → remaining legacy contexts → tracker → paint—plugins such
 	/// as TrackerPM describe filter support, but their createInstance blows up with
 	/// BadHandle outside paint/tracker/general because it cannot grab the Mask clip; in
 	/// Natron it naturally instantiates in the tracker context). Returns the context
@@ -1871,8 +1867,8 @@ impl Host {
 		for pref in [
 			"OfxImageEffectContextFilter",
 			"OfxImageEffectContextGeneral",
-			"OfxImageEffectContextTracker",
-			"OfxImageEffectContextPaint",
+			TRACKER,
+			PAINT,
 		] {
 			if plugin.contexts.iter().any(|c| c == pref) {
 				order.push(pref);
@@ -1883,6 +1879,7 @@ impl Host {
 				order.push(c);
 			}
 		}
+		order.sort_by_key(|c| interactive_context(c));
 		let mut last_err = error::Error::Failed("plugin has no supported context".into());
 		for ctx in order {
 			match self.create_instance(identifier, Some(ctx)) {
@@ -1916,9 +1913,10 @@ impl Host {
 				))?,
 		};
 		if !plugin.contexts.iter().any(|c| c == &context) {
-			return Err(error::Error::Failed(format!(
-				"plugin does not support context {context}"
-			)));
+			return Err(error::Error::OfxAction {
+				action: ACTION_DESCRIBE_IN_CONTEXT,
+				status: status::ERR_UNSUPPORTED,
+			});
 		}
 
 		// describeInContext: the context descriptor = a copy of the root
@@ -1940,9 +1938,20 @@ impl Host {
 			)
 		};
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
-			return Err(error::Error::Failed(format!(
-				"describeInContext failed: {stat}"
-			)));
+			return Err(error::Error::OfxAction {
+				action: ACTION_DESCRIBE_IN_CONTEXT,
+				status: stat,
+			});
+		}
+		if interactive_context(&context)
+			&& !["Source", "Output"]
+				.iter()
+				.all(|name| ctx_desc.clips.iter().any(|c| &c.name == name))
+		{
+			return Err(error::Error::OfxAction {
+				action: ACTION_DESCRIBE_IN_CONTEXT,
+				status: status::ERR_UNSUPPORTED,
+			});
 		}
 
 		// populate (HS: Instance::populate: clip instances + param instances,
@@ -2110,6 +2119,13 @@ impl Host {
 	}
 }
 
+pub(crate) const TRACKER: &str = "OfxImageEffectContextTracker";
+pub(crate) const PAINT: &str = "OfxImageEffectContextPaint";
+
+pub(crate) fn interactive_context(context: &str) -> bool {
+	matches!(context, TRACKER | PAINT)
+}
+
 /// Builds the host-level property set (called exactly once when the process singleton
 /// [`Host::global`] initializes; cf. C++ `OliveHost::OliveHost`,
 /// olivehost.cpp:193-207).
@@ -2149,16 +2165,6 @@ fn init_host_props(props: &PropertySet) {
 	props.define(
 		"OfxImageEffectPropSupportedPixelDepths",
 		vec![Value::String(cs("OfxBitDepthFloat"))],
-	);
-	// The set of contexts the host supports (ofxs reads with throwOnFailure=true).
-	props.define(
-		"OfxImageEffectPropSupportedContexts",
-		vec![
-			Value::String(cs("OfxImageEffectContextFilter")),
-			Value::String(cs("OfxImageEffectContextGenerator")),
-			Value::String(cs("OfxImageEffectContextTransition")),
-			Value::String(cs("OfxImageEffectContextGeneral")),
-		],
 	);
 	props.define(
 		"OfxImageEffectPropSupportedComponents",
@@ -2230,11 +2236,35 @@ fn init_host_props(props: &PropertySet) {
 	// overlay capability declaration (ofxImageEffect.h:801): the host allows
 	// plugins to draw overlays on the output image (prerequisite for interact draw).
 	props.set_one(PROP_SUPPORTS_OVERLAYS, Value::Int(1));
+	publish_contexts(props);
 	// ofxColour capability declaration (M11 §4): OCIO mode + native config list.
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));
 	props.define(
 		PROP_COLOUR_AVAILABLE_CONFIGS,
 		vec![Value::String(cs(NATIVE_CONFIG_ID))],
+	);
+}
+
+fn publish_contexts(props: &PropertySet) {
+	let mut names = vec![
+		"OfxImageEffectContextFilter",
+		"OfxImageEffectContextGenerator",
+		"OfxImageEffectContextTransition",
+		"OfxImageEffectContextGeneral",
+	];
+	if matches!(props.get(PROP_SUPPORTS_OVERLAYS, 0), Some(Value::Int(1))) {
+		if matches!(
+			props.get("OfxImageEffectPropTemporalClipAccess", 0),
+			Some(Value::Int(1))
+		) && matches!(props.get(PROP_SEQUENTIAL, 0), Some(Value::Int(1 | 2)))
+		{
+			names.push(TRACKER);
+		}
+		names.push(PAINT);
+	}
+	props.define(
+		"OfxImageEffectPropSupportedContexts",
+		names.into_iter().map(|n| Value::String(cs(n))).collect(),
 	);
 }
 

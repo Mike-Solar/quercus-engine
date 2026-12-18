@@ -98,7 +98,16 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
 | `kOfxActionOpenGLContextDetached` | Full | Called around GL renders (`src/instance.rs:860`) |
 
-Contexts: the loader keeps only Filter, Generator, Transition and General (`src/host.rs:1193-1199`), matching the host's supported-context declaration (`src/host.rs:1669-1672`). **Paint and Retimer are not supported**; plug-ins that declare only those contexts are dropped at load.
+Filter, Generator, Transition and General retain their existing preference and render paths. Retimer remains unsupported. Paint requires overlay support. The Tracker extension also requires temporal clip access and sequence support. Both interactive contexts require a root overlay entry and Source and Output clips. Explicit selection of an unavailable context returns ErrUnsupported.
+
+#### Interactive contexts
+
+1. Load, Describe and filter capabilities, then DescribeInContext, populate clips and parameters, apply project metadata and CreateInstance. Oak must supply the project snapshot before editing and bind the graph node for persistence.
+2. Reserve one overlay per instance. Describe and create it before BeginInstanceEdit. Forward focus, keys, pen and Draw through the Interact suite. Draw needs a current GL bridge and Draw suite, and can return ErrMissingHostFeature headlessly. Draw suite primitives currently render on macOS only. Other platforms return Failed for those primitives. Pen input works without GL. Oak supplies seconds and top-left viewport pixels. Before Draw the viewport fits the native project at its pixel aspect ratio. Draw supplies viewport dimensions and screen pixels per canonical unit. The host inverts that scale for OFX, flips Y and adds the project offset. Oak must remove any letterboxing or pan first. OFX receives frame time at the project rate. Each handled drag forms one undo group. Pen up, focus loss, errors and destruction end the group. Parameter Suite changes use the existing guarded InstanceChanged brackets.
+3. For each job restore parameter and animation snapshots. Negotiate temporal dependencies (GetFramesNeeded for Tracker), clip preferences, regions and identity before Render. GetTimeDomain remains available on demand. The existing sequence policy handles Begin/EndSequenceRender for sequential effects. Cancellation drops input bindings. Workers reconstruct from snapshots without UI pointers.
+4. SyncPrivateData before saving. EndInstanceEdit and destroy the overlay before DestroyInstance. Oak owns the workspace and controls.
+
+The bundled CPU fixtures operate on full-frame, unit-aspect, zero-origin RGBA float images. Tracker captures a reference point and frame, then marks the closest RGB match green (first raster match breaks ties). Paint replaces one red line segment per drag. Both use ordinary numeric parameters. Multi-stroke brush engines, proprietary tracking databases and arbitrary vendor suites remain unverified.
 
 Project/composition metadata is populated at three points:
 
@@ -300,7 +309,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 5. Custom parameter controls are implemented (see §4.3).
 6. Explicit ordered sequences are supported (see §6.3).
 7. Temporal access is implemented.
-8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
+8. Support the Retimer context (or document the narrower context set as a product limitation).
 9. CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**

@@ -743,7 +743,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 11 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 13 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
@@ -796,7 +796,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 11 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 13 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.
@@ -1099,7 +1099,10 @@ fn create_instance_preferred_returns_last_error() {
 		.expect("all contexts failing should return an error");
 	assert!(matches!(
 		err,
-		crate::error::Error::Failed(ref m) if m.contains("describeInContext")
+		crate::error::Error::OfxAction {
+			action: ACTION_DESCRIBE_IN_CONTEXT,
+			status: status::ERR_FATAL
+		}
 	));
 }
 
@@ -1210,5 +1213,44 @@ fn register_plugin_nodes_skips_uninstantiable_and_registers_ok_plugins() {
 	assert!(
 		!registered.iter().any(|id| id == failing_id),
 		"uninstantiable plugins should be skipped"
+	);
+}
+
+#[test]
+fn interactive_contexts_require_overlay_and_temporal_capabilities() {
+	let props = PropertySet::new();
+	init_host_props(&props);
+	for (overlays, temporal, seq) in [(1, 1, 2), (1, 0, 2), (1, 1, 0), (0, 1, 2)] {
+		props.set_one(PROP_SUPPORTS_OVERLAYS, Value::Int(overlays));
+		props.set_one("OfxImageEffectPropTemporalClipAccess", Value::Int(temporal));
+		props.set_one(PROP_SEQUENTIAL, Value::Int(seq));
+		publish_contexts(&props);
+		let contexts = read_contexts(&props);
+		assert_eq!(contexts.contains(&PAINT.to_owned()), overlays == 1);
+		assert_eq!(
+			contexts.contains(&TRACKER.to_owned()),
+			overlays == 1 && temporal == 1 && seq > 0
+		);
+		assert_eq!(
+			contexts.iter().filter(|s| !interactive_context(s)).count(),
+			4
+		);
+	}
+}
+
+#[test]
+fn legacy_contexts_precede_interactive_fallbacks() {
+	let host = local_host(vec![fake_plugin(
+		"mixed",
+		vec![
+			PAINT.into(),
+			"OfxImageEffectContextTransition".into(),
+			"OfxImageEffectContextGenerator".into(),
+		],
+		entry_ok,
+	)]);
+	assert_eq!(
+		host.create_instance_preferred("mixed").unwrap().0,
+		"OfxImageEffectContextTransition"
 	);
 }

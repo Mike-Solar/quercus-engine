@@ -2203,11 +2203,13 @@ static const OfxPlugin test_plugin_animation = {
     /* mainEntry */ mainEntryAnimation,
 };
 
+#include "interactive_fixtures.h"
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 12 : 0;
+    return g_binary_host_seen ? 14 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2236,5 +2238,7 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_animation;
     if (nth == 11)
         return (OfxPlugin *)&test_plugin_temporal;
+    if (nth == 12) return (OfxPlugin *)&tracker;
+    if (nth == 13) return (OfxPlugin *)&paint;
     return NULL;
 }

@@ -119,7 +119,7 @@ impl Interact {
 		read_double2(&p.props, param::P_INTERACT_SIZE)
 	}
 
-	pub(super) fn parameter_action(
+	pub(super) fn controlled_action(
 		&self,
 		instance: &Instance,
 		action: &str,
@@ -140,14 +140,19 @@ impl Interact {
 		{
 			return status::ERR_BAD_HANDLE;
 		}
-		let Some(name) = self.parameter.as_deref() else {
-			return status::ERR_BAD_HANDLE;
-		};
-		let Some(p) = instance.params.find(name) else {
-			return status::ERR_BAD_HANDLE;
+		let name = self.parameter.as_deref().unwrap_or(&instance.context);
+		let parameter = if self.parameter.is_some() {
+			let Some(p) = instance.params.find(name) else {
+				return status::ERR_BAD_HANDLE;
+			};
+			Some(p)
+		} else {
+			None
 		};
 		let invalid = || {
-			if matches!(action, ACTION_INTERACT_PEN_UP | ACTION_INTERACT_LOSE_FOCUS) {
+			if parameter.is_none()
+				|| matches!(action, ACTION_INTERACT_PEN_UP | ACTION_INTERACT_LOSE_FOCUS)
+			{
 				self.end_drag(instance);
 			}
 			status::ERR_VALUE
@@ -160,7 +165,7 @@ impl Interact {
 			return invalid();
 		};
 		let _event = if let Some(Value::Double(t)) = args.get(PROP_TIME, 0) {
-			if !t.is_finite() {
+			if !t.is_finite() || !crate::suites::frame_time(t).is_finite() {
 				return invalid();
 			}
 			args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(t)));
@@ -180,12 +185,83 @@ impl Interact {
 			if !x.is_finite() || !y.is_finite() || x <= 0. || y <= 0. {
 				return invalid();
 			}
-			set_size(p, size);
+			if let Some(p) = parameter {
+				set_size(p, size);
+			} else {
+				if x < 1e-6
+					|| y < 1e-6
+					|| size.0 < x
+					|| size.1 < y
+					|| !size.0.is_finite()
+					|| !size.1.is_finite()
+					|| size.0 <= 0.
+					|| size.1 <= 0.
+				{
+					return invalid();
+				}
+				args.define(
+					PROP_INTERACT_PIXEL_SCALE,
+					vec![Value::Double(x.recip()), Value::Double(y.recip())],
+				);
+				if let Some(Value::Pointer(ctx)) = args.get(PROP_INTERACT_DRAW_CONTEXT, 0) {
+					crate::suites::draw::set_origin(
+						ctx,
+						read_double2(&instance.props, PROP_PROJECT_OFFSET).unwrap_or_default(),
+					);
+				}
+			}
 			self.sync_draw_properties(args);
+		}
+		if parameter.is_none() && action != ACTION_INTERACT_DRAW && action != ACTION_DESCRIBE {
+			// Map the raw top-left viewport point under the same lock as Draw and render.
+			let (w, h) = read_double2(&instance.props, PROP_PROJECT_SIZE).unwrap_or((1., 1.));
+			let par = match instance.props.get(PROP_PROJECT_PAR, 0) {
+				Some(Value::Double(v)) => v,
+				_ => 1.,
+			};
+			let viewport = read_double2(&self.props, PROP_INTERACT_VIEWPORT_SIZE)
+				.filter(|v| v.0 > 0. && v.1 > 0.);
+			let (sx, sy) = viewport.map_or((par, 1.), |_| self.pixel_scale());
+			let height = viewport.unwrap_or((w / par, h)).1;
+			args.define(
+				PROP_INTERACT_PIXEL_SCALE,
+				vec![Value::Double(sx), Value::Double(sy)],
+			);
+			if let Some((x, y)) = read_double2(args, PROP_INTERACT_PEN_POSITION) {
+				let (ox, oy) =
+					read_double2(&instance.props, PROP_PROJECT_OFFSET).unwrap_or_default();
+				let bottom = height - y;
+				let (cx, cy) = (ox + x * sx, oy + bottom * sy);
+				args.define(
+					PROP_INTERACT_PEN_VIEWPORT_POSITION,
+					vec![
+						Value::Int(x.round() as i32),
+						Value::Int(bottom.round() as i32),
+					],
+				);
+				if !cx.is_finite() || !cy.is_finite() {
+					return invalid();
+				}
+				args.define(
+					PROP_INTERACT_PEN_POSITION,
+					vec![Value::Double(cx), Value::Double(cy)],
+				);
+			}
+		}
+		if parameter.is_none()
+			&& !self.drag.load(Ordering::Acquire)
+			&& (action == ACTION_INTERACT_PEN_UP
+				|| (action == ACTION_INTERACT_PEN_MOTION
+					&& matches!(args.get(PROP_INTERACT_PEN_PRESSURE,0),Some(Value::Double(v)) if v>0.)))
+		{
+			return status::ERR_VALUE;
 		}
 		let down = action == ACTION_INTERACT_PEN_DOWN;
 		let key = matches!(action, ACTION_INTERACT_KEY_DOWN | ACTION_INTERACT_KEY_UP);
 		if down && self.drag.swap(true, Ordering::AcqRel) {
+			if parameter.is_none() {
+				self.end_drag(instance);
+			}
 			return status::FAILED;
 		}
 		if down || key {

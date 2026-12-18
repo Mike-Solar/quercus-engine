@@ -35,6 +35,7 @@ fn main() {
 	// cc's compile() only produces static libs, so call the system compiler
 	// directly to get a dylib/so.
 	println!("cargo:rerun-if-changed=cbits/quercus_test_plugin.c");
+	println!("cargo:rerun-if-changed=cbits/interactive_fixtures.h");
 	build_test_plugin();
 }
 

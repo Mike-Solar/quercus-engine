@@ -945,3 +945,81 @@ fn direct_ofx_calls_use_the_creation_project_after_a_switch() {
 	node_factory::unregister_instance(id);
 	let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn host_reconstructs_interactive_operations() {
+	use quercus_node::value::NodeValue;
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: worker unavailable");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	for kind in ["tracker", "paint"] {
+		let dir = bundle_parent(kind).unwrap();
+		let marker = dir.join("crash-once.marker");
+		let client = host(
+			bin.clone(),
+			&dir,
+			vec![
+				"--ofx-crash-once".into(),
+				marker.to_string_lossy().into_owned(),
+			],
+			3,
+		);
+		let src = source_texture(4, 4);
+		let mut spec = plugin_spec(&src);
+		let tracker = kind == "tracker";
+		if let JobSpec::Plugin {
+			type_id,
+			values,
+			time,
+			project,
+			temporal_inputs,
+			metadata,
+			..
+		} = &mut spec
+		{
+			*type_id = format!("org.quercus.test-plugin.{kind}");
+			*time = 1.;
+			project.frame_rate = 30.;
+			metadata.interval = Some([0., 2.]);
+			if tracker {
+				temporal_inputs.push(("Source".into(), 0.5, src.clone()));
+			}
+			*values = ["startX", "startY", "endX", "endY", "seedFrame", "active"]
+				.into_iter()
+				.zip([0.5, 3.5, 0.5, 3.5, 15., 1.])
+				.map(|(k, v)| (k.into(), NodeValue::Float(v)))
+				.collect();
+		}
+		for _ in 0..2 {
+			let out = client.submit(&spec, &src).unwrap();
+			assert_eq!(
+				first_pixel(&out),
+				if tracker {
+					[0., 1., 0., 1.]
+				} else {
+					[1., 0., 0., 1.]
+				}
+			);
+		}
+		if tracker {
+			if let JobSpec::Plugin {
+				temporal_inputs, ..
+			} = &mut spec
+			{
+				temporal_inputs.clear();
+			}
+			let plan = client.plan(&spec, &src).unwrap();
+			assert!(
+				plan.iter()
+					.any(|(clip, ranges)| clip == "Source" && ranges.contains(&(15., 15.))),
+				"{plan:?}"
+			);
+		}
+		assert_eq!(client.restarts(), 1);
+		assert_eq!(client.failures(), 0);
+		client.shutdown();
+		let _ = fs::remove_dir_all(dir);
+	}
+}

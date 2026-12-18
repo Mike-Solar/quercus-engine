@@ -151,6 +151,7 @@ pub struct DrawContext {
 	pub viewport: (f64, f64),
 	/// canonical -> screen-pixel ratio (snapshotted at creation).
 	pub pixel_scale: (f64, f64),
+	origin: (f64, f64),
 }
 
 impl DrawContext {
@@ -173,6 +174,7 @@ impl DrawContext {
 			stipple: stipple::SOLID,
 			viewport,
 			pixel_scale,
+			origin: (0., 0.),
 		}
 	}
 }
@@ -196,6 +198,12 @@ pub(crate) fn make_context(viewport: (f64, f64), pixel_scale: (f64, f64)) -> *mu
 	let addr = &*ctx as *const DrawContext as usize;
 	lock().insert(addr, ctx);
 	addr as *mut c_void
+}
+
+pub(crate) fn set_origin(handle: *mut c_void, origin: (f64, f64)) {
+	if let Some(ctx) = lock().get_mut(&(handle as usize)) {
+		ctx.origin = origin;
+	}
 }
 
 /// Removes the context (called after the draw action returns; later suite
@@ -909,7 +917,9 @@ mod gl_imp {
 			let u_col = glGetUniformLocation(prog, b"u_col\0".as_ptr() as *const i8);
 			let cw = ctx.viewport.0 / ctx.pixel_scale.0.max(1e-6);
 			let ch = ctx.viewport.1 / ctx.pixel_scale.1.max(1e-6);
-			let m = ortho(cw, ch);
+			let mut m = ortho(cw, ch);
+			m[12] -= ctx.origin.0 as f32 * m[0];
+			m[13] -= ctx.origin.1 as f32 * m[5];
 			glUniformMatrix4fv(u_proj, 1, 0, m.as_ptr());
 			glUniform4f(
 				u_col,

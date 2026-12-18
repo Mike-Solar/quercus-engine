@@ -141,6 +141,8 @@ impl Interact {
 			drag: AtomicBool::new(false),
 		});
 		init_interact_props(&i.props);
+		i.props
+			.set_one(crate::host::PROP_EFFECT_INSTANCE, i.effect_instance_prop());
 		i
 	}
 
@@ -159,11 +161,13 @@ impl Interact {
 		if (self.owner.is_some() && owner.is_none()) || self.destroyed.load(Ordering::Acquire) {
 			return status::ERR_BAD_HANDLE;
 		}
-		if self.parameter.is_some() && action != crate::host::ACTION_CREATE_INSTANCE {
+		if (self.parameter.is_some() || self.interactive_overlay())
+			&& action != crate::host::ACTION_CREATE_INSTANCE
+		{
 			let Some(owner) = owner else {
 				return status::ERR_BAD_HANDLE;
 			};
-			return self.parameter_action(&owner.value, action, in_args, out_args);
+			return self.controlled_action(&owner.value, action, in_args, out_args);
 		}
 		self.dispatch(action, in_args, out_args)
 	}
@@ -178,6 +182,15 @@ impl Interact {
 	/// Returns the effect instance handle (the inArgs kOfxPropEffectInstance).
 	fn effect_instance_prop(&self) -> Value {
 		Value::Pointer(self.effect_handle)
+	}
+
+	fn interactive_overlay(&self) -> bool {
+		self.parameter.is_none()
+			&& self
+				.owner
+				.as_ref()
+				.and_then(Weak::upgrade)
+				.is_some_and(|o| crate::host::interactive_context(&o.value.context))
 	}
 
 	/// The current pixelScale (from the interact props, default 1,1).
@@ -299,7 +312,7 @@ impl Interact {
 		);
 
 		// Parameter controls publish draw properties only under their action lock.
-		if self.parameter.is_none() {
+		if self.parameter.is_none() && !self.interactive_overlay() {
 			self.sync_draw_properties(&in_args);
 		}
 
@@ -323,7 +336,11 @@ impl Interact {
 	/// * `pressure` - pen pressure, 0.0..=1.0 (a two-state pen uses 1.0/0.0).
 	/// * `time` - current render time, in seconds.
 	fn pen_in_args(&self, pen_viewport: (f64, f64), pressure: f64, time: f64) -> PropertySet {
-		let (ps_x, ps_y) = self.pixel_scale();
+		let (ps_x, ps_y) = if self.interactive_overlay() {
+			(1., 1.)
+		} else {
+			self.pixel_scale()
+		};
 		// canonical = viewport pixels / pixelScale (pixelScale is the
 		// canonical→screen-pixel conversion ratio).
 		let in_args = PropertySet::new();

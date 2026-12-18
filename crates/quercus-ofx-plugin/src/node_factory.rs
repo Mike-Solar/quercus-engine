@@ -1171,6 +1171,8 @@ fn build_core(inst: &Instance) -> NodeCore {
 /// * `context` - OFX context string.
 fn sub_category_for(context: &str) -> &'static str {
 	match context {
+		crate::host::TRACKER => "Tracker",
+		crate::host::PAINT => "Paint",
 		"OfxImageEffectContextFilter" => "Filter",
 		"OfxImageEffectContextGenerator" => "Generator",
 		"OfxImageEffectContextTransition" => "Transition",
