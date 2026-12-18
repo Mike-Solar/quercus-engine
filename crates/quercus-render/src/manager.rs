@@ -29,7 +29,6 @@ use crate::ofxhost;
 use crate::pipeline;
 use quercus_core::configstore;
 use quercus_core::filefunctions;
-use quercus_core::PixelFormat;
 use quercus_node::id;
 use quercus_node::project;
 use std::env;
@@ -167,13 +166,13 @@ impl RenderManager {
 					if let Some((uuid, project)) = m.inline_graph() {
 						if uuid == params.project {
 							if let Some(viewer_id) = id::NodeId::from_identity(params.viewer) {
-								if let Ok(texture) = eval::render_graph_frame(
+								if let Ok(texture) = eval::render_graph_ticket(
 									&project,
 									viewer_id,
 									time,
 									params.render_size(),
-									PixelFormat::F32,
-								) {
+									false,
+								)? {
 									return Ok(crate::ticket::TicketPayload::Video(texture));
 								}
 							}

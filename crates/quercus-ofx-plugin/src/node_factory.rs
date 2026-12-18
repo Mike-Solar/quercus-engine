@@ -967,7 +967,10 @@ fn build_core(inst: &Instance) -> NodeCore {
 	let mut core = NodeCore::new();
 
 	let defaults = crate::host::with_project_metadata(inst.creation_project, || {
-		cached_defaults(&inst.plugin.identifier, &inst.params)
+		cached_defaults(
+			&format!("{}:{}", inst.plugin.identifier, inst.context),
+			&inst.params,
+		)
 	});
 
 	// Pass 1: group/page labels and param→page mapping (plugin.cpp:300-330).
@@ -1034,6 +1037,11 @@ fn build_core(inst: &Instance) -> NodeCore {
 
 		if is_secret {
 			input.flags |= input_flags::HIDDEN;
+		}
+		if inst.context == crate::host::RETIMER && input_id == "SourceTime" {
+			input
+				.properties
+				.push(("ofx_source_time".into(), NodeValue::Boolean(true)));
 		}
 		if def.ofx_type == ofx::TYPE_CUSTOM {
 			input
@@ -1247,6 +1255,7 @@ fn plugin_description(inst: &Instance) -> String {
 /// * `context` - OFX image-effect context string; determines the display
 ///   sub-category.
 fn create_plugin_node(
+	type_id: &str,
 	identifier: &str,
 	context: &str,
 ) -> Option<(NodeCore, Box<dyn NodeBehavior>)> {
@@ -1261,7 +1270,7 @@ fn create_plugin_node(
 	let node = PluginNode::new(
 		PluginInstanceHandle(id),
 		name,
-		identifier.to_string(),
+		type_id.to_string(),
 		description,
 		sub_category,
 	);
@@ -1293,27 +1302,58 @@ pub fn register_plugin_nodes() -> Vec<String> {
 				continue;
 			}
 		};
-		let name = plugin_display_name(&inst.value);
-		let description = plugin_description(&inst.value);
-		let sub_category = sub_category_for(&context).to_string();
-		loading::remember_schema(&plugin.identifier, build_core(&inst.value));
-		drop(inst);
-
-		let identifier = plugin.identifier.clone();
-		let create: DynNodeConstructor =
-			Arc::new(move || create_plugin_node(&identifier, &context));
-
-		let meta = DynamicNodeMeta {
-			hidden,
-			type_id: plugin.identifier.clone(),
-			name,
-			categories: vec![Category::OpenFx],
-			sub_category,
-			description,
-			create,
+		// Keep the legacy ID for existing projects. An explicit context ID
+		// must never reopen as General when the plug-in supports both.
+		let mut register = |type_id: String, context: String, inst: &Instance, hidden: bool| {
+			let name = plugin_display_name(inst);
+			let description = plugin_description(inst);
+			let sub_category = sub_category_for(&context).to_string();
+			loading::remember_schema(&type_id, build_core(inst));
+			let identifier = plugin.identifier.clone();
+			// Normalize even a legacy bare-ID load to its resolved context.
+			let key = if context == crate::host::RETIMER {
+				format!("ofx:retimer:{identifier}")
+			} else {
+				type_id.clone()
+			};
+			let create: DynNodeConstructor =
+				Arc::new(move || create_plugin_node(&key, &identifier, &context));
+			let meta = DynamicNodeMeta {
+				hidden,
+				type_id: type_id.clone(),
+				name,
+				categories: vec![Category::OpenFx],
+				sub_category,
+				description,
+				create,
+			};
+			if quercus_node::factory::Factory::global().register_dynamic(meta) && !hidden {
+				registered.push(type_id);
+			}
 		};
-		if quercus_node::factory::Factory::global().register_dynamic(meta) && !hidden {
-			registered.push(plugin.identifier.clone());
+		let retimer_id = format!("ofx:retimer:{}", plugin.identifier);
+		if context == crate::host::RETIMER {
+			register(
+				plugin.identifier.clone(),
+				context.clone(),
+				&inst.value,
+				true,
+			);
+			register(retimer_id, context, &inst.value, hidden);
+		} else {
+			register(plugin.identifier.clone(), context, &inst.value, hidden);
+			drop(inst);
+			if plugin.contexts.iter().any(|c| c == crate::host::RETIMER) {
+				match host.create_instance(&plugin.identifier, Some(crate::host::RETIMER))
+				{
+Ok(retimer)=>register(
+						retimer_id,
+						crate::host::RETIMER.into(),
+						&retimer.value,
+						hidden,
+), Err(error)=>eprintln!("[ofx] {}: Retimer context unavailable. Check SourceTime and source geometry: {error}",plugin.identifier),
+}
+			}
 		}
 	}
 	registered
@@ -1706,11 +1746,11 @@ fn shared_plugin_instance(identifier: &str, instance_key: u64) -> Option<u64> {
 		return Some(id);
 	}
 	let host = Host::global();
-	host.cache.find(identifier)?;
-	// Context selection: filter first, falling back in order when
-	// instantiation fails (same strategy as [`register_plugin_nodes`], see
-	// [`Host::create_instance_preferred`]).
-	let (_context, inst) = host.create_instance_preferred(identifier).ok()?;
+	let inst = if let Some(id) = identifier.strip_prefix("ofx:retimer:") {
+		host.create_instance(id, Some(crate::host::RETIMER)).ok()?
+	} else {
+		host.create_instance_preferred(identifier).ok()?.1
+	};
 	let id = register_instance(inst);
 	cache
 		.lock()

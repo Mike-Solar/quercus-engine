@@ -766,6 +766,7 @@ pub(crate) fn render_video(
 				manager.release_frame(&frame);
 				converted
 			}
+			Err(error) => Err(error.to_string()),
 			_ => Err("video render produced no frame".into()),
 		};
 	}

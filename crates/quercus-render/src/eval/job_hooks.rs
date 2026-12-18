@@ -144,11 +144,13 @@ impl RenderEvalHooks {
 		else {
 			return Err(Error::Invalid);
 		};
+		note_context(type_id);
 		let size = src.size();
 		if let Some(host) = crate::ofxhost::client() {
 			return match host.submit(spec, &src) {
 				Ok(frame) => Ok(Texture::wrap_frame(frame)),
 				Err(err) => {
+					plugin_failure(type_id, &err);
 					eprintln!(
 						"OFX host job {type_id} (instance {instance}) at t={time}s failed: {err:#}"
 					);
@@ -157,14 +159,14 @@ impl RenderEvalHooks {
 			};
 		}
 		let Some(executor) = plugin_executor() else {
-			plugin_failure("OFX executor unavailable");
+			plugin_failure(type_id, "OFX executor unavailable");
 			return Ok(purple_frame(Rational::from_double(*time), size));
 		};
 		let _ = (instance, type_id, effect_input_id, inputs, values);
 		match executor(&PluginJobRequest { spec, src }) {
 			Ok(texture) => Ok(texture),
 			Err(err) => {
-				plugin_failure(&err);
+				plugin_failure(type_id, &err);
 				eprintln!("plugin instance {instance} render at t={time}s failed: {err:#}");
 				Ok(purple_frame(Rational::from_double(*time), size))
 			}
@@ -610,7 +612,7 @@ impl RenderEvalHooks {
 					}
 				}
 				Err(error) => {
-					plugin_failure(&error);
+					plugin_failure(&payload.type_id, &error);
 					eprintln!("temporal input evaluation failed: {error:#}");
 					return Some(texture_value(purple_frame(payload.time, src.size())));
 				}

@@ -92,8 +92,24 @@ mod audio;
 mod clip_metadata;
 mod job_hooks;
 
+struct FrameDiagnostics {
+	ordered: bool,
+	retimer: bool,
+	first_error: Option<String>,
+}
+
+fn note_context(type_id: &str) {
+	if type_id.starts_with("ofx:retimer:") {
+		PLUGIN_FAILURE.with_borrow_mut(|slot| {
+			if let Some(frame) = slot {
+				frame.retimer = true;
+			}
+		});
+	}
+}
+
 thread_local! {
- static ORDERED_FAILURE: std::cell::RefCell<Option<String>> = const {std::cell::RefCell::new(None)};
+ static PLUGIN_FAILURE: std::cell::RefCell<Option<FrameDiagnostics>> = const {std::cell::RefCell::new(None)};
 }
 
 /// Evaluate a stateful span on its owning thread. Graph hooks may substitute
@@ -105,27 +121,55 @@ pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
 			"Sequential OFX is unavailable with a separate OFX host".into(),
 		));
 	}
+	checked_plugins(true, render)
+}
+
+fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
+	if PLUGIN_FAILURE.with_borrow(Option::is_some) {
+		return render();
+	}
 	struct Reset;
 	impl Drop for Reset {
 		fn drop(&mut self) {
-			ORDERED_FAILURE.take();
+			PLUGIN_FAILURE.take();
 		}
 	}
 	let _reset = Reset;
-	ORDERED_FAILURE.set(Some(String::new()));
+	PLUGIN_FAILURE.set(Some(FrameDiagnostics {
+		ordered,
+		retimer: false,
+		first_error: None,
+	}));
 	let result = render();
-	match ORDERED_FAILURE.take() {
-		Some(message) if !message.is_empty() => Err(Error::Failed(message)),
-		_ => result,
+	if let Some(FrameDiagnostics {
+		ordered,
+		retimer,
+		first_error: Some(message),
+	}) = PLUGIN_FAILURE.take()
+	{
+		if ordered || retimer {
+			let detail = if message.starts_with("ofx:retimer:") {
+				"OFX Retimer failed. Check SourceTime and source frame availability and geometry"
+			} else if retimer {
+				"OFX plug-in failed while rendering a frame containing a Retimer"
+			} else {
+				"Ordered OFX render failed"
+			};
+			return Err(Error::Failed(format!("{detail}: {message}")));
+		}
 	}
+	result
 }
 
-fn plugin_failure(message: impl std::fmt::Display) {
-	ORDERED_FAILURE.with_borrow_mut(|slot| {
-		if let Some(s) = slot {
-			if s.is_empty() {
-				*s = format!("Ordered OFX render failed: {message}");
-			}
+// Upstream jobs can fail before the downstream Retimer is encountered.
+// Keep the first error until the entire frame has been evaluated.
+fn plugin_failure(type_id: &str, message: impl std::fmt::Display) {
+	note_context(type_id);
+	PLUGIN_FAILURE.with_borrow_mut(|slot| {
+		if let Some(frame) = slot {
+			frame
+				.first_error
+				.get_or_insert_with(|| format!("{type_id}: {message}"));
 		}
 	});
 }
@@ -2320,6 +2364,28 @@ pub fn render_graph_frame_with_interactive(
 	render_selected_tracks(project, viewer, None, time, size, interactive)
 }
 
+/// Outer errors are failed plug-in actions. Propagate them to the caller
+/// without a second, lossy montage evaluation. Only inner graph errors
+/// (e.g. a missing viewer) are eligible for the usual ticket fallback.
+pub fn render_graph_ticket(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	time: Rational,
+	size: (i32, i32),
+	interactive: bool,
+) -> Result<Result<Texture>> {
+	checked_plugins(false, || {
+		Ok(render_graph_frame_with_interactive(
+			project,
+			viewer,
+			time,
+			size,
+			PixelFormat::F32,
+			interactive,
+		))
+	})
+}
+
 /// Render a single video track through the graph for temporal angle previews.
 /// The track filter also applies to pulls at adjacent sample times.
 pub fn render_graph_track_frame(
@@ -2345,19 +2411,21 @@ fn render_selected_tracks(
 		return Err(Error::Invalid);
 	}
 	let project_guard = project.lock().unwrap();
-	render_graph_stack(
-		&project_guard.graph,
-		time,
-		size,
-		StackSample {
-			only_track,
-			interactive,
-			viewer,
-			stop_before: None,
-			depth: 0,
-			remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
-		},
-	)
+	checked_plugins(false, || {
+		render_graph_stack(
+			&project_guard.graph,
+			time,
+			size,
+			StackSample {
+				only_track,
+				interactive,
+				viewer,
+				stop_before: None,
+				depth: 0,
+				remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
+			},
+		)
+	})
 }
 
 fn render_graph_stack(
@@ -3124,7 +3192,9 @@ pub fn render_montage_frame_into(
 	dst: &mut [u8],
 	dst_stride: i32,
 ) -> Result<()> {
-	render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0)
+	checked_plugins(false, || {
+		render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0)
+	})
 }
 
 fn render_montage_sample(
@@ -3749,6 +3819,7 @@ fn apply_effect_with_source(
 		effect.metadata.instance_key
 	} else {
 		let Some(factory) = plugin_instance_factory() else {
+			plugin_failure(&effect.type_id, "missing instance factory");
 			warn_unsupported_once(
 				&effect.type_id,
 				"no plugin instance factory installed (quercusplugin init missing in this process)",
@@ -3756,6 +3827,7 @@ fn apply_effect_with_source(
 			return src;
 		};
 		let Some(instance) = factory(&effect.type_id, effect.metadata.instance_key) else {
+			plugin_failure(&effect.type_id, "missing plug-in or context");
 			warn_unsupported_once(
 				&effect.type_id,
 				"no evaluator: unknown built-in effect or OFX plugin unavailable in this process",
@@ -3826,7 +3898,7 @@ fn apply_effect_with_source(
 			Ok(())
 		});
 		if let Err(err) = result {
-			plugin_failure(&err);
+			plugin_failure(&effect.type_id, &err);
 			eprintln!("montage frame request failed: {err}");
 			return purple_frame(time, src.size());
 		}
