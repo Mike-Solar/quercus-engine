@@ -1087,7 +1087,8 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 ///   fails.
 fn plugin_frames_needed(
 	payload: &quercus_node::nodes::plugin::PluginJobPayload,
-	frame_rate: f64,
+	metadata: &quercus_render::eval::ClipMetadata,
+	inputs: &[(String, crate::render::Texture)],
 ) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
 	let inst = instance_from_id(payload.instance.0)
 		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
@@ -1102,12 +1103,18 @@ fn plugin_frames_needed(
 		.render_lock
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
+	for (key, nv) in &payload.values {
+		if let NodeValue::Text(s) | NodeValue::StrCombo(s) = nv {
+			set_text_param(&inst.value, key, s);
+		}
+	}
 	crate::render_driver::frames_needed_for_job(
 		&inst.value,
 		&values,
 		&payload.animations,
 		payload.time.to_f64(),
-		frame_rate,
+		metadata,
+		inputs,
 	)
 	.map_err(|error| quercus_render::error::Error::Failed(error.to_string()))
 }
@@ -1124,7 +1131,7 @@ fn execute_plugin_job(
 		effect_input_id,
 		inputs,
 		temporal_inputs,
-		frame_rate,
+		metadata,
 		values,
 		animations,
 	} = req.spec
@@ -1221,7 +1228,7 @@ fn execute_plugin_job(
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
 		temporal_inputs: temporal_inputs.clone(),
-		frame_rate: *frame_rate,
+		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
 		// GL render path: OpenGL-only plugins (CImg suite) return
@@ -1252,6 +1259,9 @@ fn execute_plugin_job(
 			_ => {}
 		}
 	}
+	let _clock =
+		crate::suites::FrameClock::enter(job.metadata.frame_rate).map_err(|_| Error::Invalid)?;
+	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

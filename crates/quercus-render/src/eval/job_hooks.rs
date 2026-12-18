@@ -5,6 +5,7 @@ impl RenderEvalHooks {
 	pub fn new() -> Self {
 		Self {
 			frame_rate: 24.0,
+			clip_interval: None,
 			use_cache: false,
 			ticket: None,
 			frame_size: None,
@@ -133,7 +134,7 @@ impl RenderEvalHooks {
 			effect_input_id,
 			inputs,
 			temporal_inputs: _,
-			frame_rate: _,
+			metadata: _,
 			values,
 			animations: _,
 		} = spec
@@ -316,13 +317,15 @@ impl RenderEvalHooks {
 	fn expand_temporal_inputs(
 		&mut self,
 		payload: &PluginJobPayload,
+		metadata: &ClipMetadata,
+		inputs: &[(String, Texture)],
 		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
 	) -> Result<Vec<(String, f64, Texture)>> {
 		let Some(planner) = plugin_frames_needed() else {
 			return Ok(Vec::new());
 		};
-		let needed = planner(payload, self.frame_rate)?;
+		let needed = planner(payload, metadata, inputs)?;
 		let connections = graph.input_connections(node);
 		let mut frames = std::collections::HashMap::<(String, u64), Texture>::new();
 		for (clip, ranges) in needed {
@@ -331,50 +334,36 @@ impl RenderEvalHooks {
 				// Disconnected optional clips have no frames to prefetch.
 				continue;
 			};
-			let mut count = 0_usize;
-			for (min, max) in ranges {
-				if !min.is_finite() || !max.is_finite() || min > max {
-					return Err(Error::Invalid);
+			for frame in temporal_samples(ranges)? {
+				let time = frame / metadata.frame_rate;
+				if (time - payload.time.to_f64()).abs() * metadata.frame_rate < 1e-9 {
+					continue;
 				}
-				for frame in min.ceil() as i64..=max.floor() as i64 {
-					count += 1;
-					if count > 256 {
-						return Err(Error::Failed(format!(
-							"GetFramesNeeded requested more than 256 frames for {clip}"
-						)));
-					}
-					let time = frame as f64 / self.frame_rate;
-					if time == payload.time.to_f64() {
-						continue;
-					}
-					let normalized = if time == 0.0 { 0.0 } else { time };
-					let key = (clip.clone(), normalized.to_bits());
-					if frames.contains_key(&key) {
-						continue;
-					}
-					let request = quercus_node::traverser::EvalRequest::new(
-						*source,
-						Rational::from_double(time),
-					);
-					let table = quercus_node::traverser::Traverser::new()
-						.evaluate(graph, &request, self)
-						.map_err(|error| Error::Failed(error.to_string()))?;
-					let Some(NodeValue::Texture(handle)) =
-						table.get(quercus_node::value::ValueType::Texture)
-					else {
-						return Err(Error::Failed(format!(
-							"upstream of clip {clip} produced no texture at {time}"
-						)));
-					};
-					let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }
-						.cloned()
-						.ok_or_else(|| {
-							Error::Failed(format!(
-								"upstream of clip {clip} produced an invalid texture at {time}"
-							))
-						})?;
-					frames.insert(key, texture);
+				let normalized = if time == 0.0 { 0.0 } else { time };
+				let key = (clip.clone(), normalized.to_bits());
+				if frames.contains_key(&key) {
+					continue;
 				}
+				let request =
+					quercus_node::traverser::EvalRequest::new(*source, Rational::from_double(time));
+				let table = quercus_node::traverser::Traverser::new()
+					.evaluate(graph, &request, self)
+					.map_err(|error| Error::Failed(error.to_string()))?;
+				let Some(NodeValue::Texture(handle)) =
+					table.get(quercus_node::value::ValueType::Texture)
+				else {
+					return Err(Error::Failed(format!(
+						"upstream of clip {clip} produced no texture at {time}"
+					)));
+				};
+				let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }
+					.cloned()
+					.ok_or_else(|| {
+						Error::Failed(format!(
+							"upstream of clip {clip} produced an invalid texture at {time}"
+						))
+					})?;
+				frames.insert(key, texture);
 			}
 		}
 		Ok(frames
@@ -436,14 +425,17 @@ impl RenderEvalHooks {
 		let src = effect_src
 			.or_else(|| inputs.first().map(|(_, t)| t.clone()))
 			.unwrap_or_else(Texture::dummy);
+		let metadata = ClipMetadata::for_graph(self.frame_rate, self.clip_interval, context);
 		let temporal_inputs = match context {
-			Some((graph, node)) => match self.expand_temporal_inputs(&payload, graph, node) {
-				Ok(frames) => frames,
-				Err(error) => {
-					eprintln!("temporal input evaluation failed: {error:#}");
-					return None;
+			Some((graph, node)) => {
+				match self.expand_temporal_inputs(&payload, &metadata, &inputs, graph, node) {
+					Ok(frames) => frames,
+					Err(error) => {
+						eprintln!("temporal input evaluation failed: {error:#}");
+						return None;
+					}
 				}
-			},
+			}
 			None => Vec::new(),
 		};
 
@@ -458,7 +450,7 @@ impl RenderEvalHooks {
 			},
 			inputs,
 			temporal_inputs,
-			frame_rate: self.frame_rate,
+			metadata,
 			values,
 			animations: payload.animations.clone(),
 		};

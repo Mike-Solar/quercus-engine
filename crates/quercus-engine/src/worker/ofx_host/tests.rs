@@ -552,8 +552,8 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 				effect_input_id,
 				inputs,
 				temporal_inputs: _,
-				frame_rate: _,
 				values,
+				metadata: _,
 				animations: _,
 			} => {
 				assert_eq!(*instance, 7);

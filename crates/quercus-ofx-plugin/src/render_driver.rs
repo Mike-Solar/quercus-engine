@@ -87,10 +87,9 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
-	/// Additional input textures keyed by clip name and OFX time in seconds.
 	pub temporal_inputs: Vec<(String, f64, Texture)>,
-	/// Project frame rate used by GetFramesNeeded and clip time domains.
-	pub frame_rate: f64,
+	/// Composition interval and original clip parameters.
+	pub metadata: quercus_render::eval::ClipMetadata,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
@@ -114,7 +113,7 @@ impl Default for RenderJob {
 			effect_input_id: None,
 			inputs: Vec::new(),
 			temporal_inputs: Vec::new(),
-			frame_rate: 24.0,
+			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
 			renderer: None,
@@ -366,6 +365,8 @@ pub fn render_frame(
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(job.metadata.frame_rate)?;
+	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
 }
 
@@ -375,12 +376,27 @@ pub(crate) fn frames_needed_for_job(
 	values: &[(String, crate::node::Value)],
 	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
 	time: f64,
-	frame_rate: f64,
+	metadata: &quercus_render::eval::ClipMetadata,
+	inputs: &[(String, Texture)],
 ) -> crate::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let _clock = crate::suites::FrameClock::enter(metadata.frame_rate)?;
+	for clip in &inst.clips {
+		let input = inputs
+			.iter()
+			.find(|(name, t)| name == &clip.name && usable(t))
+			.map(|(_, t)| t);
+		clip.apply_metadata(metadata, input, time);
+		if clip.name != "Output" {
+			clip.props.set_one(
+				crate::host::PROP_CLIP_CONNECTED,
+				crate::property::Value::Int(i32::from(input.is_some())),
+			);
+		}
+	}
 	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
 	apply_param_overrides(inst, values);
 	Ok(inst
-		.get_frames_needed(time, frame_rate)?
+		.get_frames_needed(time, metadata.frame_rate)?
 		.into_iter()
 		.map(|(clip, ranges)| {
 			(
@@ -392,6 +408,24 @@ pub(crate) fn frames_needed_for_job(
 			)
 		})
 		.collect())
+}
+pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	// Refresh disconnected clips too: instances can be reused across jobs.
+	for clip in &inst.clips {
+		let input = pick_input(&clip.name, job).filter(usable);
+		let texture = if clip.name == "Output" {
+			Some(&job.dst)
+		} else {
+			input.as_ref()
+		};
+		clip.apply_metadata(&job.metadata, texture, job.time);
+		if clip.name != "Output" {
+			clip.props.set_one(
+				crate::host::PROP_CLIP_CONNECTED,
+				crate::property::Value::Int(i32::from(input.is_some())),
+			);
+		}
+	}
 }
 
 pub(crate) fn render_frame_locked(
@@ -497,7 +531,7 @@ pub(crate) fn render_frame_locked(
 				.filter(|(name, _, texture)| name == &clip.name && usable(texture))
 				.map(|(_, time, texture)| (*time, texture.clone())),
 		);
-		clip.set_input_frames(frames, job.frame_rate, job.time);
+		clip.set_input_frames(frames, job.metadata.frame_rate, job.time);
 	}
 	let _input_frames = InputFramesGuard { clips: &inst.clips };
 
@@ -510,7 +544,7 @@ pub(crate) fn render_frame_locked(
 	// Fetching an image outside the ranges requested here is an explicit error;
 	// missing frames in a requested range are a job construction error, never a
 	// silent substitution of the current frame.
-	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.frame_rate)? {
+	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.metadata.frame_rate)? {
 		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
 			continue;
 		};
@@ -520,27 +554,18 @@ pub(crate) fn render_frame_locked(
 		) {
 			continue;
 		}
-		let mut frame_count = 0_usize;
-		for range in ranges {
-			let first = range.min.ceil() as i64;
-			let last = range.max.floor() as i64;
-			for frame in first..=last {
-				frame_count += 1;
-				if frame_count > 256 {
-					return Err(Error::Failed(format!(
-						"GetFramesNeeded requested more than 256 frames for {clip_name}"
-					)));
-				}
-				let time = frame as f64 / job.frame_rate;
-				if !clip.has_input_time(time) {
-					return Err(Error::Failed(format!(
-						"missing input frame {frame} for clip {clip_name} (time {time})"
-					)));
-				}
+		for frame in
+			quercus_render::eval::temporal_samples(ranges.into_iter().map(|r| (r.min, r.max)))
+				.map_err(|e| Error::Failed(e.to_string()))?
+		{
+			let time = frame / job.metadata.frame_rate;
+			if !clip.has_input_time(time) {
+				return Err(Error::Failed(format!(
+					"missing input frame {frame} for clip {clip_name} (time {time})"
+				)));
 			}
 		}
 	}
-
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {

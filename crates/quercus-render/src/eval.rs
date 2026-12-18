@@ -89,7 +89,9 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// when the node is not OCIO-based or the processor cannot be generated
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
+mod clip_metadata;
 mod job_hooks;
+pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
 #[cfg(test)]
 pub(crate) use audio::{
@@ -162,10 +164,9 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
-		/// Additional clip input textures by OFX time in seconds.
 		temporal_inputs: Vec<(String, f64, Texture)>,
-		/// Project frame rate for GetFramesNeeded and clip time domains.
-		frame_rate: f64,
+		/// Clip timing and original media formats before OFX negotiation.
+		metadata: ClipMetadata,
 		/// Param overrides: input id -> node value (the tagged values
 		/// captured at evaluation time).
 		values: Vec<(String, NodeValue)>,
@@ -176,8 +177,10 @@ pub enum JobSpec {
 
 /// The hooks implementation handed to the quercusnode traverser.
 pub struct RenderEvalHooks {
-	/// Project frame rate used when expanding temporal input ranges.
+	/// Composition frame rate in frames per second.
 	pub frame_rate: f64,
+	/// Active block interval in seconds, with an exclusive out point.
+	pub clip_interval: Option<[f64; 2]>,
 	/// Cache usage toggle (C++ use_cache).
 	pub use_cache: bool,
 	/// Active ticket identity (for cancellation polling).
@@ -229,10 +232,55 @@ pub struct PluginJobRequest<'a> {
 /// driver.
 pub type PluginExecutor = dyn Fn(&PluginJobRequest<'_>) -> Result<Texture> + Send + Sync;
 
+/// Expand inclusive frame requests on the sample grid anchored at the
+/// first requested frame. Preserve fractional endpoints and bound work.
+pub fn temporal_samples(ranges: impl IntoIterator<Item = (f64, f64)>) -> Result<Vec<f64>> {
+	let mut frames = Vec::new();
+	for (start, end) in ranges {
+		if !start.is_finite() || !end.is_finite() || end < start {
+			return Err(Error::Invalid);
+		}
+		let span = end - start;
+		if span >= 256. {
+			return Err(Error::Failed("GetFramesNeeded exceeds 256 frames".into()));
+		}
+		for i in 0..=(span + 1e-9).ceil() as usize {
+			let frame = start + i as f64;
+			let last = frame >= end - 1e-9;
+			let sample = if last { end } else { frame };
+			if !frames.contains(&sample) {
+				frames.push(sample);
+			}
+			if frames.len() > 256 {
+				return Err(Error::Failed("GetFramesNeeded exceeds 256 frames".into()));
+			}
+			if last {
+				break;
+			}
+		}
+	}
+	Ok(frames)
+}
+
+#[test]
+fn temporal_ranges_preserve_subframes_and_limit_work() {
+	assert_eq!(
+		temporal_samples([(1.5, 3.5), (2.5, 2.5), (7.25, 7.25)]).unwrap(),
+		[1.5, 2.5, 3.5, 7.25]
+	);
+	assert!(temporal_samples([(0., 256.)]).is_err());
+	assert!(temporal_samples([(f64::NAN, 0.)]).is_err());
+}
+
 /// Temporal planner installed by quercusplugin. It runs GetFramesNeeded and
 /// returns `(clip, [(first frame, last frame)])` in OFX frame units.
-pub type PluginFramesNeeded =
-	dyn Fn(&PluginJobPayload, f64) -> Result<Vec<(String, Vec<(f64, f64)>)>> + Send + Sync;
+pub type PluginFramesNeeded = dyn Fn(
+		&PluginJobPayload,
+		&ClipMetadata,
+		&[(String, Texture)],
+	) -> Result<Vec<(String, Vec<(f64, f64)>)>>
+	+ Send
+	+ Sync;
 
 static PLUGIN_FRAMES_NEEDED: std::sync::OnceLock<
 	std::sync::Mutex<Option<Arc<PluginFramesNeeded>>>,
@@ -2104,6 +2152,7 @@ pub fn render_graph_frame(
 	// resolution): the sequence's native size, so proxy-size playback and
 	// full-res paused frames draw generated layers identically.
 	hooks.sequence_size = sequence_size;
+	hooks.frame_rate = frame_rate;
 	let perf = std::env::var_os("QUERCUS_PERF").is_some();
 	let mut perf_collect = perf.then(std::time::Instant::now);
 	let mut perf_collect_ms = 0.0f64;
@@ -2114,6 +2163,8 @@ pub fn render_graph_frame(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for clip in clips {
+					hooks.clip_interval =
+						clip_metadata::block_interval(&project_guard.graph, clip, frame_rate);
 					let clip_sw = perf.then(std::time::Instant::now);
 					let request = quercus_node::traverser::EvalRequest::new(clip, time);
 					let table = traverser
@@ -2159,6 +2210,8 @@ pub fn render_graph_frame(
 				progress,
 				shader,
 			} => {
+				hooks.clip_interval =
+					clip_metadata::block_interval(&project_guard.graph, block, frame_rate);
 				let transition_sw = perf.then(std::time::Instant::now);
 				let blended = blend_transition(
 					&project_guard.graph,
@@ -2188,6 +2241,8 @@ pub fn render_graph_frame(
 				}
 			}
 			TrackRenderStep::Adjustment { block, progress } => {
+				hooks.clip_interval =
+					clip_metadata::block_interval(&project_guard.graph, block, frame_rate);
 				let sweep_sw = perf.then(std::time::Instant::now);
 				let swept = flush_adjustment_layer(
 					&mut project_guard.graph,
@@ -2988,7 +3043,43 @@ fn warn_missing_colorimetry_once() {
 /// effect input through unchanged). Effects the montage path cannot
 /// evaluate log a warning once and pass the frame through.
 fn apply_clip_effects(src: Texture, clip: &crate::ticket::MontageClip, time: Rational) -> Texture {
-	apply_effect_list(src, &clip.effects, time)
+	apply_clip_prefix(src, clip, &clip.effects, time, &mut 256)
+}
+
+// For a temporal effect, decode the requested media time and replay only
+// the preceding effects. Bound total recursive requests per output sample.
+fn apply_clip_prefix(
+	mut src: Texture,
+	clip: &crate::ticket::MontageClip,
+	effects: &[crate::ticket::MontageEffect],
+	time: Rational,
+	budget: &mut usize,
+) -> Texture {
+	for (index, effect) in effects.iter().enumerate() {
+		if !effect.enabled {
+			continue;
+		}
+		let size = src.size();
+		let mut sample = |at: Rational| -> Result<Texture> {
+			*budget = budget.checked_sub(1).ok_or(Error::Invalid)?;
+			let decoded = render_footage_frame_staged(
+				&clip.filename,
+				clip.stream_index,
+				clip.media_in + (at - clip.in_time),
+				size,
+				PixelFormat::F32,
+			)?;
+			Ok(apply_clip_prefix(
+				decoded,
+				clip,
+				&effects[..index],
+				at,
+				budget,
+			))
+		};
+		src = apply_effect_with_source(src, effect, time, Some(&mut sample));
+	}
+	src
 }
 
 /// Run an effect stack (source-first) over `src`; the clip stacks and the
@@ -3083,6 +3174,15 @@ fn apply_montage_effect(
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,
 ) -> Texture {
+	apply_effect_with_source(src, effect, time, None)
+}
+
+fn apply_effect_with_source(
+	src: Texture,
+	effect: &crate::ticket::MontageEffect,
+	time: Rational,
+	source: Option<&mut dyn FnMut(Rational) -> Result<Texture>>,
+) -> Texture {
 	// Built-in Opacity: multiply every channel by the opacity factor
 	// (C++ `:/shaders/opacity.frag`: `frag_color = texture(tex_in, …) *
 	// opacity_in` — the shader scales the whole vec4, alpha included).
@@ -3165,14 +3265,60 @@ fn apply_montage_effect(
 		};
 		instance
 	};
+	// Never load a worker-only plug-in in the parent for planning.
+	let mut temporal_inputs = Vec::new();
+	if instance != 0 {
+		if let (Some(planner), Some(sample)) = (plugin_frames_needed(), source) {
+			let name = effect
+				.effect_input_id
+				.clone()
+				.unwrap_or_else(|| "Source".into());
+			let payload = PluginJobPayload {
+				instance: quercus_node::nodes::plugin::PluginInstanceHandle(instance),
+				type_id: effect.type_id.clone(),
+				time,
+				effect_input_id: name.clone(),
+				values: effect.params.iter().cloned().collect(),
+				animations: Vec::new(),
+			};
+			let plan = || -> Result<Vec<f64>> {
+				let requests = planner(&payload, &effect.metadata, &[(name.clone(), src.clone())])?;
+				temporal_samples(
+					requests
+						.into_iter()
+						.filter(|(clip, _)| clip == &name)
+						.flat_map(|(_, ranges)| ranges),
+				)
+			};
+			let rate = effect.metadata.frame_rate;
+			let result = plan().and_then(|frames| {
+				for frame in frames {
+					if (frame - time.to_f64() * rate).abs() < 1e-9 {
+						continue;
+					}
+					let seconds = frame / rate;
+					temporal_inputs.push((
+						name.clone(),
+						seconds,
+						sample(Rational::from_double(seconds))?,
+					));
+				}
+				Ok(())
+			});
+			if let Err(err) = result {
+				eprintln!("montage frame request failed: {err}");
+				return purple_frame(time, src.size());
+			}
+		}
+	}
 	let spec = JobSpec::Plugin {
 		instance,
 		type_id: effect.type_id.clone(),
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
-		temporal_inputs: Vec::new(),
-		frame_rate: 24.0,
+		temporal_inputs,
+		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
 	};

@@ -59,16 +59,20 @@ fn direct_job(time: f64) -> render_driver::RenderJob {
 		temporal_inputs: vec![
 			(
 				"Source".into(),
-				time - 1.0 / 24.0,
-				solid(time - 1.0 / 24.0, 0.25),
+				time - 1.0 / 30.0,
+				solid(time - 1.0 / 30.0, 0.25),
 			),
 			(
 				"Source".into(),
-				time + 1.0 / 24.0,
-				solid(time + 1.0 / 24.0, 0.75),
+				time + 1.0 / 30.0,
+				solid(time + 1.0 / 30.0, 0.75),
 			),
 		],
-		frame_rate: 24.0,
+		metadata: eval::ClipMetadata {
+			frame_rate: 30.,
+			interval: Some([0., 2.]),
+			..Default::default()
+		},
 		..Default::default()
 	}
 }
@@ -95,13 +99,25 @@ fn previous_and_next_frames_render_and_release_repeatedly() {
 				.iter()
 				.find(|clip| clip.name == "Source")
 				.unwrap();
-			assert!(!source.has_input_time(1.0 - 1.0 / 24.0));
-			assert!(!source.has_input_time(1.0 + 1.0 / 24.0));
+			assert!(!source.has_input_time(1.0 - 1.0 / 30.0));
+			assert!(!source.has_input_time(1.0 + 1.0 / 30.0));
 		}
 		let log = fs::read_to_string(&marker).unwrap();
-		assert_eq!(log.matches("getFramesNeeded 23 25").count(), 2);
-		assert_eq!(log.matches("frameRange 23 25").count(), 2);
+		assert_eq!(log.matches("getFramesNeeded 29 31").count(), 2);
+		assert_eq!(log.matches("frameRange 0 59").count(), 2);
 		assert!(log.contains("render 0.25 0.75"));
+		let mut missing = direct_job(1.);
+		missing.temporal_inputs.pop();
+		assert!(render_driver::render_frame(&instance.value, &missing).is_err());
+		let source = instance
+			.value
+			.clips
+			.iter()
+			.find(|c| c.name == "Source")
+			.unwrap();
+		assert!(!source.has_input_time(1.));
+		assert!(!source.has_input_time(1. - 1. / 30.));
+		assert_eq!(source.frame_range().unwrap().max, 59.);
 		drop(instance);
 		Host::global().shutdown();
 		unsafe { env::remove_var(MARKER_ENV) };
@@ -132,7 +148,7 @@ impl NodeBehavior for TimeSource {
 		table: &mut NodeValueTable,
 	) {
 		let seconds = time.to_f64();
-		let level = 0.5 + ((seconds - 1.0) * 24.0 * 0.25) as f32;
+		let level = 0.5 + ((seconds - 1.0) * 30.0 * 0.25) as f32;
 		table.push(
 			ValueType::Texture,
 			NodeValue::Texture(quercus_node::handle::make_owned(solid(seconds, level))),
@@ -176,6 +192,8 @@ fn graph_evaluates_requested_upstream_times() {
 			(root, instance_id)
 		};
 		let mut hooks = eval::RenderEvalHooks::new();
+		hooks.frame_rate = 30.;
+		hooks.clip_interval = Some([0., 2.]);
 		let table = quercus_node::traverser::Traverser::new()
 			.evaluate(
 				&project.lock().unwrap().graph,
@@ -191,7 +209,7 @@ fn graph_evaluates_requested_upstream_times() {
 			.unwrap();
 		assert_eq!(first_pixel(&texture), [0.625, 0.625, 0.625, 1.0]);
 		let log = fs::read_to_string(&marker).unwrap();
-		assert!(log.contains("getFramesNeeded 23 25"));
+		assert!(log.contains("getFramesNeeded 29 31"));
 		assert!(log.contains("render 0.25 0.75"));
 		node_factory::unregister_instance(instance_id);
 		Host::global().shutdown();

@@ -207,8 +207,23 @@ fn fetch_image_uses_time_keyed_frames() {
 		24.0,
 		1.25,
 	);
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		let _clock = crate::suites::FrameClock::enter(24.).unwrap();
+		assert!(c.is_current_sample(crate::suites::seconds(30.)));
+		assert!(!c.is_current_sample(crate::suites::seconds(24.)));
+	}
 	let previous = c
-		.fetch_image(1.0, RenderScale { x: 1.0, y: 1.0 }, None)
+		.fetch_image(
+			1.0,
+			RenderScale { x: 1.0, y: 1.0 },
+			Some(OfxRectD {
+				x1: 0.,
+				y1: 0.,
+				x2: 1.,
+				y2: 1.,
+			}),
+		)
 		.unwrap();
 	assert_eq!(samples(&previous)[0], 0.25);
 	let next = c
@@ -220,12 +235,9 @@ fn fetch_image_uses_time_keyed_frames() {
 		Err(crate::error::Error::NotFound)
 	));
 	let range = c.frame_range().unwrap();
-	assert_eq!((range.min, range.max), (24.0, 36.0));
+	assert_eq!((range.min, range.max), (0., 0.));
 	c.clear_input_frames();
-	assert!(matches!(
-		c.frame_range(),
-		Err(crate::error::Error::NotFound)
-	));
+	assert_eq!(c.frame_range().unwrap().max, 0.);
 }
 
 /// fetch_image: all four input conversion paths U8/U16/F16/F32 plus NaN/Inf
@@ -485,12 +497,9 @@ fn store_output_image_gpu_upload() {
 	));
 }
 
-/// frame_range: an empty clip has no available time domain.
 #[test]
-fn frame_range_is_not_found_without_frames() {
+fn frame_range_defaults_to_a_single_frame() {
 	let c = test_clip("Source");
-	assert!(matches!(
-		c.frame_range(),
-		Err(crate::error::Error::NotFound)
-	));
+	let range = c.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (0.0, 0.0));
 }

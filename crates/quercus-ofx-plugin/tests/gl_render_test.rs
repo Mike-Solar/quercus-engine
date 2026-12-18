@@ -169,8 +169,9 @@ fn gl_plugin_renders_through_real_gl_path() {
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			temporal_inputs: Vec::new(),
-			frame_rate: 24.0,
+
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: Some(renderer),
 			clear_destination: false,
@@ -276,8 +277,9 @@ fn gl_plugin_renders_zero_copy() {
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			temporal_inputs: Vec::new(),
-			frame_rate: 24.0,
+
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: Some(renderer),
 			clear_destination: false,
@@ -393,8 +395,9 @@ fn gl_plugin_falls_back_to_cpu_without_gl_renderer() {
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			temporal_inputs: Vec::new(),
-			frame_rate: 24.0,
+
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: None,
 			clear_destination: false,

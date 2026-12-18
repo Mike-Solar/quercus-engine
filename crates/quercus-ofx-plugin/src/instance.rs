@@ -322,7 +322,7 @@ impl Instance {
 		}
 		let current_frame = time * frame_rate;
 		let in_args = PropertySet::new();
-		in_args.set_one(crate::host::PROP_TIME, Value::Double(time));
+		in_args.set_one(crate::host::PROP_TIME, Value::Double(current_frame));
 		let out = PropertySet::new();
 		for clip in &self.clips {
 			if clip.name == "Output" {
@@ -404,13 +404,25 @@ impl Instance {
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
-		out.set_one(PROP_FRAME_RATE, Value::Double(1.0));
+		let rate = self
+			.clips
+			.iter()
+			.find(|clip| clip.name == "Output")
+			.and_then(|clip| clip.props.get(PROP_FRAME_RATE, 0))
+			.unwrap_or(Value::Double(24.0));
+		out.set_one(PROP_FRAME_RATE, rate);
 		out.set_one(
 			PROP_PREMULT,
 			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
 		);
 		out.set_one(PROP_FIELD_ORDER, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(0));
+		let continuous = self
+			.clips
+			.iter()
+			.find(|clip| clip.name == "Output")
+			.map(|clip| Value::Int(clip.continuous_default))
+			.unwrap_or(Value::Int(0));
+		out.set_one(PROP_CONTINUOUS_SAMPLES, continuous);
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
 
 		// 2. per-clip presets (HS:1717-1727; phase 1 is F32+RGBA end to end).
@@ -515,7 +527,15 @@ impl Instance {
 				Value::Double(d) => Some(d),
 				_ => None,
 			})
+			.filter(|rate| rate.is_finite() && *rate > 0.0)
 			.unwrap_or(24.0);
+		let continuous = i32::from(matches!(
+			out.get(PROP_CONTINUOUS_SAMPLES, 0),
+			Some(Value::Int(1))
+		));
+		if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+			output.set_output_preferences(frame_rate, continuous);
+		}
 		let field = out
 			.get(PROP_FIELD_ORDER, 0)
 			.map(|v| match v {
@@ -544,7 +564,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -608,7 +628,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -695,7 +715,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(1.0), Value::Double(1.0)],
@@ -712,7 +732,7 @@ impl Instance {
 		// Out args predefined: Name (String) + Time (Double).
 		let out = PropertySet::new();
 		out.set_one(PROP_NAME, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_TIME, Value::Double(time));
+		out.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
@@ -743,7 +763,7 @@ impl Instance {
 				let t = out
 					.get(PROP_TIME, 0)
 					.and_then(|v| match v {
-						Value::Double(d) => Some(d),
+						Value::Double(d) => Some(crate::suites::seconds(d)),
 						_ => None,
 					})
 					.unwrap_or(time);
@@ -782,7 +802,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -1470,7 +1490,10 @@ impl Instance {
 		let in_args = PropertySet::new();
 		in_args.define(
 			PROP_FRAME_RANGE,
-			vec![Value::Double(range.min), Value::Double(range.max)],
+			vec![
+				Value::Double(crate::suites::frame_time(range.min)),
+				Value::Double(crate::suites::frame_time(range.max)),
+			],
 		);
 		in_args.set_one(PROP_FRAME_STEP, Value::Double(1.0));
 		in_args.define(
@@ -1633,7 +1656,7 @@ impl Instance {
 			PROP_CHANGE_REASON,
 			Value::String(CString::new(reason_str).unwrap()),
 		);
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],

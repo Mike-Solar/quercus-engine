@@ -59,8 +59,8 @@ pub trait RenderHooks {
 		let _ = (node, row, table);
 	}
 
-	/// Graph-aware variant used by backends that need to pull additional
-	/// upstream times. The default preserves the original hook contract.
+	/// Graph-aware variant used by backends that need upstream
+	/// source metadata. The default preserves the original hook contract.
 	fn resolve_in_graph(
 		&mut self,
 		graph: &Graph,

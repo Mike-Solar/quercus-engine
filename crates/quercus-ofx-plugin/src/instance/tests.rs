@@ -235,8 +235,8 @@ fn clip_preferences_default_and_reply_default_paths() {
 	assert_eq!(prefs.output_components, "OfxImageComponentRGBA");
 	assert_eq!(prefs.output_bit_depth, "OfxBitDepthFloat");
 	assert_eq!(prefs.pixel_aspect_ratio, 1.0);
-	// The plugin writes nothing back → the out args preset frame rate 1.0.
-	assert_eq!(prefs.frame_rate, 1.0);
+	// The plugin writes nothing back → the out args default frame rate 24.0.
+	assert_eq!(prefs.frame_rate, 24.0);
 	assert_eq!(prefs.field, "");
 	// per-clip feed-back (components/bit depth/PAR).
 	let source = inst.clips.iter().find(|c| c.name == "Source").unwrap();
@@ -1368,7 +1368,7 @@ fn trace_probe_branches() {
 	assert_eq!(prefs.output_components, "OfxImageComponentRGBA");
 	assert_eq!(prefs.output_bit_depth, "OfxBitDepthFloat");
 	assert_eq!(prefs.pixel_aspect_ratio, 1.0);
-	assert_eq!(prefs.frame_rate, 1.0);
+	assert_eq!(prefs.frame_rate, 24.0);
 	assert_eq!(prefs.field, "");
 
 	let rod = rod.expect("getRoD answers OK");

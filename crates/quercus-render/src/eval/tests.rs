@@ -228,8 +228,9 @@ fn plugin_spec() -> JobSpec {
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
 		temporal_inputs: Vec::new(),
-		frame_rate: 24.0,
+
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 	}
 }
@@ -503,6 +504,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		metadata: Default::default(),
 		type_id: OPACITY_EFFECT_TYPE_ID.to_string(),
 		enabled,
 		effect_input_id: Some("tex_in".to_string()),
@@ -774,6 +776,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Ok(Texture::Cpu(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		metadata: Default::default(),
 		type_id: "com.example.darken".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -797,6 +800,7 @@ fn montage_unknown_effect_passes_through() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	set_plugin_instance_factory(None);
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		metadata: Default::default(),
 		type_id: "com.example.missing".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -2851,6 +2855,7 @@ fn adjustment_span(
 
 fn unknown_effect(type_id: &str) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		metadata: Default::default(),
 		type_id: type_id.to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -4737,4 +4742,49 @@ fn test_context_stubs_report_their_contracts() {
 	assert!(behavior
 		.duplicate(&quercus_node::node::NodeCore::new())
 		.is_some());
+}
+
+#[test]
+fn montage_plans_neighbors_from_media_time() {
+	let _env = ENV_TEST_LOCK.lock().unwrap();
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	let path = std::env::temp_dir().join(format!(
+		"quercus_montage_temporal_{}.mp4",
+		std::process::id()
+	));
+	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).unwrap();
+	crate::ofxhost::install_client(None);
+	set_plugin_instance_factory(Some(Arc::new(|_| Some(7))));
+	set_plugin_frames_needed(Some(Arc::new(|payload, _, _| {
+		Ok(vec![(payload.effect_input_id.clone(), vec![(4., 6.)])])
+	})));
+	let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let seen = observed.clone();
+	set_plugin_executor(Some(Arc::new(move |req| {
+		let JobSpec::Plugin {
+			temporal_inputs, ..
+		} = req.spec
+		else {
+			return Err(Error::Invalid);
+		};
+		assert_eq!(
+			temporal_inputs
+				.iter()
+				.map(|(_, t, _)| *t)
+				.collect::<Vec<_>>(),
+			[0.4, 0.6]
+		);
+		seen.store(true, std::sync::atomic::Ordering::Relaxed);
+		Ok(req.src.clone())
+	})));
+	let mut params = montage_params_with_effect(&path.to_string_lossy(), "com.example.temporal");
+	params.montage[0].effects[0].metadata.frame_rate = 10.;
+	let mut dst = vec![0; 16 * 16 * 16];
+	let result = render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
+	set_plugin_frames_needed(None);
+	set_plugin_executor(None);
+	set_plugin_instance_factory(None);
+	let _ = std::fs::remove_file(path);
+	result.unwrap();
+	assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
 }

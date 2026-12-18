@@ -29,8 +29,9 @@
 //! frames are released automatically when the value drops (the former
 //! `texture_get_frame`/`frame_free` handle-call surface is gone with the stub).
 
+use crate::host::{PROP_CONTINUOUS_SAMPLES, PROP_FRAME_RANGE, PROP_FRAME_RATE};
 use crate::instance::{OfxRangeD, OfxRectD, RenderScale};
-use crate::property::PropertySet;
+
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +56,40 @@ impl Ord for TimeKey {
 		self.0.total_cmp(&other.0)
 	}
 }
+use crate::property::{PropertySet, Value};
+use quercus_render::eval::ClipMetadata;
+use std::ffi::CString;
+
+const UNMAPPED_RATE: &str = "OfxImageEffectPropUnmappedFrameRate";
+const UNMAPPED_RANGE: &str = "OfxImageEffectPropUnmappedFrameRange";
+const UNMAPPED_DEPTH: &str = "OfxImageClipPropUnmappedPixelDepth";
+const UNMAPPED_COMPONENTS: &str = "OfxImageClipPropUnmappedComponents";
+
+fn frame_bounds([start, end]: [f64; 2], rate: f64) -> [f64; 2] {
+	// Timeline intervals are half open. OFX reports the last available frame.
+	let first = start * rate;
+	let count = ((end - start) * rate - 1e-9).ceil().max(1.0);
+	[first, first + count - 1.0]
+}
+
+fn set_range(props: &PropertySet, name: &str, [min, max]: [f64; 2]) {
+	props.define(name, vec![Value::Double(min), Value::Double(max)]);
+}
+
+fn format_names(format: i32, channels: i32) -> (&'static str, &'static str) {
+	let depth = match format {
+		0 => "OfxBitDepthByte",
+		2 => "OfxBitDepthShort",
+		3 => "OfxBitDepthHalf",
+		_ => "OfxBitDepthFloat",
+	};
+	let comps = match channels {
+		1 => "OfxImageComponentAlpha",
+		3 => "OfxImageComponentRGB",
+		_ => "OfxImageComponentRGBA",
+	};
+	(depth, comps)
+}
 
 /// A clip instance.
 #[repr(C)]
@@ -71,6 +106,8 @@ pub struct ClipInstance {
 	current_time: std::sync::Mutex<f64>,
 	/// Frame rate used to expose the cached time domain in OFX frame units.
 	input_frame_rate: std::sync::Mutex<f64>,
+	interval: std::sync::Mutex<[f64; 2]>,
+	pub(crate) continuous_default: i32,
 	/// Linux zero-copy: the GL texture imported from the input's
 	/// `OPAQUE_FD` memory (same pixels, no CPU download/upload).
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -143,7 +180,13 @@ impl ClipInstance {
 			crate::host::PROP_CLIP_CONNECTED,
 			crate::property::Value::Int(0),
 		);
-		Self {
+		let continuous_default = i32::from(matches!(
+			props.get(PROP_CONTINUOUS_SAMPLES, 0),
+			Some(Value::Int(1))
+		));
+		let clip = Self {
+			interval: std::sync::Mutex::new([0.0; 2]),
+			continuous_default,
 			props,
 			name,
 			input_frames: std::sync::Mutex::new(BTreeMap::new()),
@@ -152,7 +195,71 @@ impl ClipInstance {
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			input_gl_texture: std::sync::Mutex::new(None),
 			output_texture: std::sync::Mutex::new(None),
-		}
+		};
+		clip.apply_metadata(&ClipMetadata::default(), None, 0.0);
+		clip
+	}
+
+	/// Install the job domain before preferences. Never infer source duration
+	/// from a temporal cache, which only contains the frames needed right now.
+	pub(crate) fn apply_metadata(
+		&self,
+		job: &ClipMetadata,
+		texture: Option<&crate::render::Texture>,
+		time: f64,
+	) {
+		let rate = if job.frame_rate.is_finite() && job.frame_rate > 0.0 {
+			job.frame_rate
+		} else {
+			24.0
+		};
+		let source = texture.and_then(|_| job.sources.get(&self.name));
+		let raw_rate = source
+			.map(|s| s.frame_rate)
+			.filter(|r| r.is_finite() && *r > 0.0)
+			.unwrap_or(rate);
+		let duration = source
+			.map(|s| s.duration_seconds)
+			.filter(|d| d.is_finite() && *d > 0.0);
+		let interval = job
+			.interval
+			.filter(|[a, b]| a.is_finite() && b.is_finite() && a <= b)
+			.or_else(|| duration.map(|d| [0.0, d]))
+			.unwrap_or([time, time]);
+		*self.interval.lock().unwrap_or_else(|e| e.into_inner()) = interval;
+		self.props
+			.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(self.continuous_default));
+		let mapped = frame_bounds(interval, rate);
+		let raw = frame_bounds(duration.map(|d| [0.0, d]).unwrap_or(interval), raw_rate);
+		self.props.set_one(PROP_FRAME_RATE, Value::Double(rate));
+		self.props.set_one(UNMAPPED_RATE, Value::Double(raw_rate));
+		set_range(&self.props, PROP_FRAME_RANGE, mapped);
+		set_range(&self.props, UNMAPPED_RANGE, raw);
+		let (format, channels) =
+			source
+				.map(|s| (s.pixel_format, s.channels))
+				.unwrap_or_else(|| match texture {
+					Some(crate::render::Texture::Cpu(frame)) => {
+						(frame.format as i32, frame.channels)
+					}
+					Some(tex) => (tex.format() as i32, 4),
+					None => (4, 4),
+				});
+		let (depth, components) = format_names(format, channels);
+		self.props
+			.set_one(UNMAPPED_DEPTH, Value::String(CString::new(depth).unwrap()));
+		self.props.set_one(
+			UNMAPPED_COMPONENTS,
+			Value::String(CString::new(components).unwrap()),
+		);
+	}
+
+	pub(crate) fn set_output_preferences(&self, rate: f64, continuous: i32) {
+		let interval = *self.interval.lock().unwrap_or_else(|e| e.into_inner());
+		set_range(&self.props, PROP_FRAME_RANGE, frame_bounds(interval, rate));
+		self.props.set_one(PROP_FRAME_RATE, Value::Double(rate));
+		self.props
+			.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(continuous));
 	}
 
 	/// Write the negotiated pixel format (the props side of C++
@@ -160,17 +267,7 @@ impl ClipInstance {
 	/// oliveclip.cpp:700-709). `format` is olive::PixelFormat::Format
 	/// (0=u8, 2=u16, 3=f16, 4=f32); `channels` is the component count.
 	pub fn set_video_params(&self, format: i32, channels: i32) {
-		let depth = match format {
-			0 => "OfxBitDepthByte",
-			2 => "OfxBitDepthShort",
-			3 => "OfxBitDepthHalf",
-			_ => "OfxBitDepthFloat",
-		};
-		let comps = match channels {
-			1 => "OfxImageComponentAlpha",
-			3 => "OfxImageComponentRGB",
-			_ => "OfxImageComponentRGBA",
-		};
+		let (depth, comps) = format_names(format, channels);
 		self.props.set_one(
 			crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH,
 			crate::property::Value::String(std::ffi::CString::new(depth).unwrap()),
@@ -241,41 +338,22 @@ impl ClipInstance {
 			crate::host::PROP_CLIP_CONNECTED,
 			crate::property::Value::Int(connected),
 		);
-		self.props.set_one(
-			crate::host::PROP_FRAME_RATE,
-			crate::property::Value::Double(frame_rate),
-		);
-		self.props.set_one(
-			"OfxImageEffectPropUnmappedFrameRate",
-			crate::property::Value::Double(frame_rate),
-		);
-		let range = snapshot
-			.first_key_value()
-			.zip(snapshot.last_key_value())
-			.map(|((first, _), (last, _))| OfxRangeD {
-				min: first.0 * frame_rate,
-				max: last.0 * frame_rate,
-			});
-		if let Some(range) = range {
-			for name in [
-				crate::host::PROP_FRAME_RANGE,
-				"OfxImageEffectPropUnmappedFrameRange",
-			] {
-				self.props.define(
-					name,
-					vec![
-						crate::property::Value::Double(range.min),
-						crate::property::Value::Double(range.max),
-					],
-				);
-			}
-		}
 		*self.current_time.lock().unwrap_or_else(|e| e.into_inner()) = current_time;
 		*self
 			.input_frame_rate
 			.lock()
 			.unwrap_or_else(|e| e.into_inner()) = frame_rate;
 		*self.input_frames.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	pub(crate) fn is_current_sample(&self, time: f64) -> bool {
+		let current = *self.current_time.lock().unwrap_or_else(|e| e.into_inner());
+		let rate = *self
+			.input_frame_rate
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		(current - time).abs() * rate < 1e-9
 	}
 
 	/// Returns whether this job supplied an input frame at exactly `time`.
@@ -363,8 +441,7 @@ impl ClipInstance {
 	/// Input frames may be U8/U16/F16/F32: non-F32 input is normalized to F32
 	/// (matching oliveclip.cpp setInputTexture's format-conversion path); NaN/Inf
 	/// values encountered during the conversion are scrubbed to 0 (oliveclip.cpp
-	/// copy_pixels' scrub). `region` only supports None (the whole frame) —
-	/// sub-regions arrive with the renderer bridge.
+	/// copy_pixels' scrub). `region` requests are served from the full image.
 	pub fn fetch_image(
 		&self,
 		time: f64,
@@ -375,10 +452,10 @@ impl ClipInstance {
 		use crate::render::PIXEL_FORMAT_F32;
 
 		let _ = scale;
-		if region.is_some() {
-			return Err(Error::Failed(
-				"fetch_image sub-region not supported in Phase 1".into(),
-			));
+		if region.is_some_and(|r| {
+			![r.x1, r.y1, r.x2, r.y2].iter().all(|x| x.is_finite()) || r.x1 >= r.x2 || r.y1 >= r.y2
+		}) {
+			return Err(Error::Failed("invalid image region".into()));
 		}
 		if !time.is_finite() {
 			return Err(Error::Failed("clip image time must be finite".into()));
@@ -587,24 +664,19 @@ impl ClipInstance {
 		Ok(texture)
 	}
 
-	/// This clip's time domain (clipGetFrameRange).
-	///
-	/// The range covers the input snapshot attached for the current job and is
-	/// expressed in OFX frame units using the job's frame rate.
+	/// The same inclusive frame range visible through the property suite.
 	pub fn frame_range(&self) -> crate::error::Result<OfxRangeD> {
-		let frame_rate = *self
-			.input_frame_rate
-			.lock()
-			.unwrap_or_else(|e| e.into_inner());
-		let frames = self.input_frames.lock().unwrap_or_else(|e| e.into_inner());
-		frames
-			.first_key_value()
-			.zip(frames.last_key_value())
-			.map(|((first, _), (last, _))| OfxRangeD {
-				min: first.0 * frame_rate,
-				max: last.0 * frame_rate,
-			})
-			.ok_or(crate::error::Error::NotFound)
+		match (
+			self.props.get(PROP_FRAME_RANGE, 0),
+			self.props.get(PROP_FRAME_RANGE, 1),
+		) {
+			(Some(Value::Double(min)), Some(Value::Double(max)))
+				if min.is_finite() && max.is_finite() && min <= max =>
+			{
+				Ok(OfxRangeD { min, max })
+			}
+			_ => Err(crate::error::Error::Invalid),
+		}
 	}
 }
 

@@ -608,11 +608,27 @@ fn clip_effects_walks_chain_params_and_enable_state() {
 	// A node without an effect input ends the walk immediately.
 	{
 		let guard = project.lock().unwrap();
-		assert!(RenderTask::clip_effects(&guard.graph, footage, Rational::new(0, 1)).is_empty());
-		assert!(RenderTask::clip_effects(&guard.graph, folder, Rational::new(0, 1)).is_empty());
-		assert!(
-			RenderTask::clip_effects(&guard.graph, NodeId::INVALID, Rational::new(0, 1)).is_empty()
-		);
+		assert!(RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			footage,
+			Rational::new(0, 1)
+		)
+		.is_empty());
+		assert!(RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			folder,
+			Rational::new(0, 1)
+		)
+		.is_empty());
+		assert!(RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			NodeId::INVALID,
+			Rational::new(0, 1)
+		)
+		.is_empty());
 	}
 
 	// A clip whose effect input is set but not connected: the walk's
@@ -624,7 +640,13 @@ fn clip_effects_walks_chain_params_and_enable_state() {
 	);
 	{
 		let guard = project.lock().unwrap();
-		assert!(RenderTask::clip_effects(&guard.graph, bare, Rational::new(0, 1)).is_empty());
+		assert!(RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			bare,
+			Rational::new(0, 1)
+		)
+		.is_empty());
 	}
 
 	// Direct footage -> clip connection: the source node is dropped
@@ -648,7 +670,13 @@ fn clip_effects_walks_chain_params_and_enable_state() {
 	}
 	{
 		let guard = project.lock().unwrap();
-		assert!(RenderTask::clip_effects(&guard.graph, direct, Rational::new(0, 1)).is_empty());
+		assert!(RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			direct,
+			Rational::new(0, 1)
+		)
+		.is_empty());
 	}
 
 	for enabled in [true, false] {
@@ -686,7 +714,12 @@ fn clip_effects_walks_chain_params_and_enable_state() {
 			)
 			.expect("effect -> clip");
 
-		let effects = RenderTask::clip_effects(&guard.graph, clip, Rational::new(0, 1));
+		let effects = RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			clip,
+			Rational::new(0, 1),
+		);
 		assert_eq!(effects.len(), 1);
 		assert_eq!(effects[0].type_id, "org.olivevideoeditor.Olive.invert");
 		assert_eq!(effects[0].enabled, enabled);
@@ -741,7 +774,12 @@ fn clip_effects_walks_chain_params_and_enable_state() {
 			)
 			.expect("effect -> clip");
 
-		let effects = RenderTask::clip_effects(&guard.graph, clip, Rational::new(0, 1));
+		let effects = RenderTask::clip_effects(
+			&guard.graph,
+			&quercus_node::sequence::SequenceBehavior::default(),
+			clip,
+			Rational::new(0, 1),
+		);
 		assert_eq!(effects.len(), 1, "{type_name}");
 		assert_eq!(effects[0].type_id, type_name);
 		assert!(

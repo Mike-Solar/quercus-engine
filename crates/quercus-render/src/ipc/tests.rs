@@ -94,11 +94,16 @@ fn ofx_job_wire_roundtrip() {
 				time: Some(23.0 / 24.0),
 			},
 		],
-		frame_rate: Some(24.0),
+
 		values: vec![WireEffectParam {
 			input: "gain".into(),
 			value: WireNodeValue::Float(0.25),
 		}],
+		metadata: crate::eval::ClipMetadata {
+			frame_rate: 30.0,
+			interval: Some([0.5, 3.0]),
+			..Default::default()
+		},
 		animations: Vec::new(),
 		src_slot: Some(3),
 	};
@@ -109,7 +114,7 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(value["inputs"][0]["name"], "Source");
 	assert_eq!(value["inputs"][0]["slot"], 3);
 	assert_eq!(value["inputs"][2]["time"], 23.0 / 24.0);
-	assert_eq!(value["frame_rate"], 24.0);
+
 	assert_eq!(value["values"][0]["input"], "gain");
 	assert_eq!(value["src_slot"], 3);
 
@@ -123,7 +128,6 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(bare.src_slot, None);
 	assert!(bare.inputs.is_empty());
 	assert!(bare.values.is_empty());
-	assert_eq!(bare.frame_rate, None);
 }
 
 #[test]
@@ -286,6 +290,7 @@ fn render_batch_wire_roundtrip() {
 						}],
 					}],
 					effects: vec![WireMontageEffect {
+						metadata: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -302,6 +307,7 @@ fn render_batch_wire_roundtrip() {
 					out_den: 24,
 					track_index: 1,
 					effects: vec![WireMontageEffect {
+						metadata: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -1184,8 +1190,9 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		effect_input_id: "Source".into(),
 		inputs: Vec::new(),
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
-		frame_rate: Some(24.0),
+
 		src_slot: Some(0),
 	};
 	let val = msg.to_json();

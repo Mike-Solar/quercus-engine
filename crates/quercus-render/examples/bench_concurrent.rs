@@ -37,6 +37,7 @@ fn params(media: &str, width: i32, height: i32, cpu_effect: bool) -> VideoTicket
 			fade_out: Rational::new(0, 1),
 			effects: if cpu_effect {
 				vec![MontageEffect {
+					metadata: Default::default(),
 					type_id: "example.CpuOnlyEffect".into(),
 					enabled: true,
 					effect_input_id: None,

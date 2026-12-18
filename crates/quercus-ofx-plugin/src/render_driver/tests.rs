@@ -180,6 +180,10 @@ unsafe extern "C" fn test_entry(
 		}
 	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
+		if let Some(rate) = inst_props.get("test.rate", 0) {
+			out_args.set_one(crate::host::PROP_FRAME_RATE, rate);
+			out_args.set_one(crate::host::PROP_CONTINUOUS_SAMPLES, Value::Int(1));
+		}
 		if let Some(Value::String(comps)) = inst_props.get("test.components", 0) {
 			out_args.set_one(
 				&crate::host::clip_pref_prop(crate::host::CLIP_PREF_COMPONENTS, "Output"),
@@ -203,6 +207,9 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		if let Some(time) = in_args.get(crate::host::PROP_TIME, 0) {
+			inst_props.set_one("test.time", time);
+		}
 		let render_calls = match inst_props.get("test.render_calls", 0) {
 			Some(Value::Int(value)) => value + 1,
 			_ => 1,
@@ -329,8 +336,9 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
 		temporal_inputs: Vec::new(),
-		frame_rate: 24.0,
+
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 		renderer: None,
 		clear_destination: false,
@@ -1065,7 +1073,7 @@ fn render_frame_serializes_work_on_the_same_instance() {
 	);
 	let mut observed = state.observed.clone();
 	observed.sort_by(f64::total_cmp);
-	assert_eq!(observed, [1.0, 2.0]);
+	assert_eq!(observed, [24.0, 48.0]);
 }
 
 /// render_frame CPU full chain: input collection, negotiation, RoD/RoI,
@@ -1570,4 +1578,84 @@ impl quercus_core::backend::GpuContextLike for FakeUpload {
 	) -> quercus_render::error::Result<()> {
 		Ok(())
 	}
+}
+
+#[test]
+fn clip_metadata_tracks_job_preferences_and_disconnects() {
+	use crate::host::{PROP_CLIP_CONNECTED, PROP_CONTINUOUS_SAMPLES, PROP_FRAME_RATE};
+	let inst = make_instance(vec![], vec![], &["Source", "Mask", "Output"], vec![]);
+	let mut render = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render.time = 1.25;
+	render.metadata.frame_rate = 30.0;
+	render.metadata.interval = Some([1.0, 3.0]);
+	render.metadata.sources.insert(
+		"Source".into(),
+		quercus_render::eval::SourceMetadata {
+			frame_rate: 25.0,
+			duration_seconds: 5.0,
+			pixel_format: 0,
+			channels: 3,
+		},
+	);
+	render.inputs.push(("Mask".into(), f32_texture(2, 2, 0.25)));
+	render_frame(&inst, &render).unwrap();
+	let (source, mask, output) = (&inst.clips[0], &inst.clips[1], &inst.clips[2]);
+	let range = source.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (30.0, 89.0));
+	assert!(matches!(
+		source.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(30.0))
+	));
+	assert!(matches!(
+		source.props.get("OfxImageEffectPropUnmappedFrameRate", 0),
+		Some(Value::Double(25.0))
+	));
+	assert!(matches!(
+		source.props.get("OfxImageEffectPropUnmappedFrameRange", 1),
+		Some(Value::Double(124.0))
+	));
+	assert!(
+		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthByte"))
+	);
+	assert!(
+		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGB"))
+	);
+	assert!(matches!(
+		mask.props.get(PROP_CLIP_CONNECTED, 0),
+		Some(Value::Int(1))
+	));
+	render.inputs.clear();
+	render.time = 1.5;
+	inst.props.set_one("test.rate", Value::Double(60.0));
+	render_frame(&inst, &render).unwrap();
+	assert!(matches!(
+		mask.props.get(PROP_CLIP_CONNECTED, 0),
+		Some(Value::Int(0))
+	));
+	assert!(mask.input_texture_value().is_none());
+	assert!(matches!(
+		output.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(60.0))
+	));
+	assert!(matches!(
+		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
+		Some(Value::Int(1))
+	));
+	assert_eq!(output.frame_range().unwrap().max, 179.0);
+	assert!(matches!(
+		inst.props.get("test.time", 0),
+		Some(Value::Double(45.0))
+	));
+	render.metadata.interval = Some([0., 0.05]);
+	render.time = 0.;
+	render_frame(&inst, &render).unwrap();
+	assert_eq!(output.frame_range().unwrap().max, 2.0);
+	inst.props.remove("test.rate");
+	render.metadata.interval = Some([0., 0.]);
+	render_frame(&inst, &render).unwrap();
+	assert_eq!(output.frame_range().unwrap().max, 0.0);
+	assert!(matches!(
+		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
+		Some(Value::Int(0))
+	));
 }

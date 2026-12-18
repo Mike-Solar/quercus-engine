@@ -449,7 +449,10 @@ unsafe extern "C" fn clip_load_texture(
 		// the real name directly, skipping the fetch_image download and the
 		// create_input_texture upload.
 		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		if let Some((gl_name, gl_w, gl_h)) = c.input_gl_texture_info() {
+		if let Some((gl_name, gl_w, gl_h)) = c
+			.input_gl_texture_info()
+			.filter(|_| c.is_current_sample(crate::suites::seconds(time)))
+		{
 			let tex = c
 				.input_texture_value()
 				.unwrap_or_else(crate::render::Texture::dummy);
@@ -483,7 +486,7 @@ unsafe extern "C" fn clip_load_texture(
 			return Err(status::FAILED);
 		}
 		let image = c
-			.fetch_image(time, scale, None)
+			.fetch_image(crate::suites::seconds(time), scale, None)
 			.map_err(|_| status::FAILED)?;
 		let components = image.components();
 		let premult = clip_string(

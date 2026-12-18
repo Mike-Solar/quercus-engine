@@ -165,7 +165,7 @@ struct HostJobFrames {
 	time: f64,
 	effect_input_id: String,
 	inputs: Vec<(String, Option<f64>, Frame)>,
-	frame_rate: f64,
+	metadata: crate::eval::ClipMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
 	src: Option<Frame>,
@@ -375,7 +375,7 @@ impl OfxHost {
 			time: frames.time,
 			effect_input_id: frames.effect_input_id.clone(),
 			inputs,
-			frame_rate: Some(frames.frame_rate),
+			metadata: frames.metadata.clone(),
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
 			src_slot,
@@ -410,7 +410,7 @@ impl OfxHost {
 			effect_input_id,
 			inputs,
 			temporal_inputs,
-			frame_rate,
+			metadata,
 			values,
 			animations,
 			..
@@ -453,7 +453,7 @@ impl OfxHost {
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
 			inputs: frames,
-			frame_rate: *frame_rate,
+			metadata: metadata.clone(),
 			src,
 			values,
 			animations,
@@ -808,8 +808,9 @@ mod tests {
 			effect_input_id: None,
 			inputs: Vec::new(),
 			temporal_inputs: Vec::new(),
-			frame_rate: 24.0,
+
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 		}
 	}
@@ -868,11 +869,12 @@ mod tests {
 			effect_input_id: Some("Source".into()),
 			inputs: vec![("Source".to_string(), source.clone())],
 			temporal_inputs: vec![("Source".to_string(), 0.5, source.clone())],
-			frame_rate: 24.0,
+
 			values: vec![(
 				"gain".to_string(),
 				quercus_node::value::NodeValue::Float(0.5),
 			)],
+			metadata: Default::default(),
 			animations: Vec::new(),
 		};
 		let frames = OfxHost::read_job_frames(&spec, &source).unwrap();

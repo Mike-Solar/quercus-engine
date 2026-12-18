@@ -126,8 +126,9 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
 		temporal_inputs: Vec::new(),
-		frame_rate: 24.0,
+
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 	}
 }
@@ -178,7 +179,10 @@ fn host_honours_temporal_input_times() {
 				solid(1.0 + 1.0 / 24.0, 0.75),
 			),
 		],
-		frame_rate: 24.0,
+		metadata: quercus_render::eval::ClipMetadata {
+			interval: Some([0., 2.]),
+			..Default::default()
+		},
 		values: Vec::new(),
 		animations: Vec::new(),
 	};
@@ -290,8 +294,9 @@ fn host_cancels_an_in_flight_slow_render() {
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
 		temporal_inputs: Vec::new(),
-		frame_rate: 24.0,
+
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 	};
 	let submitter = client.clone();
