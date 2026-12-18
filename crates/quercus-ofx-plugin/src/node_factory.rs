@@ -1217,6 +1217,14 @@ fn build_core(inst: &Instance) -> NodeCore {
 	core
 }
 
+fn explicit_contexts() -> [(&'static str, &'static str); 3] {
+	[
+		("ofx:retimer:", crate::host::RETIMER),
+		("ofx:tracker:", crate::host::TRACKER),
+		("ofx:paint:", crate::host::PAINT),
+	]
+}
+
 /// Maps an OFX image-effect context to the factory's display sub-category.
 ///
 /// `OfxImageEffectContextFilter/Generator/Transition` map to
@@ -1351,11 +1359,11 @@ pub fn register_plugin_nodes() -> Vec<String> {
 			loading::remember_schema(&type_id, build_core(inst));
 			let identifier = plugin.identifier.clone();
 			// Normalize even a legacy bare-ID load to its resolved context.
-			let key = if context == crate::host::RETIMER {
-				format!("ofx:retimer:{identifier}")
-			} else {
-				type_id.clone()
-			};
+			let key = explicit_contexts()
+				.into_iter()
+				.find(|(_, name)| *name == context)
+				.map(|(prefix, _)| format!("{prefix}{identifier}"))
+				.unwrap_or_else(|| type_id.clone());
 			let create: DynNodeConstructor =
 				Arc::new(move || create_plugin_node(&key, &identifier, &context));
 			let meta = DynamicNodeMeta {
@@ -1371,28 +1379,34 @@ pub fn register_plugin_nodes() -> Vec<String> {
 				registered.push(type_id);
 			}
 		};
-		let retimer_id = format!("ofx:retimer:{}", plugin.identifier);
-		if context == crate::host::RETIMER {
+		let specialized = explicit_contexts().iter().any(|(_, name)| *name == context);
+		register(
+			plugin.identifier.clone(),
+			context.clone(),
+			&inst.value,
+			hidden || specialized,
+		);
+		if let Some((prefix, _)) = explicit_contexts()
+			.into_iter()
+			.find(|(_, name)| *name == context)
+		{
 			register(
-				plugin.identifier.clone(),
+				format!("{prefix}{}", plugin.identifier),
 				context.clone(),
 				&inst.value,
-				true,
+				hidden,
 			);
-			register(retimer_id, context, &inst.value, hidden);
-		} else {
-			register(plugin.identifier.clone(), context, &inst.value, hidden);
-			drop(inst);
-			if plugin.contexts.iter().any(|c| c == crate::host::RETIMER) {
-				match host.create_instance(&plugin.identifier, Some(crate::host::RETIMER))
-				{
-Ok(retimer)=>register(
-						retimer_id,
-						crate::host::RETIMER.into(),
-						&retimer.value,
-						hidden,
-), Err(error)=>eprintln!("[ofx] {}: Retimer context unavailable. Check SourceTime and source geometry: {error}",plugin.identifier),
-}
+		}
+		drop(inst);
+		for (prefix, name) in explicit_contexts() {
+			let type_id = format!("{prefix}{}", plugin.identifier);
+			if context != name && plugin.contexts.iter().any(|c| c == name) {
+				match host.create_instance(&plugin.identifier, Some(name)) {
+					Ok(other) => register(type_id, name.into(), &other.value, hidden),
+					Err(error) => {
+						eprintln!("[ofx] {}: {name} unavailable: {error}", plugin.identifier)
+					}
+				}
 			}
 		}
 	}
@@ -1787,8 +1801,11 @@ fn shared_plugin_instance(identifier: &str, instance_key: u64) -> Option<u64> {
 		return Some(id);
 	}
 	let host = Host::global();
-	let inst = if let Some(id) = identifier.strip_prefix("ofx:retimer:") {
-		host.create_instance(id, Some(crate::host::RETIMER)).ok()?
+	let inst = if let Some((id, name)) = explicit_contexts()
+		.into_iter()
+		.find_map(|(prefix, name)| identifier.strip_prefix(prefix).map(|id| (id, name)))
+	{
+		host.create_instance(id, Some(name)).ok()?
 	} else {
 		host.create_instance_preferred(identifier).ok()?.1
 	};

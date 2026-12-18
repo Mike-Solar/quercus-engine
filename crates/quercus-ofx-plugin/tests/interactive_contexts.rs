@@ -45,6 +45,10 @@ fn interactive_operations_survive_reopen_and_seek() {
 		for kind in ["tracker", "paint"] {
 			let tracker = kind == "tracker";
 			let name = format!("org.quercus.test-plugin.{kind}");
+			let explicit = format!("ofx:{kind}:{name}");
+			let meta = Factory::global().find_dynamic(&explicit).unwrap();
+			assert_eq!(meta.sub_category, if tracker { "Tracker" } else { "Paint" });
+			assert!(Factory::global().find_dynamic(&name).unwrap().hidden);
 			let context = if tracker {
 				"OfxImageEffectContextTracker"
 			} else {
@@ -210,7 +214,7 @@ fn interactive_operations_survive_reopen_and_seek() {
 				.node_ids()
 				.into_iter()
 				.filter_map(|i| loaded.graph.get(i))
-				.find(|e| e.behavior.type_id() == name)
+				.find(|e| e.behavior.type_id() == explicit)
 				.unwrap();
 			for key in ["startX", "startY", "endX", "endY", "seedFrame", "active"] {
 				job.values.push((

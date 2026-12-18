@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `f6a2d406b6145af780488acca28a913bfd43b4ff16f0fa80bd610d530982b47f` |
-| Header lines | 1644 |
-| Functions | 774 |
+| Header SHA-256 | `26cc2ccf67bcf6c58639bbbbd3fc6e090693ace54e53406fc5086f634e363d3e` |
+| Header lines | 1645 |
+| Functions | 775 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 104 |
+| [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **774** |
+| **Total** | **775** |
 
 ## Enums (15)
 
@@ -3812,7 +3812,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (104 functions)
+## Module: `ofx` (105 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4017,6 +4017,10 @@ void quercus_ofx_instance_set_cancelled(uint64_t id, bool cancelled);
 ### `quercus_ofx_interact_create` — Creates the overlay interact (None when the plugin declares none). The interact is destroyed on drop.
 ```c
 uint64_t quercus_ofx_interact_create(uint64_t instance);
+```
+### `quercus_ofx_interact_create_checked` — Open a viewer overlay. None means the plugin does not provide one.
+```c
+int32_t quercus_ofx_interact_create_checked(uint64_t instance, uint64_t* out);
 ```
 ### `quercus_ofx_interact_destroy` — Explicitly destroys the interact now. Other clones become inert, and their later drops are no-ops.
 ```c
@@ -4718,6 +4722,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 707 | 774 |
-| Functions (neutral fallback) | 67 | 774 |
+| Functions (Rust SDK summary) | 708 | 775 |
+| Functions (neutral fallback) | 67 | 775 |
 | Types and callbacks (Rust SDK summary) | 69 | 92 |

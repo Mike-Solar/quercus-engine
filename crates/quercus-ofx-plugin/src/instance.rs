@@ -356,6 +356,10 @@ impl RefBox<Instance> {
 }
 
 impl Instance {
+	/// Whether this plugin declares a viewer overlay.
+	pub fn has_overlay(&self) -> bool {
+		crate::host::overlay_interact_entry(&self.plugin.descriptor.props).is_some()
+	}
 	/// Applies one project/composition metadata snapshot to the instance
 	/// properties. Called before createInstance when possible and before every
 	/// render-time negotiation so shared workers cannot leak another project's

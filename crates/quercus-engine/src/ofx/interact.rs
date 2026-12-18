@@ -53,25 +53,49 @@ pub(crate) fn shutdown() {
 /// no interact (a normal no-op, not an error).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_interact_create(instance: u64) -> u64 {
+	let mut id = 0;
+	// SAFETY: private writable result.
+	unsafe {
+		quercus_ofx_interact_create_checked(instance, &mut id);
+	}
+	id
+}
+
+/// Opens the viewer overlay. Returns OK with a live handle, ReplyDefault
+/// for an absent overlay, or an OFX error. On failure the handle is zero.
+///
+/// # Safety
+/// out must be null or point to one writable u64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_ofx_interact_create_checked(instance: u64, out: *mut u64) -> i32 {
+	if out.is_null() {
+		return status::ERR_VALUE;
+	}
+	// SAFETY: caller supplies a writable output.
+	unsafe {
+		*out = 0;
+	}
 	let Some(inst) = node_factory::instance_from_id(instance) else {
-		return 0;
+		return status::ERR_BAD_HANDLE;
 	};
+	if !inst.value.has_overlay() {
+		return status::REPLY_DEFAULT;
+	}
 	let Some(interact) = inst.new_interact() else {
-		return 0;
+		return status::ERR_EXISTS;
 	};
-	// Complete the instance sequence (ofxInteract.h: NewInteract →
-	// Describe → CreateInstance before any draw/pen/key action).
-	let describe = interact.describe();
-	if describe != status::OK && describe != status::REPLY_DEFAULT {
-		interact.destroy();
-		return 0;
+	for code in [Interact::describe, Interact::create_instance] {
+		let res = code(&interact);
+		if !matches!(res, status::OK | status::REPLY_DEFAULT) {
+			interact.destroy();
+			return res;
+		}
 	}
-	let create = interact.create_instance();
-	if create != status::OK && create != status::REPLY_DEFAULT {
-		interact.destroy();
-		return 0;
+	// SAFETY: caller supplies a writable output.
+	unsafe {
+		*out = register(&interact);
 	}
-	register(&interact)
+	status::OK
 }
 
 fn register(control: &Arc<Interact>) -> u64 {
@@ -372,6 +396,16 @@ mod tests {
 	#[test]
 	fn unknown_handles_fail_closed() {
 		assert_eq!(quercus_ofx_interact_create(u64::MAX), 0);
+		let mut id = 99;
+		assert_eq!(
+			unsafe { quercus_ofx_interact_create_checked(u64::MAX, &mut id) },
+			status::ERR_BAD_HANDLE
+		);
+		assert_eq!(id, 0);
+		assert_eq!(
+			unsafe { quercus_ofx_interact_create_checked(u64::MAX, std::ptr::null_mut()) },
+			status::ERR_VALUE
+		);
 		assert_eq!(quercus_ofx_interact_idle(u64::MAX), status::ERR_BAD_HANDLE);
 		assert_eq!(
 			quercus_ofx_interact_pen_down(u64::MAX, 0.0, 0.0, 0.0),

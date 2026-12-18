@@ -202,6 +202,7 @@ unsafe extern "C" {
 	fn quercus_ofx_instance_get_rod(id: u64, time: f64, out: *mut QuercusOfxRectD) -> bool;
 
 	fn quercus_ofx_interact_create(instance: u64) -> u64;
+	fn quercus_ofx_interact_create_checked(instance: u64, out: *mut u64) -> i32;
 	fn quercus_ofx_param_interact_create(instance: u64, name: *const u8, name_len: usize) -> u64;
 	fn quercus_ofx_param_interact_size(id: u64, axis: i32) -> f64;
 	fn quercus_ofx_interact_destroy(id: u64);
@@ -1529,6 +1530,17 @@ impl From<QuercusOfxRectD> for RectD {
 // ---------------------------------------------------------------------------
 // Interacts
 // ---------------------------------------------------------------------------
+
+/// Open a viewer overlay. None means the plugin does not provide one.
+/// An error reports the failed OFX lifecycle action's status.
+pub fn try_create_interact(instance: u64) -> Result<Option<Interact>, i32> {
+	let mut id = 0;
+	match unsafe { quercus_ofx_interact_create_checked(instance, &mut id) } {
+		status::OK => Ok(Some(Interact { id })),
+		status::REPLY_DEFAULT => Ok(None),
+		code => Err(code),
+	}
+}
 
 /// Creates an overlay interact from an existing instance registry id. The
 /// caller owns the returned interact; the instance remains owned by its node.
