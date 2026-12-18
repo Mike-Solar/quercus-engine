@@ -53,7 +53,7 @@ Legend:
 | `kOfxActionDescribeInContext` | Full | |
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
-| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons |
+| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons, null `outArgs`, queued nested writes without recursive dispatch |
 | `kOfxActionBeginInstanceChanged` | Full | Outermost scope of a single change or a nested batch |
 | `kOfxActionEndInstanceChanged` | Full | Paired by RAII scope; original OFX errors are preserved |
 | `kOfxActionBeginInstanceEdit` | Full | First overlay interact editor; nested editors are counted per instance |
@@ -74,7 +74,7 @@ project save → SyncPrivateData (project instances only) → serialize
 EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per binary) → dlclose
 ```
 
-- Nested InstanceChanged scopes emit only the outermost bracket. A plug-in changing a parameter from inside InstanceChanged does not recursively dispatch another notification; the value and node/undo write-back still occur.
+- Nested InstanceChanged scopes emit only the outermost bracket. A nested plug-in edit writes the value and undo command immediately. Its notification runs after the current callback returns, with duplicate pending changes coalesced.
 - `paramEditBegin`/`paramEditEnd` remain the undo-transaction boundary and are distinct from the editor-open InstanceEdit bracket. One interactive param edit transaction produces one undo entry.
 - Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData skips null placeholder handles. A stale nonzero handle or a failed sync aborts serialization. Synchronous parameter writes during sync update the saved values without adding undo entries or sending nested InstanceChanged actions.
 - Cache clearing, budget pruning and explicit prune notify both the in-process host and the isolated OFX host through `plugin_purge_caches`. A normal isolated-host shutdown performs the same DestroyInstance/Unload sequence.
@@ -153,14 +153,24 @@ Host capability flags declare string, choice, boolean and custom animation as un
 | --- | --- | --- |
 | `paramGetValue` / `paramSetValue` / `...AtTime` | Full | Variadic C shim per parameter kind |
 | Keyframe queries (`paramGetNumKeys`, `paramGetKeyTime`, `paramGetKeyIndex`, `paramDeleteKey`, `paramDeleteAllKeys`) | Full | |
-| `paramGetDerivative` | Missing | Returns `kOfxStatErrMissingHostFeature` (`src/suites/param.rs:826`) |
-| `paramGetIntegral` | Missing | Same |
-| `paramCopy` | Full | |
+| `paramGetDerivative` | Full | Double/RGB/RGBA, component-wise Hold/Linear/Bezier; other types return `kOfxStatErrUnsupported` |
+| `paramGetIntegral` | Full | Double/RGB/RGBA, analytic Bezier integration, reverse intervals and constant pre/post-key regions |
+| `paramCopy` | Partial | Core value/track replacement is implemented; uncommon filtered and self-copy edge cases remain hardening work |
 | `paramEditBegin` / `paramEditEnd` | Full | Maps to the undo transaction brackets |
 | `OfxParametricParameterSuite` | Full | Control-point get/set/add/delete (`src/suites/parametric.rs`) |
 
 ### 4.3 Parameter UI
 
+- Dynamic Secret, Enabled, Label, Hint, Min/Max, DisplayMin/DisplayMax and Choice options
+  synchronize incrementally into `NodeCore::Input` without rebuilding the node; edits are
+  undoable and preserve values, tracks, connections and identity.
+- Loop, ping-pong, relative and independent pre/post-key extrapolation are serializable and
+  deterministic across value, derivative, integral, XML and worker snapshots; ease remains a
+  Bezier preset rather than a new interpolation type.
+- Graph-mode worker instances are isolated by `(type_id, instance_key)`; main-process and worker
+  renders agree for animated values across random seek and crash/retry in that path. The montage
+  path still uses `instance = 0` and does not forward animation tracks, so this guarantee does
+  not cover montage jobs.
 - **Overlay interacts** are implemented (`RefBox<Instance>::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
@@ -291,11 +301,10 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P2 — feature breadth**
 
 10. Byte/Short/Half pixel-depth support.
-11. `paramGetDerivative` / `paramGetIntegral`.
-12. `KeyRepeat`.
-13. `drawText`.
-14. Dialog and OpenCL program suites; Metal/OpenCL rendering.
-15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+11. `KeyRepeat`.
+12. `drawText`.
+13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
+14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
 
@@ -317,7 +326,7 @@ The functional gaps above are tracked in the upstream repository:
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
-| Animation, derivative/integral, `paramCopy` | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
+| Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
 | Tracker and paint contexts | [#10](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/10) |
 | Optional mask lifecycle and tests | [#5](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/5), [#14](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/14), [#15](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/15) |
 | Third-party compatibility validation | [#11](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/11) |

@@ -72,7 +72,7 @@ use std::slice;
 use std::thread;
 mod framecache;
 mod ipc;
-pub(crate) mod ofx_host;
+pub mod ofx_host;
 #[cfg(test)]
 mod process_tests;
 #[cfg(test)]
@@ -654,6 +654,11 @@ impl WorkerSession {
 				};
 				match serializer::load_with_id_map(&content) {
 					Ok((project, id_map)) => {
+						if let Err(error) =
+							quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(project.clone())
+						{
+							return Some(error_message(&error, None));
+						}
 						let (working, output_spec) = {
 							let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 							(guard.working_color_space(), guard.output_color_spec())

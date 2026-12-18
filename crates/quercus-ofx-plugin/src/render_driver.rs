@@ -353,7 +353,8 @@ pub fn render_frame(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
-	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _lock =
+		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
 	render_frame_locked(inst, job)
 }
@@ -462,6 +463,26 @@ pub(crate) fn render_frame_locked(
 			continue;
 		}
 		clip.set_input_texture(pick_input(&clip.name, job).filter(usable), job.time);
+	}
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in &job.animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
+		}
+	}
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
+		{
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
 	}
 	inst.get_time_domain()?;
 
@@ -1376,14 +1397,14 @@ fn apply_param_overrides(inst: &Instance, values: &[(String, crate::node::Value)
 			if let crate::param::ParamValue::Double(d, 1) = &mut pv {
 				if d[0].is_nan() || d[0].is_infinite() {
 					eprintln!("[PLUGIN] NaN/Inf in double param {key} replacing with default");
-					d[0] = prop_double(&p.def.props, crate::param::P_DEFAULT, 0);
+					d[0] = prop_double(&p.props, crate::param::P_DEFAULT, 0);
 				}
-				if let Some(Value::Double(min)) = p.def.props.get(crate::param::P_MIN, 0) {
+				if let Some(Value::Double(min)) = p.props.get(crate::param::P_MIN, 0) {
 					if d[0] < min {
 						d[0] = min;
 					}
 				}
-				if let Some(Value::Double(max)) = p.def.props.get(crate::param::P_MAX, 0) {
+				if let Some(Value::Double(max)) = p.props.get(crate::param::P_MAX, 0) {
 					if d[0] > max {
 						d[0] = max;
 					}

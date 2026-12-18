@@ -89,7 +89,11 @@ fn project_lifecycle() {
 	assert!(!p.modified);
 
 	// clear() empties the graph and resets the root.
-	assert!(p.clear().is_ok());
+	let mut removed = Vec::new();
+	p.clear(&mut removed).unwrap();
+	drop(p);
+	drop(removed);
+	let mut p = project.lock().unwrap();
 	assert_eq!(p.graph.node_count(), 0);
 	assert!(!p.root.valid());
 
@@ -206,7 +210,10 @@ fn project_sync_copy_consistency() {
 			element: -1,
 		},
 	];
-	original.sync_copy(&mut copy_guard, &changes).unwrap();
+	let mut removed = Vec::new();
+	original
+		.sync_copy(&mut copy_guard, &changes, &mut removed)
+		.unwrap();
 
 	assert_eq!(copy_guard.graph.node_count(), original.graph.node_count());
 	assert_eq!(
@@ -230,6 +237,7 @@ fn project_sync_copy_consistency() {
 
 	// A fresh deep_copy after the edits agrees with the synced copy.
 	drop(copy_guard);
+	drop(removed);
 	let fresh = original.deep_copy().unwrap();
 	let fresh_guard = fresh.lock().unwrap();
 	assert_eq!(fresh_guard.graph.node_count(), original.graph.node_count());
@@ -248,6 +256,32 @@ fn project_sync_copy_consistency() {
 			.to_double(),
 		11.0
 	);
+}
+
+#[test]
+fn project_sync_copy_error_preserves_removed_behaviors_for_unlocked_drop() {
+	let project = Project::new();
+	let removed_id = {
+		let mut guard = project.lock().unwrap();
+		guard.initialize().unwrap();
+		add_test_node(&mut guard.graph)
+	};
+	let copied = project.lock().unwrap().deep_copy().unwrap();
+	let mut copy_guard = copied.lock().unwrap();
+	let changes = [
+		ChangeRecord::NodeRemoved(removed_id),
+		ChangeRecord::NodeAdded(NodeId::INVALID),
+	];
+	let mut removed = Vec::new();
+	let source = project.lock().unwrap();
+	assert!(source
+		.sync_copy(&mut copy_guard, &changes, &mut removed)
+		.is_err());
+	assert_eq!(removed.len(), 1);
+	assert!(copy_guard.graph.get(removed_id).is_none());
+	drop(source);
+	drop(copy_guard);
+	drop(removed);
 }
 
 /// Sequence defaults: create → three track lists (video/audio/

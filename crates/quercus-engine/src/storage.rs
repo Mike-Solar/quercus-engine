@@ -189,7 +189,15 @@ pub unsafe extern "C" fn quercus_storage_open(
 	let arc = unsafe { nodeutil::project_arc(&result.project) }.ok();
 	nodeutil::release_project(result.project);
 	match arc {
-		Some(inner) => ProjectHandle::from_arc(inner),
+		Some(inner) => match quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(inner.clone()) {
+			Ok(_) => ProjectHandle::from_arc(inner),
+			Err(error) => {
+				if !version_info.is_null() {
+					unsafe { *version_info = code(Error::Failed(error)) };
+				}
+				ptr::null_mut()
+			}
+		},
 		None => ptr::null_mut(),
 	}
 }
@@ -641,6 +649,7 @@ pub(crate) fn duplicate_library_project(
 		let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
 		guard.deep_copy().map_err(|_| Error::State)?
 	};
+	quercus_ofx_plugin::node::rebind_ofx_nodes_silently(copy.clone()).map_err(|_| Error::State)?;
 	let new_uuid = fresh_project_uuid();
 	{
 		let mut guard = copy.lock().unwrap_or_else(|e| e.into_inner());

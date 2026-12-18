@@ -74,6 +74,28 @@ pub mod vecs;
 #[cfg(not(feature = "docs-only"))]
 mod worker;
 
+/// Process entry shared by the thin worker launcher. Worker internals remain
+/// private; C ABI consumers continue to use `quercus_worker_*` directly.
+#[doc(hidden)]
+#[cfg(not(feature = "docs-only"))]
+pub fn worker_process_main(args: &[String]) -> i32 {
+	if args.iter().any(|arg| arg == "--ofx-host") {
+		return worker::ofx_host::ofx_host_main(args);
+	}
+	let backend = args
+		.iter()
+		.position(|arg| arg == "--backend")
+		.and_then(|index| args.get(index + 1))
+		.map(String::as_str)
+		.or_else(|| {
+			args.get(1)
+				.map(String::as_str)
+				.filter(|arg| !arg.starts_with("--"))
+		})
+		.unwrap_or("opengl");
+	worker::worker_main(backend)
+}
+
 /// Keeps the rlib linked when a consumer only references the C ABI.
 #[cfg(not(feature = "docs-only"))]
 pub fn force_link() {}

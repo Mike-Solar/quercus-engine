@@ -28,13 +28,12 @@
 //!   `ofx_param_*_impl`;
 //! - a successful paramSetValue fires instanceChanged (kOfxChangePluginEdited,
 //!   `paramChangedByPlugin` at HS:1982-1994), writing back to the bound node
-//!   through [`crate::param::notify_instance_changed`];
+//!   through [`crate::param::write_plugin_value_to_node`];
 //! - phase 2 animation: ordinary animatable parameters (`Double*`, `Integer*`,
 //!   `RGB`, `RGBA`) bridge to `NodeCore::KeyframeTrack` (when bound to a node)
-//!   or `ParamInstance`'s render-time/local track snapshot; derivative/integral
-//!   queries continue to return `kOfxStatErrMissingHostFeature` (deferred to
-//!   follow-up interpolation work); `paramEditBegin`/`paramEditEnd` group
-//!   write-backs into one global undo entry.
+//!   or `ParamInstance`'s render-time/local track snapshot; Double and colour
+//!   derivative/integral queries reuse the same track and Bezier solver;
+//!   `paramEditBegin`/`paramEditEnd` group write-backs into one global undo entry.
 
 use crate::property;
 use std::collections::HashMap;
@@ -390,18 +389,69 @@ fn value_of(r: &ParamRef) -> ParamValue {
 	}
 }
 
+pub(crate) trait InstanceHandle: Send + Sync {
+	fn instance(&self) -> &Instance;
+}
+
+impl InstanceHandle for Instance {
+	fn instance(&self) -> &Instance {
+		self
+	}
+}
+
+impl InstanceHandle for crate::handle::RefBox<Instance> {
+	fn instance(&self) -> &Instance {
+		&self.value
+	}
+}
+
+#[derive(Clone)]
+pub(crate) struct InstanceHandleArc(std::sync::Arc<dyn InstanceHandle>);
+
+impl std::ops::Deref for InstanceHandleArc {
+	type Target = Instance;
+
+	fn deref(&self) -> &Self::Target {
+		self.0.instance()
+	}
+}
+
+impl std::borrow::Borrow<Instance> for InstanceHandleArc {
+	fn borrow(&self) -> &Instance {
+		self.0.instance()
+	}
+}
+
+pub(crate) fn instance_node_write_guard<T>(
+	owner: &std::sync::Arc<T>,
+) -> Result<crate::param::NodeWriteGuard, c_int>
+where
+	T: InstanceHandle + 'static,
+{
+	crate::param::node_write_guard(InstanceHandleArc(owner.clone()))
+}
+
 /// param -> owning instance write-back lookup table (used by instanceChanged).
 /// `// TODO(instance)`: registered by the host after createInstance, removed on
 /// destroy.
-static PARAM_OWNER: std::sync::LazyLock<Mutex<HashMap<usize, usize>>> =
-	std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static PARAM_OWNER: std::sync::LazyLock<
+	Mutex<HashMap<usize, (usize, std::sync::Weak<dyn InstanceHandle>)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Register a parameter -> instance mapping (called on the instantiation path).
-pub(crate) fn register_param_owner(param_props: usize, instance_props: usize) {
+pub(crate) fn register_param_owner<T: InstanceHandle + 'static>(
+	param_props: usize,
+	instance: &std::sync::Arc<T>,
+) {
+	let instance: std::sync::Arc<dyn InstanceHandle> = instance.clone();
+	let instance_props = &instance.instance().props as *const _ as usize;
 	PARAM_OWNER
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(param_props, instance_props);
+		.insert(
+			param_props,
+			(instance_props, std::sync::Arc::downgrade(&instance)),
+		);
 }
 
 /// Remove all parameter registrations of one instance (called on the destroy
@@ -410,30 +460,38 @@ pub(crate) fn unregister_params_of(instance_props: usize) {
 	PARAM_OWNER
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.retain(|_, owner| *owner != instance_props);
+		.retain(|_, owner| owner.0 != instance_props);
 }
 
 /// Looks up the owning [`Instance`] for a parameter `props` address.
-fn owner_instance(param_props: usize) -> Option<&'static Instance> {
+fn owner_instance(param_props: usize) -> Option<InstanceHandleArc> {
 	let owner = PARAM_OWNER
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.get(&param_props)
-		.copied()?;
-	Some(unsafe { &*(owner as *const Instance) })
+		.cloned()?
+		.1
+		.upgrade()?;
+	Some(InstanceHandleArc(owner))
 }
 
 /// Resolves the owning [`Instance`] and bound node reference for a parameter, if bound.
-fn bound_node(param_props: usize) -> Option<(&'static Instance, crate::node::NodeRef)> {
-	let inst = owner_instance(param_props)?;
+fn bound_node(
+	param_props: usize,
+) -> Result<Option<(InstanceHandleArc, crate::node::NodeRef)>, c_int> {
+	let Some(inst) = owner_instance(param_props) else {
+		return Ok(None);
+	};
 	let node_id = inst
 		.node_identity
 		.load(std::sync::atomic::Ordering::Relaxed);
 	if node_id == 0 {
-		return None;
+		return Ok(None);
 	}
-	let node_ref = crate::node::node_from_identity(node_id)?;
-	Some((inst, node_ref))
+	let node_ref =
+		crate::node::node_from_identity_for_instance(node_id, &inst.props as *const _ as usize)
+			.ok_or(status::ERR_BAD_HANDLE)?;
+	Ok(Some((inst, node_ref)))
 }
 
 /// Resolves the active keyframe track for an instance parameter (scoped
@@ -446,7 +504,7 @@ fn resolve_track(p: &ParamInstance) -> Option<quercus_node::keyframe::KeyframeTr
 		return override_track;
 	}
 	let addr = &p.props as *const _ as usize;
-	if let Some((_, node_ref)) = bound_node(addr) {
+	if let Some((_, node_ref)) = bound_node(addr).ok().flatten() {
 		if let Ok(track) = crate::node::read_keyframe_track(&node_ref, &p.def.name) {
 			return track;
 		}
@@ -477,16 +535,286 @@ fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
 
 /// instanceChanged trigger after a successful paramSetValue (HS:
 /// ofxhParam.cpp:1991-1994 `paramChangedByPlugin`). A no-op when the instance
-/// is not registered. An unbound node still receives the OFX action but skips
-/// node write-back. The parametric suite's Set/Add/Delete reuse this path.
-pub(crate) fn notify_changed(param_props: usize, name: &str) {
-	if let Some(inst) = owner_instance(param_props) {
-		if let Err(error) =
-			crate::param::notify_instance_changed(inst, name, ChangeReason::PluginEdited)
-		{
-			eprintln!("paramSetValue({name}): InstanceChanged failed: {error}");
+/// is not registered (the unbound-node case is already a no-op). The parametric
+/// suite's Set/Add/Delete reuse this path (pub(crate): suites/parametric.rs).
+pub(crate) fn set_and_notify(param: &ParamInstance, value: ParamValue) -> Result<(), c_int> {
+	let props_addr = &param.props as *const _ as usize;
+	let previous = param.get();
+	let guard = edit_value_write_guard(props_addr)?;
+	if previous == value {
+		let Some((_, node_ref)) = bound_node(props_addr)? else {
+			return Ok(());
+		};
+		let node_matches = {
+			let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
+			guard.graph.get(node_ref.id).is_some_and(|entry| {
+				param
+					.value_from_node_value(&entry.core.standard_value(&param.def.name, -1))
+					.is_some_and(|node_value| node_value == value)
+			})
+		};
+		if node_matches {
+			return Ok(());
 		}
 	}
+	param.set_ofx(value);
+	if let Some(inst) = owner_instance(props_addr) {
+		if let Err(error) = crate::param::write_plugin_value_to_node(
+			&inst,
+			&param.def.name,
+			ChangeReason::PluginEdited,
+		) {
+			param.set_ofx(previous);
+			return Err(error);
+		}
+	}
+	drop(guard);
+	if let Some(inst) = owner_instance(props_addr) {
+		dispatch_plugin_changed(inst, &param.def.name)?;
+	}
+	Ok(())
+}
+
+fn edit_write_guard(param_props: usize) -> Result<Option<crate::param::NodeWriteGuard>, c_int> {
+	owner_instance(param_props)
+		.map(crate::param::node_write_guard)
+		.transpose()
+}
+
+fn edit_value_write_guard(
+	param_props: usize,
+) -> Result<Option<crate::param::NodeWriteGuard>, c_int> {
+	if quercus_undo::global::is_history_replay() {
+		return Err(status::ERR_UNSUPPORTED);
+	}
+	edit_write_guard(param_props)
+}
+
+fn sync_animation_from_node(
+	param: &ParamInstance,
+	node_ref: &crate::node::NodeRef,
+) -> Result<(), c_int> {
+	let track = {
+		let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
+		let entry = guard.graph.get(node_ref.id).ok_or(status::ERR_BAD_HANDLE)?;
+		entry
+			.core
+			.keyframe_track(&param.def.name, -1)
+			.cloned()
+			.filter(|track| !track.keys().is_empty())
+	};
+	param.set_is_animating(track.is_some());
+	param.set_animation_track(track);
+	Ok(())
+}
+
+fn dispatch_plugin_changed(
+	instance: impl std::borrow::Borrow<Instance>,
+	name: &str,
+) -> Result<(), c_int> {
+	let instance = instance.borrow();
+	let (time, scale) = crate::suites::render_ctx()
+		.map(|context| (context.time, context.scale))
+		.unwrap_or((0.0, crate::instance::RenderScale { x: 1.0, y: 1.0 }));
+	instance
+		.instance_changed(name, ChangeReason::PluginEdited, time, scale)
+		.map_err(|_| status::FAILED)
+}
+
+fn set_input_property(
+	input: &mut quercus_node::input::Input,
+	key: &str,
+	value: Option<quercus_node::value::NodeValue>,
+) {
+	input.properties.retain(|(name, _)| name != key);
+	if let Some(value) = value {
+		input.properties.push((key.to_string(), value));
+	}
+}
+
+fn metadata_input(
+	param: &ParamInstance,
+	node_ref: &crate::node::NodeRef,
+	property_name: &str,
+) -> Result<Option<quercus_node::input::Input>, c_int> {
+	if matches!(
+		param.def.ofx_type.as_str(),
+		crate::param::TYPE_GROUP | crate::param::TYPE_PAGE
+	) {
+		return Ok(None);
+	}
+	let mut input = {
+		let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
+		let entry = guard.graph.get(node_ref.id).ok_or(status::ERR_BAD_HANDLE)?;
+		entry.core.get_input(&param.def.name).cloned()
+	};
+	let Some(input) = input.as_mut() else {
+		return Err(status::ERR_UNKNOWN);
+	};
+
+	match property_name {
+		crate::param::P_SECRET => {
+			let secret = matches!(param.props.get(crate::param::P_SECRET, 0), Some(property::Value::Int(value)) if value != 0);
+			if secret {
+				input.flags |= quercus_node::input::flags::HIDDEN;
+			} else {
+				input.flags &= !quercus_node::input::flags::HIDDEN;
+			}
+		}
+		crate::param::P_ENABLED => {
+			let enabled = !matches!(
+				param.props.get(crate::param::P_ENABLED, 0),
+				Some(property::Value::Int(0))
+			);
+			set_input_property(
+				input,
+				"enabled",
+				Some(quercus_node::value::NodeValue::Boolean(enabled)),
+			);
+		}
+		crate::param::PROP_LABEL => {
+			let label = match param.props.get(crate::param::PROP_LABEL, 0) {
+				Some(property::Value::String(value)) => value.to_string_lossy().into_owned(),
+				_ => String::new(),
+			};
+			input.display_name = if label.is_empty() {
+				input.id.clone()
+			} else {
+				label
+			};
+		}
+		crate::param::P_HINT => {
+			let hint = match param.props.get(crate::param::P_HINT, 0) {
+				Some(property::Value::String(value)) => value.to_string_lossy().into_owned(),
+				_ => String::new(),
+			};
+			set_input_property(
+				input,
+				"tooltip",
+				(!hint.is_empty()).then_some(quercus_node::value::NodeValue::Text(hint)),
+			);
+		}
+		crate::param::P_MIN | crate::param::P_MAX => {
+			let key = if property_name == crate::param::P_MIN {
+				"min"
+			} else {
+				"max"
+			};
+			let value = crate::node_factory::numeric_input_property(
+				&param.props,
+				property_name,
+				input.value_type,
+			);
+			set_input_property(input, key, value);
+		}
+		crate::param::P_DISPLAY_MIN | crate::param::P_DISPLAY_MAX => {
+			let key = if property_name == crate::param::P_DISPLAY_MIN {
+				"display_min"
+			} else {
+				"display_max"
+			};
+			let value = crate::node_factory::numeric_input_property(
+				&param.props,
+				property_name,
+				input.value_type,
+			);
+			set_input_property(input, key, value);
+		}
+		crate::param::P_CHOICE_OPTION
+		| crate::param::P_CHOICE_ENUM
+		| crate::param::P_CHOICE_ORDER => {
+			input
+				.properties
+				.retain(|(name, _)| name != "combo_option" && name != "combo_value");
+			input
+				.properties
+				.extend(crate::node_factory::choice_input_properties(
+					&param.props,
+					input.value_type,
+				));
+		}
+		_ => return Ok(None),
+	}
+	Ok(Some(input.clone()))
+}
+
+fn is_synced_metadata_property(param: &ParamInstance, property_name: &str) -> bool {
+	!matches!(
+		param.def.ofx_type.as_str(),
+		crate::param::TYPE_GROUP | crate::param::TYPE_PAGE
+	) && matches!(
+		property_name,
+		crate::param::P_SECRET
+			| crate::param::P_ENABLED
+			| crate::param::PROP_LABEL
+			| crate::param::P_HINT
+			| crate::param::P_MIN
+			| crate::param::P_MAX
+			| crate::param::P_DISPLAY_MIN
+			| crate::param::P_DISPLAY_MAX
+			| crate::param::P_CHOICE_OPTION
+			| crate::param::P_CHOICE_ENUM
+			| crate::param::P_CHOICE_ORDER
+	)
+}
+
+/// Acquire the node write lock only for properties mirrored into `NodeCore`.
+pub(crate) fn property_write_guard(
+	handle: *mut std::ffi::c_void,
+	property_name: &str,
+) -> Result<Option<crate::param::NodeWriteGuard>, c_int> {
+	if tag::kind(handle) != tag::PARAM_INSTANCE {
+		return Ok(None);
+	}
+	let param = match resolve_param(handle)? {
+		ParamRef::Instance(param) => param,
+		ParamRef::Def(_) => return Ok(None),
+	};
+	if !is_synced_metadata_property(param, property_name) {
+		return Ok(None);
+	}
+	edit_write_guard(&param.props as *const _ as usize)
+}
+
+/// Synchronize one changed instance property into the bound node metadata.
+///
+/// Describe-time definitions and unbound instances have no node to update.
+pub(crate) fn dynamic_property_changed(
+	handle: *mut c_void,
+	property_name: &str,
+) -> Result<(), c_int> {
+	if tag::kind(handle) != tag::PARAM_INSTANCE {
+		return Ok(());
+	}
+	let param = match resolve_param(handle)? {
+		ParamRef::Instance(param) => param,
+		ParamRef::Def(_) => return Ok(()),
+	};
+	if !is_synced_metadata_property(param, property_name) {
+		return Ok(());
+	}
+	let props_addr = &param.props as *const _ as usize;
+	let write_guard = edit_write_guard(props_addr)?;
+	let Some((instance, node_ref)) = bound_node(props_addr)? else {
+		return Ok(());
+	};
+	let Some(input) = metadata_input(param, &node_ref, property_name)? else {
+		return Ok(());
+	};
+	let Some(command) =
+		crate::node::update_input_metadata_undoable(&node_ref, &param.def.name, input).map_err(
+			|error| match error {
+				crate::node::NodeBridgeError::StaleNode => status::ERR_BAD_HANDLE,
+				crate::node::NodeBridgeError::UnknownInput(_) => status::ERR_UNKNOWN,
+				_ => status::FAILED,
+			},
+		)?
+	else {
+		return Ok(());
+	};
+	instance.submit_undo_command(command, &format!("Change {} metadata", param.def.name));
+	drop(write_guard);
+	Ok(())
 }
 
 /// Fallback invoked by the C shim when `ofx_param_kind_of` returns `0`
@@ -596,14 +924,15 @@ pub unsafe extern "C" fn ofx_param_get_string_at_time_impl(
 }
 
 /// String get (resident pointer: points into the instance storage / the
-/// definition default; valid until the next set — same contract as the property
+/// definition default; instance strings remain valid for the instance lifetime —
+/// same contract as the property
 /// suite's string pointer).
 #[no_mangle]
 /// String parameter read: writes the internally resident `char*` into `*out`
 /// (the C shim's string-get forward target).
 ///
 /// The pointer refers to the instance's own string storage (at describe time, to
-/// the definition default) and is valid until the next set on that parameter;
+/// the definition default) and remains valid for the instance lifetime;
 /// the plugin must not free or modify it and must use it before the next set —
 /// the same contract as the property suite's string pointer.
 ///
@@ -671,15 +1000,11 @@ pub unsafe extern "C" fn ofx_param_set_impl(
 		}
 		let k = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
 		let value = read_value(k, input).ok_or(status::FAILED)?;
-		let (name, props_addr) = match resolve_param(param)? {
-			ParamRef::Instance(p) => {
-				p.set_ofx(value);
-				(p.def.name.clone(), &p.props as *const _ as usize)
-			}
+		let param = match resolve_param(param)? {
+			ParamRef::Instance(p) => p,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		notify_changed(props_addr, &name);
-		Ok(())
+		set_and_notify(param, value)
 	})
 }
 
@@ -710,19 +1035,20 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 		}
 		let nv = crate::param::to_node_value(&value).ok_or(status::ERR_UNSUPPORTED)?;
 		let props_addr = &p.props as *const _ as usize;
-		let mut updated_node = false;
-		if let Some((inst, node_ref)) = bound_node(props_addr) {
+		let mut updated_node = None;
+		let write_guard = edit_value_write_guard(props_addr)?;
+		if let Some((inst, node_ref)) = bound_node(props_addr)? {
 			match crate::node::upsert_keyframe_undoable(&node_ref, &p.def.name, time, &nv) {
 				Ok(cmd) => {
 					inst.submit_undo_command(cmd, &format!("Set {} keyframe", p.def.name));
-					updated_node = true;
+					updated_node = Some(node_ref);
 				}
 				Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 				Err(crate::node::NodeBridgeError::InvalidTime(_)) => return Err(status::ERR_VALUE),
 				Err(_) => return Err(status::FAILED),
 			}
 		}
-		if !updated_node {
+		if updated_node.is_none() {
 			let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
 			let node_val = nv.to_node_value().ok_or(status::FAILED)?;
 			let mut track = p.animation_track().unwrap_or_default();
@@ -745,10 +1071,16 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 				});
 			}
 			p.set_animation_track(Some(track));
-		} else {
-			p.set_is_animating(true);
 		}
-		p.set_ofx(value);
+		if let Some(node_ref) = updated_node {
+			sync_animation_from_node(p, &node_ref)?;
+		} else {
+			p.set_ofx(value);
+		}
+		drop(write_guard);
+		if let Some(inst) = owner_instance(props_addr) {
+			dispatch_plugin_changed(inst, &p.def.name)?;
+		}
 		Ok(())
 	})
 }
@@ -799,37 +1131,169 @@ pub unsafe extern "C" fn ofx_param_set_string_impl(
 			return Err(status::ERR_VALUE);
 		}
 		let s = CString::new(unsafe { CStr::from_ptr(input) }.to_bytes()).unwrap();
-		let (name, props_addr) = match resolve_param(param)? {
-			ParamRef::Instance(p) => {
-				p.set_ofx(ParamValue::String(s));
-				(p.def.name.clone(), &p.props as *const _ as usize)
-			}
+		let param = match resolve_param(param)? {
+			ParamRef::Instance(p) => p,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		notify_changed(props_addr, &name);
+		let value = if param.def.ofx_type == crate::param::TYPE_STRCHOICE {
+			ParamValue::StrChoice(s)
+		} else {
+			ParamValue::String(s)
+		};
+		set_and_notify(param, value)
+	})
+}
+
+fn math_dimensions(kind: ParamKind) -> Option<usize> {
+	match kind {
+		ParamKind::Double => Some(1),
+		ParamKind::Rgb => Some(3),
+		ParamKind::Rgba => Some(4),
+		_ => None,
+	}
+}
+
+fn math_components(value: &ParamValue, kind: ParamKind) -> Result<[f64; 4], c_int> {
+	let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+	let mut components = [0.0; 4];
+	match (value, kind) {
+		(ParamValue::Double(values, 1), ParamKind::Double) => components[0] = values[0],
+		(ParamValue::Color(values, color_dimensions), ParamKind::Rgb | ParamKind::Rgba)
+			if *color_dimensions == dimensions =>
+		{
+			components[..dimensions].copy_from_slice(&values[..dimensions]);
+		}
+		_ => return Err(status::FAILED),
+	}
+	if components[..dimensions]
+		.iter()
+		.all(|value| value.is_finite())
+	{
+		Ok(components)
+	} else {
+		Err(status::ERR_VALUE)
+	}
+}
+
+fn math_status(error: quercus_node::keyframe::KeyframeMathError) -> c_int {
+	use quercus_node::keyframe::KeyframeMathError;
+	match error {
+		KeyframeMathError::NonFiniteValue
+		| KeyframeMathError::SingularDerivative
+		| KeyframeMathError::NonMonotonicTime => status::ERR_VALUE,
+		KeyframeMathError::InvalidComponent | KeyframeMathError::IncompatibleValues => {
+			status::FAILED
+		}
+	}
+}
+
+unsafe fn write_math_components(components: &[f64; 4], dimensions: usize, out: *mut c_void) {
+	let output = unsafe { slice::from_raw_parts_mut(out as *mut f64, dimensions) };
+	output.copy_from_slice(&components[..dimensions]);
+}
+
+#[no_mangle]
+/// Typed implementation behind the C `paramGetDerivative` variadic shim.
+///
+/// # Safety
+///
+/// `param` must be a live parameter handle. For Double/RGB/RGBA, `out` must
+/// point to writable storage for 1/3/4 contiguous `f64` components.
+pub unsafe extern "C" fn ofx_param_get_derivative_impl(
+	param: *mut c_void,
+	time: c_double,
+	kind: c_int,
+	out: *mut c_void,
+) -> c_int {
+	caught(|| {
+		if out.is_null() || !time.is_finite() {
+			return Err(status::ERR_VALUE);
+		}
+		let kind = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
+		let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+		let param = match resolve_value_param(param)? {
+			ParamRef::Instance(param) => param,
+			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
+		};
+		let rational = crate::node::ofx_time_to_rational(crate::suites::seconds(time))
+			.ok_or(status::ERR_VALUE)?;
+		let mut components = [0.0; 4];
+		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
+			let value = track.value_at(rational).ok_or(status::FAILED)?;
+			let value = param.value_from_node_value(&value).ok_or(status::FAILED)?;
+			math_components(&value, kind)?;
+			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
+				// Track slopes are per second. OFX requests the slope per frame.
+				*component = crate::suites::seconds(
+					track
+						.derivative_at(rational, index)
+						.map_err(math_status)?
+						.ok_or(status::FAILED)?,
+				);
+			}
+		} else {
+			math_components(&param.get(), kind)?;
+		}
+		unsafe { write_math_components(&components, dimensions, out) };
 		Ok(())
 	})
 }
 
-/// derivative/integral: phase 1 has no animation -> MissingHostFeature (the C
-/// shim forwards without consuming va_args).
 #[no_mangle]
-/// Shared implementation of derivative/integral: phase 1 has no keyframe
-/// animation, so it always returns `kOfxStatErrMissingHostFeature` (the C shim
-/// forwards without consuming va_args).
-///
-/// The handle is still validated first: an empty/bad handle takes precedence and
-/// returns `kOfxStatErrBadHandle` (matching HS's parameter validation order).
+/// Typed implementation behind the C `paramGetIntegral` variadic shim.
 ///
 /// # Safety
 ///
-/// `param` must be a valid param handle or a null pointer, and the handle must
-/// stay valid for the duration of the call.
-pub unsafe extern "C" fn ofx_param_missing_feature_impl(param: *mut c_void) -> c_int {
+/// `param` must be a live parameter handle. For Double/RGB/RGBA, `out` must
+/// point to writable storage for 1/3/4 contiguous `f64` components.
+pub unsafe extern "C" fn ofx_param_get_integral_impl(
+	param: *mut c_void,
+	time1: c_double,
+	time2: c_double,
+	kind: c_int,
+	out: *mut c_void,
+) -> c_int {
 	caught(|| {
-		// Handle validity is still checked (null/bad handle → BadHandle).
-		let _ = resolve_param(param)?;
-		Err(status::ERR_MISSING_HOST_FEATURE)
+		if out.is_null() || !time1.is_finite() || !time2.is_finite() {
+			return Err(status::ERR_VALUE);
+		}
+		let kind = ParamKind::from_i32(kind).ok_or(status::ERR_UNKNOWN)?;
+		let dimensions = math_dimensions(kind).ok_or(status::ERR_UNSUPPORTED)?;
+		let param = match resolve_value_param(param)? {
+			ParamRef::Instance(param) => param,
+			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
+		};
+		let rational1 = crate::node::ofx_time_to_rational(crate::suites::seconds(time1))
+			.ok_or(status::ERR_VALUE)?;
+		let rational2 = crate::node::ofx_time_to_rational(crate::suites::seconds(time2))
+			.ok_or(status::ERR_VALUE)?;
+		let mut components = [0.0; 4];
+		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
+			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
+				*component = track
+					.integral(rational1, rational2, index)
+					.map_err(math_status)?
+					.ok_or(status::FAILED)?;
+			}
+		} else {
+			let static_components = math_components(&param.get(), kind)?;
+			let duration = rational2.to_f64() - rational1.to_f64();
+			for index in 0..dimensions {
+				components[index] = static_components[index] * duration;
+			}
+		}
+		// Integrating on the frame axis scales the area by frames per second.
+		for component in &mut components[..dimensions] {
+			*component = crate::suites::frame_time(*component);
+		}
+		if !components[..dimensions]
+			.iter()
+			.all(|value| value.is_finite())
+		{
+			return Err(status::ERR_VALUE);
+		}
+		unsafe { write_math_components(&components, dimensions, out) };
+		Ok(())
 	})
 }
 
@@ -1042,15 +1506,20 @@ fn resolve_value_param(param: *mut c_void) -> Result<ParamRef<'static>, c_int> {
 
 /// Resolves an edit-transaction handle (`OfxParamSetHandle` = `INSTANCE` or
 /// a parameter instance handle via `PARAM_OWNER`).
-fn resolve_edit_instance(handle: *mut c_void) -> Result<Option<&'static Instance>, c_int> {
+fn with_edit_instance<R>(
+	handle: *mut c_void,
+	action: impl FnOnce(&Instance) -> R,
+) -> Result<Option<R>, c_int> {
 	if handle.is_null() {
 		return Err(status::ERR_BAD_HANDLE);
 	}
 	match tag::kind(handle) {
-		tag::INSTANCE => Ok(Some(unsafe { &*(tag::strip(handle) as *const Instance) })),
+		tag::INSTANCE => Ok(Some(action(unsafe {
+			&*(tag::strip(handle) as *const Instance)
+		}))),
 		tag::PARAM_INSTANCE => {
 			let p = unsafe { &*(tag::strip(handle) as *const ParamInstance) };
-			Ok(owner_instance(&p.props as *const _ as usize))
+			Ok(owner_instance(&p.props as *const _ as usize).map(|instance| action(&instance)))
 		}
 		_ => Err(status::ERR_BAD_HANDLE),
 	}
@@ -1155,12 +1624,14 @@ unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_i
 			return Err(status::ERR_BAD_INDEX);
 		}
 		let props_addr = &p.props as *const _ as usize;
-		if let Some((inst, node_ref)) = bound_node(props_addr) {
+		let write_guard = edit_value_write_guard(props_addr)?;
+		if let Some((inst, node_ref)) = bound_node(props_addr)? {
 			match crate::node::delete_keyframe_undoable(&node_ref, &p.def.name, time) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Delete {} keyframe", p.def.name));
-					let still_animating = resolve_track(p).is_some_and(|t| !t.keys().is_empty());
-					p.set_is_animating(still_animating);
+					sync_animation_from_node(p, &node_ref)?;
+					drop(write_guard);
+					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
 				Ok(None) => return Err(status::ERR_BAD_INDEX),
@@ -1177,6 +1648,10 @@ unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_i
 			return Err(status::ERR_BAD_INDEX);
 		}
 		p.set_animation_track(Some(track));
+		drop(write_guard);
+		if let Some(inst) = owner_instance(props_addr) {
+			dispatch_plugin_changed(inst, &p.def.name)?;
+		}
 		Ok(())
 	})
 }
@@ -1192,22 +1667,30 @@ unsafe extern "C" fn param_delete_all_keys(param: *mut c_void) -> c_int {
 			return Ok(());
 		}
 		let props_addr = &p.props as *const _ as usize;
-		if let Some((inst, node_ref)) = bound_node(props_addr) {
+		let write_guard = edit_value_write_guard(props_addr)?;
+		let bound = bound_node(props_addr)?;
+		if resolve_track(p).is_none_or(|track| track.keys().is_empty()) {
+			return Ok(());
+		}
+		if let Some((inst, node_ref)) = bound {
 			match crate::node::delete_all_keyframes_undoable(&node_ref, &p.def.name) {
 				Ok(Some(cmd)) => {
 					inst.submit_undo_command(cmd, &format!("Clear {} keyframes", p.def.name));
-					p.set_is_animating(false);
+					sync_animation_from_node(p, &node_ref)?;
+					drop(write_guard);
+					dispatch_plugin_changed(inst, &p.def.name)?;
 					return Ok(());
 				}
-				Ok(None) => {
-					p.set_is_animating(false);
-					return Ok(());
-				}
+				Ok(None) => return Ok(()),
 				Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 				Err(_) => return Err(status::FAILED),
 			}
 		}
 		p.set_animation_track(None);
+		drop(write_guard);
+		if let Some(inst) = owner_instance(props_addr) {
+			dispatch_plugin_changed(inst, &p.def.name)?;
+		}
 		Ok(())
 	})
 }
@@ -1253,7 +1736,7 @@ unsafe extern "C" fn param_copy(
 		};
 
 		let src_addr = &src_p.props as *const _ as usize;
-		let src_val = bound_node(src_addr)
+		let src_val = bound_node(src_addr)?
 			.and_then(|(_, node_ref)| {
 				let guard = node_ref.project.lock().unwrap_or_else(|e| e.into_inner());
 				let entry = guard.graph.get(node_ref.id)?;
@@ -1286,8 +1769,9 @@ unsafe extern "C" fn param_copy(
 		}
 
 		let dst_addr = &dst_p.props as *const _ as usize;
-		let mut updated_node = false;
-		if let Some((inst, node_ref)) = bound_node(dst_addr) {
+		let mut updated_node = None;
+		let write_guard = edit_value_write_guard(dst_addr)?;
+		if let Some((inst, node_ref)) = bound_node(dst_addr)? {
 			if let Some(pod) = crate::param::to_node_value(&src_val) {
 				if let Some(nv) = pod.to_node_value() {
 					match crate::node::copy_param_undoable(
@@ -1298,7 +1782,7 @@ unsafe extern "C" fn param_copy(
 					) {
 						Ok(cmd) => {
 							inst.submit_undo_command(cmd, &format!("Copy {}", dst_p.def.name));
-							updated_node = true;
+							updated_node = Some(node_ref.clone());
 						}
 						Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 						Err(_) => return Err(status::FAILED),
@@ -1309,7 +1793,7 @@ unsafe extern "C" fn param_copy(
 					match crate::node::set_input_string_undoable(&node_ref, &dst_p.def.name, text) {
 						Ok(cmd) => {
 							inst.submit_undo_command(cmd, &format!("Copy {}", dst_p.def.name));
-							updated_node = true;
+							updated_node = Some(node_ref.clone());
 						}
 						Err(crate::node::NodeBridgeError::UnknownInput(_)) => {}
 						Err(_) => return Err(status::FAILED),
@@ -1319,10 +1803,14 @@ unsafe extern "C" fn param_copy(
 		}
 
 		dst_p.set_ofx(src_val);
-		if updated_node {
-			dst_p.set_is_animating(!new_track.keys().is_empty());
+		if let Some(node_ref) = updated_node {
+			sync_animation_from_node(dst_p, &node_ref)?;
 		} else {
 			dst_p.set_animation_track((!new_track.keys().is_empty()).then_some(new_track));
+		}
+		drop(write_guard);
+		if let Some(inst) = owner_instance(dst_addr) {
+			dispatch_plugin_changed(inst, &dst_p.def.name)?;
 		}
 		Ok(())
 	})
@@ -1339,9 +1827,9 @@ unsafe extern "C" fn param_edit_begin(param_set: *mut c_void, name: *const c_cha
 		} else {
 			Some(unsafe { c_name(name)? })
 		};
-		if let Some(inst) = resolve_edit_instance(param_set)? {
-			inst.edit_begin_with_label(label);
-		}
+		with_edit_instance(param_set, |instance| {
+			instance.edit_begin_with_label(label);
+		})?;
 		Ok(())
 	})
 }
@@ -1350,9 +1838,7 @@ unsafe extern "C" fn param_edit_begin(param_set: *mut c_void, name: *const c_cha
 /// commands accumulated inside it as one undo entry.
 unsafe extern "C" fn param_edit_end(param_set: *mut c_void) -> c_int {
 	caught(|| {
-		if let Some(inst) = resolve_edit_instance(param_set)? {
-			inst.edit_end();
-		}
+		with_edit_instance(param_set, |instance| instance.edit_end())?;
 		Ok(())
 	})
 }

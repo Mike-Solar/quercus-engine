@@ -65,6 +65,10 @@ pub struct UndoStack {
 	commands: VecDeque<CommandEntry>,
 	/// Undone commands, most-recently-undone at the front.
 	undone: VecDeque<CommandEntry>,
+	/// Commands removed by the last mutation. The global wrapper drains this
+	/// list after releasing its mutex so plugin destructors never run under it.
+	retired: Vec<CommandEntry>,
+	defer_drops: bool,
 }
 
 impl UndoStack {
@@ -73,8 +77,18 @@ impl UndoStack {
 		let mut stack = UndoStack {
 			commands: VecDeque::new(),
 			undone: VecDeque::new(),
+			retired: Vec::new(),
+			defer_drops: false,
 		};
 		stack.clear();
+		stack
+	}
+
+	/// Global-stack variant whose removed commands are dropped by `with_stack`
+	/// after unlocking. Standalone stacks retain immediate-drop semantics.
+	pub(crate) fn new_for_global() -> Self {
+		let mut stack = Self::new();
+		stack.defer_drops = true;
 		stack
 	}
 
@@ -85,7 +99,7 @@ impl UndoStack {
 			return;
 		}
 		if self.can_redo() {
-			self.undone.clear();
+			self.retire_undone();
 		}
 		let mut command = command;
 		command.redo_and_set_modified();
@@ -94,7 +108,9 @@ impl UndoStack {
 			name: name.to_string(),
 		});
 		if self.commands.len() > K_MAX_UNDO_COMMANDS {
-			self.commands.pop_front();
+			if let Some(entry) = self.commands.pop_front() {
+				self.retire(entry);
+			}
 		}
 	}
 
@@ -112,7 +128,7 @@ impl UndoStack {
 			return;
 		}
 		if self.can_redo() {
-			self.undone.clear();
+			self.retire_undone();
 		}
 		let mut command = command;
 		command.done = true;
@@ -121,8 +137,29 @@ impl UndoStack {
 			name: name.to_string(),
 		});
 		if self.commands.len() > K_MAX_UNDO_COMMANDS {
-			self.commands.pop_front();
+			if let Some(entry) = self.commands.pop_front() {
+				self.retire(entry);
+			}
 		}
+	}
+
+	fn retire(&mut self, entry: CommandEntry) {
+		if self.defer_drops {
+			self.retired.push(entry);
+		}
+	}
+
+	fn retire_undone(&mut self) {
+		if self.defer_drops {
+			self.retired.extend(self.undone.drain(..));
+		} else {
+			self.undone.clear();
+		}
+	}
+
+	/// Take commands removed by the preceding stack mutations.
+	pub(crate) fn take_retired(&mut self) -> Vec<CommandEntry> {
+		std::mem::take(&mut self.retired)
 	}
 
 	/// Moves the history position to `index` done commands by undoing or
@@ -146,8 +183,12 @@ impl UndoStack {
 
 	/// Delete all commands and push a fresh empty command.
 	pub fn clear(&mut self) {
-		self.commands.clear();
-		self.undone.clear();
+		if self.defer_drops {
+			self.retired.extend(self.commands.drain(..));
+		} else {
+			self.commands.clear();
+		}
+		self.retire_undone();
 		self.commands.push_back(CommandEntry {
 			command: EmptyCommand::new(),
 			name: "New/Open Project".to_string(),

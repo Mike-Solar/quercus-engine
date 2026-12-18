@@ -32,24 +32,93 @@
 //! were deleted with the C ABI — the same operations are exposed as
 //! value-typed functions below.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::error::Result;
 use crate::undocommand::UndoCommand;
 use crate::undostack::UndoStack;
 
+thread_local! {
+	static HISTORY_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	static HISTORY_RECORDING_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	static HISTORY_NOTIFICATION_ERRORS: std::cell::RefCell<Vec<String>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static EDIT_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonically increasing mutation revision. Unlike [`index`], this advances
+/// for grouped commands and when the oldest history row is evicted at the cap.
+pub fn edit_revision() -> u64 {
+	EDIT_REVISION.load(Ordering::Acquire)
+}
+
+fn mark_edit_committed() {
+	EDIT_REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// True while Undo/Redo notifications are replaying host state.
+pub fn is_history_replay() -> bool {
+	HISTORY_REPLAY.with(std::cell::Cell::get)
+}
+
+fn during_history_replay<R>(action: impl FnOnce() -> R) -> R {
+	struct Reset(bool);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			HISTORY_REPLAY.with(|replay| replay.set(self.0));
+		}
+	}
+	let previous = HISTORY_REPLAY.with(|replay| replay.replace(true));
+	let _reset = Reset(previous);
+	action()
+}
+
+/// Run project-loading callbacks without adding their derived changes to the
+/// global undo stack. Unlike [`is_history_replay`], this is not a history jump,
+/// so plugin writes remain legal; their commands are executed and discarded.
+pub fn without_history_recording<R>(action: impl FnOnce() -> R) -> R {
+	struct Reset(bool);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			HISTORY_RECORDING_SUPPRESSED.with(|suppressed| suppressed.set(self.0));
+		}
+	}
+	let previous = HISTORY_RECORDING_SUPPRESSED.with(|suppressed| suppressed.replace(true));
+	let _reset = Reset(previous);
+	action()
+}
+
+fn history_recording_suppressed() -> bool {
+	HISTORY_RECORDING_SUPPRESSED.with(std::cell::Cell::get)
+}
+
+/// Report a plugin/observer notification failure during a history jump.
+pub fn report_history_notification_error(error: String) {
+	HISTORY_NOTIFICATION_ERRORS.with(|errors| errors.borrow_mut().push(error));
+}
+
+fn take_history_notification_errors() -> Vec<String> {
+	HISTORY_NOTIFICATION_ERRORS.with(|errors| std::mem::take(&mut *errors.borrow_mut()))
+}
+
 /// The process-wide undo stack, created lazily on first use and kept for
 /// the process lifetime.
 fn global_stack() -> &'static Mutex<UndoStack> {
 	static STACK: OnceLock<Mutex<UndoStack>> = OnceLock::new();
-	STACK.get_or_init(|| Mutex::new(UndoStack::new()))
+	STACK.get_or_init(|| Mutex::new(UndoStack::new_for_global()))
 }
 
 /// Run `f` on the process-wide stack; a poisoned mutex is recovered (its
 /// inner value is still valid).
 fn with_stack<R>(f: impl FnOnce(&mut UndoStack) -> Result<R>) -> Result<R> {
 	let mut guard = global_stack().lock().unwrap_or_else(|e| e.into_inner());
-	f(&mut guard)
+	let result = f(&mut guard);
+	let retired = guard.take_retired();
+	drop(guard);
+	drop(retired);
+	result
 }
 
 // ---------------------------------------------------------------------------
@@ -61,6 +130,7 @@ fn with_stack<R>(f: impl FnOnce(&mut UndoStack) -> Result<R>) -> Result<R> {
 pub type CommandObserver = fn();
 
 static OBSERVERS: OnceLock<Mutex<Vec<CommandObserver>>> = OnceLock::new();
+static JUMP_OBSERVERS: OnceLock<Mutex<Vec<CommandObserver>>> = OnceLock::new();
 
 fn observers() -> &'static Mutex<Vec<CommandObserver>> {
 	OBSERVERS.get_or_init(|| Mutex::new(Vec::new()))
@@ -77,10 +147,30 @@ pub fn add_observer(f: CommandObserver) {
 		.push(f);
 }
 
+/// Register an observer that runs only after an undo/redo history jump.
+pub fn add_jump_observer(f: CommandObserver) {
+	JUMP_OBSERVERS
+		.get_or_init(|| Mutex::new(Vec::new()))
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push(f);
+}
+
 /// Invoke every registered observer (called on the stack-path push, the
 /// group end and the jump success).
 fn notify_observers() {
 	let callbacks: Vec<CommandObserver> = observers()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clone();
+	for cb in callbacks {
+		cb();
+	}
+}
+
+fn notify_jump_observers() {
+	let callbacks: Vec<CommandObserver> = JUMP_OBSERVERS
+		.get_or_init(|| Mutex::new(Vec::new()))
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.clone();
@@ -140,14 +230,28 @@ pub fn group_end() -> Result<()> {
 /// An empty multi command is ignored by the underlying stack and fires no
 /// observers.
 pub fn push_pre_executed(command: UndoCommand, name: &str) -> Result<()> {
+	if is_history_replay() || history_recording_suppressed() {
+		return Ok(());
+	}
 	let empty_multi = command.is_multi() && command.multi_child_count() == 0;
+	if empty_multi {
+		return Ok(());
+	}
+	let mut command = command;
+	command.done = true;
+	let mut group = group_lock();
+	if let Some(group) = group.as_mut() {
+		group.multi.multi_add_child(command);
+		mark_edit_committed();
+		return Ok(());
+	}
+	drop(group);
 	with_stack(|s| {
 		s.push_pre_executed(command, name);
 		Ok(())
 	})?;
-	if !empty_multi {
-		notify_observers();
-	}
+	mark_edit_committed();
+	notify_observers();
 	Ok(())
 }
 
@@ -174,6 +278,11 @@ pub fn group_abort() -> Result<()> {
 /// the open group as an already-done child. On a stack record the command
 /// observers fire (the quercusstorage write-through persists the edit).
 pub fn push(command: UndoCommand, name: &str) -> Result<()> {
+	if is_history_replay() || history_recording_suppressed() {
+		let mut command = command;
+		command.redo_now();
+		return Ok(());
+	}
 	let mut g = group_lock();
 	if let Some(group) = g.as_mut() {
 		// The group takes the command as an already-done child: the eager
@@ -183,12 +292,15 @@ pub fn push(command: UndoCommand, name: &str) -> Result<()> {
 		let mut command = command;
 		command.redo_now();
 		group.multi.multi_add_child(command);
+		mark_edit_committed();
 		return Ok(());
 	}
 	drop(g);
-	let mut guard = global_stack().lock().unwrap_or_else(|e| e.into_inner());
-	guard.push(command, name);
-	drop(guard);
+	with_stack(|s| {
+		s.push(command, name);
+		Ok(())
+	})?;
+	mark_edit_committed();
 	// The stack took the command; its redo already ran: persist the
 	// write-through subscribers.
 	notify_observers();
@@ -247,11 +359,25 @@ pub fn can_redo() -> bool {
 /// bound projects are written through (the jump executed the undo/redo
 /// callbacks that mutated them) via the command observers.
 pub fn jump(index: i64) -> Result<()> {
+	let previous = self::index()?;
 	with_stack(|s| {
 		s.jump(index);
 		Ok(())
 	})?;
-	notify_observers();
+	if self::index()? != previous {
+		let _ = take_history_notification_errors();
+		during_history_replay(|| {
+			notify_jump_observers();
+			notify_observers();
+		});
+		let errors = take_history_notification_errors();
+		if !errors.is_empty() {
+			return Err(crate::error::Error::Failed(format!(
+				"history committed with notification errors: {}",
+				errors.join("; ")
+			)));
+		}
+	}
 	Ok(())
 }
 
@@ -291,6 +417,17 @@ mod tests {
 	static COUNT2: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 	fn counter2() {
 		COUNT2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	static JUMP_COUNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+	fn jump_counter() {
+		JUMP_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	static REPLAY_PUSHES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+	fn push_during_replay() {
+		REPLAY_PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		push(noop_command(), "plugin reaction").unwrap();
 	}
 
 	/// The stack/group/observer state is process-wide: every test here runs
@@ -383,6 +520,101 @@ mod tests {
 		assert!(!redoable());
 
 		assert!(clear().is_ok());
+	}
+
+	#[test]
+	fn jump_observers_do_not_run_for_new_commands() {
+		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		JUMP_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+		add_jump_observer(jump_counter);
+		clear().unwrap();
+		push(noop_command(), "alpha").unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 0);
+		undo().unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 1);
+		redo().unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2);
+		push(noop_command(), "beta").unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2);
+		clear().unwrap();
+	}
+
+	#[test]
+	fn plugin_pushes_during_replay_preserve_redo() {
+		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		REPLAY_PUSHES.store(0, std::sync::atomic::Ordering::SeqCst);
+		add_jump_observer(push_during_replay);
+		clear().unwrap();
+		push(noop_command(), "original").unwrap();
+		let count_before = count().unwrap();
+		undo().unwrap();
+		assert!(redoable());
+		assert_eq!(count().unwrap(), count_before);
+		assert_eq!(REPLAY_PUSHES.load(std::sync::atomic::Ordering::SeqCst), 1);
+		redo().unwrap();
+		assert_eq!(REPLAY_PUSHES.load(std::sync::atomic::Ordering::SeqCst), 2);
+		redo().unwrap();
+		assert_eq!(REPLAY_PUSHES.load(std::sync::atomic::Ordering::SeqCst), 2);
+		clear().unwrap();
+	}
+
+	#[test]
+	fn pre_executed_commands_join_and_abort_an_open_group() {
+		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear().unwrap();
+		let value = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+		let (redo, undo) = (value.clone(), value.clone());
+		let mut command = UndoCommand::from_closures(
+			move || {
+				redo.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			},
+			move || {
+				undo.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+			},
+		);
+		command.redo_now();
+		group_begin("group").unwrap();
+		push_pre_executed(command, "child").unwrap();
+		group_abort().unwrap();
+		assert_eq!(value.load(std::sync::atomic::Ordering::SeqCst), 0);
+		clear().unwrap();
+	}
+
+	#[test]
+	fn pre_executed_multi_commands_work_in_open_groups() {
+		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		for abort in [true, false] {
+			clear().unwrap();
+			let value = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+			let mut child = {
+				let redo = value.clone();
+				let undo = value.clone();
+				UndoCommand::from_closures(
+					move || {
+						redo.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+					},
+					move || {
+						undo.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+					},
+				)
+			};
+			child.redo_now();
+			let mut multi = UndoCommand::multi();
+			multi.multi_add_child(child);
+			group_begin("outer").unwrap();
+			push_pre_executed(multi, "nested multi").unwrap();
+			if abort {
+				group_abort().unwrap();
+				assert_eq!(value.load(std::sync::atomic::Ordering::SeqCst), 0);
+			} else {
+				group_end().unwrap();
+				undo().unwrap();
+				assert_eq!(value.load(std::sync::atomic::Ordering::SeqCst), 0);
+				redo().unwrap();
+				assert_eq!(value.load(std::sync::atomic::Ordering::SeqCst), 1);
+			}
+		}
+		clear().unwrap();
 	}
 
 	/// The row getters answer like the C-ABI twins: labels survive an undo

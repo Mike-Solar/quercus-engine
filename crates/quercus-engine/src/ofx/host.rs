@@ -485,7 +485,7 @@ pub unsafe extern "C" fn quercus_ofx_instance_push_button(
 	let Some(param) = (unsafe { str_arg(param, param_len) }) else {
 		return false;
 	};
-	node_factory::push_button_clicked(id, param)
+	node_factory::push_button_clicked(id, param).is_ok()
 }
 
 /// Sets or clears the instance's cooperative cancel flag.
