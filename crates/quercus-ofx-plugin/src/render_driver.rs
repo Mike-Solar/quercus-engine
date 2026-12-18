@@ -259,6 +259,10 @@ pub(crate) fn begin_sequence_locked(
 	range: OfxRangeD,
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
+	inst.lifecycle
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.fallback = None;
 	if fields::active(inst) {
 		if !instance_supports_cpu(inst) {
 			return Err(crate::error::Error::Invalid);
@@ -278,6 +282,7 @@ pub(crate) fn begin_sequence_locked(
 			Ok(()) => return Ok(()),
 			Err(err) => {
 				eprintln!("[ofx] OpenGL sequence setup failed, trying another backend: {err}");
+				inst.backend_fallback("OpenGL", &err);
 				gl_error = Some(err);
 			}
 		}
@@ -303,6 +308,7 @@ pub(crate) fn begin_sequence_locked(
 				if instance_supports_cpu(inst)
 					&& !matches!(err, crate::error::Error::OfxAction { .. }) =>
 			{
+				inst.backend_fallback("CUDA", &err);
 				eprintln!("[ofx] CUDA sequence setup failed, using CPU: {err}");
 			}
 			Err(err) => return Err(err),
@@ -313,6 +319,9 @@ pub(crate) fn begin_sequence_locked(
 			inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenCl, None);
 		if !begin.as_ref().is_err_and(crate::opencl::recoverable) || !instance_supports_cpu(inst) {
 			return begin;
+		}
+		if let Err(err) = begin {
+			inst.backend_fallback("OpenCL", &err);
 		}
 	}
 	if instance_supports_cpu(inst) {
@@ -651,6 +660,12 @@ fn render_request_locked(
 	scale: RenderScale,
 	window: Option<OfxRectD>,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	if inst.sequence_mode().is_none() {
+		inst.lifecycle
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.fallback = None;
+	}
 	let (mut output, rois) = render_pixels_locked(inst, job, scale, window)?;
 	if let Texture::Cpu(frame) = &mut output {
 		let clip = inst
@@ -903,6 +918,7 @@ fn render_pixels_locked(
 					"OpenGL requires RGBA inputs and cannot switch to CPU".into(),
 				));
 			}
+			inst.backend_fallback("OpenGL", &"RGBA inputs required");
 			transition_gl_to_cpu(inst)?;
 			use_opengl = false;
 		}
@@ -1086,7 +1102,8 @@ fn render_pixels_locked(
 		if inst.ordered_sequence() && cuda_error.is_some() {
 			return Err(cuda_error.unwrap());
 		}
-		if cuda_error.is_some() {
+		if let Some(err) = &cuda_error {
+			inst.backend_fallback("CUDA", err);
 			if let Err(transition_error) = transition_cuda_fallback(inst, gl_available_for_fallback)
 			{
 				eprintln!("[ofx] CUDA fallback transition failed: {transition_error}");
@@ -1160,6 +1177,7 @@ fn render_pixels_locked(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
 					)));
 					}
+					inst.backend_fallback("OpenGL", &gl_err);
 					transition_gl_to_cpu(inst)?;
 					(depth, depth_format) = cpu_depth_format(&prefs.output_bit_depth)?;
 					set_backend_formats(inst, depth_format, components, Some(&input_formats));
@@ -1332,6 +1350,7 @@ fn render_cpu_frame(
 			{
 				return Err(err);
 			}
+			inst.backend_fallback("OpenCL", &err);
 			if inst.sequence_mode().is_some() {
 				let range = inst
 					.sequence_range

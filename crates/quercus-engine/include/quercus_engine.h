@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 15 enums, 773 functions. */
+/* 63 POD structs, 15 enums, 774 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1280,6 +1280,7 @@ bool quercus_node_standard_value(const void* project, uint64_t id, const uint8_t
 int32_t quercus_node_type_id(const void* project, uint64_t id, uint8_t* buf, size_t buf_len);
 bool quercus_node_value_at_time(const void* project, uint64_t id, const uint8_t* input_id, size_t input_id_len, int32_t element, Rational time, NodeValue* out);
 int32_t quercus_ofx_alive_count(void);
+int32_t quercus_ofx_backend_report(uint64_t id, uint8_t* buf, size_t buf_len);
 void quercus_ofx_cancel_render(void);
 void quercus_ofx_clear_viewer(void);
 int32_t quercus_ofx_curveset_add_curve(const void* set);

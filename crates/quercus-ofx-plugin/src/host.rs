@@ -255,7 +255,7 @@ mod win32 {
 #[cfg(target_os = "windows")]
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
-mod cuda;
+pub(crate) mod cuda;
 #[cfg(test)]
 pub(crate) use cuda::test_factory;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};

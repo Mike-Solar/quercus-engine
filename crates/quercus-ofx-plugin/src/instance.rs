@@ -85,6 +85,8 @@ impl Drop for PrivateDataSync {
 /// cannot accidentally close each other's action brackets.
 #[derive(Default)]
 pub struct LifecycleState {
+	pub(crate) last_dispatch: Option<String>,
+	pub(crate) fallback: Option<String>,
 	pub(crate) half_step: bool,
 	pub(crate) single: Option<crate::host::SingleLease>,
 	instance_changed_depth: u32,
@@ -1559,6 +1561,7 @@ impl Instance {
 			});
 		}
 		sync_result?;
+		self.backend_completed(mode);
 		Ok(())
 	}
 
@@ -1727,6 +1730,7 @@ impl Instance {
 				status: stat,
 			});
 		}
+		self.backend_completed(RenderMode::OpenGl);
 		Ok(())
 	}
 

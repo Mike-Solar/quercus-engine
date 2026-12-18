@@ -447,6 +447,7 @@ impl WorkerSession {
 		// discovered plugins exactly like the main process. A failed scan is
 		// non-fatal: the worker stays up for plugin-free graphs.
 		log_error("runtime: scanning and registering OFX plugins");
+		eprintln!("[ofx worker] {}", quercus_ofx_plugin::diagnostics::policy());
 		if let Err(e) = host::Host::global().cache.scan() {
 			log_error(&format!(
 				"runtime: OFX plugin scan failed ({e}); continuing"

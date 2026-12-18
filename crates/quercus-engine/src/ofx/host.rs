@@ -976,3 +976,22 @@ mod tests {
 		}
 	}
 }
+
+/// Copies startup policy for id zero or the last local dispatch for an instance.
+/// Worker actions are reported in their own process. Returns the required
+/// byte count excluding NUL or -1 for an unknown instance.
+///
+/// # Safety
+/// A non-null buffer must be writable for buf_len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_ofx_backend_report(id: u64, buf: *mut u8, buf_len: usize) -> i32 {
+	let report = if id == 0 {
+		quercus_ofx_plugin::diagnostics::policy()
+	} else {
+		let Some(inst) = node_factory::instance_from_id(id) else {
+			return -1;
+		};
+		inst.value.backend_report()
+	};
+	copy_str_out(&report, buf, buf_len)
+}

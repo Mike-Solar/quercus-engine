@@ -930,6 +930,9 @@ fn render_frame_recoverable_cuda_error_falls_back_to_cpu() {
 	begin_sequence(&inst, range, None).expect("CUDA begin");
 	let render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	let (output, _) = render_frame(&inst, &render_job).expect("CPU fallback");
+	assert!(inst.backend_report().contains("CPU · CUDA fallback"));
+	render_frame(&inst, &render_job).unwrap();
+	assert!(inst.backend_report().contains("CPU · CUDA fallback"));
 	assert_eq!(first_pixel(&output), [0.0, 0.0, 0.0, 0.0]);
 	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
 	assert!(matches!(

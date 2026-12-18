@@ -61,6 +61,7 @@ fn cuda_plugin_renders_deterministic_device_buffer() {
 		let range = OfxRangeD { min: 0.0, max: 0.0 };
 		render_driver::begin_sequence(&inst.value, range, None).expect("CUDA begin");
 		let (output, _) = render_driver::render_frame(&inst.value, &job).expect("CUDA render");
+		assert_eq!(inst.value.backend_report(), "CUDA");
 		render_driver::end_sequence(&inst.value, range, None).expect("CUDA end");
 
 		let Texture::Cpu(frame) = output else {

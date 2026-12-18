@@ -162,15 +162,17 @@ fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Resu
 		first_error: Some(message),
 	}) = PLUGIN_FAILURE.take()
 	{
-		if ordered || retimer || masked {
+		{
 			let detail = if message.starts_with("ofx:retimer:") {
 				"OFX Retimer failed. Check SourceTime and source frame availability and geometry"
 			} else if masked {
 				"OFX mask render failed. Check the connected media and input format"
 			} else if retimer {
 				"OFX plug-in failed while rendering a frame containing a Retimer"
-			} else {
+			} else if ordered {
 				"Ordered OFX render failed"
+			} else {
+				"Effect render failed. Check the plug-in, device and supported pixel formats"
 			};
 			return Err(Error::Failed(format!("{detail}: {message}")));
 		}
@@ -2977,34 +2979,37 @@ pub fn render_montage_frame(
 	size: (i32, i32),
 	format: PixelFormat,
 ) -> Result<Texture> {
-	if format == PixelFormat::F32 && !GPU_MONTAGE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
-	{
-		if montage_has_cpu_effects(params) {
-			if unsupported_warned().insert("montage-cpu-effects".to_string()) {
-				eprintln!(
+	checked_plugins(false, || {
+		if format == PixelFormat::F32
+			&& !GPU_MONTAGE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+		{
+			if montage_has_cpu_effects(params) {
+				if unsupported_warned().insert("montage-cpu-effects".to_string()) {
+					eprintln!(
 					"montage has CPU-only effects; using the CPU compositor (readback boundary)"
 				);
-			}
-		} else if let Some(ctx) = quercus_core::backend::GpuContext::shared() {
-			match render_montage_frame_gpu(&ctx, time, params, size) {
-				Ok(texture) => return Ok(texture),
-				Err(err) => {
-					// Log once per process; a decode failure repeats on the
-					// CPU path below, which reports its own error.
-					if unsupported_warned().insert("montage-gpu".to_string()) {
-						eprintln!(
-							"GPU montage composite failed, using the CPU compositor: {err:#}"
-						);
+				}
+			} else if let Some(ctx) = quercus_core::backend::GpuContext::shared() {
+				match render_montage_frame_gpu(&ctx, time, params, size) {
+					Ok(texture) => return Ok(texture),
+					Err(err) => {
+						// Log once per process; a decode failure repeats on the
+						// CPU path below, which reports its own error.
+						if unsupported_warned().insert("montage-gpu".to_string()) {
+							eprintln!(
+								"GPU montage composite failed, using the CPU compositor: {err:#}"
+							);
+						}
 					}
 				}
 			}
 		}
-	}
-	let mut acc = generate_frame(time, size, format)?;
-	let stride = acc.linesize_bytes();
-	let acc_data = &mut acc.data;
-	render_montage_frame_into(time, params, size, acc_data, stride as i32)?;
-	Ok(Texture::wrap_frame(acc))
+		let mut acc = generate_frame(time, size, format)?;
+		let stride = acc.linesize_bytes();
+		let acc_data = &mut acc.data;
+		render_montage_frame_into(time, params, size, acc_data, stride as i32)?;
+		Ok(Texture::wrap_frame(acc))
+	})
 }
 
 /// Whether `params` should be composited by the GPU montage path.

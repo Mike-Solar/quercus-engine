@@ -432,3 +432,28 @@ impl Drop for CudaBuffer {
 		}
 	}
 }
+
+/// Query the primary device selected by the host. Optional symbols never
+/// determine whether a CUDA render action is allowed.
+pub(crate) fn device_label() -> Option<String> {
+	let rt = shared_runtime()?;
+	let mut name = [0u8; 256];
+	let mut version = 0;
+	// SAFETY: symbols use the CUDA driver ABI. The runtime owns the library,
+	// and both output buffers are live and writable throughout each call.
+	unsafe {
+		let get_name: unsafe extern "system" fn(*mut std::ffi::c_char, c_int, c_int) -> c_int =
+			super::dlsym_fn(rt.api._library.0, "cuDeviceGetName")?;
+		let get_version: unsafe extern "system" fn(*mut c_int) -> c_int =
+			super::dlsym_fn(rt.api._library.0, "cuDriverGetVersion")?;
+		if get_name(name.as_mut_ptr().cast(), name.len() as i32, rt.device) != 0
+			|| get_version(&mut version) != 0
+		{
+			return None;
+		}
+	}
+	let name = std::ffi::CStr::from_bytes_until_nul(&name)
+		.ok()?
+		.to_string_lossy();
+	Some(format!("available on {name} (driver API {version})"))
+}

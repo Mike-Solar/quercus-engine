@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `56b074a5a68f66d447869dcf7afcd2e63f30907b19d4a76b7e1785246a65ac1c` |
-| Header lines | 1643 |
-| Functions | 773 |
+| Header SHA-256 | `f6a2d406b6145af780488acca28a913bfd43b4ff16f0fa80bd610d530982b47f` |
+| Header lines | 1644 |
+| Functions | 774 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 103 |
+| [`ofx`](#module-ofx) | 104 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **773** |
+| **Total** | **774** |
 
 ## Enums (15)
 
@@ -3812,11 +3812,15 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (103 functions)
+## Module: `ofx` (104 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
 int32_t quercus_ofx_alive_count(void);
+```
+### `quercus_ofx_backend_report` — Effective startup policy (None) or the last successful local render action for an instance. A worker's dispatch is never inferred from the editor GPU.
+```c
+int32_t quercus_ofx_backend_report(uint64_t id, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_ofx_cancel_render` — Cancels inline and worker plugin renders at their next progress boundary.
 ```c
@@ -4714,6 +4718,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 706 | 773 |
-| Functions (neutral fallback) | 67 | 773 |
+| Functions (Rust SDK summary) | 707 | 774 |
+| Functions (neutral fallback) | 67 | 774 |
 | Types and callbacks (Rust SDK summary) | 69 | 92 |

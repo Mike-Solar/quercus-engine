@@ -38,6 +38,7 @@ unsafe extern "C" {
 		out: *mut OfxProjectMetadata,
 	) -> bool;
 	fn quercus_ofx_scan() -> i32;
+	fn quercus_ofx_backend_report(id: u64, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_ofx_scan_path(path: *const u8, path_len: usize) -> bool;
 	fn quercus_ofx_plugin_count() -> i32;
 	fn quercus_ofx_plugin_identifier_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
@@ -2457,4 +2458,22 @@ mod tests {
 			]
 		);
 	}
+}
+
+/// Effective startup policy (None) or the last successful local render action
+/// for an instance. A worker's dispatch is never inferred from the editor GPU.
+pub fn backend_report(instance: Option<u64>) -> Option<String> {
+	if instance == Some(0) {
+		return None;
+	}
+	// Dispatch can change between a length query and a second FFI call.
+	let mut buf = [0u8; 2048];
+	let n = unsafe {
+		quercus_ofx_backend_report(instance.unwrap_or_default(), buf.as_mut_ptr(), buf.len())
+	};
+	let n = usize::try_from(n).ok()?;
+	if n >= buf.len() {
+		return None;
+	}
+	String::from_utf8(buf[..n].to_vec()).ok()
 }

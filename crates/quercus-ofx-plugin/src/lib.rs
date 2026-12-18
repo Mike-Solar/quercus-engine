@@ -70,6 +70,7 @@
 use std::path;
 pub mod clip;
 pub mod descriptor;
+pub mod diagnostics;
 pub mod error;
 pub mod gl_bridge;
 pub mod handle;

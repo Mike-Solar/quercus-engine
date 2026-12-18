@@ -55,6 +55,7 @@ struct Api {
 	_lib: Library,
 }
 pub(crate) struct Runtime {
+	device_label: String,
 	api: Api,
 	context: Handle,
 	queue: Handle,
@@ -64,18 +65,27 @@ pub(crate) struct Runtime {
 unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
 
-pub(crate) fn runtime() -> Option<&'static Runtime> {
-	static CL: OnceLock<Option<Runtime>> = OnceLock::new();
+fn probe() -> &'static std::result::Result<Runtime, &'static str> {
+	static CL: OnceLock<std::result::Result<Runtime, &'static str>> = OnceLock::new();
 	CL.get_or_init(|| {
 		if std::env::var_os("QUERCUS_OFX_OPENCL").as_deref() != Some(std::ffi::OsStr::new("1")) {
-			return None;
+			return Err("off (QUERCUS_OFX_OPENCL=1 to enable at startup)");
 		}
-		Runtime::load()
+		let mut reason = "requested, loader or required symbols unavailable";
+		Runtime::load(&mut reason).ok_or(reason)
 	})
-	.as_ref()
+}
+pub(crate) fn runtime() -> Option<&'static Runtime> {
+	probe().as_ref().ok()
+}
+pub(crate) fn status() -> &'static str {
+	match probe() {
+		Ok(rt) => &rt.device_label,
+		Err(reason) => reason,
+	}
 }
 impl Runtime {
-	fn load() -> Option<Self> {
+	fn load(reason: &mut &'static str) -> Option<Self> {
 		let name = if cfg!(windows) {
 			"OpenCL.dll"
 		} else if cfg!(target_os = "macos") {
@@ -92,6 +102,14 @@ impl Runtime {
 					b"clGetPlatformIDs",
 				)
 				.ok()?;
+			*reason = "requested, no usable GPU device or context";
+			let mut ids = [null_mut(); 16];
+			if platforms(ids.len() as u32, ids.as_mut_ptr(), null_mut()) != 0
+				|| ids.iter().all(|p| p.is_null())
+			{
+				return None;
+			}
+			*reason = "requested, required symbols unavailable";
 			let devices = *lib
 				.get::<unsafe extern "system" fn(Handle, u64, u32, *mut Handle, *mut u32) -> i32>(
 					b"clGetDeviceIDs",
@@ -124,10 +142,7 @@ impl Runtime {
 				free: *lib.get(b"clReleaseProgram").ok()?,
 				_lib: lib,
 			};
-			let mut ids = [null_mut(); 16];
-			if platforms(ids.len() as u32, ids.as_mut_ptr(), null_mut()) != 0 {
-				return None;
-			}
+			*reason = "requested, no usable GPU device or context";
 			for platform in ids.into_iter().filter(|p| !p.is_null()) {
 				let mut device = null_mut();
 				if devices(platform, 4, 1, &mut device, null_mut()) != 0 {
@@ -146,6 +161,7 @@ impl Runtime {
 					continue;
 				}
 				// A queue alone does not guarantee an online CL1.1 compiler.
+				*reason = "requested, OpenCL 1.1 compiler probe failed";
 				let kernel = c"__kernel void probe(__global int *v){v[0]=1;}";
 				let p = (api.source)(ctx, 1, &kernel.as_ptr(), null(), null_mut());
 				if p.is_null() {
@@ -159,9 +175,36 @@ impl Runtime {
 					release(ctx);
 					continue;
 				}
+				*reason = "requested, command queue unavailable";
 				let q = queue(ctx, device, 0, null_mut());
 				if !q.is_null() {
+					let label = |key| {
+						let mut buf = [0u8; 512];
+						let Ok(info) =
+							api._lib.get::<unsafe extern "system" fn(
+								Handle,
+								u32,
+								usize,
+								Handle,
+								*mut usize,
+							) -> i32>(b"clGetDeviceInfo")
+						else {
+							return "unknown".to_string();
+						};
+						if info(device, key, buf.len(), buf.as_mut_ptr().cast(), null_mut()) != 0 {
+							return "unknown".to_string();
+						}
+						String::from_utf8_lossy(
+							&buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())],
+						)
+						.into_owned()
+					};
 					return Some(Self {
+						device_label: format!(
+							"available on {} (driver {})",
+							label(0x102b),
+							label(0x102d)
+						),
 						api,
 						context: ctx,
 						queue: q,
