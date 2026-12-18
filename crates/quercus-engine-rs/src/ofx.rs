@@ -239,6 +239,7 @@ unsafe extern "C" {
 		key_len: usize,
 		time: f64,
 	) -> i32;
+	fn quercus_ofx_interact_idle_at(id: u64, time: f64) -> i32;
 	fn quercus_ofx_interact_idle(id: u64) -> i32;
 	fn quercus_ofx_interact_gain_focus(id: u64, time: f64) -> i32;
 	fn quercus_ofx_interact_lose_focus(id: u64, time: f64) -> i32;
@@ -1686,6 +1687,11 @@ impl Interact {
 	/// The idle action (throttle to ~10 Hz).
 	pub fn idle(&self) -> i32 {
 		unsafe { quercus_ofx_interact_idle(self.id) }
+	}
+
+	/// Send an idle event at the current node time in seconds.
+	pub fn idle_at(&self, time: f64) -> i32 {
+		unsafe { quercus_ofx_interact_idle_at(self.id, time) }
 	}
 
 	/// Notifies the plugin that its overlay gained viewer focus at

@@ -609,6 +609,19 @@ impl Interact {
 		let empty = PropertySet::new();
 		self.call(crate::host::ACTION_INTERACT_IDLE, &empty, &empty)
 	}
+	/// Deliver idle with current node time in seconds for parameter write-back.
+	pub fn idle_at(&self, time: f64) -> i32 {
+		if !time.is_finite() {
+			return status::ERR_VALUE;
+		}
+		let args = PropertySet::new();
+		args.set_one(crate::host::PROP_TIME, Value::Double(time));
+		self.call(
+			crate::host::ACTION_INTERACT_IDLE,
+			&args,
+			&PropertySet::new(),
+		)
+	}
 
 	/// gain_focus (ofxInteract.h:501): a prerequisite for pen/key events (the
 	/// \pre of the actions in ofxInteract.h requires the interact to have gained

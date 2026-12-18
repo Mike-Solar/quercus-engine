@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 15 enums, 771 functions. */
+/* 63 POD structs, 15 enums, 773 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -901,6 +901,7 @@ Rational quercus_block_media_in(const void* project, uint64_t id);
 Rational quercus_block_media_out(const void* project, uint64_t id);
 uint64_t quercus_block_multicam_source(const void* project, uint64_t id);
 Rational quercus_block_out(const void* project, uint64_t id);
+bool quercus_block_reversed(const void* project, uint64_t id);
 bool quercus_block_set_length(const void* project, uint64_t block, Rational value);
 bool quercus_block_set_length_and_media_in(const void* project, uint64_t block, Rational value);
 bool quercus_block_set_media_in(const void* project, uint64_t block, Rational value);
@@ -1333,6 +1334,7 @@ int32_t quercus_ofx_interact_draw(uint64_t id, double viewport_width, double vie
 int32_t quercus_ofx_interact_draw_scaled(uint64_t id, double viewport_width, double viewport_height, double pixel_scale_x, double pixel_scale_y, double time, double render_scale_x, double render_scale_y);
 int32_t quercus_ofx_interact_gain_focus(uint64_t id, double time);
 int32_t quercus_ofx_interact_idle(uint64_t id);
+int32_t quercus_ofx_interact_idle_at(uint64_t id, double time);
 int32_t quercus_ofx_interact_key_down(uint64_t id, int32_t key_sym, const uint8_t* key, size_t key_len, double time);
 int32_t quercus_ofx_interact_key_up(uint64_t id, int32_t key_sym, const uint8_t* key, size_t key_len, double time);
 int32_t quercus_ofx_interact_lose_focus(uint64_t id, double time);

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `1172ad6aa93aa58ac6d1f3577ac7be68492f748ce1cb85431c50bc61dd18edf3` |
-| Header lines | 1641 |
-| Functions | 771 |
+| Header SHA-256 | `56b074a5a68f66d447869dcf7afcd2e63f30907b19d4a76b7e1785246a65ac1c` |
+| Header lines | 1643 |
+| Functions | 773 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -46,7 +46,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
-| [`block`](#module-block) | 20 |
+| [`block`](#module-block) | 21 |
 | [`effect`](#module-effect) | 18 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 102 |
+| [`ofx`](#module-ofx) | 103 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **771** |
+| **Total** | **773** |
 
 ## Enums (15)
 
@@ -2756,7 +2756,7 @@ uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t in
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
 ```
 <a id="module-block"></a>
-## Module: `block` (20 functions)
+## Module: `block` (21 functions)
 
 ### `quercus_block_create_adjustment` — Creates an adjustment block.
 ```c
@@ -2813,6 +2813,10 @@ uint64_t quercus_block_multicam_source(const void* project, uint64_t id);
 ### `quercus_block_out` — Returns the block's timeline out-point in rational seconds (the exclusive end of the block's timeline range).
 ```c
 Rational quercus_block_out(const void* project, uint64_t id);
+```
+### `quercus_block_reversed` — Whether the block maps media time backwards within its span.
+```c
+bool quercus_block_reversed(const void* project, uint64_t id);
 ```
 ### `quercus_block_set_length` — Resizes the block from its right edge to `length`, leaving the timeline in-point and the media in-point fixed (the media out-point follows the new length). Undoable.
 ```c
@@ -3808,7 +3812,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (102 functions)
+## Module: `ofx` (103 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4029,6 +4033,10 @@ int32_t quercus_ofx_interact_gain_focus(uint64_t id, double time);
 ### `quercus_ofx_interact_idle` — The idle action (throttle to ~10 Hz).
 ```c
 int32_t quercus_ofx_interact_idle(uint64_t id);
+```
+### `quercus_ofx_interact_idle_at` — Send an idle event at the current node time in seconds.
+```c
+int32_t quercus_ofx_interact_idle_at(uint64_t id, double time);
 ```
 ### `quercus_ofx_interact_key_down` — The key down action (`key_sym` is an ofxKeySyms value — see `key`; `key_string` the character for printable keys).
 ```c
@@ -4706,6 +4714,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 704 | 771 |
-| Functions (neutral fallback) | 67 | 771 |
+| Functions (Rust SDK summary) | 706 | 773 |
+| Functions (neutral fallback) | 67 | 773 |
 | Types and callbacks (Rust SDK summary) | 69 | 92 |

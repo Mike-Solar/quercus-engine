@@ -309,6 +309,15 @@ pub extern "C" fn quercus_ofx_interact_idle(id: u64) -> i32 {
 	interact.idle()
 }
 
+/// Deliver an idle action at node time in seconds. Returns an OFX status.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_interact_idle_at(id: u64, time: f64) -> i32 {
+	let Some(interact) = interact(id) else {
+		return status::ERR_BAD_HANDLE;
+	};
+	interact.idle_at(time)
+}
+
 /// Notify the interact that it gained focus.
 ///
 /// `id` is the interact handle; `time` is the timeline position in seconds.

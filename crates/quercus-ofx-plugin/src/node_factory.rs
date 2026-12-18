@@ -1035,6 +1035,17 @@ fn build_core(inst: &Instance) -> NodeCore {
 		if is_secret {
 			input.flags |= input_flags::HIDDEN;
 		}
+		if def.ofx_type == ofx::TYPE_CUSTOM {
+			input
+				.properties
+				.push(("ofx_custom".into(), NodeValue::Boolean(true)));
+		}
+		if matches!(def.props.get(ofx::P_INTERACT_V1,0),Some(PropValue::Pointer(ptr)) if !ptr.is_null())
+		{
+			input
+				.properties
+				.push(("ofx_interact".into(), NodeValue::Boolean(true)));
+		}
 		let label = prop_str(&def.props, ofx::PROP_LABEL, 0);
 		input.display_name = if label.is_empty() {
 			input_id.clone()

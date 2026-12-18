@@ -191,6 +191,7 @@ unsafe extern "C" {
 	fn quercus_block_media_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_enabled(project: *const c_void, id: u64) -> bool;
 	fn quercus_block_track(project: *const c_void, id: u64) -> u64;
+	fn quercus_block_reversed(project: *const c_void, id: u64) -> bool;
 	fn quercus_block_speed(project: *const c_void, id: u64) -> f64;
 	fn quercus_block_link_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_block_link_at(project: *const c_void, id: u64, index: i32) -> u64;
@@ -1134,6 +1135,11 @@ impl Project {
 	/// [`Project::track_append_block`].
 	pub fn block_track(&self, block: NodeId) -> Option<NodeId> {
 		the_id(unsafe { quercus_block_track(self.ptr, block.0) })
+	}
+
+	/// Whether the block maps media time backwards within its span.
+	pub fn block_reversed(&self, block: NodeId) -> bool {
+		unsafe { quercus_block_reversed(self.ptr, block.0) }
 	}
 
 	/// Returns the block's playback speed multiplier: `1.0` = normal,

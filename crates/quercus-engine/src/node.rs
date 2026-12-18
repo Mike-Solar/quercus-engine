@@ -1406,6 +1406,16 @@ pub unsafe extern "C" fn quercus_block_speed(project: *const ProjectHandle, id: 
 		.unwrap_or(1.0)
 }
 
+/// Whether playback within the block span is reversed. False for invalid ids.
+///
+/// # Safety
+/// The project must be null or a live project handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_reversed(project: *const ProjectHandle, id: u64) -> bool {
+	let Some(id) = node_id(id) else { return false };
+	with_project(project, |p| block_core(p, id).is_some_and(|c| c.reversed)).unwrap_or(false)
+}
+
 /// Number of blocks linked to this block (the linked A/V group).
 ///
 /// Links are the associations that keep a clip's audio and video halves — and

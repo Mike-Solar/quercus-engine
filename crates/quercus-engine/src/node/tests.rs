@@ -433,3 +433,29 @@ fn ofx_sequence_metadata_uses_canonical_geometry() {
 		quercus_undo::global::clear().unwrap();
 	}
 }
+
+#[test]
+fn reversed_clip_flag_is_independent_of_speed() {
+	let p = quercus_project_new();
+	unsafe {
+		let id = {
+			let mut guard = (*p).inner.lock().unwrap();
+			let (core, behavior) = quercus_node::block::clip_create();
+			let id = guard.graph.add_node(core, behavior);
+			let entry = guard.graph.get_mut(id).unwrap();
+			entry
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<quercus_node::block::ClipBlockBehavior>()
+				.unwrap()
+				.core
+				.reversed = true;
+			id.identity()
+		};
+		assert!(quercus_block_reversed(p, id));
+		assert_eq!(quercus_block_speed(p, id), 1.);
+		assert!(!quercus_block_reversed(p, 0));
+		quercus_project_release(p);
+	}
+}
