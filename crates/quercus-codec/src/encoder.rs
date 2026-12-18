@@ -16,12 +16,13 @@
 
 //! `olive::Encoder` — abstract base for media encoders.
 //!
-//! Mirrors `src/codec/src/encoder.h`. Implementations are
+//! Mirrors `src/codec/src/encoder.h`. Implementations include the native PNG sequence writer,
 //! [`crate::ffmpeg::FFmpegEncoder`] and [`crate::oiio::OIIOEncoder`]. The
 //! workflow (C ABI encoder.h) is: fill an `EncodingParams` → init → open →
 //! write_video/audio/subtitle → flush. The trait mirrors the C++ virtual
 //! surface.
 
+mod png_sequence;
 use crate::error;
 use crate::ffmpeg;
 use crate::oiio;
@@ -150,17 +151,18 @@ fn registry_guard() -> RegistryGuard {
 /// `src/codec/src/encoder.cpp` `create_from_params` → `create_from_format`
 /// picks the FFmpeg/OIIO implementation from `params.format` (DNxHD,
 /// Matroska, QuickTime, MPEG-4 video/audio, WAV, AIFF, MP3, FLAC, Ogg,
-/// WebM, SRT → FFmpeg; OpenEXR, PNG, TIFF → OIIO; anything else → `None`).
+/// WebM, SRT → FFmpeg; PNG → native sequence, OpenEXR, TIFF → OIIO; anything else → `None`).
 /// A non-empty test-injected list (see [`set_test_encoders`]) wins over the
-/// built-in mapping. The concrete implementations are dylib stubs whose
-/// `open()` fails with a clear message, so an initialized encoder is always
-/// constructible for a recognized format.
+/// built-in mapping. Only the OIIO encoder still requires an external dylib.
 pub fn create_from_params(params: &EncodingParams) -> Option<Arc<dyn Encoder>> {
 	if let Some(store) = TEST_ENCODERS.get() {
 		let injected = store.lock().unwrap();
 		if !injected.is_empty() {
 			return injected.first().cloned();
 		}
+	}
+	if params.format == 5 {
+		return Some(Arc::new(png_sequence::Sequence::new(params.clone())));
 	}
 	match encoder_type_from_format(params.format) {
 		Some(EncoderType::FFmpeg) => {
@@ -189,7 +191,7 @@ fn encoder_type_from_format(format: i32) -> Option<EncoderType> {
 		// FFmpeg-backed containers.
 		0 | 1 | 2 | 4 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => Some(EncoderType::FFmpeg),
 		// OIIO-backed still-image formats.
-		3 | 5 | 6 => Some(EncoderType::OIIO),
+		3 | 6 => Some(EncoderType::OIIO),
 		_ => None,
 	}
 }
@@ -284,7 +286,9 @@ mod tests {
 			assert_eq!(e.id(), "ffmpeg", "format {fmt}");
 		}
 		// OIIO-backed still images.
-		for fmt in [3, 5, 6] {
+		p.format = 5;
+		assert_eq!(create_from_params(&p).unwrap().id(), "png");
+		for fmt in [3, 6] {
 			p.format = fmt;
 			let e = create_from_params(&p).expect("format {fmt}");
 			assert_eq!(e.id(), "oiio", "format {fmt}");

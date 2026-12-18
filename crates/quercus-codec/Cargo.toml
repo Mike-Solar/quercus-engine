@@ -13,6 +13,7 @@ default = []
 ffmpeg-static = ["ffmpeg-next/static"]
 
 [dependencies]
+png = "0.18.1"
 quercus-core = { version = "=0.7.2", path = "../quercus-core" }
 # Real media decode/encode. The C++ ffmpeg_bridge library existed only to
 # absorb FFmpeg API churn; the Rust crate calls ffmpeg-next directly.

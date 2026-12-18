@@ -804,7 +804,11 @@ pub(crate) fn param_value_from_node(v: &crate::node::Value, ofx_type: &str) -> O
 			))
 		}
 		TYPE_BOOLEAN => (v.r#type == T::BOOL).then_some(ParamValue::Bool(v.num != 0)),
-		TYPE_CHOICE => (v.r#type == T::COMBO).then_some(ParamValue::Choice(v.num as i32)),
+		// The editor and XML codec store choice indices as integers. The
+		// plugin descriptor distinguishes a Choice from an Integer on restore.
+		TYPE_CHOICE => {
+			matches!(v.r#type, T::COMBO | T::INT).then_some(ParamValue::Choice(v.num as i32))
+		}
 		TYPE_RGB => {
 			(v.r#type == T::COLOR).then(|| ParamValue::Color([v.f[0], v.f[1], v.f[2], 0.0], 3))
 		}
@@ -1184,6 +1188,13 @@ mod tests {
 	/// paraminstance.h's value_* construction).
 	#[test]
 	fn to_node_value_mapping() {
+		for value in [crate::node::Value::combo(3), crate::node::Value::int(3)] {
+			assert_eq!(
+				param_value_from_node(&value, TYPE_CHOICE),
+				Some(ParamValue::Choice(3))
+			);
+		}
+		assert!(param_value_from_node(&crate::node::Value::float(3.), TYPE_CHOICE).is_none());
 		use crate::node::Value;
 		let c = |t: i32| Value {
 			r#type: t,

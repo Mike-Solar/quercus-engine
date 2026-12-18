@@ -313,6 +313,10 @@ impl ExportTask {
 	/// sRGB (the CPU transform is a no-op) or the delivery pixel format is
 	/// not an integer depth the pack pass covers.
 	fn build_output_pack(&self) -> Option<OutputPack> {
+		// PNG needs unassociated floating-point samples before transfer encoding.
+		if self.encoding_params.format == 5 {
+			return None;
+		}
 		if !self.encoding_params.video_enabled {
 			return None;
 		}
@@ -451,6 +455,12 @@ impl TaskBehavior for ExportTask {
 		// Share the caller's cancellation atom with the inner render base.
 		self.render.base.cancel_atom = task.cancel_atom.clone();
 
+		if self.encoding_params.format == 5
+			&& (self.encoding_params.filename.len() >= 1024
+				|| self.encoding_params.filename.contains('\0'))
+		{
+			return Err(Error::Failed("Invalid PNG sequence filename".into()));
+		}
 		let mut codec_params = self.build_codec_params();
 		if codec_params.video_enabled != 0 {
 			codec_params.video_interlacing = self.render.export_field_order(self.export_range())?;
@@ -462,7 +472,10 @@ impl TaskBehavior for ExportTask {
 		self.encoder = Some(encoder.clone());
 
 		if let Err(e) = encoder.open() {
-			let err = encoder.get_error();
+			let mut err = encoder.get_error();
+			if err.is_empty() {
+				err = e.to_string();
+			}
 			task.error = Some((&format!("Failed to open file: {err}")).to_string());
 			let _ = e;
 			return Err(Error::Failed("Failed to open file".to_string()));
@@ -589,6 +602,26 @@ impl RenderTaskBehavior for ExportTask {
 			}
 			_ => {
 				let mut cpu_frame = Self::to_codec_frame(frame)?;
+				if self.encoding_params.format == 5 {
+					if cpu_frame.format() != quercus_core::PixelFormat::F32 {
+						return Err(Error::Failed("Expected floating point PNG source".into()));
+					}
+					let width = cpu_frame.width() as usize;
+					let stride = cpu_frame.linesize_bytes() as usize;
+					for row in cpu_frame
+						.data_mut()
+						.ok_or_else(|| Error::Failed("Empty PNG frame".into()))?
+						.chunks_exact_mut(stride)
+					{
+						for pixel in row[..width * 16].chunks_exact_mut(16) {
+							let a = f32::from_ne_bytes(pixel[12..].try_into().unwrap());
+							for c in pixel[..12].chunks_exact_mut(4) {
+								let x = f32::from_ne_bytes(c[..].try_into().unwrap());
+								c.copy_from_slice(&if a > 0. { x / a } else { 0. }.to_ne_bytes());
+							}
+						}
+					}
+				}
 				// No-op in the legacy sRGB working space.
 				self.apply_output_node(&mut cpu_frame);
 				cpu_frame
