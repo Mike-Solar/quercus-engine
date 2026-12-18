@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quercus_core::texture::Texture;
 use quercus_core::{PixelFormat, Rational};
@@ -182,6 +182,70 @@ fn host_renders_plugin_job_and_forwards_progress() {
 
 	procpool::set_plugin_progress_cb(None);
 	client.shutdown();
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_purge_and_shutdown_record_lifecycle_across_processes() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("lifecycle").expect("the bundled test plugin must exist");
+	let marker = dir.join("lifecycle.log");
+	let client = OfxHost::new(OfxHostConfig {
+		host_bin: Some(bin),
+		env: vec![
+			(
+				"OFX_PLUGIN_PATH".to_string(),
+				dir.to_string_lossy().into_owned(),
+			),
+			(
+				"QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER".to_string(),
+				marker.to_string_lossy().into_owned(),
+			),
+		],
+		..Default::default()
+	})
+	.expect("lifecycle host client");
+	let src = source_texture(8, 8);
+	client
+		.submit(&plugin_spec(&src), &src)
+		.expect("the render creates a live plugin instance");
+	client.purge_caches();
+
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let purged = fs::read_to_string(&marker)
+			.unwrap_or_default()
+			.lines()
+			.any(|event| event == "purge");
+		if purged {
+			break;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"PurgeCaches crossed the process boundary"
+		);
+		thread::sleep(Duration::from_millis(10));
+	}
+	client.shutdown();
+
+	let log = fs::read_to_string(&marker).expect("worker lifecycle marker");
+	let events: Vec<_> = log.lines().collect();
+	assert_eq!(events.first(), Some(&"load"), "events: {events:?}");
+	assert_eq!(events.last(), Some(&"unload"), "events: {events:?}");
+	assert_eq!(
+		events.iter().filter(|event| **event == "unload").count(),
+		1,
+		"one Unload before the worker closes the binary: {events:?}"
+	);
+	let purge = events
+		.iter()
+		.position(|event| *event == "purge")
+		.expect("PurgeCaches was recorded");
+	assert!(purge > 0 && purge + 1 < events.len(), "events: {events:?}");
 	let _ = fs::remove_dir_all(&dir);
 }
 

@@ -53,13 +53,21 @@ pub extern "C" fn quercus_ofx_interact_create(instance: u64) -> u64 {
 	let Some(inst) = node_factory::instance_from_id(instance) else {
 		return 0;
 	};
-	let Some(interact) = inst.value.new_interact() else {
+	let Some(interact) = inst.new_interact() else {
 		return 0;
 	};
 	// Complete the instance sequence (ofxInteract.h: NewInteract →
 	// Describe → CreateInstance before any draw/pen/key action).
-	interact.describe();
-	interact.create_instance();
+	let describe = interact.describe();
+	if describe != status::OK && describe != status::REPLY_DEFAULT {
+		interact.destroy();
+		return 0;
+	}
+	let create = interact.create_instance();
+	if create != status::OK && create != status::REPLY_DEFAULT {
+		interact.destroy();
+		return 0;
+	}
 	let id = NEXT_INTERACT_ID.fetch_add(1, Ordering::Relaxed);
 	interacts()
 		.lock()
