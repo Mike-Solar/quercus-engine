@@ -30,6 +30,8 @@ mod multicam;
 pub use multicam::*;
 mod audio_bus;
 pub use audio_bus::*;
+mod audio_keyframes;
+pub use audio_keyframes::*;
 mod multicam_wizard;
 pub use multicam_wizard::*;
 mod edit_menu;

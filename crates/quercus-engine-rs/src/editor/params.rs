@@ -129,6 +129,29 @@ pub enum KeyframeInterpolation {
 	Bezier,
 }
 
+impl From<KeyframeInterpolation> for i32 {
+	fn from(value: KeyframeInterpolation) -> Self {
+		match value {
+			KeyframeInterpolation::Hold => 0,
+			KeyframeInterpolation::Linear => 1,
+			KeyframeInterpolation::Bezier => 2,
+		}
+	}
+}
+
+impl TryFrom<i32> for KeyframeInterpolation {
+	type Error = i32;
+
+	fn try_from(value: i32) -> Result<Self, Self::Error> {
+		match value {
+			0 => Ok(Self::Hold),
+			1 => Ok(Self::Linear),
+			2 => Ok(Self::Bezier),
+			other => Err(other),
+		}
+	}
+}
+
 /// One owned keyframe with relative bezier handles.
 #[derive(Clone, Debug)]
 pub struct ParameterKeyframe {

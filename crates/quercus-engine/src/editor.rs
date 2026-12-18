@@ -1184,6 +1184,132 @@ pub unsafe extern "C" fn quercus_editor_set_clip_audio_effect_param(
 	editor_commands::set_clip_audio_effect_param(&project, clip, index, input_id, value).is_ok()
 }
 
+/// Inserts or replaces one audio keyframe on a clip's base gain or built-in
+/// audio effect chain entry, as one undo entry.
+///
+/// Routed through [`crate::editor_dispatch`] so validation, undo revision and
+/// session edit notifications match [`crate::editor_dispatch::abi::quercus_editor_edit`]
+/// opcode `UpsertClipAudioKeyframe` (76).
+///
+/// * `effect_index`: `-1` targets base clip gain (`input_id = "audio_gain"`,
+///   value in `0.0..=4.0`); `>= 0` indexes `clip.core.audio_effects` (built-in
+///   Volume `"volume_in"` `>= 0.0`, Pan `"panning_in"` in `-1.0..=1.0`).
+/// * `time_num` / `time_den`: absolute sequence time (`time_den > 0` and
+///   `time_num >= 0`).
+/// * `interpolation`: `0` = Hold, `1` = Linear, `2` = Bezier.
+/// * `in_x`, `in_y`, `out_x`, `out_y`: finite relative Bezier handle offsets.
+///
+/// # Returns
+///
+/// `true` on success; `false` on any validation error (leaving the project,
+/// undo stack and observers untouched).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `input_id` must
+/// be null or point to `input_id_len` readable bytes of valid UTF-8. The
+/// session must not be used concurrently from another thread during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_upsert_clip_audio_keyframe(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	effect_index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+	time_num: i64,
+	time_den: i64,
+	value: f64,
+	interpolation: i32,
+	in_x: f64,
+	in_y: f64,
+	out_x: f64,
+	out_y: f64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let params = crate::editor_dispatch::abi::QuercusEditParams {
+		a: clip,
+		element: effect_index,
+		input_id,
+		input_id_len,
+		rate: crate::editor_dispatch::WireRational {
+			num: time_num,
+			den: time_den,
+		},
+		x: value,
+		kind: interpolation,
+		bezier_in_x: in_x,
+		bezier_in_y: in_y,
+		bezier_out_x: out_x,
+		bezier_out_y: out_y,
+		..Default::default()
+	};
+	let mut result = crate::editor_dispatch::abi::QuercusEditResult::default();
+	crate::editor_dispatch::abi::run_edit(
+		session,
+		crate::editor_dispatch::abi::QuercusEditOp::UpsertClipAudioKeyframe,
+		&params,
+		&mut result,
+		ptr::null_mut(),
+		0,
+	) == 0
+}
+
+/// Removes one audio keyframe at exact rational `time_num / time_den` from a
+/// clip's base gain or built-in audio effect parameter, as one undo entry.
+///
+/// Routed through [`crate::editor_dispatch`] so validation, undo revision and
+/// session edit notifications match [`crate::editor_dispatch::abi::quercus_editor_edit`]
+/// opcode `RemoveClipAudioKeyframe` (77). Removing the last keyframe of an
+/// effect parameter clears its empty track entry, and undo restores it intact.
+///
+/// # Returns
+///
+/// `true` on success; `false` on any validation error or when the target track
+/// or keyframe time does not exist (leaving the project, undo stack and
+/// observers untouched).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `input_id` must
+/// be null or point to `input_id_len` readable bytes of valid UTF-8. The
+/// session must not be used concurrently from another thread during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_remove_clip_audio_keyframe(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	effect_index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+	time_num: i64,
+	time_den: i64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let params = crate::editor_dispatch::abi::QuercusEditParams {
+		a: clip,
+		element: effect_index,
+		input_id,
+		input_id_len,
+		rate: crate::editor_dispatch::WireRational {
+			num: time_num,
+			den: time_den,
+		},
+		..Default::default()
+	};
+	let mut result = crate::editor_dispatch::abi::QuercusEditResult::default();
+	crate::editor_dispatch::abi::run_edit(
+		session,
+		crate::editor_dispatch::abi::QuercusEditOp::RemoveClipAudioKeyframe,
+		&params,
+		&mut result,
+		ptr::null_mut(),
+		0,
+	) == 0
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1203,6 +1329,7 @@ mod tests {
 
 	#[test]
 	fn session_owns_current_sequence_and_auxiliary_queries() {
+		let _undo_lock = crate::editor_commands::test_lock();
 		unsafe {
 			let session = quercus_editor_new();
 			assert!(!session.is_null());

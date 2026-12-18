@@ -12,6 +12,17 @@ pub(super) fn text(ptr: *const u8, len: usize) -> String {
 	unsafe { str_arg(ptr, len) }.unwrap_or_default().to_string()
 }
 
+/// Decodes a required non-empty UTF-8 argument, rejecting null pointers,
+/// invalid UTF-8 and empty slices instead of collapsing them to `""`.
+fn required_text(ptr: *const u8, len: usize, field: &str) -> Result<String, String> {
+	let value =
+		unsafe { str_arg(ptr, len) }.ok_or_else(|| format!("{field}: null or invalid UTF-8"))?;
+	if value.is_empty() {
+		return Err(format!("{field}: must not be empty"));
+	}
+	Ok(value.to_string())
+}
+
 /// Decodes borrowed ABI storage into an owned command before executing it.
 /// This keeps no caller pointers in the domain layer and validates list lengths
 /// indirectly through the resulting command's domain checks.
@@ -353,6 +364,22 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			angles: ids,
 			offsets: values,
 			name: text(p.name, p.name_len),
+		},
+		QuercusEditOp::UpsertClipAudioKeyframe => EditCommand::UpsertClipAudioKeyframe {
+			clip: p.a,
+			effect_index: p.element,
+			input_id: required_text(p.input_id, p.input_id_len, "audio keyframe input_id")?,
+			time: p.rate,
+			value: p.x,
+			interpolation: p.kind,
+			bezier_in: (p.bezier_in_x, p.bezier_in_y),
+			bezier_out: (p.bezier_out_x, p.bezier_out_y),
+		},
+		QuercusEditOp::RemoveClipAudioKeyframe => EditCommand::RemoveClipAudioKeyframe {
+			clip: p.a,
+			effect_index: p.element,
+			input_id: required_text(p.input_id, p.input_id_len, "audio keyframe input_id")?,
+			time: p.rate,
 		},
 	})
 }

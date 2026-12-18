@@ -90,6 +90,8 @@ pub(crate) enum QuercusEditOp {
 	CreateMulticamSequence,
 	CreateNode,
 	SetTrackSolo,
+	UpsertClipAudioKeyframe,
+	RemoveClipAudioKeyframe,
 }
 
 impl QuercusEditOp {

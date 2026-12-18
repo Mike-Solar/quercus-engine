@@ -436,10 +436,11 @@ pub unsafe extern "C" fn quercus_editor_normalize_loudness(
 ///
 /// The clip is rendered in isolation at its owning sequence's sample rate and
 /// channel layout (ignoring track mute/solo and master-bus effects; standalone
-/// clips fall back to the current sequence or 48 kHz stereo). Disabled clips
-/// and clips with enabled non-linear audio effects (`Compressor`, `Limiter`,
-/// `Gate`, `Ducking`, or unknown effects) are rejected — use
-/// [`quercus_editor_normalize_loudness`] on the sequence master bus instead.
+/// clips fall back to the current sequence or 48 kHz stereo). Disabled clips,
+/// clips with animated `audio_gain_keyframes`, and clips with enabled
+/// non-linear audio effects (`Compressor`, `Limiter`, `Gate`, `Ducking`, or
+/// unknown effects) are rejected — use [`quercus_editor_normalize_loudness`] on
+/// the sequence master bus instead.
 ///
 /// When `has_peak_ceiling` is `true`, the boost is capped so the predicted true
 /// peak stays at or below `max_true_peak_dbfs`. `out` may be null; when non-null
@@ -450,9 +451,10 @@ pub unsafe extern "C" fn quercus_editor_normalize_loudness(
 /// # Returns
 ///
 /// `false` for a null/invalid session or clip, non-finite `target_lufs` or
-/// active `max_true_peak_dbfs`, a disabled clip, a clip with enabled non-linear
-/// effects, a clip with no audible footage/silence, `f32` gain or scaled-peak
-/// overflow/underflow, or a failed render/command.
+/// active `max_true_peak_dbfs`, a disabled clip, a clip with non-empty
+/// `audio_gain_keyframes`, a clip with enabled non-linear effects, a clip with
+/// no audible footage/silence, `f32` gain or scaled-peak overflow/underflow, or
+/// a failed render/command.
 ///
 /// # Safety
 ///
@@ -479,6 +481,18 @@ pub unsafe extern "C" fn quercus_editor_normalize_clip_loudness(
 			return false;
 		}
 		let project = session.project();
+		let has_gain_keyframes = {
+			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+			guard
+				.graph
+				.get(clip)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+				.is_some_and(|c| !c.core.audio_gain_keyframes.is_empty())
+		};
+		if has_gain_keyframes {
+			return false;
+		}
 		let sequence = current_sequence(session);
 		let Ok((audio, old_gain)) =
 			crate::preview_audio::render_clip_audio(project.clone(), sequence, clip)
@@ -1215,5 +1229,122 @@ mod tests {
 		assert!(!scaled_peak_representable_f32(20.0 * 2.0_f64.log10(), 2e38));
 		// Normal gain stays finite and non-zero.
 		assert!(scaled_peak_representable_f32(-20.0, 2.0));
+	}
+
+	#[test]
+	fn normalize_clip_loudness_rejects_animated_gain_while_master_bus_succeeds() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		quercus_undo::global::clear().unwrap();
+
+		let session_ptr = quercus_editor_new();
+		assert!(!session_ptr.is_null());
+		let session = unsafe { &*session_ptr };
+		let project = session.project();
+		let seq = crate::editor_commands::create_sequence(&project, "NormAnim");
+		{
+			let mut state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+			state.current_sequence = seq;
+		}
+		let wav = write_stereo_sine_wav("animated_clip_norm", 48_000, 0.1);
+		let clip = attach_wav_clip(&project, seq, &wav.0);
+
+		let gain_input = quercus_node::block::AUDIO_GAIN_INPUT;
+		assert!(unsafe {
+			crate::editor::quercus_editor_upsert_clip_audio_keyframe(
+				session_ptr,
+				clip.identity(),
+				-1,
+				gain_input.as_ptr(),
+				gain_input.len(),
+				0,
+				1,
+				0.5,
+				1,
+				0.0,
+				0.0,
+				0.0,
+				0.0,
+			)
+		});
+		quercus_undo::global::clear().unwrap();
+		let undo_before = quercus_undo::global::count().unwrap();
+		let rev_before = quercus_undo::global::index().unwrap();
+		{
+			project.lock().unwrap_or_else(|e| e.into_inner()).modified = false;
+		}
+
+		let sentinel = QuercusLoudnessNormalization {
+			measured_lufs: -99.0,
+			measured_peak_dbfs: -88.0,
+			gain_db: 77.0,
+			linear_gain: 66.0,
+			peak_clamped: true,
+			applied: true,
+		};
+		let mut out = sentinel;
+		assert!(!unsafe {
+			quercus_editor_normalize_clip_loudness(
+				session_ptr,
+				clip.identity(),
+				-14.0,
+				true,
+				-1.0,
+				&mut out,
+			)
+		});
+		assert_eq!(
+			out, sentinel,
+			"failed normalization must leave out untouched"
+		);
+		assert_eq!(quercus_undo::global::count().unwrap(), undo_before);
+		assert_eq!(quercus_undo::global::index().unwrap(), rev_before);
+		assert!(!project.lock().unwrap_or_else(|e| e.into_inner()).modified);
+
+		// Master-bus normalization on the same sequence remains unaffected.
+		let range = QuercusTimeRange::from_native(&TimeRange::new(
+			Rational::new(0, 1),
+			Rational::new(1, 1),
+		));
+		let mut bus_out = MaybeUninit::<QuercusLoudnessNormalization>::uninit();
+		assert!(unsafe {
+			quercus_editor_normalize_loudness(
+				session_ptr,
+				&range,
+				-14.0,
+				true,
+				-1.0,
+				bus_out.as_mut_ptr(),
+			)
+		});
+		let bus_out = unsafe { bus_out.assume_init() };
+		assert!(bus_out.applied);
+		assert!(quercus_undo::global::undo().is_ok());
+
+		// Removing the last gain keyframe re-enables single-clip normalization.
+		assert!(unsafe {
+			crate::editor::quercus_editor_remove_clip_audio_keyframe(
+				session_ptr,
+				clip.identity(),
+				-1,
+				gain_input.as_ptr(),
+				gain_input.len(),
+				0,
+				1,
+			)
+		});
+		let mut clip_out = MaybeUninit::<QuercusLoudnessNormalization>::uninit();
+		assert!(unsafe {
+			quercus_editor_normalize_clip_loudness(
+				session_ptr,
+				clip.identity(),
+				-14.0,
+				true,
+				-1.0,
+				clip_out.as_mut_ptr(),
+			)
+		});
+		assert!(unsafe { clip_out.assume_init() }.applied);
+
+		unsafe { quercus_editor_release(session_ptr) };
 	}
 }

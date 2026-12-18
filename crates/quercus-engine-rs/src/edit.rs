@@ -643,6 +643,37 @@ pub enum EditCommand {
 		/// The `name` field.
 		name: String,
 	},
+	/// Inserts or replaces a clip audio keyframe on base gain (`effect_index = None`)
+	/// or a built-in audio effect (`effect_index = Some(index)`).
+	UpsertClipAudioKeyframe {
+		/// The target clip node.
+		clip: NodeId,
+		/// `None` targets base clip `audio_gain`; `Some(index)` targets `audio_effects[index]`.
+		effect_index: Option<usize>,
+		/// Parameter input id (`"audio_gain"`, `"volume_in"`, or `"panning_in"`).
+		input_id: String,
+		/// Absolute sequence time (`den > 0`, `num >= 0`).
+		time: Rational,
+		/// Scalar parameter value.
+		value: f64,
+		/// Interpolation mode to the next keyframe.
+		interpolation: KeyframeInterpolation,
+		/// Relative incoming Bezier handle offset `(x, y)`.
+		bezier_in: (f64, f64),
+		/// Relative outgoing Bezier handle offset `(x, y)`.
+		bezier_out: (f64, f64),
+	},
+	/// Removes a clip audio keyframe at an exact rational sequence time.
+	RemoveClipAudioKeyframe {
+		/// The target clip node.
+		clip: NodeId,
+		/// `None` targets base clip `audio_gain`; `Some(index)` targets `audio_effects[index]`.
+		effect_index: Option<usize>,
+		/// Parameter input id (`"audio_gain"`, `"volume_in"`, or `"panning_in"`).
+		input_id: String,
+		/// Absolute sequence time (`den > 0`, `num >= 0`).
+		time: Rational,
+	},
 }
 
 /// A clip captured by the session clipboard.

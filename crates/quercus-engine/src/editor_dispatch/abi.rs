@@ -97,6 +97,8 @@ pub enum QuercusEditOp {
 	CreateMulticamSequence,
 	CreateNode,
 	SetTrackSolo,
+	UpsertClipAudioKeyframe,
+	RemoveClipAudioKeyframe,
 }
 
 impl QuercusEditOp {
@@ -104,7 +106,7 @@ impl QuercusEditOp {
 	/// [`QuercusEditOp`].
 	///
 	/// The numeric values follow the enum's declaration order: 0 = `AddTrack` through
-	/// 75 = `SetTrackSolo`, contiguous and append-only (the SDK mirror depends on the
+	/// 77 = `RemoveClipAudioKeyframe`, contiguous and append-only (the SDK mirror depends on the
 	/// numbering, so new operations must be appended, never inserted). Returns `None`
 	/// for any value outside that range; the FFI entry point turns that into an error
 	/// result instead of dispatching.
@@ -186,6 +188,8 @@ impl QuercusEditOp {
 			73 => Self::CreateMulticamSequence,
 			74 => Self::CreateNode,
 			75 => Self::SetTrackSolo,
+			76 => Self::UpsertClipAudioKeyframe,
+			77 => Self::RemoveClipAudioKeyframe,
 			_ => return None,
 		})
 	}
@@ -365,6 +369,48 @@ fn write_result(result: EditResult, p: &QuercusEditParams, out: *mut QuercusEdit
 	0
 }
 
+/// Decodes, executes, writes the result and notifies subscribers for one edit.
+/// Shared by [`quercus_editor_edit`] and convenience C ABI entry points so
+/// validation, error reporting, undo revision and observer notifications stay
+/// identical.
+pub(crate) fn run_edit(
+	session: &EditorSessionHandle,
+	op: QuercusEditOp,
+	params: &QuercusEditParams,
+	result: *mut QuercusEditResult,
+	error: *mut u8,
+	error_len: usize,
+) -> i32 {
+	let command = match command(op, params) {
+		Ok(command) => command,
+		Err(error_text) => {
+			copy_str_out(&error_text, error, error_len);
+			return -1;
+		}
+	};
+	let mut session_guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+	let outcome = execute(&mut session_guard, command);
+	drop(session_guard);
+	let executed = outcome.result.is_ok();
+	let mut code = match outcome.result {
+		Ok(edit_result) => write_result(edit_result, params, result),
+		Err(error_text) => {
+			copy_str_out(&error_text, error, error_len);
+			-1
+		}
+	};
+	for action in outcome.actions {
+		if let Err(error_text) = action.run() {
+			copy_str_out(&error_text, error, error_len);
+			code = -1;
+		}
+	}
+	if executed || outcome.committed {
+		crate::editor::notify::notify(session, op as u32);
+	}
+	code
+}
+
 /// Executes one semantic edit. All data crosses as native values/buffers.
 ///
 /// Returns `0` on success, `-1` for an invalid request or domain error, and `-2`
@@ -391,38 +437,9 @@ pub unsafe extern "C" fn quercus_editor_edit(
 		copy_str_out("unknown edit operation", error, error_len);
 		return -1;
 	};
+	let session = unsafe { &*session };
 	let params = unsafe { &*params };
-	let command = match command(op, params) {
-		Ok(command) => command,
-		Err(error_text) => {
-			copy_str_out(&error_text, error, error_len);
-			return -1;
-		}
-	};
-	let mut session_guard = unsafe { &*session }
-		.inner
-		.lock()
-		.unwrap_or_else(|e| e.into_inner());
-	let outcome = execute(&mut session_guard, command);
-	drop(session_guard);
-	let executed = outcome.result.is_ok();
-	let mut code = match outcome.result {
-		Ok(edit_result) => write_result(edit_result, params, result),
-		Err(error_text) => {
-			copy_str_out(&error_text, error, error_len);
-			-1
-		}
-	};
-	for action in outcome.actions {
-		if let Err(error_text) = action.run() {
-			copy_str_out(&error_text, error, error_len);
-			code = -1;
-		}
-	}
-	if executed || outcome.committed {
-		crate::editor::notify::notify(unsafe { &*session }, op as u32);
-	}
-	code
+	run_edit(session, op, params, result, error, error_len)
 }
 
 #[cfg(test)]

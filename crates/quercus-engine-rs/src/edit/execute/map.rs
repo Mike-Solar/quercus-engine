@@ -1,6 +1,5 @@
 //! Mapping from safe command variants to operation-specific ABI slots.
 
-use crate::editor::KeyframeInterpolation;
 use crate::node::NodeId;
 use crate::types::Rational;
 
@@ -437,11 +436,7 @@ impl CommandArgs {
 				self.params.element = element;
 				self.params.rate = time;
 				self.params.node_value = value;
-				self.params.kind = match interpolation {
-					KeyframeInterpolation::Hold => 0,
-					KeyframeInterpolation::Linear => 1,
-					KeyframeInterpolation::Bezier => 2,
-				};
+				self.params.kind = i32::from(interpolation);
 				(self.params.bezier_in_x, self.params.bezier_in_y) = bezier_in;
 				(self.params.bezier_out_x, self.params.bezier_out_y) = bezier_out;
 			}
@@ -533,6 +528,42 @@ impl CommandArgs {
 				self.ids(angles);
 				self.values(offsets);
 				self.name(name);
+			}
+			EditCommand::UpsertClipAudioKeyframe {
+				clip,
+				effect_index,
+				input_id,
+				time,
+				value,
+				interpolation,
+				bezier_in,
+				bezier_out,
+			} => {
+				self.simple(QuercusEditOp::UpsertClipAudioKeyframe, clip);
+				self.params.element = match effect_index {
+					None => -1,
+					Some(index) => i32::try_from(index).unwrap_or(-2),
+				};
+				self.input_id(input_id);
+				self.params.rate = time;
+				self.params.x = value;
+				self.params.kind = i32::from(interpolation);
+				(self.params.bezier_in_x, self.params.bezier_in_y) = bezier_in;
+				(self.params.bezier_out_x, self.params.bezier_out_y) = bezier_out;
+			}
+			EditCommand::RemoveClipAudioKeyframe {
+				clip,
+				effect_index,
+				input_id,
+				time,
+			} => {
+				self.simple(QuercusEditOp::RemoveClipAudioKeyframe, clip);
+				self.params.element = match effect_index {
+					None => -1,
+					Some(index) => i32::try_from(index).unwrap_or(-2),
+				};
+				self.input_id(input_id);
+				self.params.rate = time;
 			}
 		}
 	}

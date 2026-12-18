@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use crate::node::NodeId;
 use crate::types::TimeRange;
 
-use super::{EditorSession, Rational};
+use super::{EditorSession, KeyframeInterpolation, Rational};
 
 /// One clip audio effect-chain entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +199,30 @@ unsafe extern "C" {
 		input_id_len: usize,
 		value: f64,
 	) -> bool;
+	fn quercus_editor_upsert_clip_audio_keyframe(
+		session: *const c_void,
+		clip: u64,
+		effect_index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+		time_num: i64,
+		time_den: i64,
+		value: f64,
+		interpolation: i32,
+		in_x: f64,
+		in_y: f64,
+		out_x: f64,
+		out_y: f64,
+	) -> bool;
+	fn quercus_editor_remove_clip_audio_keyframe(
+		session: *const c_void,
+		clip: u64,
+		effect_index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+		time_num: i64,
+		time_den: i64,
+	) -> bool;
 }
 
 impl EditorSession {
@@ -349,16 +373,17 @@ impl EditorSession {
 	/// The clip is rendered in isolation using its owning sequence's sample rate
 	/// and channel layout (ignoring track mute/solo and master-bus effects;
 	/// standalone clips fall back to the current sequence or 48 kHz stereo).
-	/// Disabled clips and clips with enabled non-linear audio effects
-	/// (`Compressor`, `Limiter`, `Gate`, `Ducking`, or unknown effects) are
-	/// rejected — use [`Self::normalize_loudness`] on the sequence master bus
-	/// instead. When `max_true_peak_dbfs` is `Some(ceiling)`, boost is capped so
-	/// the predicted true peak stays at or below `ceiling`. Returned `gain_db`
-	/// and `linear_gain` report the effective gain actually applied (accounting
-	/// for the clip's `0..=4` gain limit), and `applied` indicates whether an
-	/// undo entry was pushed. Returns `None` for invalid/non-clip or disabled
-	/// nodes, enabled non-linear clip effects, silent or audio-less clips,
-	/// non-finite target/ceiling, `f32` gain underflow, or render failure.
+	/// Disabled clips, clips with animated `audio_gain_keyframes`, and clips with
+	/// enabled non-linear audio effects (`Compressor`, `Limiter`, `Gate`,
+	/// `Ducking`, or unknown effects) are rejected — use
+	/// [`Self::normalize_loudness`] on the sequence master bus instead. When
+	/// `max_true_peak_dbfs` is `Some(ceiling)`, boost is capped so the predicted
+	/// true peak stays at or below `ceiling`. Returned `gain_db` and
+	/// `linear_gain` report the effective gain actually applied (accounting for
+	/// the clip's `0..=4` gain limit), and `applied` indicates whether an undo
+	/// entry was pushed. Returns `None` for invalid/non-clip or disabled nodes,
+	/// animated clip gain, enabled non-linear clip effects, silent or audio-less
+	/// clips, non-finite target/ceiling, `f32` gain underflow, or render failure.
 	pub fn normalize_clip_loudness(
 		&self,
 		clip: NodeId,
@@ -528,6 +553,95 @@ impl EditorSession {
 				input_id.as_ptr(),
 				input_id.len(),
 				value,
+			)
+		}
+	}
+
+	/// Inserts or replaces one audio keyframe on a clip's base gain or built-in
+	/// audio effect parameter, as one undo entry.
+	///
+	/// `effect_index` selects the target: `None` (ABI `-1`) targets base clip
+	/// gain (`input_id = "audio_gain"`, value in `0.0..=4.0`), and `Some(index)`
+	/// targets `clip.audio_effects[index]` (built-in Volume `"volume_in"` with
+	/// value `>= 0.0`, or Pan `"panning_in"` with value in `-1.0..=1.0`).
+	/// `time` is an absolute sequence rational with `den > 0` and `num >= 0`
+	/// (`0/1` and times outside the clip span are accepted so keyframes survive
+	/// trimming). `bezier_in` and `bezier_out` are finite relative Bezier handle
+	/// offsets.
+	///
+	/// Returns `false` when `effect_index` overflows `i32` or the engine rejects
+	/// any parameter, leaving the project, undo stack and observers unchanged.
+	pub fn upsert_clip_audio_keyframe(
+		&self,
+		clip: NodeId,
+		effect_index: Option<usize>,
+		input_id: &str,
+		time: Rational,
+		value: f64,
+		interpolation: KeyframeInterpolation,
+		bezier_in: (f64, f64),
+		bezier_out: (f64, f64),
+	) -> bool {
+		let effect_index = match effect_index {
+			None => -1,
+			Some(index) => match i32::try_from(index) {
+				Ok(index) => index,
+				Err(_) => return false,
+			},
+		};
+		unsafe {
+			quercus_editor_upsert_clip_audio_keyframe(
+				self.ptr,
+				clip.raw(),
+				effect_index,
+				input_id.as_ptr(),
+				input_id.len(),
+				time.num,
+				time.den,
+				value,
+				i32::from(interpolation),
+				bezier_in.0,
+				bezier_in.1,
+				bezier_out.0,
+				bezier_out.1,
+			)
+		}
+	}
+
+	/// Removes one audio keyframe at exact rational `time` from a clip's base
+	/// gain or built-in audio effect parameter, as one undo entry.
+	///
+	/// `effect_index` selects base clip gain (`None`, ABI `-1`) or an entry of
+	/// `clip.audio_effects` (`Some(index)`). Removing the last keyframe of an
+	/// effect parameter prunes its empty track entry, and undo restores the
+	/// complete track including Bezier handles.
+	///
+	/// Returns `false` when `effect_index` overflows `i32`, any argument is
+	/// invalid, or the target track or keyframe time does not exist (no empty
+	/// undo entry is pushed).
+	pub fn remove_clip_audio_keyframe(
+		&self,
+		clip: NodeId,
+		effect_index: Option<usize>,
+		input_id: &str,
+		time: Rational,
+	) -> bool {
+		let effect_index = match effect_index {
+			None => -1,
+			Some(index) => match i32::try_from(index) {
+				Ok(index) => index,
+				Err(_) => return false,
+			},
+		};
+		unsafe {
+			quercus_editor_remove_clip_audio_keyframe(
+				self.ptr,
+				clip.raw(),
+				effect_index,
+				input_id.as_ptr(),
+				input_id.len(),
+				time.num,
+				time.den,
 			)
 		}
 	}

@@ -35,6 +35,62 @@ fn ids(raw: &[u64]) -> Result<Vec<NodeId>, String> {
 	raw.iter().map(|&raw| id(raw)).collect()
 }
 
+/// Wire interpolation discriminant (`0` Hold, `1` Linear, `2` Bezier),
+/// intentionally separate from project-XML serialization codes.
+struct WireInterpolation(keyframe::Interpolation);
+
+impl TryFrom<i32> for WireInterpolation {
+	type Error = String;
+
+	fn try_from(raw: i32) -> Result<Self, Self::Error> {
+		match raw {
+			0 => Ok(Self(keyframe::Interpolation::Hold)),
+			1 => Ok(Self(keyframe::Interpolation::Linear)),
+			2 => Ok(Self(keyframe::Interpolation::Bezier)),
+			_ => Err(format!("invalid keyframe interpolation: {raw}")),
+		}
+	}
+}
+
+/// Decodes the ABI effect-index slot (`-1` = base clip gain, `>= 0` = effect
+/// chain index, `< -1` = invalid).
+fn clip_audio_effect_index(raw: i32) -> Result<Option<usize>, String> {
+	if raw == -1 {
+		Ok(None)
+	} else if raw >= 0 {
+		Ok(Some(raw as usize))
+	} else {
+		Err(format!("audio keyframe: invalid effect index {raw}"))
+	}
+}
+
+/// Validates a wire rational time for clip audio keyframes before converting
+/// to [`quercus_core::Rational`], rejecting non-positive denominators,
+/// negative values, and `i64` fractions that [`quercus_core::Rational`] can
+/// only represent approximately (preventing silent collision with a different
+/// keyframe timestamp).
+fn clip_audio_keyframe_time(raw: WireRational) -> Result<quercus_core::Rational, String> {
+	if raw.den <= 0 {
+		return Err("audio keyframe: time denominator must be > 0".into());
+	}
+	if raw.num < 0 {
+		return Err("audio keyframe: time must be >= 0".into());
+	}
+	let r = raw.native();
+	if r.is_nan()
+		|| r.denominator() <= 0
+		|| r.numerator() < 0
+		|| i128::from(raw.num) * i128::from(r.denominator())
+			!= i128::from(r.numerator()) * i128::from(raw.den)
+	{
+		return Err(format!(
+			"audio keyframe: time {}/{} cannot be represented exactly",
+			raw.num, raw.den
+		));
+	}
+	Ok(r)
+}
+
 /// Converts an operation that creates one node into the common result shape.
 /// The `?` is intentional: failed creation returns no ID and no result object.
 fn primary(value: Result<NodeId, String>) -> Result<EditResult, String> {
@@ -588,12 +644,7 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			bezier_in,
 			bezier_out,
 		} => {
-			let interpolation = match interpolation {
-				0 => keyframe::Interpolation::Hold,
-				1 => keyframe::Interpolation::Linear,
-				2 => keyframe::Interpolation::Bezier,
-				_ => return Err(format!("invalid keyframe interpolation: {interpolation}")),
-			};
+			let interpolation = WireInterpolation::try_from(interpolation)?.0;
 			empty(ops::upsert_keyframe(
 				project,
 				id(node)?,
@@ -705,5 +756,37 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				..EditResult::default()
 			})
 		}
+		EditCommand::UpsertClipAudioKeyframe {
+			clip,
+			effect_index,
+			input_id,
+			time,
+			value,
+			interpolation,
+			bezier_in,
+			bezier_out,
+		} => empty(ops::upsert_clip_audio_keyframe(
+			project,
+			id(clip)?,
+			clip_audio_effect_index(effect_index)?,
+			&input_id,
+			clip_audio_keyframe_time(time)?,
+			value,
+			WireInterpolation::try_from(interpolation)?.0,
+			bezier_in,
+			bezier_out,
+		)),
+		EditCommand::RemoveClipAudioKeyframe {
+			clip,
+			effect_index,
+			input_id,
+			time,
+		} => empty(ops::remove_clip_audio_keyframe(
+			project,
+			id(clip)?,
+			clip_audio_effect_index(effect_index)?,
+			&input_id,
+			clip_audio_keyframe_time(time)?,
+		)),
 	}
 }
