@@ -27,14 +27,44 @@ use super::project::{lock, track_behavior};
 use quercus_node::block::ClipAudioEffect;
 use quercus_node::value::NodeValue;
 
-/// Validate `track` is an audio track and return a clone of its effect chain.
-fn audio_track_effects(graph: &Graph, track: NodeId) -> Result<Vec<ClipAudioEffect>, String> {
+/// Whether `c` is incompatible with well-formed XML 1.0 `.ove` attribute
+/// serialization and lossless round-tripping.
+///
+/// Rejects all Unicode control characters (`U+0000..=U+001F` — including NUL,
+/// XML-1.0-illegal C0 controls, and unescaped attribute-normalizing
+/// `\t`/`\n`/`\r` — plus `U+007F..=U+009F`) and Unicode non-characters
+/// (`U+FDD0..=U+FDEF` and every plane's `0xFFFE`/`0xFFFF`, which XML 1.0
+/// forbids or discourages).
+fn is_xml_incompatible_char(c: char) -> bool {
+	c.is_control() || matches!(c, '\u{FDD0}'..='\u{FDEF}') || (c as u32 & 0xFFFF) >= 0xFFFE
+}
+
+/// Validate an effect type id or parameter input id at the public API boundary.
+///
+/// Rejects XML-incompatible characters before trimming (so control whitespace
+/// such as `\t`, `\n`, and `\r` is never silently accepted), trims surrounding
+/// spaces, and rejects empty ids.
+fn validate_xml_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
+	if raw.chars().any(is_xml_incompatible_char) {
+		return Err(format!(
+			"{label} must not contain XML-incompatible characters"
+		));
+	}
+	let trimmed = raw.trim();
+	if trimmed.is_empty() {
+		return Err(format!("{label} must not be empty"));
+	}
+	Ok(trimmed)
+}
+
+/// Validate `track` is an audio track and borrow its effect chain from `graph`.
+fn audio_track_effects_ref(graph: &Graph, track: NodeId) -> Result<&[ClipAudioEffect], String> {
 	let behavior =
 		track_behavior(graph, track).ok_or_else(|| "the node is not a track".to_string())?;
 	if behavior.kind != TrackType::Audio {
 		return Err("track audio effects are only supported on audio tracks".to_string());
 	}
-	Ok(behavior.audio_effects.clone())
+	Ok(&behavior.audio_effects)
 }
 
 /// Replace only `TrackBehavior::audio_effects` on `track` and mark the project
@@ -62,16 +92,13 @@ fn update_track_audio_effects(
 ) -> Result<(), String> {
 	let (old, new) = {
 		let guard = lock(project);
-		let old = audio_track_effects(&guard.graph, track)?;
-		let mut new = old.clone();
-		if !update(&mut new)? {
+		let current = audio_track_effects_ref(&guard.graph, track)?;
+		let mut new = current.to_vec();
+		if !update(&mut new)? || new == current {
 			return Ok(());
 		}
-		(old, new)
+		(current.to_vec(), new)
 	};
-	if old == new {
-		return Ok(());
-	}
 	let redo_project = project.clone();
 	let undo_project = project.clone();
 	push_command(
@@ -83,7 +110,40 @@ fn update_track_audio_effects(
 	)
 }
 
-/// Read an audio track's current effect chain.
+/// Borrow an audio track's effect chain under the project lock without cloning
+/// the chain.
+///
+/// Read-only callers should prefer this helper (or [`track_audio_effect_count`]
+/// / [`track_audio_effect_param`]) over [`track_audio_effects`] so queries copy
+/// only the requested fields instead of deep-cloning the whole chain.
+///
+/// # Errors
+///
+/// Returns `Err` when `track` is stale, not a track, or not an audio track.
+pub fn with_track_audio_effects<R>(
+	project: &ProjectRef,
+	track: NodeId,
+	f: impl FnOnce(&[ClipAudioEffect]) -> R,
+) -> Result<R, String> {
+	let guard = lock(project);
+	let effects = audio_track_effects_ref(&guard.graph, track)?;
+	Ok(f(effects))
+}
+
+/// Count the entries in an audio track's effect chain without cloning it.
+///
+/// # Errors
+///
+/// Returns `Err` when `track` is stale, not a track, or not an audio track.
+pub fn track_audio_effect_count(project: &ProjectRef, track: NodeId) -> Result<usize, String> {
+	with_track_audio_effects(project, track, <[ClipAudioEffect]>::len)
+}
+
+/// Read an owned snapshot of an audio track's current effect chain.
+///
+/// Prefer [`with_track_audio_effects`], [`track_audio_effect_count`], or
+/// [`track_audio_effect_param`] for read-only queries; reserve full-chain
+/// snapshots for callers that actually require ownership.
 ///
 /// # Errors
 ///
@@ -92,30 +152,29 @@ pub fn track_audio_effects(
 	project: &ProjectRef,
 	track: NodeId,
 ) -> Result<Vec<ClipAudioEffect>, String> {
-	let guard = lock(project);
-	audio_track_effects(&guard.graph, track)
+	with_track_audio_effects(project, track, <[ClipAudioEffect]>::to_vec)
 }
 
-/// Read one static scalar parameter of an audio track effect entry.
+/// Read one static scalar parameter of an audio track effect entry without
+/// cloning the chain.
 ///
 /// Returns `None` when `track` is invalid or not an audio track, `index` is
-/// out of range, `input_id` is empty after trimming, or `input_id` is not
-/// stored on that effect.
+/// out of range, `input_id` is empty or contains XML-incompatible characters,
+/// or `input_id` is not stored on that effect.
 pub fn track_audio_effect_param(
 	project: &ProjectRef,
 	track: NodeId,
 	index: usize,
 	input_id: &str,
 ) -> Option<f64> {
-	let input_id = input_id.trim();
-	if input_id.is_empty() {
-		return None;
-	}
-	track_audio_effects(project, track)
-		.ok()?
-		.get(index)?
-		.param(input_id)
-		.map(NodeValue::to_double)
+	let input_id = validate_xml_id(input_id, "track audio effect input id").ok()?;
+	with_track_audio_effects(project, track, |effects| {
+		effects
+			.get(index)?
+			.param(input_id)
+			.map(NodeValue::to_double)
+	})
+	.ok()?
 }
 
 /// Attach an audio effect to an audio track at `index` (clamped to the chain
@@ -126,15 +185,9 @@ pub fn add_track_audio_effect(
 	type_id: &str,
 	index: usize,
 ) -> Result<(), String> {
-	let type_id = type_id.trim();
-	if type_id.is_empty() {
-		return Err("track audio effect type id must not be empty".into());
-	}
+	let type_id = validate_xml_id(type_id, "track audio effect type id")?;
 	if type_id.len() >= 128 {
 		return Err("track audio effect type id must be shorter than 128 bytes".into());
-	}
-	if type_id.as_bytes().contains(&0) {
-		return Err("track audio effect type id must not contain NUL bytes".into());
 	}
 	let effect = ClipAudioEffect::new(type_id);
 	update_track_audio_effects(project, track, "Add Track Audio Effect", |effects| {
@@ -195,10 +248,7 @@ pub fn set_track_audio_effect_param(
 	input_id: &str,
 	value: f64,
 ) -> Result<(), String> {
-	let input_id = input_id.trim();
-	if input_id.is_empty() {
-		return Err("track audio effect input id must not be empty".into());
-	}
+	let input_id = validate_xml_id(input_id, "track audio effect input id")?;
 	if !value.is_finite() {
 		return Err("track audio effect parameter must be finite".into());
 	}

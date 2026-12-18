@@ -1235,11 +1235,20 @@ mod clip_audio_post_tests {
 		assert!(crate::node::redo());
 		assert!(!session.track_audio_effects(audio_track)[0].enabled);
 
-		// Invalid inputs return false without panicking.
+		// Invalid inputs (including XML-incompatible control / non-characters)
+		// return false without panicking or mutating the chain.
 		assert!(!session.add_track_audio_effect(audio_track, "", 0));
+		assert!(!session.add_track_audio_effect(audio_track, "bad\x01type", 0));
+		assert!(!session.add_track_audio_effect(audio_track, "bad\ntype", 0));
+		assert!(!session.add_track_audio_effect(audio_track, "bad\u{FFFF}type", 0));
 		assert!(!session.remove_track_audio_effect(audio_track, 9));
 		assert!(!session.set_track_audio_effect_enabled(audio_track, 9, false));
 		assert!(!session.set_track_audio_effect_param(audio_track, 9, "volume_in", 1.0));
 		assert!(!session.set_track_audio_effect_param(audio_track, 0, "volume_in", f64::NAN));
+		assert!(!session.set_track_audio_effect_param(audio_track, 0, "bad\0param", 1.0));
+		assert!(!session.set_track_audio_effect_param(audio_track, 0, "bad\x0Bparam", 1.0));
+		assert!(!session.set_track_audio_effect_param(audio_track, 0, "bad\tparam", 1.0));
+		assert!(!session.set_track_audio_effect_param(audio_track, 0, "bad\u{FFFE}param", 1.0));
+		assert_eq!(session.track_audio_effects(audio_track).len(), 2);
 	}
 }

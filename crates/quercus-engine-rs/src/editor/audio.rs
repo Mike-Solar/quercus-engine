@@ -613,7 +613,9 @@ impl EditorSession {
 	/// to the chain length) as one undo entry.
 	///
 	/// Returns `false` when `index` does not fit in `i32`, `track` is not an
-	/// audio track, or `type_id` is empty.
+	/// audio track, or `type_id` is empty, `>= 128` bytes, or contains
+	/// XML-incompatible characters (control characters or Unicode
+	/// non-characters).
 	pub fn add_track_audio_effect(&self, track: NodeId, type_id: &str, index: usize) -> bool {
 		let Ok(index) = i32::try_from(index) else {
 			return false;
@@ -662,8 +664,9 @@ impl EditorSession {
 	/// no undo entry and returns `true`.
 	///
 	/// Returns `false` when `index` does not fit in `i32`, `track` is not an
-	/// audio track, `index` is out of range, `input_id` is empty, or `value`
-	/// is not finite.
+	/// audio track, `index` is out of range, `input_id` is empty or contains
+	/// XML-incompatible characters (control characters or Unicode
+	/// non-characters), or `value` is not finite.
 	pub fn set_track_audio_effect_param(
 		&self,
 		track: NodeId,

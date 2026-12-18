@@ -558,6 +558,182 @@ pub(crate) fn track_audio_effects_crud_undo_redo_noop_and_validation() {
 }
 
 #[test]
+pub(crate) fn track_audio_effects_borrowed_queries_and_xml_char_validation() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+
+	let (project, seq, audio_track) = project_with_track(TrackType::Audio);
+	let video_idx = add_track(&project, seq, TrackType::Video).expect("add video track");
+	let video_track = {
+		let g = lock(&project);
+		track_ids(&g.graph, seq, TrackType::Video)[video_idx]
+	};
+
+	// Borrowed count & closure queries reject invalid / non-audio tracks.
+	assert_eq!(track_audio_effect_count(&project, audio_track).unwrap(), 0);
+	assert!(track_audio_effect_count(&project, video_track).is_err());
+	assert!(track_audio_effect_count(&project, NodeId::INVALID).is_err());
+	assert!(with_track_audio_effects(&project, video_track, |e| e.len()).is_err());
+	assert!(with_track_audio_effects(&project, NodeId::INVALID, |e| e.len()).is_err());
+
+	// Populate a multi-effect chain with multiple parameters.
+	add_track_audio_effect(&project, audio_track, VOLUME_AUDIO_EFFECT, 0).unwrap();
+	set_track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT, 0.6).unwrap();
+	add_track_audio_effect(
+		&project,
+		audio_track,
+		quercus_node::block::AUDIO_EFFECT_EQ_TYPE_ID,
+		1,
+	)
+	.unwrap();
+	set_track_audio_effect_param(
+		&project,
+		audio_track,
+		1,
+		quercus_node::block::AUDIO_EQ_LOW_GAIN_INPUT,
+		2.5,
+	)
+	.unwrap();
+	set_track_audio_effect_param(
+		&project,
+		audio_track,
+		1,
+		quercus_node::block::AUDIO_EQ_HIGH_GAIN_INPUT,
+		-1.5,
+	)
+	.unwrap();
+	set_track_audio_effect_enabled(&project, audio_track, 1, false).unwrap();
+
+	assert_eq!(track_audio_effect_count(&project, audio_track).unwrap(), 2);
+
+	// Verify `with_track_audio_effects` borrows the in-place slice directly
+	// without cloning the vector or owned strings.
+	let (expected_slice_ptr, expected_type_ptr, expected_param_key_ptr) = {
+		let g = lock(&project);
+		let effects = &track_behavior(&g.graph, audio_track).unwrap().audio_effects;
+		(
+			effects.as_ptr() as usize,
+			effects[0].type_id.as_ptr() as usize,
+			effects[1].params[0].0.as_ptr() as usize,
+		)
+	};
+	let (borrowed_slice_ptr, borrowed_type_ptr, borrowed_param_key_ptr, summary) =
+		with_track_audio_effects(&project, audio_track, |effects| {
+			(
+				effects.as_ptr() as usize,
+				effects[0].type_id.as_ptr() as usize,
+				effects[1].params[0].0.as_ptr() as usize,
+				(
+					effects.len(),
+					effects[0].enabled,
+					effects[1].enabled,
+					effects[1].params.len(),
+				),
+			)
+		})
+		.unwrap();
+	assert_eq!(borrowed_slice_ptr, expected_slice_ptr);
+	assert_eq!(borrowed_type_ptr, expected_type_ptr);
+	assert_eq!(borrowed_param_key_ptr, expected_param_key_ptr);
+	assert_eq!(summary, (2, true, false, 2));
+
+	// Borrowed single-param lookups return exact values and None for invalid inputs.
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 0, VOLUME_AUDIO_EFFECT_INPUT),
+		Some(0.6)
+	);
+	assert_eq!(
+		track_audio_effect_param(
+			&project,
+			audio_track,
+			1,
+			quercus_node::block::AUDIO_EQ_LOW_GAIN_INPUT,
+		),
+		Some(2.5)
+	);
+	assert_eq!(
+		track_audio_effect_param(
+			&project,
+			audio_track,
+			1,
+			quercus_node::block::AUDIO_EQ_HIGH_GAIN_INPUT,
+		),
+		Some(-1.5)
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, audio_track, 2, "volume_in"),
+		None
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, video_track, 0, "volume_in"),
+		None
+	);
+	assert_eq!(
+		track_audio_effect_param(&project, NodeId::INVALID, 0, "volume_in"),
+		None
+	);
+
+	// Reject XML-incompatible characters in both type_id and input_id at the
+	// public command boundary without mutating state, pushing undo, or dirtying
+	// a clean project.
+	{
+		let mut g = lock(&project);
+		g.modified = false;
+	}
+	let undo_before = quercus_undo::global::count().unwrap();
+	let invalid_xml_ids = [
+		"bad\0id",
+		"bad\x01id",
+		"bad\x08id",
+		"bad\x0Bid",
+		"bad\x0Cid",
+		"bad\x1Fid",
+		"bad\tid",
+		"bad\nid",
+		"bad\rid",
+		"volume_in\n",
+		"\tvolume_in",
+		"bad\x7Fid",
+		"bad\u{0085}id",
+		"bad\u{FDD0}id",
+		"bad\u{FFFE}id",
+		"bad\u{FFFF}id",
+		"bad\u{10FFFF}id",
+	];
+	for bad_id in invalid_xml_ids {
+		assert!(
+			add_track_audio_effect(&project, audio_track, bad_id, 0).is_err(),
+			"type_id {bad_id:?} must be rejected"
+		);
+		assert!(
+			set_track_audio_effect_param(&project, audio_track, 0, bad_id, 0.5).is_err(),
+			"input_id {bad_id:?} must be rejected"
+		);
+		assert_eq!(
+			track_audio_effect_param(&project, audio_track, 0, bad_id),
+			None,
+			"param lookup {bad_id:?} must return None"
+		);
+	}
+	assert_eq!(track_audio_effect_count(&project, audio_track).unwrap(), 2);
+	assert_eq!(quercus_undo::global::count().unwrap(), undo_before);
+	assert!(
+		!lock(&project).modified,
+		"rejected XML-incompatible ids must not mark a clean project modified"
+	);
+
+	// Saved `.ove` XML from valid track effects parses cleanly without errors.
+	let xml = {
+		let g = lock(&project);
+		quercus_node::serializer::save(&g).expect("serialize project with track audio effects")
+	};
+	let reader = quercus_core::xmlutils::XmlReader::new(&xml).expect("xml reader");
+	assert!(!reader.has_error().unwrap());
+
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
 pub(crate) fn track_audio_effects_survive_track_remove_undo_redo_and_preserve_clean_modified() {
 	let _g = test_lock();
 	quercus_undo::global::clear().unwrap();
