@@ -189,6 +189,52 @@ pub(crate) fn montage_resolves_the_angle_at_the_requested_time() {
 	assert!(before.is_empty(), "angle B has not started at 0.25 s");
 }
 
+#[test]
+fn text_preview_preserves_nested_multicam_and_respects_track_mute() {
+	use crate::preview_video::montage::requires_graph_mode;
+
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Mixed preview");
+	let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/demo.mp4");
+	let angle = import_footage(&project, &path).expect("import demo");
+	let built = create_multicam_sequence(&project, host, &[angle], &[0.0], "Nested").unwrap();
+	let time = Rational::new(1, 4);
+	let needs_graph = || requires_graph_mode(&lock(&project), host, time);
+	assert!(!needs_graph(), "multicam alone stays in montage mode");
+
+	let track = clip_track(&lock(&project).graph, built.host_clip).unwrap();
+	let index = add_track(&project, host, TrackType::Video).unwrap();
+	let text = create_text_footage_node(&project).unwrap();
+	let title = place_text_clip(&project, host, text, index, 0, 60).unwrap();
+	assert!(needs_graph());
+	set_blocks_enabled(&project, &[title], false).unwrap();
+	assert!(!needs_graph());
+	set_blocks_enabled(&project, &[title], true).unwrap();
+	let render = || {
+		quercus_render::eval::render_graph_frame(
+			&project,
+			host,
+			time,
+			(64, 36),
+			quercus_core::PixelFormat::F32,
+		)
+		.unwrap()
+		.to_frame()
+		.unwrap()
+	};
+	let mixed = render();
+	set_track_muted(&project, track, true).unwrap();
+	assert!(needs_graph());
+	let title_only = render();
+	assert!(
+		mixed.data != title_only.data,
+		"the selected angle should only contribute while unmuted"
+	);
+	quercus_undo::global::clear().unwrap();
+}
+
 /// Invalid wizard inputs are rejected before any graph mutation.
 #[test]
 pub(crate) fn wizard_rejects_invalid_inputs() {

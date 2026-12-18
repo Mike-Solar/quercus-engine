@@ -48,12 +48,13 @@ pub fn move_clip_with_links(
 	// only its in point follows the shared delta). A linked clip that is
 	// off any track (e.g. ripple-removed) is left in place instead of
 	// failing the whole move.
-	let mut linked_ins: Vec<(NodeId, i64)> = Vec::new();
+	let mut linked_ins: Vec<(NodeId, i64, NodeId)> = Vec::new();
+	let mut seen = std::collections::HashSet::new();
 	for &other in linked {
-		if other == clip {
+		if other == clip || !seen.insert(other) {
 			continue;
 		}
-		let other_in_ts = {
+		let (other_in_ts, track) = {
 			let g = lock(p);
 			let Some(track) = clip_track(&g.graph, other) else {
 				continue;
@@ -66,28 +67,49 @@ pub fn move_clip_with_links(
 				.ok_or_else(|| "a linked clip's sequence has no valid frame rate".to_string())?;
 			let (in_r, _, _) = clip_range(&g.graph, other)
 				.ok_or_else(|| "a linked node is not a clip".to_string())?;
-			rational_to_ts(in_r, tb)
+			(rational_to_ts(in_r, tb), track)
 		};
-		linked_ins.push((other, other_in_ts));
+		linked_ins.push((other, other_in_ts, track));
 	}
 	// Group-aware clamp: the shared delta may not push ANY clip of the
 	// group below frame 0 (per-clip clamping would silently de-sync the
 	// group).
 	let min_in = linked_ins
 		.iter()
-		.map(|(_, ts)| *ts)
+		.map(|(_, ts, _)| *ts)
 		.fold(old_in_ts, i64::min);
 	let delta = (new_in_ts - old_in_ts).max(-min_in);
 	let new_in_ts = old_in_ts + delta;
 
-	let mut commands = Vec::new();
-	match dest_track {
-		Some(track) => commands.extend(move_clip_to_track_commands(p, clip, track, new_in_ts)?),
-		None => commands.push(move_clip_command(p, clip, new_in_ts)?),
+	let dragged_track = match dest_track {
+		Some(track) => track,
+		None => {
+			let g = lock(p);
+			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?
+		}
+	};
+	// Destructive placement must never see another moving clip at its old
+	// position. Detach the whole group first, then re-home and place it.
+	// The reverse undo order consequently restores every original slot.
+	let mut gaps = Vec::new();
+	let mut rehomes = Vec::new();
+	let mut places = Vec::new();
+	let moves = std::iter::once((clip, dragged_track, new_in_ts)).chain(
+		linked_ins
+			.into_iter()
+			.map(|(other, other_in_ts, track)| (other, track, other_in_ts + delta)),
+	);
+	for (node, track, in_ts) in moves {
+		let mut commands = move_clip_to_track_commands(p, node, track, in_ts)?.into_iter();
+		gaps.push(commands.next().expect("move gap command"));
+		rehomes.push(commands.next().expect("move re-home command"));
+		places.push(commands.next().expect("move place command"));
 	}
-	for (other, other_in_ts) in linked_ins {
-		commands.push(move_clip_command(p, other, other_in_ts + delta)?);
-	}
+	let commands = gaps
+		.into_iter()
+		.chain(rehomes)
+		.chain(places)
+		.collect::<Vec<_>>();
 	push_multi(commands, "Move Clip")
 }
 

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 62 POD structs, 15 enums, 758 functions. */
+/* 62 POD structs, 15 enums, 761 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1481,6 +1481,9 @@ bool quercus_render_textengine_add_font_data(const uint8_t* bytes, size_t len);
 bool quercus_render_textengine_add_font_dir(const uint8_t* path, size_t path_len);
 int32_t quercus_render_textengine_font_family_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_render_textengine_font_family_count(void);
+int32_t quercus_render_textengine_font_option_count(void);
+int32_t quercus_render_textengine_font_option_display_at(int32_t index, uint8_t* buf, size_t buf_len);
+int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* buf, size_t buf_len);
 void quercus_render_textengine_install(void);
 uint64_t quercus_sequence_create(const void* project, const uint8_t* name, size_t name_len);
 Rational quercus_sequence_frame_rate(const void* project, uint64_t id);
