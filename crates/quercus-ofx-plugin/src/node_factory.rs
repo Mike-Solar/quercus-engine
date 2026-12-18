@@ -1201,6 +1201,19 @@ fn build_core(inst: &Instance) -> NodeCore {
 		}
 	}
 
+	if matches!(
+		inst.plugin
+			.descriptor
+			.props
+			.get("OfxImageEffectPropSupportsMultiResolution", 0),
+		Some(crate::property::Value::Int(0))
+	) {
+		if let Some(input) = core.get_input_mut(quercus_node::node::ENABLED_INPUT) {
+			input
+				.properties
+				.push(("ofx_native_raster".into(), NodeValue::Boolean(true)));
+		}
+	}
 	core
 }
 
@@ -1645,6 +1658,7 @@ fn execute_plugin_job(
 	}
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
+	let _scale = crate::render_driver::GraphScale::enter(&job);
 	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
 	let half = inst

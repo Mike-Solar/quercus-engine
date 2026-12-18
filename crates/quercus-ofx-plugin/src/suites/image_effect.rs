@@ -458,7 +458,7 @@ unsafe extern "C" fn clip_get_image(
 		let render_ctx = crate::suites::render_ctx();
 		let scale = render_ctx
 			.map(|ctx| ctx.scale)
-			.unwrap_or(RenderScale { x: 1.0, y: 1.0 });
+			.unwrap_or_else(crate::render_driver::graph_scale);
 		let image = c
 			.fetch_image(crate::suites::seconds(time), scale, region)
 			.map_err(|_| status::FAILED)?;

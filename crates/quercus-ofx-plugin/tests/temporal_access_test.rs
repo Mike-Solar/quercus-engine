@@ -279,6 +279,7 @@ fn retimer_maps_fractional_offsets_and_reverse_keys_in_project_frames() {
 		job.metadata.sources.insert(
 			"Source".into(),
 			eval::SourceMetadata {
+				pixel_aspect: None,
 				frame_rate: 48.,
 				duration_seconds: 3.,
 				channels: 4,

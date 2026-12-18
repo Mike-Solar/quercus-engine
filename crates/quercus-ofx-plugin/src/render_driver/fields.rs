@@ -119,7 +119,7 @@ pub(super) fn render(
 	} else {
 		&[LOWER, UPPER]
 	};
-	let scale = RenderScale { x: 1., y: 1. };
+	let scale = super::graph_scale();
 	let mut woven = Image::allocate(depth, components, full);
 	let stride = woven.row_bytes();
 	for (i, field) in passes.iter().enumerate() {
@@ -214,7 +214,7 @@ pub(crate) fn extract(
 		let start = (2 * index + parity) * stride;
 		row.copy_from_slice(&img.data[start..start + stride]);
 	}
-	result.set_geometry(par, RenderScale { x: 1., y: 1. }, bounds);
+	result.set_geometry(par, super::graph_scale(), bounds);
 	result.props.set_one(IMAGE, text(field));
 	Ok(result)
 }

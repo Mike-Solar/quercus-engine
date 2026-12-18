@@ -1911,6 +1911,7 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	render.metadata.sources.insert(
 		"Source".into(),
 		quercus_render::eval::SourceMetadata {
+			pixel_aspect: None,
 			frame_rate: 25.0,
 			duration_seconds: 5.0,
 			pixel_format: 0,
@@ -2517,4 +2518,66 @@ fn fields_plan_both_samples_and_report_matching_sequence() {
 	frame.params.interlacing = 2;
 	j.dst = Texture::wrap_frame(frame);
 	assert!(render_frame(&inst, &j).is_err());
+}
+
+#[test]
+fn cuda_output_uses_ticket_scale() {
+	let _environment = install_cuda_test_environment();
+	let inst = make_instance(vec![], vec![], &["Source", "Output"], vec![]);
+	let (output, _) = super::prepare_cuda_output(
+		crate::instance::RenderScale { x: 0.5, y: 0.25 },
+		&inst,
+		crate::image::BitDepth::Float,
+		crate::image::Components::Rgba,
+		crate::instance::OfxRectD {
+			x1: 0.,
+			y1: 0.,
+			x2: 2.,
+			y2: 2.,
+		},
+		false,
+	)
+	.unwrap();
+	for (index, expected) in [0.5, 0.25].into_iter().enumerate() {
+		assert!(
+			matches!(output.props.get(crate::host::PROP_RENDER_SCALE,index),Some(Value::Double(x)) if x==expected)
+		);
+	}
+}
+
+#[test]
+fn chained_input_uses_effect_output_par_and_scaled_identity() {
+	let inst = make_instance(
+		vec![],
+		vec![
+			("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1)),
+			("test.identity_clip", Value::String(cs("Source"))),
+			("test.identity_time", Value::Double(0.)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.5)));
+	j.project.width = 5.;
+	j.project.height = 4.;
+	j.project.pixel_aspect_ratio = 1.25;
+	j.project.render_size = Some((2, 2));
+	j.metadata.sources.insert(
+		"Source".into(),
+		quercus_render::eval::SourceMetadata {
+			pixel_aspect: Some(1.),
+			frame_rate: 25.,
+			duration_seconds: 1.,
+			pixel_format: 0,
+			channels: 4,
+		},
+	);
+	let _scale = super::GraphScale::enter(&j);
+	super::prepare_clips(&inst, &j);
+	assert_eq!(inst.clips[0].pixel_aspect(), 1.);
+	j.metadata.project_inputs.push("Source".into());
+	super::prepare_clips(&inst, &j);
+	assert_eq!(inst.clips[0].pixel_aspect(), 1.25);
+	let (out, _) = render_frame(&inst, &j).unwrap();
+	assert_eq!(first_pixel(&out), [0.5; 4]);
 }

@@ -2445,6 +2445,48 @@ fn render_selected_tracks(
 	})
 }
 
+fn needs_native_raster(graph: &quercus_node::graph::Graph, steps: &[TrackRenderStep]) -> bool {
+	use quercus_node::node::ENABLED_INPUT;
+	let mut seen = std::collections::HashSet::new();
+	let mut pending = Vec::new();
+	for step in steps {
+		match step {
+			TrackRenderStep::Clips(ids) => pending.extend(ids.iter().copied()),
+			TrackRenderStep::Transition {
+				out_block,
+				in_block,
+				block,
+				..
+			} => {
+				pending.push(*block);
+				pending.extend(*out_block);
+				pending.extend(*in_block);
+			}
+			TrackRenderStep::Adjustment { block, .. } => pending.push(*block),
+		}
+	}
+	while let Some(id) = pending.pop() {
+		if !seen.insert(id) {
+			continue;
+		}
+		let Some(entry) = graph.get(id) else {
+			continue;
+		};
+		if entry.core.get_input(ENABLED_INPUT).is_some_and(|i| {
+			i.properties
+				.iter()
+				.any(|(key, _)| key == "ofx_native_raster")
+		}) && matches!(
+			entry.core.standard_value(ENABLED_INPUT, -1),
+			NodeValue::Boolean(true)
+		) {
+			return true;
+		}
+		pending.extend(graph.input_connections(id).into_iter().map(|(id, _, _)| id));
+	}
+	false
+}
+
 fn render_graph_stack(
 	graph: &quercus_node::graph::Graph,
 	time: Rational,
@@ -2638,6 +2680,34 @@ fn render_graph_stack(
 
 	let mut traverser = quercus_node::traverser::Traverser::new();
 	let mut hooks = RenderEvalHooks::new();
+	if let Some(native) = sequence_size.filter(|n| *n != size && needs_native_raster(graph, &steps))
+	{
+		let src = render_graph_stack(graph, time, native, stack)?.to_frame()?;
+		let stride = src.linesize_bytes();
+		if src.format != PixelFormat::F32
+			|| src.channels != 4
+			|| (src.width, src.height) != native
+			|| stride > i32::MAX as usize
+			|| stride
+				.checked_mul(src.height as usize)
+				.is_none_or(|n| n > src.data.len())
+		{
+			return Err(Error::Invalid);
+		}
+		let mut dst = generate_frame(time, size, PixelFormat::F32)?;
+		let dst_stride = dst.linesize_bytes() as i32;
+		scale_rgba_f32(
+			src.data.as_ptr(),
+			stride as i32,
+			src.width,
+			src.height,
+			&mut dst.data,
+			dst_stride,
+			size.0,
+			size.1,
+		);
+		return Ok(Texture::wrap_frame(dst));
+	}
 	hooks.project = project_metadata;
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
@@ -3865,7 +3935,10 @@ fn apply_effect_with_source(
 		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
-		project: effect.project,
+		project: ProjectMetadata {
+			render_size: Some(src.size()),
+			..effect.project
+		},
 	};
 	let mut temporal_inputs = Vec::new();
 	if let Some(sample) = source {

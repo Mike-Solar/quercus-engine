@@ -552,11 +552,16 @@ impl ClipInstance {
 			)));
 		}
 		let par = self.pixel_aspect();
+		let graph = crate::render_driver::graph_scale();
+		let sampling = RenderScale {
+			x: scale.x / graph.x,
+			y: scale.y / graph.y,
+		};
 		if region.is_some_and(|r| {
 			r.x2 <= 0.
 				|| r.y2 <= 0.
-				|| r.x1 >= frame.width as f64 * par
-				|| r.y1 >= frame.height as f64
+				|| r.x1 * graph.x >= frame.width as f64 * par
+				|| r.y1 * graph.y >= frame.height as f64
 		}) {
 			return Err(Error::NotFound);
 		}
@@ -567,8 +572,8 @@ impl ClipInstance {
 		let rod = OfxRectD {
 			x1: 0.,
 			y1: 0.,
-			x2: (width as f64 * scale.x).ceil(),
-			y2: (height as f64 * scale.y).ceil(),
+			x2: (width as f64 * sampling.x).ceil(),
+			y2: (height as f64 * sampling.y).ceil(),
 		};
 		// OFX requests are canonical. Enclose fractional edges in pixel space.
 		let bounds = region
@@ -621,7 +626,8 @@ impl ClipInstance {
 		let mut scrubbed = false;
 		// Sample pixel centres on the full-frame grid so tiles share their phase.
 		for y in 0..h {
-			let sy = (((bounds.y1 + y as f64 + 0.5) / scale.y) as usize).min(height as usize - 1);
+			let sy =
+				(((bounds.y1 + y as f64 + 0.5) / sampling.y) as usize).min(height as usize - 1);
 			let s = if fielded {
 				height as usize - 1 - sy
 			} else {
@@ -629,7 +635,7 @@ impl ClipInstance {
 			} * row;
 			for x in 0..w {
 				let sx =
-					(((bounds.x1 + x as f64 + 0.5) / scale.x) as usize).min(width as usize - 1);
+					(((bounds.x1 + x as f64 + 0.5) / sampling.x) as usize).min(width as usize - 1);
 				for channel in 0..channels {
 					let d = ((y * w + x) * channels + channel) * 4;
 					let c = if channels == 1 && source_channels == 4 {

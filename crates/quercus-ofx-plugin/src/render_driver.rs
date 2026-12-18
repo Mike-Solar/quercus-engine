@@ -444,7 +444,7 @@ pub(crate) fn frames_needed_for_job(
 			.find(|(name, t)| name == &clip.name && usable(t))
 			.map(|(_, t)| t);
 		clip.apply_metadata(metadata, input, time, rate);
-		prepare_aspect(clip, input, project, metadata);
+		prepare_aspect(inst, clip, input, project, metadata);
 		fields::set_order(clip, input.map_or(0, fields::order));
 		if clip.name != "Output" {
 			clip.props.set_one(
@@ -476,12 +476,20 @@ pub(crate) fn frames_needed_for_job(
 	.collect())
 }
 fn prepare_aspect(
+	inst: &Instance,
 	clip: &crate::clip::ClipInstance,
 	texture: Option<&Texture>,
 	project: quercus_render::eval::ProjectMetadata,
 	metadata: &quercus_render::eval::ClipMetadata,
 ) {
 	let par = match texture {
+		_ if metadata
+			.project_inputs
+			.iter()
+			.any(|name| name == &clip.name) =>
+		{
+			project.sanitized().pixel_aspect_ratio
+		}
 		Some(Texture::Cpu(frame))
 			if clip.name != "Output"
 				&& frame.params.pixel_aspect_num > 0
@@ -498,6 +506,24 @@ fn prepare_aspect(
 				.mask_aspects
 				.get(&clip.name)
 				.copied()
+				.or_else(|| {
+					metadata
+						.sources
+						.get(&clip.name)
+						.filter(|_| !metadata.project_inputs.contains(&clip.name))?
+						.pixel_aspect
+						.filter(|p| p.is_finite() && *p > 0.)
+				})
+				.filter(|_| {
+					metadata.mask_aspects.contains_key(&clip.name)
+						|| matches!(
+							inst.plugin
+								.descriptor
+								.props
+								.get("OfxImageEffectPropSupportsMultipleClipPARs", 0),
+							Some(crate::property::Value::Int(1))
+						)
+				})
 				.unwrap_or(par),
 		),
 	);
@@ -519,7 +545,7 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 			input.as_ref()
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
-		prepare_aspect(clip, texture, job.project, &job.metadata);
+		prepare_aspect(inst, clip, texture, job.project, &job.metadata);
 		fields::set_order(
 			clip,
 			if clip.name == "Output" {
@@ -542,11 +568,42 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	}
 }
 
+thread_local! {
+ static GRAPH_SCALE: std::cell::Cell<Option<RenderScale>> = const {std::cell::Cell::new(None)};
+}
+/// A graph job receives inputs already sampled at the ticket resolution.
+/// Direct region requests instead supply native inputs.
+pub(crate) struct GraphScale(Option<RenderScale>);
+impl GraphScale {
+	pub(crate) fn inherit(scale: RenderScale) -> Self {
+		Self(GRAPH_SCALE.replace(Some(scale)))
+	}
+	pub(crate) fn enter(job: &RenderJob) -> Self {
+		let p = job.project.sanitized();
+		let scale = p
+			.render_size
+			.filter(|size| *size == job.dst.size())
+			.map(|(w, h)| RenderScale {
+				x: w as f64 / (p.width / p.pixel_aspect_ratio).round(),
+				y: h as f64 / p.height,
+			})
+			.filter(|s| s.x > 0. && s.y > 0. && s.x <= 1. && s.y <= 1.);
+		Self(GRAPH_SCALE.replace(scale))
+	}
+}
+impl Drop for GraphScale {
+	fn drop(&mut self) {
+		GRAPH_SCALE.set(self.0);
+	}
+}
+pub(crate) fn graph_scale() -> RenderScale {
+	GRAPH_SCALE.get().unwrap_or(RenderScale { x: 1., y: 1. })
+}
 pub(crate) fn render_frame_locked(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
-	render_request_locked(inst, job, RenderScale { x: 1., y: 1. }, None)
+	render_request_locked(inst, job, graph_scale(), None)
 }
 
 /// Render a CPU proxy or tile. The destination is the full scaled raster.
@@ -620,7 +677,8 @@ fn render_pixels_locked(
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	fields::validate(job)?;
 	let fielded = fields::job_order(job) != 0;
-	let spatial = window.is_some() || scale.x != 1. || scale.y != 1.;
+	let spatial =
+		window.is_some() || (GRAPH_SCALE.get().is_none() && (scale.x != 1. || scale.y != 1.));
 	use crate::error::Error;
 
 	// Cancel check must precede any plugin call (entry points are unloaded after shutdown).
@@ -933,8 +991,8 @@ fn render_pixels_locked(
 				OfxRectD {
 					x1: 0.,
 					y1: 0.,
-					x2: iw as f64 * clip.pixel_aspect(),
-					y2: ih as f64,
+					x2: iw as f64 * clip.pixel_aspect() / graph_scale().x,
+					y2: ih as f64 / graph_scale().y,
 				},
 				job.time,
 			);
@@ -973,6 +1031,7 @@ fn render_pixels_locked(
 	let mut cuda_error = None;
 	if cuda_requested {
 		match prepare_cuda_output(
+			scale,
 			inst,
 			depth,
 			components,
@@ -988,7 +1047,7 @@ fn render_pixels_locked(
 				let raw_stream = stream.as_ref().map(|stream| stream.raw());
 				let render_result = inst.render_cuda_locked(
 					job.time,
-					RenderScale { x: 1.0, y: 1.0 },
+					scale,
 					render_window,
 					output.clone(),
 					raw_stream,
@@ -1073,15 +1132,7 @@ fn render_pixels_locked(
 			// unavailable, fall back to the old GL read-back path below.
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			{
-				match try_render_gl_zerocopy(
-					inst,
-					job,
-					RenderScale { x: 1.0, y: 1.0 },
-					render_window,
-					w,
-					h,
-					&dst_params,
-				) {
+				match try_render_gl_zerocopy(inst, job, scale, render_window, w, h, &dst_params) {
 					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
 					Ok(false) => {}
 					Err(err) => {
@@ -1098,15 +1149,7 @@ fn render_pixels_locked(
 			// render returns, glReadPixels read-back assembles the frame (GL branch of
 			// pluginrenderer.cpp:1784-1834 + this implementation's read-back assembly). GL failure
 			// falls back to CPU (matching existing failure semantics; final failure is still propagated).
-			match render_gl_frame(
-				inst,
-				job,
-				RenderScale { x: 1.0, y: 1.0 },
-				render_window,
-				w,
-				h,
-				&dst_params,
-			) {
+			match render_gl_frame(inst, job, scale, render_window, w, h, &dst_params) {
 				Ok(image) => write_output_frame(&mut dst, &image)?,
 				Err(gl_err) => {
 					if inst.ordered_sequence() {
@@ -1326,6 +1369,7 @@ fn render_cpu_frame(
 }
 
 fn prepare_cuda_output(
+	scale: RenderScale,
 	inst: &Instance,
 	depth: crate::image::BitDepth,
 	components: crate::image::Components,
@@ -1350,6 +1394,13 @@ fn prepare_cuda_output(
 	let output = Arc::new(crate::image::CudaImage::allocate(
 		depth, components, bounds, raw_stream,
 	)?);
+	output.props.define(
+		crate::host::PROP_RENDER_SCALE,
+		vec![
+			crate::property::Value::Double(scale.x),
+			crate::property::Value::Double(scale.y),
+		],
+	);
 	if let Some(clip) = inst.clips.iter().find(|c| c.name == "Output") {
 		output.props.set_one(
 			"OfxImagePropPixelAspectRatio",
@@ -1820,7 +1871,7 @@ fn pick_input(clip_name: &str, job: &RenderJob) -> Option<Texture> {
 /// isIdentity fast path: copy the input clip referenced by `clip_name` at
 /// time `t` straight into the output texture, skipping plugin rendering.
 ///
-/// The image is fetched at a 1:1 render scale and then written into `dst`
+/// The image is fetched at the graph render scale and then written into `dst`
 /// through [`write_output_frame`] (a CPU copy; the destination frame must be
 /// F32).
 ///
@@ -1849,7 +1900,7 @@ fn passthrough(
 		.iter()
 		.find(|c| c.name == clip_name)
 		.ok_or_else(|| Error::Failed(format!("isIdentity references unknown clip {clip_name}")))?;
-	let image = clip.fetch_with_depth(t, RenderScale { x: 1.0, y: 1.0 }, None, false)?;
+	let image = clip.fetch_with_depth(t, graph_scale(), None, false)?;
 	write_output_frame(dst, &image)
 }
 

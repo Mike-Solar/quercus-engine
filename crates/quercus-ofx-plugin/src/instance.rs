@@ -2029,9 +2029,10 @@ impl Instance {
 			],
 		);
 		in_args.set_one(PROP_FRAME_STEP, Value::Double(1.0));
+		let scale = crate::render_driver::graph_scale();
 		in_args.define(
 			PROP_RENDER_SCALE,
-			vec![Value::Double(1.0), Value::Double(1.0)],
+			vec![Value::Double(scale.x), Value::Double(scale.y)],
 		);
 		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
 		Self::set_render_mode_args(&in_args, mode, cuda_stream);

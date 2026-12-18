@@ -113,6 +113,7 @@ unsafe extern "C" fn multi_thread(
 		let arg = thread_arg as usize;
 		let render_ctx = crate::suites::render_ctx();
 		let rate = super::frame_time(1.);
+		let scale = crate::render_driver::graph_scale();
 		let current_output = crate::suites::current_output();
 		#[cfg(test)]
 		let cuda_test_factory = crate::host::test_factory();
@@ -125,6 +126,7 @@ unsafe extern "C" fn multi_thread(
 				let cuda_test_factory = cuda_test_factory;
 				scope.spawn(move || {
 					let _clock = super::FrameClock::enter(rate).expect("valid parent clock");
+					let _scale = crate::render_driver::GraphScale::inherit(scale);
 					THREAD_INDEX.with(|t| t.set(Some(i)));
 					#[cfg(test)]
 					let _cuda_test_factory = match cuda_test_factory {

@@ -398,7 +398,7 @@ unsafe extern "C" fn clip_load_texture(
 
 		let scale = crate::suites::render_ctx()
 			.map(|ctx| ctx.scale)
-			.unwrap_or(crate::instance::RenderScale { x: 1.0, y: 1.0 });
+			.unwrap_or_else(crate::render_driver::graph_scale);
 
 		if c.name == "Output" {
 			// Output: returns the already-attached output texture (format is

@@ -26,6 +26,9 @@ use std::collections::{BTreeMap, HashSet};
 /// Original media parameters before conversion to a working texture.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceMetadata {
+	/// Native stream pixel aspect, independent of proxy or GPU representation.
+	#[serde(default)]
+	pub pixel_aspect: Option<f64>,
 	/// Frames per second.
 	pub frame_rate: f64,
 	/// Full source duration in seconds.
@@ -49,6 +52,9 @@ pub struct ClipMetadata {
 	pub interval: Option<[f64; 2]>,
 	/// Original media by input name.
 	pub sources: BTreeMap<String, SourceMetadata>,
+	/// Already rendered effects have project geometry even if the original
+	/// media metadata can be recovered for unmapped depth and frame rate.
+	pub project_inputs: Vec<String>,
 	/// Connected optional masks and their native pixel aspect ratios. A
 	/// connected input with no decoded frame must never become disconnected.
 	pub mask_aspects: BTreeMap<String, f64>,
@@ -76,6 +82,17 @@ impl ClipMetadata {
 						.filter(|v| v.is_finite() && *v > 0.)
 						.unwrap_or(1.);
 					job.mask_aspects.insert(input.clone(), par);
+				}
+				if graph.get(source).is_some_and(|e| {
+					e.behavior
+						.as_any()
+						.is_some_and(|a| a.is::<quercus_node::nodes::plugin::PluginNode>())
+						&& matches!(
+							e.core.standard_value(quercus_node::node::ENABLED_INPUT, -1),
+							quercus_node::value::NodeValue::Boolean(true)
+						)
+				}) {
+					job.project_inputs.push(input.clone());
 				}
 				if let Some(media) = source_metadata(graph, source) {
 					job.sources.insert(input, media);
@@ -153,6 +170,8 @@ fn source_metadata(graph: &Graph, mut id: NodeId) -> Option<SourceMetadata> {
 				return None;
 			}
 			return Some(SourceMetadata {
+				pixel_aspect: Some(video.pixel_aspect_ratio.to_f64())
+					.filter(|v| v.is_finite() && *v > 0.),
 				frame_rate: video.frame_rate.to_f64(),
 				duration_seconds: stream.duration.to_f64(),
 				pixel_format: video.pixel_format,
