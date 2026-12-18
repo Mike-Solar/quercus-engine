@@ -112,6 +112,10 @@ impl TaskBehavior for ProjectLoadBaseTask {
 			let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
 			guard.filename = (&self.filename).to_string();
 		}
+		if let Err(error) = quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(project.clone()) {
+			task.error = Some(error.clone());
+			return Err(Error::Failed(error));
+		}
 
 		self.store_project(project);
 		Ok(())

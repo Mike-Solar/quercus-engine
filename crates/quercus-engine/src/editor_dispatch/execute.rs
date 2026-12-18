@@ -72,10 +72,24 @@ fn empty(result: Result<(), String>) -> Result<EditResult, String> {
 /// Atomicity and undo grouping are the domain command's contract; this layer
 /// never reports success after a failed operation and never replays a command
 /// to make output buffers fit.
-pub(crate) fn execute(
-	session: &mut SessionState,
-	command: EditCommand,
-) -> Result<EditResult, String> {
+pub(crate) struct ExecuteOutcome {
+	pub(crate) result: Result<EditResult, String>,
+	pub(crate) committed: bool,
+	pub(crate) actions: Vec<ops::parameters::DeferredParameterAction>,
+}
+
+pub(crate) fn execute(session: &mut SessionState, command: EditCommand) -> ExecuteOutcome {
+	let revision = quercus_undo::global::edit_revision();
+	let (result, actions) = ops::parameters::defer_actions(|| execute_inner(session, command));
+	let committed = quercus_undo::global::edit_revision() != revision;
+	ExecuteOutcome {
+		result,
+		committed,
+		actions,
+	}
+}
+
+fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<EditResult, String> {
 	let project = &session.project;
 	let sequence = session.current_sequence;
 	match command {

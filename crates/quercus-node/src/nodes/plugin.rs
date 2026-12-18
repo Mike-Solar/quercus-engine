@@ -132,6 +132,8 @@ pub struct PluginNode {
 type PluginDuplicator = dyn Fn(PluginInstanceHandle) -> Option<PluginInstanceHandle> + Send + Sync;
 
 static DUPLICATOR: OnceLock<Mutex<Option<Arc<PluginDuplicator>>>> = OnceLock::new();
+type PluginDestructor = dyn Fn(PluginInstanceHandle) + Send + Sync;
+static DESTRUCTOR: OnceLock<Mutex<Option<Arc<PluginDestructor>>>> = OnceLock::new();
 
 fn duplicator_slot() -> &'static Mutex<Option<Arc<PluginDuplicator>>> {
 	DUPLICATOR.get_or_init(|| Mutex::new(None))
@@ -142,6 +144,30 @@ fn duplicator_slot() -> &'static Mutex<Option<Arc<PluginDuplicator>>> {
 /// `None`.
 pub fn set_plugin_duplicator(dup: Option<Arc<PluginDuplicator>>) {
 	*duplicator_slot().lock().unwrap_or_else(|e| e.into_inner()) = dup;
+}
+
+/// Install the final-release hook for plugin instances.
+pub fn set_plugin_destructor(destroy: Option<Arc<PluginDestructor>>) {
+	*DESTRUCTOR
+		.get_or_init(|| Mutex::new(None))
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = destroy;
+}
+
+impl Drop for PluginNode {
+	fn drop(&mut self) {
+		if self.instance.is_null() {
+			return;
+		}
+		if let Some(destroy) = DESTRUCTOR
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.clone()
+		{
+			destroy(self.instance);
+		}
+	}
 }
 
 impl PluginNode {

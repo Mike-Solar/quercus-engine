@@ -739,13 +739,14 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 6 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 7 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
 		"test plugin exports all compatible effects"
 	);
 	assert!(cache.find("org.quercus.test-plugin").is_some());
+	assert!(cache.find("org.quercus.test-plugin.animation").is_some());
 	if crate::host::Host::global().cuda_capabilities().render {
 		assert!(cache.find("org.quercus.test-plugin.cuda").is_some());
 	}
@@ -790,7 +791,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 6 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 7 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.

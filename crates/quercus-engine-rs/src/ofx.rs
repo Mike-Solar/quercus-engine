@@ -2086,10 +2086,11 @@ mod tests {
 			.find(|p| p.identifier == "org.quercus.test-plugin")
 			.expect("the test plugin is discovered");
 		assert_eq!(info.label, "Quercus Test Plugin");
-		assert!(info
-			.contexts
-			.iter()
-			.any(|c| c == "OfxImageEffectContextFilter"));
+		assert!(
+			info.contexts
+				.iter()
+				.any(|c| c == "OfxImageEffectContextFilter")
+		);
 
 		let inst = Instance::create("org.quercus.test-plugin", None).expect("instance");
 		assert_eq!(
