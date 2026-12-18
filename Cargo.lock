@@ -2982,6 +2982,7 @@ name = "quercus-render"
 version = "0.7.2"
 dependencies = [
  "cosmic-text",
+ "fontdb",
  "libc",
  "naga",
  "quercus-codec",

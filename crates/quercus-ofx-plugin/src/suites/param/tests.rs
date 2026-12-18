@@ -63,6 +63,10 @@ fn param_handle(i: &Instance, name: &str) -> *mut c_void {
 
 /// Build an instance through paramDefine (describe output -> createInstance).
 fn make_instance() -> (Arc<Instance>, *mut c_void) {
+	make_instance_with_entry(dummy_entry)
+}
+
+fn make_instance_with_entry(entry: crate::host::EntryPoint) -> (Arc<Instance>, *mut c_void) {
 	let desc = EffectDescriptor::new();
 	let s = suite_v1();
 	let dhandle = descriptor_handle(&desc);
@@ -101,7 +105,7 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 			.map(|d| Box::new(ParamInstance::from_def((**d).clone())))
 			.collect(),
 	};
-	let plugin = dummy_plugin(desc);
+	let plugin = plugin_with_entry(desc, entry);
 	let inst = Arc::new(Instance {
 		props: PropertySet::new(),
 		plugin,
@@ -115,6 +119,7 @@ fn make_instance() -> (Arc<Instance>, *mut c_void) {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});
@@ -855,9 +860,162 @@ fn instance_get_set_variadic_roundtrip() {
 /// once the instance is bound to a node, a plugin-side value change locates
 /// the instance through PARAM_OWNER, notify_instance_changed produces an undo
 /// command and immediately redoes it — the node input is the new value.
+static PARAM_ACTIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "C" fn entry_record_param_actions(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	let action = unsafe { CStr::from_ptr(action) }.to_string_lossy();
+	if matches!(
+		action.as_ref(),
+		crate::host::ACTION_BEGIN_INSTANCE_CHANGED
+			| crate::host::ACTION_INSTANCE_CHANGED
+			| crate::host::ACTION_END_INSTANCE_CHANGED
+			| crate::host::ACTION_BEGIN_INSTANCE_EDIT
+			| crate::host::ACTION_END_INSTANCE_EDIT
+	) {
+		PARAM_ACTIONS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.push(action.into_owned());
+	}
+	status::OK
+}
+
+fn take_param_actions() -> Vec<String> {
+	std::mem::take(&mut *PARAM_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn param_set_value_brackets_single_and_batched_changes() {
+	let (inst, ih) = make_instance_with_entry(entry_record_param_actions);
+	let inst_props = &inst.props as *const PropertySet as usize;
+	for name in ["gain", "opacity"] {
+		let param = inst.params.find(name).unwrap();
+		register_param_owner(&param.props as *const PropertySet as usize, &inst);
+	}
+	let s = suite_v1();
+	let mut gain = std::ptr::null_mut();
+	let mut opacity = std::ptr::null_mut();
+	unsafe {
+		assert_eq!(
+			(s.param_get_handle)(ih, cs("gain").as_ptr(), &mut gain, std::ptr::null_mut()),
+			0
+		);
+		assert_eq!(
+			(s.param_get_handle)(
+				ih,
+				cs("opacity").as_ptr(),
+				&mut opacity,
+				std::ptr::null_mut()
+			),
+			0
+		);
+		assert_eq!((s.param_set_value)(gain, 1_i32), 0);
+	}
+	assert_eq!(
+		take_param_actions(),
+		vec![
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+		]
+	);
+
+	{
+		let _batch = inst
+			.instance_changed_scope(ChangeReason::PluginEdited)
+			.expect("batch scope");
+		unsafe {
+			assert_eq!((s.param_set_value)(gain, 2_i32), 0);
+			assert_eq!((s.param_set_value)(opacity, 1.5_f64), 0);
+		}
+	}
+	assert_eq!(
+		take_param_actions(),
+		vec![
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+		]
+	);
+	unregister_params_of(inst_props);
+}
+
+static IN_CHANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECURSIVE_INSTANCE_CHANGED: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_recursive_param_change(
+	action: *const c_char,
+	handle: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if unsafe { CStr::from_ptr(action) }.to_bytes()
+		!= crate::host::ACTION_INSTANCE_CHANGED.as_bytes()
+	{
+		return status::OK;
+	}
+	if IN_CHANGE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+		return status::FAILED;
+	}
+	RECURSIVE_INSTANCE_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	let s = suite_v1();
+	let mut gain = std::ptr::null_mut();
+	unsafe {
+		assert_eq!(
+			(s.param_get_handle)(
+				handle as *mut c_void,
+				cs("gain").as_ptr(),
+				&mut gain,
+				std::ptr::null_mut()
+			),
+			0
+		);
+		assert_eq!((s.param_set_value)(gain, 7_i32), 0);
+		IN_CHANGE.store(false, std::sync::atomic::Ordering::SeqCst);
+	}
+	status::OK
+}
+
+#[test]
+fn recursive_param_change_does_not_reenter_instance_changed() {
+	RECURSIVE_INSTANCE_CHANGED.store(0, std::sync::atomic::Ordering::SeqCst);
+	let (inst, ih) = make_instance_with_entry(entry_recursive_param_change);
+	let inst_props = &inst.props as *const PropertySet as usize;
+	let param = inst.params.find("gain").unwrap();
+	register_param_owner(&param.props as *const PropertySet as usize, &inst);
+	let s = suite_v1();
+	let mut gain = std::ptr::null_mut();
+	unsafe {
+		assert_eq!(
+			(s.param_get_handle)(ih, cs("gain").as_ptr(), &mut gain, std::ptr::null_mut()),
+			0
+		);
+		assert_eq!((s.param_set_value)(gain, 5_i32), 0);
+	}
+	assert_eq!(
+		RECURSIVE_INSTANCE_CHANGED.load(std::sync::atomic::Ordering::SeqCst),
+		2 // original edit and the queued update, never on the same call stack
+	);
+	assert!(matches!(
+		inst.params.find("gain").unwrap().get(),
+		ParamValue::Int([7, _, _], 1)
+	));
+	unregister_params_of(inst_props);
+}
+
 #[test]
 fn set_value_writes_back_to_bound_node() {
-	let (inst, ih) = make_instance();
+	static UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	quercus_undo::global::clear().unwrap();
+	let (inst, ih) = make_instance_with_entry(entry_record_param_actions);
 	let s = suite_v1();
 	let mut gain: *mut c_void = std::ptr::null_mut();
 	unsafe {
@@ -893,9 +1051,30 @@ fn set_value_writes_back_to_bound_node() {
 	let param_addr = tag::strip(gain) as usize;
 	register_param_owner(param_addr, &inst);
 
+	take_param_actions();
+	let base_undo = quercus_undo::global::count().unwrap();
+	let edit_session = inst.instance_edit_scope().expect("interactive edit");
 	unsafe {
-		assert_eq!((s.param_set_value)(gain, 5), 0);
+		assert_eq!((s.param_edit_begin)(ih, std::ptr::null()), 0);
+		assert_eq!((s.param_set_value)(gain, 5_i32), 0);
+		assert_eq!((s.param_set_value)(gain, 6_i32), 0);
+		assert_eq!((s.param_edit_end)(ih), 0);
 	}
+	edit_session.finish().expect("interactive edit closes");
+	assert_eq!(
+		take_param_actions(),
+		vec![
+			crate::host::ACTION_BEGIN_INSTANCE_EDIT,
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_EDIT,
+		]
+	);
+	assert_eq!(quercus_undo::global::count().unwrap(), base_undo + 1);
 	let stored = project
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -906,11 +1085,36 @@ fn set_value_writes_back_to_bound_node() {
 		.standard_value("gain", -1);
 	assert_eq!(
 		stored,
-		quercus_node::value::NodeValue::Int(5),
+		quercus_node::value::NodeValue::Int(6),
 		"plugin value change must write back to node input via instanceChanged"
+	);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(
+		project
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.get(node_id)
+			.unwrap()
+			.core
+			.standard_value("gain", -1),
+		quercus_node::value::NodeValue::Int(0)
+	);
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(
+		project
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.get(node_id)
+			.unwrap()
+			.core
+			.standard_value("gain", -1),
+		quercus_node::value::NodeValue::Int(6)
 	);
 	unregister_params_of(&inst.props as *const PropertySet as usize);
 	crate::node::unregister_node(identity);
+	quercus_undo::global::clear().unwrap();
 }
 
 #[test]
@@ -1050,6 +1254,7 @@ fn bound_node_keyframe_ops_types_undo_and_errors() {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});

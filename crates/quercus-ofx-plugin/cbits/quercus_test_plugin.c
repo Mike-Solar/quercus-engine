@@ -77,6 +77,18 @@ static void sequence_record(const char *name)
     fclose(f);
 }
 
+static void lifecycle_record(const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
 #include "ofxCore.h"
 #include "ofxColour.h"
 #include "ofxDrawSuite.h"
@@ -163,7 +175,7 @@ static void record_parameter_instance_changed(const char *name, OfxPropertySetHa
     fclose(f);
 }
 
-static void record_parameter_change_action(const char *action, const char *name)
+static void record_parameter_change_action(const char *action)
 {
     const char *marker = marker_env("QUERCUS_TEST_PLUGIN_CHANGE_MARKER");
     if (!marker)
@@ -171,7 +183,7 @@ static void record_parameter_change_action(const char *action, const char *name)
     FILE *f = fopen(marker, "a");
     if (!f)
         return;
-    fprintf(f, "%s name=%s\n", action, name ? name : "");
+    fprintf(f, "%s\n", action);
     fclose(f);
 }
 
@@ -949,7 +961,26 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
     if (strcmp(action, kOfxActionLoad) == 0) {
         if (handle || inArgs || outArgs)
             return kOfxStatFailed;
+        lifecycle_record("load");
         return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionUnload) == 0) {
+        lifecycle_record("unload");
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionPurgeCaches) == 0) {
+        lifecycle_record("purge");
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionSyncPrivateData) == 0) {
+        lifecycle_record("sync");
+        if (!g_paramSuite)
+            return kOfxStatFailed;
+        OfxParamHandle label = NULL;
+        OfxStatus st = g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "label", &label, NULL);
+        if (st != kOfxStatOK || !label)
+            return st != kOfxStatOK ? st : kOfxStatFailed;
+        return g_paramSuite->paramSetValue(label, "synced-private-data");
     }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {
         OfxStatus st = checkAbiCreateInstance(handle);
@@ -978,7 +1009,6 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
-        strcmp(action, kOfxActionUnload) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }
@@ -998,6 +1028,7 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return actionRender((OfxImageEffectHandle)handle, inArgs);
     }
     if (strcmp(action, kOfxActionInstanceChanged) == 0) {
+        lifecycle_record("changed");
         /* Host pressed the push button: kOfxPropName == "button",
          * kOfxPropChangeReason == kOfxChangeUserEdited. Count the button only
          * (other parameter changes stay silent). */
@@ -1011,9 +1042,8 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
     }
     if (strcmp(action, kOfxActionBeginInstanceChanged) == 0 ||
         strcmp(action, kOfxActionEndInstanceChanged) == 0) {
-        char *name = NULL;
-        g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
-        record_parameter_change_action(action, name);
+        /* A change bracket may cover multiple parameters. */
+        record_parameter_change_action(action);
         return kOfxStatOK;
     }
     return kOfxStatReplyDefault;

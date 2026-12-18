@@ -627,6 +627,12 @@ fn global_ofx_host() -> *mut OfxHost {
 
 /// kOfxActionLoad.
 pub(crate) const ACTION_LOAD: &str = "OfxActionLoad";
+/// kOfxActionUnload.
+pub(crate) const ACTION_UNLOAD: &str = "OfxActionUnload";
+/// kOfxActionPurgeCaches.
+pub(crate) const ACTION_PURGE_CACHES: &str = "OfxActionPurgeCaches";
+/// kOfxActionSyncPrivateData.
+pub(crate) const ACTION_SYNC_PRIVATE_DATA: &str = "OfxActionSyncPrivateData";
 /// kOfxActionDescribe.
 pub(crate) const ACTION_DESCRIBE: &str = "OfxActionDescribe";
 /// kOfxActionCreateInstance.
@@ -660,8 +666,14 @@ pub(crate) const ACTION_GET_OUTPUT_COLOURSPACE: &str = "OfxImageEffectActionGetO
 /// notification. After a push button is pressed, the host must call it with the
 /// kOfxChangeUserEdited reason (the inArgs contract in ofxCore.h:405-435).
 pub(crate) const ACTION_INSTANCE_CHANGED: &str = "OfxActionInstanceChanged";
+/// kOfxActionBeginInstanceChanged (ofxCore.h:492).
 pub(crate) const ACTION_BEGIN_INSTANCE_CHANGED: &str = "OfxActionBeginInstanceChanged";
+/// kOfxActionEndInstanceChanged (ofxCore.h:495).
 pub(crate) const ACTION_END_INSTANCE_CHANGED: &str = "OfxActionEndInstanceChanged";
+/// kOfxActionBeginInstanceEdit (ofxCore.h:524).
+pub(crate) const ACTION_BEGIN_INSTANCE_EDIT: &str = "OfxActionBeginInstanceEdit";
+/// kOfxActionEndInstanceEdit (ofxCore.h:551).
+pub(crate) const ACTION_END_INSTANCE_EDIT: &str = "OfxActionEndInstanceEdit";
 // ---- Interact (OFX custom interaction; ofxInteract.h / ofxDrawSuite.h / ofxKeySyms.h) ----
 
 /// kOfxInteractActionIdle: the host's idle pump (task contract; not included in the
@@ -1119,6 +1131,9 @@ impl Plugin {
 struct LoadedBinary {
 	handle: *mut c_void,
 	bundle_path: PathBuf,
+	/// Every effect whose Load action succeeded in this binary, including
+	/// effects later rejected by Describe or deduplicated by identifier.
+	loaded: Vec<Arc<Plugin>>,
 }
 
 impl Drop for LoadedBinary {
@@ -1130,6 +1145,24 @@ impl Drop for LoadedBinary {
 // Same as Plugin: the dlopen handle is an opaque token.
 unsafe impl Send for LoadedBinary {}
 unsafe impl Sync for LoadedBinary {}
+
+/// Sends the binary-scoped Unload action before any entry is invalidated.
+/// Exactly one representative effect is used because OFX binary resources are
+/// shared by every effect in the same dlopen handle. All entries are then
+/// marked unloaded, including effects rejected after a successful Load.
+fn notify_binary_unload(plugins: &[Arc<Plugin>]) {
+	if let Some(plugin) = plugins.first() {
+		let stat = unsafe { plugin.call_action(ACTION_UNLOAD, ptr::null_mut(), None, None) };
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
+			eprintln!("[ofx] {}: unload action returned {stat}", plugin.identifier);
+		}
+	}
+	for plugin in plugins {
+		plugin
+			.unloaded
+			.store(true, std::sync::atomic::Ordering::Release);
+	}
+}
 
 /// Plugin cache (a process singleton; see [`Host::global`]).
 pub struct PluginCache {
@@ -1349,12 +1382,15 @@ impl PluginCache {
 				return;
 			}
 		}
-		let plugins = unsafe { self.collect_plugins(handle, bundle) };
+		let mut loaded = Vec::new();
+		let plugins =
+			unsafe { self.collect_plugins_with_loaded(handle, bundle, Some(&mut loaded)) };
 		if plugins.is_empty() {
 			eprintln!(
 				"[ofx] {}: no usable plugins (setHost/load/describe failed)",
 				binary.display()
 			);
+			notify_binary_unload(&loaded);
 			unsafe { dlclose(handle) };
 			return;
 		}
@@ -1369,6 +1405,7 @@ impl PluginCache {
 		bins.push(LoadedBinary {
 			handle,
 			bundle_path: bundle.to_path_buf(),
+			loaded,
 		});
 	}
 
@@ -1376,7 +1413,19 @@ impl PluginCache {
 	///
 	/// # Safety
 	/// `handle` must be a valid dlopen handle.
+	#[cfg(test)]
 	unsafe fn collect_plugins(&self, handle: *mut c_void, bundle: &Path) -> Vec<Arc<Plugin>> {
+		unsafe { self.collect_plugins_with_loaded(handle, bundle, None) }
+	}
+
+	/// Variant of [`Self::collect_plugins`] that also records every successful
+	/// Load action for the binary-scoped Unload lifecycle.
+	unsafe fn collect_plugins_with_loaded(
+		&self,
+		handle: *mut c_void,
+		bundle: &Path,
+		mut loaded: Option<&mut Vec<Arc<Plugin>>>,
+	) -> Vec<Arc<Plugin>> {
 		unsafe {
 			if let Some(set_host) =
 				dlsym_fn::<unsafe extern "C" fn(*const OfxHost) -> c_int>(handle, "OfxSetHost")
@@ -1410,7 +1459,9 @@ impl PluginCache {
 			if ofx.is_null() {
 				continue;
 			}
-			if let Some(p) = unsafe { self.build_plugin(ofx, handle, bundle) } {
+			if let Some(p) =
+				unsafe { self.build_plugin_with_loaded(ofx, handle, bundle, loaded.as_deref_mut()) }
+			{
 				out.push(p);
 			}
 		}
@@ -1438,11 +1489,25 @@ impl PluginCache {
 	/// `ofx` must point to a valid `OfxPlugin` struct exported by the plugin, and `lib`
 	/// must be the dlopen handle of the library containing that plugin, still unloaded;
 	/// `bundle` must stay alive until this call returns.
+	#[cfg(test)]
 	unsafe fn build_plugin(
 		&self,
 		ofx: *mut OfxPlugin,
 		lib: *mut c_void,
 		bundle: &Path,
+	) -> Option<Arc<Plugin>> {
+		unsafe { self.build_plugin_with_loaded(ofx, lib, bundle, None) }
+	}
+
+	/// Variant of [`Self::build_plugin`] that preserves every successful Load
+	/// for binary teardown, including when Describe or context filtering rejects
+	/// the effect before this function returns.
+	unsafe fn build_plugin_with_loaded(
+		&self,
+		ofx: *mut OfxPlugin,
+		lib: *mut c_void,
+		bundle: &Path,
+		mut loaded: Option<&mut Vec<Arc<Plugin>>>,
 	) -> Option<Arc<Plugin>> {
 		let ofx_ref = unsafe { &*ofx };
 		// API match (kOfxImageEffectPluginApi "OfxImageEffectPluginAPI" v1,
@@ -1477,7 +1542,7 @@ impl PluginCache {
 			unsafe { f(global_ofx_host()) };
 		}
 
-		let mut plugin = Plugin {
+		let plugin = Plugin {
 			identifier,
 			version: (ofx_ref.plugin_version_major, ofx_ref.plugin_version_minor),
 			bundle_path: bundle.to_path_buf(),
@@ -1498,6 +1563,7 @@ impl PluginCache {
 			eprintln!("[ofx] {}: load action returned {stat}", plugin.identifier);
 			return None;
 		}
+		let mut plugin = Arc::new(plugin);
 
 		// describe (handle = the tagged descriptor; HS: ofxhImageEffectAPI.cpp:173-180).
 		let desc_handle = crate::suites::tag::make(
@@ -1510,6 +1576,9 @@ impl PluginCache {
 				"[ofx] {}: describe action returned {stat}",
 				plugin.identifier
 			);
+			if let Some(loaded) = loaded.as_deref_mut() {
+				loaded.push(plugin.clone());
+			}
 			return None;
 		}
 
@@ -1535,10 +1604,18 @@ impl PluginCache {
 				"[ofx] {}: no standard contexts after describe",
 				plugin.identifier
 			);
+			if let Some(loaded) = loaded.as_deref_mut() {
+				loaded.push(plugin.clone());
+			}
 			return None;
 		}
-		plugin.contexts = contexts;
-		Some(Arc::new(plugin))
+		Arc::get_mut(&mut plugin)
+			.expect("new plugin is uniquely owned")
+			.contexts = contexts;
+		if let Some(loaded) = loaded.as_deref_mut() {
+			loaded.push(plugin.clone());
+		}
+		Some(plugin)
 	}
 
 	/// Number of loaded plugins.
@@ -1576,24 +1653,27 @@ impl PluginCache {
 
 	/// Unloads everything (the shutdown path). `scanned_paths` is cleared as well—
 	/// otherwise a scan after re-init would be short-circuited by dedupe (the cache is
-	/// empty but the paths remain). Before unloading, every plugin is marked
-	/// `unloaded`: instances may survive across generations (serial shutdown/rescan in
-	/// tests) and the old-generation entry points they hold have been invalidated by
-	/// dlclose, so with the flag set call_action fails immediately instead of jumping to
-	/// a wild pointer.
+	/// empty but the paths remain). Each binary receives Unload once before its
+	/// entries are marked `unloaded` and before `dlclose`; no cache lock is held
+	/// while calling plug-in code.
 	pub(crate) fn unload_all(&self) {
-		{
-			let plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
-			for p in plugins.iter() {
-				p.unloaded.store(true, std::sync::atomic::Ordering::Release);
-			}
+		let plugins = {
+			let mut plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+			std::mem::take(&mut *plugins)
+		};
+		let binaries = {
+			let mut binaries = self.binaries.lock().unwrap_or_else(|e| e.into_inner());
+			std::mem::take(&mut *binaries)
+		};
+		for binary in &binaries {
+			notify_binary_unload(&binary.loaded);
 		}
-		self.plugins
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.clear();
-		let mut bins = self.binaries.lock().unwrap_or_else(|e| e.into_inner());
-		bins.clear(); // Drop → dlclose
+		for plugin in plugins {
+			plugin
+				.unloaded
+				.store(true, std::sync::atomic::Ordering::Release);
+		}
+		drop(binaries); // LoadedBinary::drop → dlclose, after every Unload.
 		self.scanned_paths
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1889,6 +1969,7 @@ impl Host {
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+			lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 			render_lock: std::sync::Mutex::new(()),
 			interact: std::sync::Mutex::new(None),
 		};
@@ -1936,30 +2017,71 @@ impl Host {
 		Ok(arc)
 	}
 
+	/// Sends PurgeCaches to every live, non-destroyed instance.
+	///
+	/// Dispatch is best-effort across the whole set: the first error is returned
+	/// only after all remaining instances have been offered the action. No host
+	/// registry lock is held while plug-in code runs.
+	pub fn purge_caches(&self) -> error::Result<()> {
+		let live: Vec<_> = {
+			let instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+			instances
+				.iter()
+				.filter_map(std::sync::Weak::upgrade)
+				.collect()
+		};
+		let mut first_error = None;
+		for instance in live {
+			if instance
+				.value
+				.destroyed
+				.load(std::sync::atomic::Ordering::Acquire)
+				|| instance
+					.value
+					.plugin
+					.unloaded
+					.load(std::sync::atomic::Ordering::Acquire)
+			{
+				continue;
+			}
+			if let Err(error) = instance.value.purge_caches() {
+				if first_error.is_none() {
+					first_error = Some(error);
+				}
+			}
+		}
+		match first_error {
+			Some(error) => Err(error),
+			None => Ok(()),
+		}
+	}
+
 	/// Shuts down the host (the host side of `quercusplugin_host_shutdown`):
-	/// 1. send the destroyInstance notification to all live instances (plugins are still
-	///    loaded at this point);
-	/// 2. set cancel flags—handles still held by the C side after shutdown must not call
+	/// 1. set cancel flags—handles still held by the C side after shutdown must not call
 	///    unloaded plugin entry points again (the render entry short-circuits);
-	/// 3. unload plugins and binaries.
+	/// 2. send destroyInstance to all live instances without holding the registry lock;
+	/// 3. send Unload once per binary, then unload plugins and binaries.
 	///
 	/// Note: C-side handles hold the Arc, so the host cannot (and should not) force
 	/// destruction—instance memory is released with the handle; the destroyed flag
 	/// ensures Drop no longer touches plugin entry points.
 	pub fn shutdown(&self) {
-		let list = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+		let list = {
+			let mut instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+			std::mem::take(&mut *instances)
+		};
 		for w in list.iter() {
 			if let Some(arc) = w.upgrade() {
-				// Set the destroyed flag before notifying: the instance's
-				// subsequent Drop must not call unloaded plugin entries again
-				// (a second destroyInstance → dangling).
-				arc.value
-					.destroyed
-					.store(true, std::sync::atomic::Ordering::Relaxed);
-				arc.value.notify_destroy();
 				arc.value
 					.cancel
 					.store(true, std::sync::atomic::Ordering::Relaxed);
+				if !arc
+					.value
+					.destroyed
+					.load(std::sync::atomic::Ordering::Acquire)
+				{
+					arc.value.notify_destroy();
+				}
 			}
 		}
 		self.cache.unload_all();

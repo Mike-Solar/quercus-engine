@@ -4,8 +4,8 @@ This document records how much of the OpenFX 1.5.1 image-effect protocol the Que
 
 | Item | Value |
 | --- | --- |
-| Audit date | 2026-11-30 |
-| Engine revision | `e42b20b` (workspace `0.7.2`) |
+| Audit date | 2026-12-15 |
+| Engine revision | `6934758+` (workspace `0.7.2`) |
 | Implementation | `crates/quercus-ofx-plugin` (host side, `src/host.rs`, `src/instance.rs`, `src/clip.rs`, `src/render_driver.rs`, `src/suites/*`) |
 | Specification | *OpenFX, Release 1.5.1* (readthedocs PDF, 2026-11-11) |
 | Companion | [ofx-abi-audit.md](ofx-abi-audit.md) |
@@ -25,8 +25,6 @@ Legend:
 3. **The clip instance property set is incomplete.** Seven properties that `ofxs` validates and reads on every clip are never written by the host (frame rate, frame range, unmapped values, continuous samples). `ofxs` getters such as `Clip::getFrameRate()` and `Clip::getFrameRange()` read without defaults, so they throw for these clips.
 4. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
 5. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
-6. **Several lifecycle actions are never sent**: `kOfxActionUnload`, `kOfxActionPurgeCaches`, `kOfxActionSyncPrivateData`, `kOfxActionBeginInstanceEdit`, `kOfxActionEndInstanceEdit`.
-
 ## 2. Capability advertisement vs. implementation
 
 | Host property | Declared | Actual behaviour | Risk |
@@ -55,15 +53,33 @@ Legend:
 | `kOfxActionDescribeInContext` | Full | |
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
-| `kOfxActionInstanceChanged` | Full | Begin/End brackets, null `outArgs`, user/plugin/time reasons; Undo/Redo/Load notify changed parameters |
-| `kOfxActionBeginInstanceChanged` | Full | Brackets every `InstanceChanged`; `outArgs` is null |
-| `kOfxActionEndInstanceChanged` | Full | Sent after successful and failed change actions |
-| `kOfxActionBeginInstanceEdit` | Missing | No edit brackets for undo grouping |
-| `kOfxActionEndInstanceEdit` | Missing | |
-| `kOfxActionPurgeCaches` | Missing | Plug-in caches are never asked to shrink |
-| `kOfxActionSyncPrivateData` | Missing | Private data is never synced before save |
-| `kOfxActionUnload` | Missing | `unload_all` marks plug-ins dead and `dlclose`s them without sending Unload (`src/host.rs:1253-1268`) |
+| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons, null `outArgs`, queued nested writes without recursive dispatch |
+| `kOfxActionBeginInstanceChanged` | Full | Outermost scope of a single change or a nested batch |
+| `kOfxActionEndInstanceChanged` | Full | Paired by RAII scope; original OFX errors are preserved |
+| `kOfxActionBeginInstanceEdit` | Full | First overlay interact editor; nested editors are counted per instance |
+| `kOfxActionEndInstanceEdit` | Full | Last overlay interact closes before interact/effect destruction |
+| `kOfxActionPurgeCaches` | Full | Best-effort fan-out to all live instances on local and isolated-host cache eviction |
+| `kOfxActionSyncPrivateData` | Full | Project-scoped, deduplicated sync before path/bytes/editor/storage serialization |
+| `kOfxActionUnload` | Full | Once per binary after instance destruction and before `dlclose`, including post-Load rejection paths |
 | `kOfxActionDialog` | Missing | No `OfxDialogSuite` (see §9) |
+
+Lifecycle ordering and failure semantics:
+
+```text
+setHost → Load → Describe → DescribeInContext → CreateInstance
+overlay Describe/CreateInstance → BeginInstanceEdit
+BeginInstanceChanged → InstanceChanged (one or more) → EndInstanceChanged
+cache eviction → PurgeCaches (all live instances)
+project save → SyncPrivateData (project instances only) → serialize
+EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per binary) → dlclose
+```
+
+- Nested InstanceChanged scopes emit only the outermost bracket. A nested plug-in edit writes the value and undo command immediately. Its notification runs after the current callback returns, with duplicate pending changes coalesced.
+- `paramEditBegin`/`paramEditEnd` remain the undo-transaction boundary and are distinct from the editor-open InstanceEdit bracket. One interactive param edit transaction produces one undo entry.
+- Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData skips null placeholder handles. A stale nonzero handle or a failed sync aborts serialization. Synchronous parameter writes during sync update the saved values without adding undo entries or sending nested InstanceChanged actions.
+- Cache clearing, budget pruning and explicit prune notify both the in-process host and the isolated OFX host through `plugin_purge_caches`. A normal isolated-host shutdown performs the same DestroyInstance/Unload sequence.
+- InstanceEdit currently covers overlay interacts. Custom parameter interacts remain unsupported (#37); tracker/paint workspaces and their additional UI requirements are covered by #10.
+- `tests/lifecycle_test.rs` and the engine persistence/worker tests use the real C fixture to verify Load/Purge/Sync/Unload ordering. Rust fixtures additionally cover multiple effects per binary, post-Load Describe failure, nested edits, recursion suppression, undo grouping, post-Unload guards and isolated-host control messages.
 
 ### 3.2 Image-effect actions
 
@@ -143,7 +159,7 @@ Host capability flags declare string, choice, boolean and custom animation as un
   renders agree for animated values across random seek and crash/retry in that path. The montage
   path still uses `instance = 0` and does not forward animation tracks, so this guarantee does
   not cover montage jobs.
-- **Overlay interacts** are implemented (`Instance::new_interact`, `src/instance.rs:1244-1290`).
+- **Overlay interacts** are implemented (`RefBox<Instance>::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
 
@@ -271,18 +287,17 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
 6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. Send the lifecycle actions: `Unload` at shutdown, `PurgeCaches` on cache eviction, `SyncPrivateData` before save and `Begin/EndInstanceEdit` around interactive edits.
-8. Add `GetTimeDomain` and `GetFramesNeeded`.
-9. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
-10. Make CPU images carry the negotiated PAR.
+7. Add `GetTimeDomain` and `GetFramesNeeded`.
+8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
+9. Make CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**
 
-11. Byte/Short/Half pixel-depth support.
-12. `KeyRepeat`.
-13. `drawText`.
-14. Dialog and OpenCL program suites; Metal/OpenCL rendering.
-15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+10. Byte/Short/Half pixel-depth support.
+11. `KeyRepeat`.
+12. `drawText`.
+13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
+14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
 
@@ -296,7 +311,7 @@ The functional gaps above are tracked in the upstream repository:
 | Tiles / multi-resolution / multiple-clip PAR / RoI | [#35](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/35) |
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |
 | Custom parameter interacts | [#37](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/37) |
-| Lifecycle actions | [#38](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/38) |
+| Lifecycle actions | Implemented for [#38](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/38) |
 | Retimer context | [#39](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/39) |
 | Byte/Short/Half pixel depths | [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
 | `KeyRepeat` / `drawText` | [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |

@@ -152,6 +152,17 @@ fn format_string_percent_escapes() {
 }
 
 #[test]
+fn format_string_preserves_unicode() {
+	let args = vec!["测试".to_string()];
+	assert_eq!(TextGeneratorV3::format_string("aaa哈", &args), "aaa哈");
+	assert_eq!(
+		TextGeneratorV3::format_string("中文 %1", &args),
+		"中文 测试"
+	);
+	assert_eq!(TextGeneratorV3::format_string("%哈", &args), "%哈");
+}
+
+#[test]
 fn format_string_out_of_int_range_fails_to_zero() {
 	let args = vec!["foo".to_string()];
 	assert_eq!(
@@ -318,12 +329,9 @@ fn value_uses_plain_text_when_a_backend_is_installed() {
 	let (core, behavior) = create();
 	let mut row = NodeValueRow::default();
 	row.insert(TEXT_INPUT.to_string(), NodeValue::Text(String::new()));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
+	assert!(handle.is_null());
 
 	// The public layout request follows the installed backend.
 	let mut req_row = NodeValueRow::default();
@@ -351,12 +359,9 @@ fn value_pushes_job_when_text_nonempty() {
 		NodeValue::Text("<p>Hi</p>".to_string()),
 	);
 	row.insert(USE_ARGS_INPUT.to_string(), NodeValue::Boolean(false));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
+	assert!(handle.is_null());
 }
 
 #[test]
@@ -371,12 +376,9 @@ fn value_expands_args_from_row() {
 	);
 	row.insert(USE_ARGS_INPUT.to_string(), NodeValue::Boolean(true));
 	row.insert(ARGS_INPUT.to_string(), NodeValue::Text("World".to_string()));
-	let mut table = NodeValueTable::default();
-	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
-	assert!(matches!(
-		table.get(ValueType::Texture),
-		Some(NodeValue::Texture(h)) if h.is_null()
-	));
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
+	assert!(handle.is_null());
 	// The expanded text is carried by the (deferred) job, which has no
 	// payload here; the expansion math itself is covered by
 	// format_string tests.
@@ -715,15 +717,24 @@ fn post_row(outline: bool, glow: bool) -> NodeValueRow {
 	row
 }
 
+fn texture_handle(value: &NodeValue) -> &CHandle {
+	match value {
+		NodeValue::Texture(handle) => handle,
+		_ => panic!("expected texture, got {value:?}"),
+	}
+}
+
 /// Evaluate [`TextGeneratorV3::value`] and return the texture handle it
 /// pushed.
-fn push_value(core: &NodeCore, behavior: &dyn NodeBehavior, row: &NodeValueRow) -> CHandle {
+fn push_value(core: &NodeCore, behavior: &dyn NodeBehavior, row: &NodeValueRow) -> NodeValue {
 	let mut table = NodeValueTable::default();
 	behavior.value(core, row, Rational::new(0, 1), &mut table);
-	match table.get(ValueType::Texture) {
-		Some(NodeValue::Texture(handle)) => *handle,
-		other => panic!("expected a texture row, got {other:?}"),
+	let value = table.get(ValueType::Texture).expect("texture row");
+	let handle = texture_handle(value);
+	if !handle.is_null() && shader_id_of(handle) == "cpu_present" {
+		return job_of(handle).params[POST_TEXTURE_INPUT].clone();
 	}
+	value.clone()
 }
 
 /// The job payload boxed by a deferred texture handle.
@@ -800,18 +811,47 @@ fn pixel_of(handle: &CHandle, x: usize, y: usize) -> [f32; 4] {
 }
 
 #[test]
+fn value_wraps_the_shape_raster_in_a_sequence_presentation_job() {
+	let _guard = BACKEND_LOCK.lock().unwrap();
+	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
+	let (core, behavior) = create();
+	let row = post_row(false, false);
+	let mut table = NodeValueTable::default();
+	behavior.value(&core, &row, Rational::new(0, 1), &mut table);
+	crate::nodes::textbackend::set_text_backends(None, None);
+	let Some(NodeValue::Texture(handle)) = table.get(ValueType::Texture) else {
+		panic!("expected a presentation job");
+	};
+	assert_eq!(shader_id_of(handle), "cpu_present");
+	// SAFETY: shader_id_of checked the Job payload and the table owns the
+	// live handle. No other owner should remain after value() returns.
+	let job = unsafe { &*handle.ctx.cast::<crate::handle::RefBox<crate::jobs::Job>>() };
+	assert_eq!(job.refs.load(std::sync::atomic::Ordering::Relaxed), 1);
+	assert_eq!(
+		param_vec2(handle, crate::nodes::shapenodebase::POSITION_INPUT),
+		[0.0, 0.0]
+	);
+	assert_eq!(
+		param_vec2(handle, crate::nodes::shapenodebase::SIZE_INPUT),
+		[16.0, 16.0]
+	);
+	assert_cpu_texture(param_texture(handle, POST_TEXTURE_INPUT));
+}
+
+#[test]
 fn post_job_off_still_rasterizes_the_plain_text() {
 	let _guard = BACKEND_LOCK.lock().unwrap();
 	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
 	let (core, behavior) = create();
 	let row = post_row(false, false);
-	let handle = push_value(&core, behavior.as_ref(), &row);
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
 	// Both passes off with a backend installed: the plain (tinted)
 	// raster, not the pre-backend deferred null job.
-	assert_cpu_texture(&handle);
-	assert_eq!(pixel_of(&handle, 8, 8), [1.0, 1.0, 1.0, 1.0]);
-	assert_eq!(pixel_of(&handle, 0, 0), [0.0, 0.0, 0.0, 0.0]);
+	assert_cpu_texture(handle);
+	assert_eq!(pixel_of(handle, 8, 8), [1.0, 1.0, 1.0, 1.0]);
+	assert_eq!(pixel_of(handle, 0, 0), [0.0, 0.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -824,12 +864,13 @@ fn font_color_tints_the_raster_premultiplied() {
 		COLOR_INPUT.to_string(),
 		NodeValue::Color([1.0, 0.0, 0.0, 0.5]),
 	);
-	let handle = push_value(&core, behavior.as_ref(), &row);
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
-	assert_cpu_texture(&handle);
+	assert_cpu_texture(handle);
 	// The white coverage scales per channel, alpha included.
-	assert_eq!(pixel_of(&handle, 8, 8), [1.0, 0.0, 0.0, 0.5]);
-	assert_eq!(pixel_of(&handle, 0, 0), [0.0, 0.0, 0.0, 0.0]);
+	assert_eq!(pixel_of(handle, 8, 8), [1.0, 0.0, 0.0, 0.5]);
+	assert_eq!(pixel_of(handle, 0, 0), [0.0, 0.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -838,15 +879,16 @@ fn outline_chain_dilates_then_colorizes_over_the_text() {
 	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
 	let (core, behavior) = create();
 	let row = post_row(true, false);
-	let handle = push_value(&core, behavior.as_ref(), &row);
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
 
 	// The pushed chain is the stroke merged with the text on top: the
 	// text is the merge's top (`blend_in`) layer, its CPU coverage
 	// raster the head of that branch.
-	assert_eq!(shader_id_of(&handle), "mrg");
-	let stroke = param_texture(&handle, crate::nodes::merge::BASE_INPUT);
-	let text = param_texture(&handle, crate::nodes::merge::BLEND_INPUT);
+	assert_eq!(shader_id_of(handle), "mrg");
+	let stroke = param_texture(handle, crate::nodes::merge::BASE_INPUT);
+	let text = param_texture(handle, crate::nodes::merge::BLEND_INPUT);
 	assert_cpu_texture(text);
 
 	// The stroke is the colorized dilation of the raster.
@@ -873,13 +915,14 @@ fn glow_chain_blurs_once_per_axis_then_colorizes() {
 	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
 	let (core, behavior) = create();
 	let row = post_row(false, true);
-	let handle = push_value(&core, behavior.as_ref(), &row);
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
 
 	// Glow only: the glow is merged beneath the bare text.
-	assert_eq!(shader_id_of(&handle), "mrg");
-	let glow = param_texture(&handle, crate::nodes::merge::BASE_INPUT);
-	let text = param_texture(&handle, crate::nodes::merge::BLEND_INPUT);
+	assert_eq!(shader_id_of(handle), "mrg");
+	let glow = param_texture(handle, crate::nodes::merge::BASE_INPUT);
+	let text = param_texture(handle, crate::nodes::merge::BLEND_INPUT);
 	assert_cpu_texture(text);
 
 	assert_eq!(shader_id_of(glow), GLOW_COLORIZE_SHADER_ID);
@@ -903,15 +946,16 @@ fn outline_and_glow_glow_the_stroke() {
 	crate::nodes::textbackend::set_text_backends(Some(noop_measure), Some(solid_render));
 	let (core, behavior) = create();
 	let row = post_row(true, true);
-	let handle = push_value(&core, behavior.as_ref(), &row);
+	let value = push_value(&core, behavior.as_ref(), &row);
+	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
 
 	// Both on: the glow is drawn over the stroke (which is drawn over
 	// the text), and it samples the stroke itself — the blur's input
 	// is the stroke's merge job, not the bare coverage raster.
-	assert_eq!(shader_id_of(&handle), "mrg");
-	let glow = param_texture(&handle, crate::nodes::merge::BASE_INPUT);
-	let stroke = param_texture(&handle, crate::nodes::merge::BLEND_INPUT);
+	assert_eq!(shader_id_of(handle), "mrg");
+	let glow = param_texture(handle, crate::nodes::merge::BASE_INPUT);
+	let stroke = param_texture(handle, crate::nodes::merge::BLEND_INPUT);
 	assert_eq!(shader_id_of(stroke), "mrg");
 
 	let stroke_colorized = param_texture(stroke, crate::nodes::merge::BASE_INPUT);

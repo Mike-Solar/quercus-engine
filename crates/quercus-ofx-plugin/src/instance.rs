@@ -24,6 +24,7 @@ use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::clip::ClipInstance;
+use crate::handle::RefBox;
 use crate::host::{Plugin, PROP_CUDA_RENDER_ENABLED, PROP_CUDA_STREAM, PROP_GL_ENABLED};
 use crate::param::ParamSetInstance;
 use crate::property::{PropertySet, Value};
@@ -57,6 +58,77 @@ impl EditTransaction {
 			multi: None,
 			param_count: 0,
 			first_label: String::new(),
+		}
+	}
+}
+
+thread_local! {
+	// Only synchronous writes from this instance's save callback are private
+	// state. Edits on another thread or another effect still enter undo history.
+	static SYNC_STACK: std::cell::RefCell<Vec<*const Instance>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PrivateDataSync;
+
+impl Drop for PrivateDataSync {
+	fn drop(&mut self) {
+		SYNC_STACK.with_borrow_mut(|stack| {
+			stack.pop();
+		});
+	}
+}
+
+/// Nested lifecycle scopes currently open on an instance.
+///
+/// Only the outermost scope dispatches the corresponding Begin/End actions.
+/// The depths live on the instance rather than in global state so two effects
+/// cannot accidentally close each other's action brackets.
+#[derive(Default)]
+pub struct LifecycleState {
+	instance_changed_depth: u32,
+	instance_changed_reason: Option<crate::param::ChangeReason>,
+	instance_edit_depth: u32,
+}
+
+impl LifecycleState {
+	/// Creates an empty lifecycle state with no open scopes.
+	pub fn new() -> Self {
+		Self::default()
+	}
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleScope {
+	InstanceChanged,
+	InstanceEdit,
+}
+
+/// An open lifecycle action bracket.
+///
+/// Dropping the guard closes the bracket. [`Self::finish`] can be used when the
+/// caller needs the End action's error; Drop only logs that error because it
+/// cannot return it.
+pub struct InstanceActionGuard<'a> {
+	instance: &'a Instance,
+	scope: LifecycleScope,
+	active: bool,
+}
+
+impl InstanceActionGuard<'_> {
+	/// Closes the scope now and returns any error from the End action.
+	pub fn finish(mut self) -> crate::error::Result<()> {
+		self.active = false;
+		self.instance.end_lifecycle_scope(self.scope)
+	}
+}
+
+impl Drop for InstanceActionGuard<'_> {
+	fn drop(&mut self) {
+		if !self.active {
+			return;
+		}
+		if let Err(error) = self.instance.end_lifecycle_scope(self.scope) {
+			eprintln!("failed to close OFX lifecycle scope: {error}");
 		}
 	}
 }
@@ -207,6 +279,8 @@ pub struct Instance {
 	pub cancel: std::sync::atomic::AtomicBool,
 	/// Edit transaction for paramEditBegin/End (undo grouping).
 	pub edit: std::sync::Mutex<EditTransaction>,
+	/// Nested InstanceChanged/InstanceEdit action scopes.
+	pub lifecycle: std::sync::Mutex<LifecycleState>,
 	/// Instance-level render serialization (corresponds to C++
 	/// `OlivePluginInstance::mutex`; the instance_lock at
 	/// pluginrenderer.cpp:1436-1444 — the render path is not thread-safe, so
@@ -221,10 +295,7 @@ pub struct Instance {
 /// destroyInstance action, then remove param write-back registrations.
 impl Drop for Instance {
 	fn drop(&mut self) {
-		if !self
-			.destroyed
-			.swap(true, std::sync::atomic::Ordering::Relaxed)
-		{
+		if !self.destroyed.load(std::sync::atomic::Ordering::Acquire) {
 			self.notify_destroy();
 		}
 		param::unregister_params_of(&self.props as *const _ as usize);
@@ -233,6 +304,36 @@ impl Drop for Instance {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.remove(&(&self.props as *const _ as usize));
+	}
+}
+
+impl RefBox<Instance> {
+	/// Reserve the instance's single overlay until it is destroyed. A second
+	/// request must never orphan the first interact in the C handle registry.
+	pub fn new_interact(self: &Arc<Self>) -> Option<Arc<interact::Interact>> {
+		let instance = &self.value;
+		let entry = crate::host::overlay_interact_entry(&instance.plugin.descriptor.props)?;
+		let _render = instance
+			.render_lock
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let mut slot = instance.interact.lock().unwrap_or_else(|e| e.into_inner());
+		if slot.is_some()
+			|| instance
+				.destroyed
+				.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return None;
+		}
+		let handle = tag::make(&instance.props as *const PropertySet, tag::INSTANCE);
+		let overlay = interact::Interact::new(
+			instance.plugin.clone(),
+			entry,
+			handle,
+			Some(Arc::downgrade(self)),
+		);
+		*slot = Some(overlay.clone());
+		Some(overlay)
 	}
 }
 
@@ -347,6 +448,11 @@ impl Instance {
 		mut cmd: quercus_undo::undocommand::UndoCommand,
 		label: &str,
 	) {
+		if self.syncing_private_data() {
+			// Persist the new value without recording a user edit or clearing redo.
+			cmd.redo_now();
+			return;
+		}
 		let mut e = self.edit.lock().unwrap_or_else(|e| e.into_inner());
 		if e.depth > 0 {
 			if e.multi.is_none() {
@@ -1575,88 +1681,202 @@ impl Instance {
 		Ok(())
 	}
 
-	/// Host-side dispatch of `kOfxActionInstanceChanged` (the inArgs contract
-	/// of ofxCore.h:405-435).
-	///
-	/// `param_name` is the name of the changed parameter; `reason` determines
-	/// `kOfxPropChangeReason` (UserEdited / PluginEdited / Time); `time` is
-	/// the effect time at which the change happened (seconds); `scale` is the
-	/// current render scale (x/y). The in args additionally carry
-	/// `kOfxPropType=kOfxTypeParameter`. After the host presses a push
-	/// button it calls this with UserEdited (a push button has no value, so
-	/// the plugin's reaction lives entirely in instanceChanged; real plugins
-	/// such as CImg rely on this action to refresh their internal state).
-	///
-	/// # Errors
-	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
-	/// status other than OK/ReplyDefault.
-	fn dispatch_instance_changed(
+	/// Dispatches an instance-level action without holding any instance state
+	/// lock. Destroyed instances and unloaded plug-ins fail closed before the
+	/// plug-in entry point can be touched.
+	fn dispatch_lifecycle_action(
 		&self,
-		param_name: &str,
-		reason: crate::param::ChangeReason,
-		time: f64,
-		scale: RenderScale,
+		action: &'static str,
+		in_args: Option<&PropertySet>,
 	) -> crate::error::Result<()> {
-		use crate::host::{
-			ACTION_BEGIN_INSTANCE_CHANGED, ACTION_END_INSTANCE_CHANGED, ACTION_INSTANCE_CHANGED,
-			CHANGE_PLUGIN_EDITED, CHANGE_TIME, CHANGE_USER_EDITED, PROP_CHANGE_REASON,
-			PROP_RENDER_SCALE, PROP_TIME,
-		};
-		use crate::property::Value;
+		if self.destroyed.load(std::sync::atomic::Ordering::Acquire)
+			|| self
+				.plugin
+				.unloaded
+				.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return Err(crate::error::Error::State);
+		}
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
+		let stat = unsafe { self.plugin.call_action(action, inst_handle, in_args, None) };
+		if stat == status::OK || stat == status::REPLY_DEFAULT {
+			Ok(())
+		} else {
+			Err(crate::error::Error::OfxAction {
+				action,
+				status: stat,
+			})
+		}
+	}
 
-		let in_args = PropertySet::new();
-		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
-		in_args.set_one(
-			crate::param::PROP_TYPE,
-			Value::String(CString::new(crate::param::TYPE_PARAMETER).unwrap()),
-		);
-		in_args.set_one(crate::param::PROP_NAME, Value::String(param_name));
-		let reason_str = match reason {
-			crate::param::ChangeReason::UserEdited => CHANGE_USER_EDITED,
-			crate::param::ChangeReason::PluginEdited => CHANGE_PLUGIN_EDITED,
-			crate::param::ChangeReason::TimeChanged => CHANGE_TIME,
-		};
-		in_args.set_one(
-			PROP_CHANGE_REASON,
-			Value::String(CString::new(reason_str).unwrap()),
-		);
-		in_args.set_one(PROP_TIME, Value::Double(time));
-		in_args.define(
-			PROP_RENDER_SCALE,
-			vec![Value::Double(scale.x), Value::Double(scale.y)],
-		);
+	/// Asks the plug-in to release reconstructible per-instance caches.
+	///
+	/// Cache eviction policy is owned by the caller; this method only provides
+	/// the guarded OFX action dispatch.
+	pub fn purge_caches(&self) -> crate::error::Result<()> {
+		self.dispatch_lifecycle_action(crate::host::ACTION_PURGE_CACHES, None)
+	}
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
-		for action in [
-			ACTION_BEGIN_INSTANCE_CHANGED,
-			ACTION_INSTANCE_CHANGED,
-			ACTION_END_INSTANCE_CHANGED,
-		] {
-			let stat = unsafe {
-				self.plugin
-					.call_action(action, inst_handle, Some(&in_args), None)
-			};
-			if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
-				if action == ACTION_INSTANCE_CHANGED {
-					unsafe {
-						self.plugin.call_action(
-							ACTION_END_INSTANCE_CHANGED,
-							inst_handle,
-							Some(&in_args),
-							None,
-						);
-					}
-				}
-				return Err(crate::error::Error::Failed(format!(
-					"instanceChanged failed: {stat}"
-				)));
+	/// Asks the plug-in to synchronize private state into its parameter set.
+	///
+	/// Project traversal and the actual serialization trigger are implemented by
+	/// the save-path integration; this method is the single action entry point.
+	pub fn sync_private_data(&self) -> crate::error::Result<()> {
+		if self.syncing_private_data() {
+			return Err(crate::error::Error::State);
+		}
+		SYNC_STACK.with_borrow_mut(|stack| stack.push(self));
+		let _sync = PrivateDataSync;
+		self.dispatch_lifecycle_action(crate::host::ACTION_SYNC_PRIVATE_DATA, None)
+	}
+
+	fn syncing_private_data(&self) -> bool {
+		SYNC_STACK.with_borrow(|stack| stack.contains(&(self as *const Self)))
+	}
+
+	/// Opens a potentially nested InstanceChanged scope.
+	///
+	/// Only the outermost scope sends Begin/EndInstanceChanged. `reason` is
+	/// carried by both outer actions as required by ofxCore.h. Dropping the
+	/// returned guard closes the scope.
+	pub fn instance_changed_scope(
+		&self,
+		reason: crate::param::ChangeReason,
+	) -> crate::error::Result<InstanceActionGuard<'_>> {
+		let dispatch = {
+			let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+			if state.instance_changed_depth == u32::MAX {
+				return Err(crate::error::Error::State);
+			}
+			state.instance_changed_depth += 1;
+			if state.instance_changed_depth == 1 {
+				state.instance_changed_reason = Some(reason);
+				true
+			} else {
+				false
+			}
+		};
+		if dispatch {
+			let in_args = PropertySet::new();
+			in_args.set_one(
+				crate::host::PROP_CHANGE_REASON,
+				Value::String(CString::new(change_reason_name(reason)).unwrap()),
+			);
+			if let Err(error) = self.dispatch_lifecycle_action(
+				crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+				Some(&in_args),
+			) {
+				let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+				state.instance_changed_depth = 0;
+				state.instance_changed_reason = None;
+				return Err(error);
+			}
+		}
+		Ok(InstanceActionGuard {
+			instance: self,
+			scope: LifecycleScope::InstanceChanged,
+			active: true,
+		})
+	}
+
+	/// Opens a potentially nested interactive InstanceEdit scope.
+	///
+	/// The first editor sends BeginInstanceEdit and the last guard sends
+	/// EndInstanceEdit, matching the multiple-editor semantics in ofxCore.h.
+	pub fn instance_edit_scope(&self) -> crate::error::Result<InstanceActionGuard<'_>> {
+		self.begin_instance_edit()?;
+		Ok(InstanceActionGuard {
+			instance: self,
+			scope: LifecycleScope::InstanceEdit,
+			active: true,
+		})
+	}
+
+	/// Marks one interactive editor as open on this instance.
+	///
+	/// Every call must be paired with [`Self::end_instance_edit`]. Only the first
+	/// editor sends the OFX BeginInstanceEdit action.
+	pub fn begin_instance_edit(&self) -> crate::error::Result<()> {
+		let dispatch = {
+			let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+			if state.instance_edit_depth == u32::MAX {
+				return Err(crate::error::Error::State);
+			}
+			state.instance_edit_depth += 1;
+			state.instance_edit_depth == 1
+		};
+		if dispatch {
+			if let Err(error) =
+				self.dispatch_lifecycle_action(crate::host::ACTION_BEGIN_INSTANCE_EDIT, None)
+			{
+				self.lifecycle
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.instance_edit_depth = 0;
+				return Err(error);
 			}
 		}
 		Ok(())
+	}
+
+	/// Marks one interactive editor as closed on this instance.
+	///
+	/// Closing the last editor sends EndInstanceEdit. Calling this without a
+	/// matching [`Self::begin_instance_edit`] returns [`crate::error::Error::State`].
+	pub fn end_instance_edit(&self) -> crate::error::Result<()> {
+		self.end_lifecycle_scope(LifecycleScope::InstanceEdit)
+	}
+
+	fn end_lifecycle_scope(&self, scope: LifecycleScope) -> crate::error::Result<()> {
+		match scope {
+			LifecycleScope::InstanceChanged => {
+				let reason = {
+					let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+					match state.instance_changed_depth {
+						0 => return Err(crate::error::Error::State),
+						1 => {
+							state.instance_changed_depth = 0;
+							state.instance_changed_reason.take()
+						}
+						_ => {
+							state.instance_changed_depth -= 1;
+							return Ok(());
+						}
+					}
+				};
+				let reason = reason.ok_or(crate::error::Error::State)?;
+				let in_args = PropertySet::new();
+				in_args.set_one(
+					crate::host::PROP_CHANGE_REASON,
+					Value::String(CString::new(change_reason_name(reason)).unwrap()),
+				);
+				self.dispatch_lifecycle_action(
+					crate::host::ACTION_END_INSTANCE_CHANGED,
+					Some(&in_args),
+				)
+			}
+			LifecycleScope::InstanceEdit => {
+				let dispatch = {
+					let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+					match state.instance_edit_depth {
+						0 => return Err(crate::error::Error::State),
+						1 => {
+							state.instance_edit_depth = 0;
+							true
+						}
+						_ => {
+							state.instance_edit_depth -= 1;
+							false
+						}
+					}
+				};
+				if dispatch {
+					self.dispatch_lifecycle_action(crate::host::ACTION_END_INSTANCE_EDIT, None)
+				} else {
+					Ok(())
+				}
+			}
+		}
 	}
 
 	/// Queue an instanceChanged action and drain nested edits without recursion.
@@ -1667,6 +1887,9 @@ impl Instance {
 		time: f64,
 		scale: RenderScale,
 	) -> crate::error::Result<()> {
+		if self.syncing_private_data() {
+			return Ok(());
+		}
 		let key = &self.props as *const _ as usize;
 		let event = PendingChange {
 			param_name: param_name.to_string(),
@@ -1716,12 +1939,14 @@ impl Instance {
 					}
 				}
 			};
+			let scope = self.instance_changed_scope(event.reason)?;
 			self.dispatch_instance_changed(
 				&event.param_name,
 				event.reason,
 				event.time,
 				event.scale,
 			)?;
+			scope.finish()?;
 			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
 			let state = guard.entry(key).or_insert_with(ChangeState::new);
 			state.dispatched += 1;
@@ -1766,38 +1991,42 @@ impl Instance {
 		Ok(())
 	}
 
-	/// Creates the associated interact (the UI-event host in the main
-	/// process; `new_interact(instance)` from the task contract). It coexists
-	/// with the render instance in the worker process — OFX allows multiple
-	/// instances of the same plugin, and the interact is an independent
-	/// object (independent handle), distinguished from the effect instance by
-	/// [`interact::Interact::handle`].
-	///
-	/// Flow: the plugin-declared overlay interact entry (V2 preferred, then
-	/// V1; ofxImageEffect.h:825/812) becomes the interact's entry and the host
-	/// creates the [`Interact`] property set and tagged handle. A plugin without
-	/// an overlay entry has no interact and returns `None`.
-	///
-	/// After creation the caller continues with [`Interact::describe`] →
-	/// [`Interact::create_instance`] to finish instantiation; destruction
-	/// follows the instance automatically ([`Instance::notify_destroy`]).
-	pub fn new_interact(&self) -> Option<std::sync::Arc<interact::Interact>> {
-		use crate::host::overlay_interact_entry;
-		use interact::Interact;
+	fn dispatch_instance_changed(
+		&self,
+		param_name: &str,
+		reason: crate::param::ChangeReason,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
+		use crate::host::{
+			ACTION_INSTANCE_CHANGED, PROP_CHANGE_REASON, PROP_RENDER_SCALE, PROP_TIME,
+		};
+		use crate::property::Value;
 
-		let entry = overlay_interact_entry(&self.plugin.descriptor.props)?;
+		let in_args = PropertySet::new();
+		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
+		in_args.set_one(
+			crate::param::PROP_TYPE,
+			Value::String(CString::new(crate::param::TYPE_PARAMETER).unwrap()),
+		);
+		in_args.set_one(crate::param::PROP_NAME, Value::String(param_name));
+		in_args.set_one(
+			PROP_CHANGE_REASON,
+			Value::String(CString::new(change_reason_name(reason)).unwrap()),
+		);
+		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.define(
+			PROP_RENDER_SCALE,
+			vec![Value::Double(scale.x), Value::Double(scale.y)],
+		);
 
-		let effect_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
-		let interact = Interact::new(self.plugin.clone(), entry, effect_handle);
-
-		*self.interact.lock().unwrap_or_else(|e| e.into_inner()) = Some(interact.clone());
-		Some(interact)
+		self.dispatch_lifecycle_action(ACTION_INSTANCE_CHANGED, Some(&in_args))
 	}
 
 	/// Returns the already-created interact (the UI-event host in the main
 	/// process).
 	///
-	/// Registered by [`Instance::new_interact`] after a successful creation;
+	/// Registered by [`RefBox::new_interact`] after a successful creation;
 	/// returns `None` when it has not been created yet, creation failed, or
 	/// it has already been taken by [`Instance::notify_destroy`]. The
 	/// returned `Arc` clone can be held safely by the caller.
@@ -1840,14 +2069,20 @@ impl Instance {
 		// the instance (ofxInteract.h requires as \pre for
 		// kOfxActionDestroyInstanceInteract that the instance members are not
 		// yet destroyed).
-		if let Some(i) = self
+		let interact = self
 			.interact
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
-			.take()
-		{
-			i.destroy();
+			.take();
+		if let Some(i) = interact {
+			// Weak::upgrade fails during Drop. The instance is still live here.
+			i.destroy_locked(Some(self));
 		}
+		// Interact::destroy closes its InstanceEdit scope while ordinary
+		// lifecycle actions are still permitted. Block later re-entry before
+		// announcing destruction of the effect instance itself.
+		self.destroyed
+			.store(true, std::sync::atomic::Ordering::Release);
 		// A failed notification is only logged (the destroy path cannot roll back).
 		let stat = unsafe {
 			self.plugin.call_action(
@@ -1860,6 +2095,14 @@ impl Instance {
 		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			eprintln!("destroyInstance notification failed: {stat}");
 		}
+	}
+}
+
+fn change_reason_name(reason: crate::param::ChangeReason) -> &'static str {
+	match reason {
+		crate::param::ChangeReason::UserEdited => crate::host::CHANGE_USER_EDITED,
+		crate::param::ChangeReason::PluginEdited => crate::host::CHANGE_PLUGIN_EDITED,
+		crate::param::ChangeReason::TimeChanged => crate::host::CHANGE_TIME,
 	}
 }
 

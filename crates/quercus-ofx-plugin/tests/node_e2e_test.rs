@@ -747,11 +747,14 @@ fn user_and_time_change_notifications_reach_plugin() {
 		let instance = node_factory::instance_from_id(handle.0).expect("registered instance");
 		let _ = render_animated_gain(&instance.value, 1.25, None);
 		let log = std::fs::read_to_string(&marker).expect("change trace");
-		assert!(log.contains("BeginInstanceChanged name=gain"));
-		assert!(log.contains("instanceChanged name=gain reason=OfxChangeUserEdited time=1.25"));
-		assert!(log.contains("EndInstanceChanged name=gain"));
-		assert_eq!(log.matches("reason=OfxChangeUserEdited").count(), 1);
-		assert_eq!(log.matches("reason=OfxChangeTime").count(), 0);
+		assert_eq!(
+			log.lines().collect::<Vec<_>>(),
+			[
+				"OfxActionBeginInstanceChanged",
+				"instanceChanged name=gain reason=OfxChangeUserEdited time=1.25",
+				"OfxActionEndInstanceChanged",
+			]
+		);
 		let mut track = quercus_node::keyframe::KeyframeTrack::default();
 		track.set_key(quercus_node::keyframe::Keyframe {
 			time: Rational::new(0, 1),

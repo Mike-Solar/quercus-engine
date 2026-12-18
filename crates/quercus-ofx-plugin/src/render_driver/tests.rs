@@ -321,13 +321,14 @@ fn make_instance(
 			})
 			.collect(),
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
-		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
-		destroyed: std::sync::atomic::AtomicBool::new(true),
+		// Lifecycle callbacks require a live instance, including TimeChanged.
+		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	}
@@ -1258,7 +1259,13 @@ fn render_frame_propagates_time_changed_failure() {
 	});
 	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	j.animations.push(("gain".into(), track));
-	assert!(matches!(render_frame(&inst, &j), Err(Error::Failed(_))));
+	assert!(matches!(
+		render_frame(&inst, &j),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
 }
 
 /// render_frame: isIdentity hit → passthrough the referenced input clip's

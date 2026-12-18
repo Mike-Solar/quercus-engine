@@ -452,6 +452,7 @@ fn instance_with_push_button() -> u64 {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	};
@@ -560,6 +561,7 @@ fn instance_with_parametric() -> u64 {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	};
@@ -959,6 +961,7 @@ fn fake_instance(
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	}

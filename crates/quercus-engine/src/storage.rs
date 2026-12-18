@@ -241,6 +241,9 @@ pub unsafe extern "C" fn quercus_storage_save(
 		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
 	};
 	let inner = unsafe { &*project }.project().clone();
+	if crate::ofx::host::sync_project_ofx_private_data(&inner).is_err() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_FORMAT;
+	}
 	let handle = nodeutil::make_project_owned(inner);
 	let result = backend.save(handle, &_uri, options);
 	nodeutil::release_project(handle);

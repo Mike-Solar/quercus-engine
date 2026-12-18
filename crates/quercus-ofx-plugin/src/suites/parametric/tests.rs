@@ -87,6 +87,7 @@ fn instantiate(desc: EffectDescriptor) -> (Arc<Instance>, *mut c_void, *mut c_vo
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});
@@ -422,6 +423,7 @@ fn error_codes() {
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
+			lifecycle: std::sync::Mutex::new(crate::instance::LifecycleState::new()),
 			render_lock: std::sync::Mutex::new(()),
 			interact: std::sync::Mutex::new(None),
 		});
