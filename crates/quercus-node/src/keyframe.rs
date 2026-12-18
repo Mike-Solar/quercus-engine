@@ -131,6 +131,16 @@ pub struct KeyframeTrack {
 }
 
 impl KeyframeTrack {
+	/// Create an empty keyframe track.
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Whether the track holds no keyframes.
+	pub fn is_empty(&self) -> bool {
+		self.keys.is_empty()
+	}
+
 	/// Insert or replace the keyframe at `time` (keeps sort order).
 	pub fn set_key(&mut self, key: Keyframe) {
 		match self.keys.binary_search_by(|k| k.time.cmp(&key.time)) {
@@ -1297,21 +1307,30 @@ fn quadratic_xto_t(x: f64, a: f64, b: f64, c: f64) -> f64 {
 	calculate_t_from_x(false, x, a, b, c, 0.0)
 }
 
+/// Maximum bisection iterations in [`calculate_t_from_x`]. IEEE 754 `f64`
+/// brackets collapse to 1 ULP within 53–64 halvings, so 100 guarantees
+/// deterministic termination even for extreme finite control handles.
+const MAX_BEZIER_BISECT_ITERS: u32 = 100;
+
 /// Solve for the curve parameter that reaches `x`, by bisection over 0..=1
 /// (the C++ `Bezier::calculate_t_from_x`).
 ///
 /// `cubic` selects the polynomial: with `true` the four-value
 /// [`cubic_tto_y`] is used; with `false` the three-value
 /// [`quadratic_tto_y`] is used and `d` is ignored. `x` is the target value
-/// and `a..d` the control values on that axis. Returns `t` as soon as
-/// `|f(t) - x| < 1e-6`, or the collapsed bracket endpoint when the interval
-/// closes first. The `*_xto_t` callers clamp `x` into the curve's range
-/// before calling, so the loop always converges.
+/// and `a..d` the control values on that axis. Returns `t` when the bracket
+/// reaches `f64` ULP resolution (`mid == bottom || mid == top`), narrows to
+/// `top - bottom <= 1e-12`, or once [`MAX_BEZIER_BISECT_ITERS`] iterations
+/// have elapsed.
 fn calculate_t_from_x(cubic: bool, x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
 	let mut bottom = 0.0;
 	let mut top = 1.0;
 
-	for _ in 0..64 {
+	for _ in 0..MAX_BEZIER_BISECT_ITERS {
+		if bottom == top {
+			return bottom;
+		}
+
 		let mid = (bottom + top) * 0.5;
 		if mid == bottom || mid == top || top - bottom <= 1e-12 {
 			return mid;
@@ -1328,6 +1347,7 @@ fn calculate_t_from_x(cubic: bool, x: f64, a: f64, b: f64, c: f64, d: f64) -> f6
 			top = mid;
 		}
 	}
+
 	(bottom + top) * 0.5
 }
 
@@ -1354,4 +1374,123 @@ fn cubic_tto_y(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
 		+ 3.0 * (1.0 - t).powi(2) * t * b
 		+ 3.0 * (1.0 - t) * t.powi(2) * c
 		+ t.powi(3) * d
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn linear_to_bezier_uses_after_bezier_in_y() {
+		// (0, 0) Linear -> (1, 1) Bezier with bezier_in = (-0.5, -0.25):
+		// Control point is (x_cp, y_cp) = (1 - 0.5, 1 - 0.25) = (0.5, 0.75).
+		// Quadratic x(t) = (1 - t)^2 * 0 + 2(1 - t)t * 0.5 + t^2 * 1 = t, so t == time.
+		// Analytical y(t) = 2(1 - t)t * 0.75 + t^2:
+		//   t = 0.25 -> 0.34375
+		//   t = 0.50 -> 0.625
+		//   t = 0.75 -> 0.84375
+		let mut track = KeyframeTrack::new();
+		track.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		track.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(1.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-0.5, -0.25),
+			bezier_out: (0.0, 0.0),
+		});
+
+		for (time, expected) in [
+			(Rational::new(1, 4), 0.34375),
+			(Rational::new(1, 2), 0.625),
+			(Rational::new(3, 4), 0.84375),
+		] {
+			let got = track
+				.value_at(time)
+				.expect("interpolated value")
+				.to_double();
+			assert!(
+				(got - expected).abs() < 1e-6,
+				"Linear->Bezier at {}: got {got}, expected {expected}",
+				time.to_display_string()
+			);
+		}
+	}
+
+	#[test]
+	fn extreme_finite_bezier_handles_terminate_with_finite_values() {
+		// Bezier -> Linear with extreme negative out_x previously looped forever
+		// once bottom/top reached adjacent f64 ULPs with |test - x| >= 1e-6.
+		let mut out_extreme = KeyframeTrack::new();
+		out_extreme.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (-1e20, 0.0),
+		});
+		out_extreme.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(1.0),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		let val = out_extreme
+			.value_at(Rational::new(1, 48_000))
+			.expect("bezier->linear value")
+			.to_double();
+		assert!(val.is_finite(), "expected finite value, got {val}");
+
+		// Linear -> Bezier with extreme positive in_x.
+		let mut in_extreme = KeyframeTrack::new();
+		in_extreme.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.0),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		in_extreme.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(1.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (1e20, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+		let val = in_extreme
+			.value_at(Rational::new(47_999, 48_000))
+			.expect("linear->bezier value")
+			.to_double();
+		assert!(val.is_finite(), "expected finite value, got {val}");
+
+		// Cubic Bezier with extreme handles on both sides.
+		let mut both_extreme = KeyframeTrack::new();
+		both_extreme.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.2),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (-1e20, 10.0),
+		});
+		both_extreme.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(0.8),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (1e20, -10.0),
+			bezier_out: (0.0, 0.0),
+		});
+		for time in [Rational::new(1, 48_000), Rational::new(1, 2)] {
+			let val = both_extreme
+				.value_at(time)
+				.expect("cubic extreme value")
+				.to_double();
+			assert!(val.is_finite(), "expected finite cubic value, got {val}");
+		}
+	}
 }
