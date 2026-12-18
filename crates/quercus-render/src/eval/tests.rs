@@ -5005,3 +5005,68 @@ fn oversized_temporal_plan_is_rejected_before_sampling() {
 	assert_eq!(calls, 0);
 	assert_eq!(first_pixel(&output), [1., 0., 1., 1.]);
 }
+
+/// Optional CLI fixture generation. Decoding and metadata transfer use the engine.
+#[test]
+fn staged_decode_preserves_interlacing() {
+	if std::env::var_os("QUERCUS_TEST_INTERLACED_DECODE").is_none() {
+		eprintln!("skipped: set QUERCUS_TEST_INTERLACED_DECODE to generate MPEG-2 fixtures");
+		return;
+	}
+	for top in [0, 1] {
+		let path =
+			std::env::temp_dir().join(format!("quercus-field-{}-{top}.mpg", std::process::id()));
+		let status = std::process::Command::new("ffmpeg")
+			.args([
+				"-v",
+				"error",
+				"-y",
+				"-f",
+				"lavfi",
+				"-i",
+				"nullsrc=size=64x64:rate=25,geq=lum=16+210*mod(Y\\,2):cb=128:cr=128",
+				"-frames:v",
+				"4",
+				"-c:v",
+				"mpeg2video",
+				"-flags",
+				"+ildct+ilme",
+				"-vf",
+				if top == 1 {
+					"setfield=tff"
+				} else {
+					"setfield=bff"
+				},
+				"-f",
+				"mpeg",
+			])
+			.arg(&path)
+			.status()
+			.unwrap();
+		assert!(status.success());
+		let texture = render_footage_frame_inner_opts(
+			path.to_str().unwrap(),
+			0,
+			Rational::new(0, 1),
+			(64, 32),
+			PixelFormat::F32,
+			false,
+		)
+		.unwrap();
+		let _ = std::fs::remove_file(path);
+		let Texture::Cpu(frame) = texture else {
+			panic!()
+		};
+		assert_eq!(frame.height, 32);
+		let stride = frame.linesize_bytes();
+		for y in 0..32 {
+			let v = f32::from_le_bytes(frame.data[y * stride..][..4].try_into().unwrap());
+			if y % 2 == 0 {
+				assert!(v < 0.2, "{y}: {v}")
+			} else {
+				assert!(v > 0.5, "{y}: {v}")
+			}
+		}
+		assert_eq!(frame.params.interlacing, if top == 1 { 1 } else { 2 });
+	}
+}

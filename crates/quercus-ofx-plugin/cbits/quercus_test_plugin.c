@@ -501,6 +501,46 @@ static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle in
     propGetInt(image, kOfxImagePropRowBytes, 0, &rowBytes);
     propGetIntN(image, kOfxImagePropBounds, 4, bounds);
 
+    /* Field fixture encodes input samples, parity, action time, and fetched height. */
+    char *field = NULL;
+    if (g_propSuite->propGetString(inArgs,kOfxImageEffectPropFieldToRender,0,&field)==0 &&
+        field && strcmp(field,kOfxImageFieldNone)!=0) {
+        OfxImageClipHandle src = NULL;
+        OfxPropertySetHandle input = NULL;
+        char *outField = NULL, *inputField = NULL;
+        int ib[4], stride = 0;
+        void *pixels = NULL;
+        st = kOfxStatFailed;
+        if (!data || g_imageEffectSuite->clipGetHandle(inst,"Source",&src,NULL) ||
+            g_imageEffectSuite->clipGetImage(src,time,NULL,&input) ||
+            g_propSuite->propGetString(image,kOfxImagePropField,0,&outField) ||
+            !outField || strcmp(field,outField) ||
+            g_propSuite->propGetString(input,kOfxImagePropField,0,&inputField) ||
+            !inputField || (strcmp(inputField,field) && strcmp(inputField,kOfxImageFieldBoth)) ||
+            propGetIntN(input,kOfxImagePropBounds,4,ib) ||
+            propGetInt(input,kOfxImagePropRowBytes,0,&stride) ||
+            propGetPointer(input,kOfxImagePropData,0,&pixels) || !pixels || ib[3]<1 ||
+            ib[2]<bounds[2] || stride < ib[2]*16)
+            goto release_fields;
+        for(int y=0; y<bounds[3]; ++y) {
+            int sy = ib[3]<bounds[3] ? y/2 : y;
+            if (sy>=ib[3]) sy=ib[3]-1;
+            const float *in = (const float *)((char *)pixels+(size_t)sy*stride);
+            float *out = (float *)((char *)data+(size_t)y*rowBytes);
+            for(int x=0;x<bounds[2];++x) {
+                out[x*4]=in[x*4];
+                out[x*4+1]=!strcmp(field,kOfxImageFieldUpper)?1.f:(!strcmp(field,kOfxImageFieldLower)?2.f:3.f);
+                out[x*4+2]=(float)time;
+                out[x*4+3]=(float)ib[3];
+            }
+        }
+        st=kOfxStatOK;
+release_fields:
+        if(input) g_imageEffectSuite->clipReleaseImage(input);
+        g_imageEffectSuite->clipReleaseImage(image);
+        return st;
+    }
+
     /* Progress: Start → Update(0.5) (abort if cancelled) → End. */
     if (g_progressSuite) {
         g_progressSuite->progressStart((OfxImageEffectHandle)inst, "render");

@@ -1265,6 +1265,16 @@ pub(crate) fn render_footage_frame_inner_opts(
 		None => return Err(Error::Failed("footage decode: no frame data".into())),
 	};
 
+	if src_h != dh
+		&& decoded
+			.params
+			.as_ref()
+			.is_some_and(|p| p.interlacing as i32 != 0)
+	{
+		return Err(Error::Failed(
+			"fielded resizes require a field-aware decoder".into(),
+		));
+	}
 	if src_w == dw && src_h == dh && src_linesize == dst_linesize {
 		let bytes = (src_h as usize)
 			.checked_mul(src_linesize as usize)
@@ -1284,6 +1294,9 @@ pub(crate) fn render_footage_frame_inner_opts(
 	}
 	// Input node: source colorspace → the pipeline working space (ACEScg
 	// by default; the legacy sRGB working space keeps the pass-through).
+	if let Some(params) = &decoded.params {
+		dst.params.interlacing = params.interlacing as i32;
+	}
 	convert_decoded_to_working(&mut dst, &decoded);
 	// Memoize the finished working-space frame (LRU-capped).
 	let texture = Texture::wrap_frame(dst);

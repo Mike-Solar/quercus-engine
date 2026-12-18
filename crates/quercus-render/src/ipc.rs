@@ -1138,6 +1138,24 @@ pub struct FrameSlotMeta {
 }
 
 impl FrameSlotMeta {
+	/// OFX slots carry working-space pixels and no color name. Reserve the
+	/// last byte after the NUL to preserve the v1 slot layout.
+	pub fn set_ofx_interlacing(&mut self, order: i32) {
+		self.colorspace[QUERCUS_IPC_COLORSPACE_CAP - 1] = if matches!(order, 1 | 2) {
+			order as c_char
+		} else {
+			0
+		};
+	}
+	/// Progressive for old zero-filled slots.
+	pub fn ofx_interlacing(&self) -> i32 {
+		match self.colorspace[QUERCUS_IPC_COLORSPACE_CAP - 1] {
+			1 => 1,
+			2 => 2,
+			_ => 0,
+		}
+	}
+
 	/// OFX pools use the caller-defined tag for the frame's pixel aspect.
 	/// Other pool users keep their existing ticket ids and ABI.
 	pub fn set_ofx_aspect(&mut self, num: i32, den: i32) {

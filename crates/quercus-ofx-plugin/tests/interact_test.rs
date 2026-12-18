@@ -124,6 +124,10 @@ fn interact_lifecycle_and_events() {
 			.new_interact()
 			.expect("interact variant should create an interact");
 		let interact: &Interact = &interact_arc;
+		assert!(
+			inst.new_interact().is_none(),
+			"second view must be rejected"
+		);
 		assert_eq!(interact.describe(), status::OK);
 		assert_eq!(interact.create_instance(), status::OK);
 

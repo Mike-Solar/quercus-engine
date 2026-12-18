@@ -240,8 +240,8 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 - `render_driver::render_frame_region` accepts full-resolution inputs, a destination at the requested proxy resolution and an optional half-open integer window. Input sampling uses nearest pixel centres.
 - CPU proxy renders run outside active sequences. Effects that opt out of tiles get full images and the host copies only the requested window. The standard entry point keeps the full-frame path.
-- `kOfxImageEffectPropFieldToRender` is always `OfxFieldNone` (field rendering is not implemented);
-- interactive status comes from the render entry point and per-job project snapshot; draft status is always `0`;
+- FieldToRender follows the CPU frame interlacing metadata. The progressive default is OfxFieldNone.
+- The per-request interactive flag or interactive project snapshot enables both interactive and draft rendering. Export clears both flags.
 - The host supplies a full output backing and preserves pixels outside the window. Input RoI is advisory because upstream textures are already available.
 
 ### 6.3 Sequence and sequential rendering
@@ -255,11 +255,11 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 - CPU depth preference is Float, Half, Short, Byte in that order within the advertised set. Missing declarations default to Float. Unsupported lists are rejected. GetClipPreferences selects a common output depth unless the effect enables mixed depths. Byte and Short clamp to [0,1] with nearest rounding. Half retains HDR values. Image rows use the negotiated sample size. Results return to the F32 graph. GL textures require Float.
 - Supported components: RGBA, RGB, Alpha.
-- Field rendering is not implemented: fielding is advertised as non-settable, field extraction is not performed, and every image/clip is progressive.
+- Full-frame CPU rendering supports top-first and bottom-first interlaced inputs. OFX lower rows are even from the bottom. Engine row zero is the top. Fielded frames require even height. Single extraction supplies packed half-height images, Doubled replicates lines, Both retains interleaving. The host weaves two passes spaced half a frame apart unless the descriptor opts out for static frames. The staged FFmpeg decoder reads frame flags before scaling. Worker slots preserve field order. Mixed field orders are rejected. The two passes request temporal inputs separately. Set QUERCUS_TEST_INTERLACED_DECODE=1 with the FFmpeg CLI installed for the MPEG-2 test. Field order is fixed by the supplied frame, so SetableFielding remains zero. Fielded requests for tiles, scaled output, GPU-only effects or ordered state return an error. GPU textures without field metadata are treated as progressive.
 
 ### 6.5 Multi-view
 
-The host renders a single view. Interacts are drawn once with one viewport/pixel scale; the multi-view interact semantics of §1.14 are not implemented.
+The host renders a single view. A second live overlay on the same instance is rejected. Destroy the first overlay before opening another.
 
 ## 7. GPU and colour
 
@@ -338,7 +338,7 @@ The functional gaps above are tracked in the upstream repository:
 | `KeyRepeat` / `drawText` | Implemented for [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
 | OpenCL render / `OfxOpenCLProgramSuite` | Buffer support for [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | See [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
-| Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
+| Field rendering / draft-interactive flags / multi-view | Single-view implementation for [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
 | Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
 | Tracker and paint contexts | [#10](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/10) |

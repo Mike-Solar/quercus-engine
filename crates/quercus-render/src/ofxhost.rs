@@ -852,6 +852,7 @@ fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u3
 		let meta = &mut *pool.meta(slot);
 		*meta = Default::default();
 		meta.set_ofx_aspect(frame.params.pixel_aspect_num, frame.params.pixel_aspect_den);
+		meta.set_ofx_interlacing(frame.params.interlacing);
 		meta.width = frame.width;
 		meta.height = frame.height;
 		meta.format = PixelFormat::F32 as i32;
@@ -911,6 +912,7 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 	let mut frame = Frame::new();
 	let mut pod = VideoParamsPod::default();
 	(pod.pixel_aspect_num, pod.pixel_aspect_den) = meta.ofx_aspect();
+	pod.interlacing = meta.ofx_interlacing();
 	pod.width = meta.width;
 	pod.height = meta.height;
 	pod.format = PixelFormat::F32 as i32;

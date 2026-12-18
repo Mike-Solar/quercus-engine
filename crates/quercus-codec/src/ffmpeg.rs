@@ -41,7 +41,7 @@
 //!   only reports decode success — it returns a unit [`QuercusRenderTexture`]
 //!   token, never a real texture — and there is no preview-divider scaling.
 //! * Probing uses stream parameters (no second decode pass), so `is_still`
-//!   is always false and interlacing always progressive.
+//!   is always false and field order follows stream metadata.
 //! * Subtitle streams are counted but not added as subtitle entries.
 
 use crate::error;
@@ -447,12 +447,58 @@ impl Decoder for FFmpegDecoder {
 			}
 		};
 
-		let (w, h, bytes, color_meta) =
-			state.scale_video_to_f32(f, p.force_range, p.target_size)?;
+		let field_order = f
+			.to_video()
+			.map(|v| {
+				if !v.is_interlaced() {
+					Interlacing::None
+				} else if v.is_top_first() {
+					Interlacing::TopFirst
+				} else {
+					Interlacing::BottomFirst
+				}
+			})
+			.ok_or(error::Error::State)?;
+		// swscale may resize horizontally. Vertical resizing must never
+		// interpolate between rows from different points in time.
+		let target = if field_order == Interlacing::None {
+			p.target_size
+		} else {
+			p.target_size
+				.filter(|(w, h)| *w > 0 && *h > 0)
+				.map(|(w, _)| (w, f.height()))
+		};
+		let (w, mut h, mut bytes, color_meta) =
+			state.scale_video_to_f32(f, p.force_range, target)?;
+		if field_order != Interlacing::None {
+			if let Some((tw, th)) = p
+				.target_size
+				.filter(|(tw, th)| *tw > 0 && *th > 0 && *th != h)
+			{
+				if th % 2 != 0 || h % 2 != 0 || tw != w || h == 0 || th > i32::MAX as u32 {
+					return Err(error::Error::Invalid);
+				}
+				let stride = w as usize * PIXEL_F32_BYTES;
+				let size = stride
+					.checked_mul(th as usize)
+					.ok_or(error::Error::Invalid)?;
+				let mut scaled = Vec::new();
+				scaled
+					.try_reserve_exact(size)
+					.map_err(|_| error::Error::NoMem)?;
+				for y in 0..th as usize {
+					let sy = ((y / 2) * h as usize / th as usize) * 2 + y % 2;
+					scaled.extend_from_slice(&bytes[sy * stride..][..stride]);
+				}
+				bytes = scaled;
+				h = th;
+			}
+		}
 		let mut frame = copy_rgba_f32_to_frame(w, h, &bytes, p.time)?;
 		// Carry the source colorimetry on the frame params: the render
 		// layer maps it to its input transform (source → working space).
 		if let Some(params) = frame.params.as_mut() {
+			params.interlacing = field_order;
 			params.color_primaries = color_meta.color_primaries;
 			params.color_transfer = color_meta.color_trc;
 			params.color_range = if color_meta.full_range {
@@ -506,6 +552,10 @@ impl Decoder for FFmpegDecoder {
 		// SAFETY: plain read of the frame's format field.
 		let format = unsafe { mem::transmute::<i32, sys::AVPixelFormat>((*f.as_ptr()).format) };
 		if !crate::hwdecode::is_hw_format(format) {
+			return Ok(None);
+		}
+		// The planar import has no field-order metadata and scales across lines.
+		if f.to_video().is_some_and(|v| v.is_interlaced()) {
 			return Ok(None);
 		}
 		// Import the native hardware surface even when the caller asked
@@ -2785,7 +2835,7 @@ fn copy_rgba_f32_to_frame(
 /// # CPP-PARITY
 /// `FFmpegDecoder::probe` (ffmpegdecoder.cpp:484). Differences: video
 /// stream details are taken from stream parameters (no second decode pass),
-/// so `is_still` is always false and interlacing always progressive;
+/// so `is_still` is always false and field order follows stream metadata;
 /// subtitle streams are counted but not added.
 fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageDescription> {
 	let mut dict = Dictionary::new();
@@ -2854,7 +2904,17 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				vp.video_type = VideoType::Video;
 				vp.format = QuercusPixelFormat::from_code(native as i32);
 				vp.channel_count = VIDEO_CHANNELS;
-				vp.interlacing = Interlacing::None;
+				// SAFETY: raw still belongs to the probed stream. The second
+				// letter denotes display order when coded and display order differ.
+				vp.interlacing = match unsafe { (*raw).field_order } {
+					sys::AVFieldOrder::AV_FIELD_TT | sys::AVFieldOrder::AV_FIELD_BT => {
+						Interlacing::TopFirst
+					}
+					sys::AVFieldOrder::AV_FIELD_BB | sys::AVFieldOrder::AV_FIELD_TB => {
+						Interlacing::BottomFirst
+					}
+					_ => Interlacing::None,
+				};
 				vp.set_pixel_aspect_ratio(1, 1);
 				vp.set_frame_rate(frame_rate.0, frame_rate.1);
 				vp.start_time = stream.start_time();

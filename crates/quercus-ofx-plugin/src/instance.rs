@@ -85,6 +85,7 @@ impl Drop for PrivateDataSync {
 /// cannot accidentally close each other's action brackets.
 #[derive(Default)]
 pub struct LifecycleState {
+	pub(crate) half_step: bool,
 	pub(crate) single: Option<crate::host::SingleLease>,
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
@@ -1299,7 +1300,7 @@ impl Instance {
 			_ => 0,
 		};
 		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(interactive));
-		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(0));
+		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(interactive));
 		in_args.set_one(PROP_NO_SPATIAL_AWARENESS, Value::Int(0));
 		// Natron support library strongly reads NatronOfxPropNativeOverlays
 		// (0 = the host does not support native overlays — the plugin takes its
@@ -1484,6 +1485,9 @@ impl Instance {
 			return Err(error);
 		}
 		let in_args = self.render_in_args(time, scale, window, mode, cuda_stream);
+		if let Some(field) = output.props().get(crate::render_driver::fields::IMAGE, 0) {
+			in_args.set_one(crate::host::PROP_FIELD_TO_RENDER, field);
+		}
 
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
@@ -1946,6 +1950,7 @@ impl Instance {
 			return Err(crate::error::Error::Invalid);
 		}
 		let in_args = Self::sequence_in_args(range, mode, raw_stream);
+		self.sequence_request_flags(&in_args);
 		in_args.set_one(
 			crate::host::PROP_SEQUENTIAL_RENDER,
 			Value::Int(order.is_some().into()),
@@ -1983,6 +1988,22 @@ impl Instance {
 		Ok(())
 	}
 
+	fn sequence_request_flags(&self, args: &PropertySet) {
+		let flag = self
+			.props
+			.get("OfxPropIsInteractive", 0)
+			.unwrap_or(Value::Int(0));
+		args.set_one("OfxPropIsInteractive", flag.clone());
+		args.set_one(crate::host::PROP_INTERACTIVE_RENDER, flag);
+		if self
+			.lifecycle
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.half_step
+		{
+			args.set_one(crate::host::PROP_FRAME_STEP, Value::Double(0.5));
+		}
+	}
 	/// Assembles the in args shared by begin/endSequenceRender.
 	///
 	/// `range` is the `[min, max]` frame range of the sequence render
@@ -2097,6 +2118,7 @@ impl Instance {
 			None
 		};
 		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
+		self.sequence_request_flags(&in_args);
 		in_args.set_one(
 			crate::host::PROP_SEQUENTIAL_RENDER,
 			Value::Int(self.ordered_sequence().into()),

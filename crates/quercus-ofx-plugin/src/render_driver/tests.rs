@@ -135,6 +135,22 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
+	if matches!(
+		action_name.as_str(),
+		crate::host::ACTION_BEGIN_SEQUENCE | crate::host::ACTION_END_SEQUENCE
+	) && !in_args.is_null()
+	{
+		let args = unsafe { &*(in_args as *const PropertySet) };
+		for (key, index) in [
+			(crate::host::PROP_FRAME_STEP, 0),
+			(crate::host::PROP_FRAME_RANGE, 1),
+			(crate::host::PROP_INTERACTIVE_RENDER, 0),
+		] {
+			if let Some(v) = args.get(key, index) {
+				inst_props.set_one(&format!("{action_name}.{key}"), v);
+			}
+		}
+	}
 	if out_args.is_null() {
 		if action_name == crate::host::ACTION_INSTANCE_CHANGED {
 			if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
@@ -247,6 +263,15 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		for k in [
+			crate::host::PROP_INTERACTIVE_RENDER,
+			crate::host::PROP_RENDER_QUALITY_DRAFT,
+			crate::host::PROP_FIELD_TO_RENDER,
+		] {
+			if let Some(v) = in_args.get(k, 0) {
+				inst_props.set_one(&format!("test.{k}"), v)
+			}
+		}
 		if matches!(in_args.get(crate::opencl::ENABLED, 0), Some(Value::Int(1))) {
 			if inst_props.get("test.fatal_render", 0).is_some() {
 				return crate::suites::status::ERR_FATAL;
@@ -2417,4 +2442,79 @@ fn opencl_negotiation_and_frame() {
 		}
 	}
 	assert_eq!(opencl::LIVE.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn preview_draft_resets_for_export() {
+	let inst = make_instance(vec![], vec![], &["Source", "Output"], vec![]);
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.2)));
+	for (preview, project) in [(true, false), (false, false), (false, true), (false, false)] {
+		j.interactive = preview;
+		j.project.interactive = project;
+		render_frame(&inst, &j).unwrap();
+		for k in [
+			crate::host::PROP_INTERACTIVE_RENDER,
+			crate::host::PROP_RENDER_QUALITY_DRAFT,
+		] {
+			assert!(
+				matches!(inst.props.get(&format!("test.{k}"),0),Some(Value::Int(v)) if v==i32::from(preview||project))
+			)
+		}
+		assert!(
+			matches!(inst.props.get("test.OfxImageEffectPropFieldToRender",0),Some(Value::String(v)) if v.to_bytes()==b"OfxFieldNone")
+		);
+	}
+}
+
+#[test]
+fn fields_plan_both_samples_and_report_matching_sequence() {
+	use crate::host::*;
+	let inst = make_instance(
+		vec![],
+		vec![(crate::descriptor::CLIP_TEMPORAL_ACCESS, Value::Int(1))],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut frame = f32_frame(2, 4, 0.5);
+	frame.params.interlacing = 1;
+	let src = Texture::wrap_frame(frame.clone());
+	let mut j = job(f32_texture(2, 4, 0.), Some(src.clone()));
+	j.project.frame_rate = 25.;
+	j.interactive = true;
+	let plan = frames_needed_for_job(
+		&inst,
+		&[],
+		&[],
+		0.,
+		j.project,
+		&j.metadata,
+		&[("Source".into(), src)],
+	)
+	.unwrap();
+	assert_eq!(plan[0].1, [(0., 0.), (0.5, 0.5)]);
+	let _clock = crate::suites::FrameClock::enter(25.).unwrap();
+	prepare_clips(&inst, &j);
+	let range = OfxRangeD {
+		min: 0.,
+		max: 0.5 / 25.,
+	};
+	begin_sequence_locked(&inst, range, None).unwrap();
+	render_frame_locked(&inst, &j).unwrap();
+	end_sequence_locked(&inst, range).unwrap();
+	for action in [ACTION_BEGIN_SEQUENCE, ACTION_END_SEQUENCE] {
+		for key in [PROP_FRAME_STEP, PROP_FRAME_RANGE] {
+			assert!(matches!(
+				inst.props.get(&format!("{action}.{key}"), 0),
+				Some(Value::Double(0.5))
+			));
+		}
+		assert!(matches!(
+			inst.props
+				.get(&format!("{action}.{PROP_INTERACTIVE_RENDER}"), 0),
+			Some(Value::Int(1))
+		));
+	}
+	frame.params.interlacing = 2;
+	j.dst = Texture::wrap_frame(frame);
+	assert!(render_frame(&inst, &j).is_err());
 }

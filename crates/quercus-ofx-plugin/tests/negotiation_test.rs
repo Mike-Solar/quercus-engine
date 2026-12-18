@@ -305,3 +305,73 @@ fn native_depth_fixtures_validate_image_stride_and_quantization() {
 		}
 	});
 }
+
+#[test]
+fn field_order_extraction_and_weaving() {
+	use quercus_core::{texture::Texture, PixelFormat, Rational};
+	use quercus_ofx_plugin::{
+		property::Value,
+		render_driver::{render_frame, RenderJob},
+	};
+	common::with_host(|| {
+		let Some(inst) = create_instance() else {
+			return;
+		};
+		let source = inst
+			.value
+			.clips
+			.iter()
+			.find(|c| c.name == "Source")
+			.unwrap();
+		for (mode, height) in [
+			("OfxFieldDoubled", 4.),
+			("OfxFieldSingle", 2.),
+			("OfxFieldBoth", 4.),
+		] {
+			source.props.set_one(
+				"OfxImageClipPropFieldExtraction",
+				Value::String(std::ffi::CString::new(mode).unwrap()),
+			);
+			for order in [1, 2, 0] {
+				let mut frame = quercus_render::eval::generate_frame(
+					Rational::new(0, 1),
+					(2, 4),
+					PixelFormat::F32,
+				)
+				.unwrap();
+				frame.params.interlacing = order;
+				let row = frame.linesize_bytes();
+				for y in 0..4 {
+					frame.data[y * row..][..4].copy_from_slice(&(y as f32 + 0.25).to_le_bytes())
+				}
+				let job = RenderJob {
+					src: Some(Texture::wrap_frame(frame.clone())),
+					dst: Texture::wrap_frame(frame),
+					effect_input_id: Some("Source".into()),
+					..Default::default()
+				};
+				let (Texture::Cpu(out), _) = render_frame(&inst.value, &job).unwrap() else {
+					panic!()
+				};
+				assert_eq!(out.params.interlacing, order);
+				for y in 0..4 {
+					let px: [f32; 4] = std::array::from_fn(|i| {
+						f32::from_le_bytes(out.data[y * row + i * 4..][..4].try_into().unwrap())
+					});
+					let parity = if y % 2 == 0 { 1 } else { 2 };
+					let expected = if order == 0 {
+						[0.5, 0.5, 0.5, 1.]
+					} else {
+						[
+							y as f32 + 0.25,
+							parity as f32,
+							if order == parity { 0. } else { 0.5 },
+							height,
+						]
+					};
+					assert_eq!(px, expected, "{mode} order {order} row {y}");
+				}
+			}
+		}
+	});
+}

@@ -355,6 +355,15 @@ impl ClipInstance {
 		(current - time).abs() * rate < 1e-9
 	}
 
+	/// Two fields may share a frame allocation. An explicitly supplied sample wins.
+	pub(crate) fn alias_second_field(&self, time: f64, rate: f64) {
+		let mut frames = self.input_frames.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(frame) = frames.get(&TimeKey::new(time)).cloned() {
+			frames
+				.entry(TimeKey::new(time + 0.5 / rate))
+				.or_insert(frame);
+		}
+	}
 	/// Returns whether this job supplied an input frame at exactly `time`.
 	pub fn has_input_time(&self, time: f64) -> bool {
 		self.input_at_time(time).is_some()
@@ -500,6 +509,9 @@ impl ClipInstance {
 			}
 		};
 		let params = frame.video_params();
+		// OFX row zero is the bottom of the picture. Convert all attached
+		// sources to that orientation for the duration of a fielded pass.
+		let fielded=crate::suites::current_output().is_some_and(|out|matches!(out.props().get("OfxImagePropField",0),Some(crate::property::Value::String(f)) if f.to_bytes()!=b"OfxFieldNone"));
 		let format = params.format;
 		if format != PIXEL_FORMAT_F32
 			&& format != crate::render::PIXEL_FORMAT_U8
@@ -531,7 +543,7 @@ impl ClipInstance {
 		};
 		// OFX requests are canonical. Enclose fractional edges in pixel space.
 		let bounds = region
-			.filter(|_| self.supports_tiles())
+			.filter(|_| !fielded && self.supports_tiles())
 			.map_or(rod, |r| OfxRectD {
 				x1: (r.x1 * scale.x / par).floor().max(0.),
 				y1: (r.y1 * scale.y).floor().max(0.),
@@ -581,7 +593,11 @@ impl ClipInstance {
 		// Sample pixel centres on the full-frame grid so tiles share their phase.
 		for y in 0..h {
 			let sy = (((bounds.y1 + y as f64 + 0.5) / scale.y) as usize).min(height as usize - 1);
-			let s = sy * row;
+			let s = if fielded {
+				height as usize - 1 - sy
+			} else {
+				sy
+			} * row;
 			for x in 0..w {
 				let sx =
 					(((bounds.x1 + x as f64 + 0.5) / scale.x) as usize).min(width as usize - 1);
@@ -658,6 +674,15 @@ impl ClipInstance {
 			image = image.convert_depth(negotiated);
 		}
 		image.set_geometry(par, scale, rod);
+		if fielded {
+			return crate::render_driver::fields::extract(
+				self,
+				image,
+				par,
+				time,
+				params.interlacing,
+			);
+		}
 		Ok(image)
 	}
 

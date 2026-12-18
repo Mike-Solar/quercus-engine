@@ -68,6 +68,7 @@
 //! batch of frames for the same instance with [`begin_sequence`] first and
 //! [`end_sequence`] last, calling [`render_frame`] once per frame in between.
 
+pub(crate) mod fields;
 use crate::image::Image;
 use crate::instance::{Instance, OfxRangeD, OfxRectD, RenderScale};
 use crate::property::Value;
@@ -102,8 +103,7 @@ pub struct RenderJob {
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
 	/// does not handle it either; the upper-layer renderer does; see the plugin renderer notes).
 	pub clear_destination: bool,
-	/// Interactive-render flag (informational; in Phase 2 the render in args are always 0, see
-	/// [`crate::instance::Instance::render`]).
+	/// Preview requests enable interactive and draft rendering.
 	pub interactive: bool,
 }
 
@@ -259,6 +259,12 @@ pub(crate) fn begin_sequence_locked(
 	range: OfxRangeD,
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
+	if fields::active(inst) {
+		if !instance_supports_cpu(inst) {
+			return Err(crate::error::Error::Invalid);
+		}
+		return inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None);
+	}
 	let mut gl_error = None;
 	if should_use_opengl(inst, &gl) {
 		// GL mode: ofxGPURender.h "OpenGL Current Context" requires the
@@ -439,6 +445,7 @@ pub(crate) fn frames_needed_for_job(
 			.map(|(_, t)| t);
 		clip.apply_metadata(metadata, input, time, rate);
 		prepare_aspect(clip, input, project);
+		fields::set_order(clip, input.map_or(0, fields::order));
 		if clip.name != "Output" {
 			clip.props.set_one(
 				crate::host::PROP_CLIP_CONNECTED,
@@ -450,19 +457,23 @@ pub(crate) fn frames_needed_for_job(
 	apply_param_overrides(inst, values);
 	notify_animated_params(inst, animations, time)?;
 	inst.get_time_domain()?;
-	Ok(inst
-		.get_frames_needed(time, rate)?
-		.into_iter()
-		.map(|(clip, ranges)| {
-			(
-				clip,
-				ranges
-					.into_iter()
-					.map(|range| (range.min, range.max))
-					.collect(),
-			)
-		})
-		.collect())
+	Ok(fields::needs(
+		inst,
+		time,
+		rate,
+		fields::active(inst) && fields::twice(inst, animations),
+	)?
+	.into_iter()
+	.map(|(clip, ranges)| {
+		(
+			clip,
+			ranges
+				.into_iter()
+				.map(|range| (range.min, range.max))
+				.collect(),
+		)
+	})
+	.collect())
 }
 fn prepare_aspect(
 	clip: &crate::clip::ClipInstance,
@@ -486,6 +497,11 @@ fn prepare_aspect(
 }
 
 pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	inst.set_interactive(job.interactive || job.project.interactive);
+	inst.lifecycle
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.half_step = fields::job_order(job) != 0 && fields::twice(inst, &job.animations);
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
 	for clip in &inst.clips {
@@ -497,6 +513,14 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
 		prepare_aspect(clip, texture, job.project);
+		fields::set_order(
+			clip,
+			if clip.name == "Output" {
+				fields::job_order(job)
+			} else {
+				texture.map_or(0, fields::order)
+			},
+		);
 		if clip.name != "Output" {
 			// Drop any pre-bound snapshot even when cancellation or sequence
 			// negotiation prevents this job from reaching the render guard.
@@ -574,6 +598,7 @@ fn render_request_locked(
 		if ratio.numerator() <= 0 || ratio.denominator() <= 0 {
 			return Err(crate::error::Error::Invalid);
 		}
+		frame.params.interlacing = fields::job_order(job);
 		frame.params.pixel_aspect_num = ratio.numerator() as i32;
 		frame.params.pixel_aspect_den = ratio.denominator() as i32;
 	}
@@ -586,6 +611,8 @@ fn render_pixels_locked(
 	scale: RenderScale,
 	window: Option<OfxRectD>,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
+	fields::validate(job)?;
+	let fielded = fields::job_order(job) != 0;
 	let spatial = window.is_some() || scale.x != 1. || scale.y != 1.;
 	use crate::error::Error;
 
@@ -609,13 +636,27 @@ fn render_pixels_locked(
 		}
 	}
 
+	if fielded
+		&& (spatial
+			|| !instance_supports_cpu(inst)
+			|| inst.requires_order()
+			|| inst.ordered_sequence()
+			|| inst
+				.sequence_mode()
+				.is_some_and(|m| m != crate::instance::RenderMode::Cpu)
+			|| !matches!(job.dst, Texture::Cpu(_)))
+	{
+		return Err(Error::Failed(
+			"fielded OFX requires full-frame CPU rendering without sequential state".into(),
+		));
+	}
 	// 2. use_opengl (pluginrenderer.cpp:1446-1457): plugin declares GL support
 	// and renderer is OpenGL and pixel-depth negotiation is viable (pipeline
 	// F32 satisfies the plugin's kOfxOpenGLPropPixelDepth declaration) and the
 	// destination texture has a valid GL name (= bridge can create a real GL
 	// texture for the destination frame ⟺ offscreen context available, [`crate::gl_bridge`]).
 	// Any unmet condition → fall back to CPU path (GL branch does the actual render below).
-	let mut use_opengl = !spatial && should_use_opengl(inst, &job.renderer);
+	let mut use_opengl = !fielded && !spatial && should_use_opengl(inst, &job.renderer);
 	let mut gl_available_for_fallback = use_opengl;
 	// `Host::global()` initializes and probes CUDA only once. These operations
 	// merely read the cached host property set on subsequent frames.
@@ -623,7 +664,8 @@ fn render_pixels_locked(
 
 	// Read the current instance values on every frame: they may differ from the
 	// descriptor after describeInContext or a later instance-level update.
-	let mut cuda_requested = !spatial && host_cuda.render && instance_supports_cuda(inst);
+	let mut cuda_requested =
+		!fielded && !spatial && host_cuda.render && instance_supports_cuda(inst);
 	// Match begin_sequence_locked's GL-over-CUDA precedence for direct,
 	// unbracketed renders. The selected backend must also select the depth.
 	if use_opengl {
@@ -678,6 +720,9 @@ fn render_pixels_locked(
 				.map(|(_, time, texture)| (*time, texture.clone())),
 		);
 		clip.set_input_frames(frames, job.project.sanitized().frame_rate, job.time);
+		if fielded {
+			clip.alias_second_field(job.time, job.project.sanitized().frame_rate);
+		}
 	}
 	let _input_frames = InputFramesGuard { clips: &inst.clips };
 
@@ -717,9 +762,12 @@ fn render_pixels_locked(
 	// Fetching an image outside the ranges requested here is an explicit error;
 	// missing frames in a requested range are a job construction error, never a
 	// silent substitution of the current frame.
-	for (clip_name, ranges) in
-		inst.get_frames_needed(job.time, job.project.sanitized().frame_rate)?
-	{
+	for (clip_name, ranges) in fields::needs(
+		inst,
+		job.time,
+		job.project.sanitized().frame_rate,
+		fielded && fields::twice(inst, &job.animations),
+	)? {
 		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
 			continue;
 		};
@@ -900,6 +948,10 @@ fn render_pixels_locked(
 	// 8. Output clip format (pluginrenderer.cpp:1686-1697; depth per negotiation).
 	output_clip.set_video_params(depth_format, components.channel_count() as i32);
 
+	if fielded {
+		fields::render(inst, job, depth, components, par, full, &mut dst)?;
+		return Ok((dst, zip_rois(inst, &rois)));
+	}
 	// Ordered effects need every action, and spatial requests need the requested window.
 	if !spatial && !inst.ordered_sequence() && !inst.requires_order() {
 		if let Some((t, clip_name)) = inst.identity_in_window(job.time, scale, render_window)? {

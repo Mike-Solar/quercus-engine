@@ -1554,10 +1554,6 @@ fn execute_plugin_job(
 		clear_destination: false,
 		interactive: project.interactive,
 	};
-	let range = crate::instance::OfxRangeD {
-		min: *time,
-		max: *time,
-	};
 	let _sequence_lock =
 		crate::param::lock_instance_action(&inst.value, true).map_err(|_| Error::State)?;
 	// String and curve storage is read through raw OFX pointers during the
@@ -1570,6 +1566,21 @@ fn execute_plugin_job(
 		.map_err(|_| Error::Invalid)?;
 	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
+	let half = inst
+		.value
+		.lifecycle
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.half_step;
+	let range = crate::instance::OfxRangeD {
+		min: *time,
+		max: *time
+			+ if half {
+				0.5 / job.project.sanitized().frame_rate
+			} else {
+				0.
+			},
+	};
 	// Independent tickets (including restarted workers) have no ordered
 	// session. Bracketing each one separately cannot preserve effect state.
 	if inst.value.requires_order() {

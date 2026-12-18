@@ -354,6 +354,13 @@ fn host_renders_plugin_job_and_forwards_progress() {
 		"the test plugin's constant grey must come back: {px:?}"
 	);
 
+	let mut fields = source_texture(4, 4);
+	if let Texture::Cpu(f) = &mut fields {
+		f.params.interlacing = 1;
+	}
+	let woven = client.submit(&plugin_spec(&fields), &fields).unwrap();
+	assert_eq!(woven.params.interlacing, 1);
+	assert_eq!(first_pixel(&woven), [0.1, 1., 0., 4.]);
 	let seen = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
 	assert!(
 		seen.iter()
