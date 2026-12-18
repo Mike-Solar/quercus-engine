@@ -560,6 +560,7 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 				time,
 				effect_input_id,
 				inputs,
+				temporal_inputs: _,
 				values,
 				metadata: _,
 				animations: _,

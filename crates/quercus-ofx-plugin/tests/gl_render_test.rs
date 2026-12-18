@@ -169,6 +169,8 @@ fn gl_plugin_renders_through_real_gl_path() {
 			src: Some(Texture::wrap_frame(src)),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+
 			values: Vec::new(),
 			metadata: Default::default(),
 			animations: Vec::new(),
@@ -276,6 +278,8 @@ fn gl_plugin_renders_zero_copy() {
 			src: Some(src),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+
 			values: Vec::new(),
 			metadata: Default::default(),
 			animations: Vec::new(),
@@ -393,6 +397,8 @@ fn gl_plugin_falls_back_to_cpu_without_gl_renderer() {
 			src: Some(Texture::wrap_frame(src)),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
+
 			values: Vec::new(),
 			metadata: Default::default(),
 			animations: Vec::new(),

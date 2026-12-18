@@ -490,3 +490,27 @@ fn bfs_requires_both_endpoints() {
 		.expect_err("an endpointless graph cannot be swept");
 	assert_eq!(error, Error::NotFound);
 }
+
+#[test]
+fn temporal_budget_charges_intermediate_tables() {
+	struct SizedHooks;
+	impl RenderHooks for SizedHooks {
+		fn retained_bytes(&self, _table: &NodeValueTable) -> u64 {
+			10
+		}
+	}
+	let mut graph = Graph::new();
+	let (src, _) = add_node(&mut graph, &[], Emit::Texture);
+	let (dst, _) = add_node(&mut graph, &[("in", ValueType::Texture)], Emit::Texture);
+	graph.connect(src, dst, "in", -1).unwrap();
+	let t = Rational::new(1, 24);
+	for limit in [24, 25] {
+		let mut memo = EvaluationMemo::default();
+		memo.reserve_sample(dst, t, 5, limit).unwrap();
+		let result = memo.sample(&graph, dst, t, &mut SizedHooks);
+		assert_eq!(matches!(result, Err(Error::NoMem)), limit == 24);
+		if limit == 25 {
+			assert!(result.is_ok());
+		}
+	}
+}

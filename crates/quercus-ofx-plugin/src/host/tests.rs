@@ -67,6 +67,10 @@ fn ofx_1_5_property_contract() {
 		Some(Value::Int(5))
 	));
 	assert!(matches!(
+		props.get("OfxImageEffectPropTemporalClipAccess", 0),
+		Some(Value::Int(1))
+	));
+	assert!(matches!(
 		props.get("OfxImageEffectHostPropNativeOrigin", 0),
 		Some(Value::String(ref value))
 			if value.to_bytes() == b"kOfxImageEffectHostPropNativeOriginBottomLeft"
@@ -739,7 +743,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 10 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 11 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
@@ -747,6 +751,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	);
 	assert!(cache.find("org.quercus.test-plugin").is_some());
 	assert!(cache.find("org.quercus.test-plugin.animation").is_some());
+	assert!(cache.find("org.quercus.test-plugin.temporal").is_some());
 	if crate::host::Host::global().cuda_capabilities().render {
 		assert!(cache.find("org.quercus.test-plugin.cuda").is_some());
 	}
@@ -791,7 +796,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 10 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 11 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.

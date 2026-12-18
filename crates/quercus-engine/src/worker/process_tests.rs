@@ -128,6 +128,8 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		time: 0.0,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
@@ -169,13 +171,14 @@ fn animated_spec(
 		.value_at(Rational::from_double(time))
 		.expect("animated value");
 	JobSpec::Plugin {
-		metadata: Default::default(),
 		project: Default::default(),
 		instance,
 		type_id: "org.quercus.test-plugin".to_string(),
 		time,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+		metadata: Default::default(),
 		values: vec![("animatedGain".to_string(), value)],
 		animations: vec![("animatedGain".to_string(), track.clone())],
 	}
@@ -230,6 +233,95 @@ fn first_pixel(frame: &quercus_core::texture::Frame) -> [f32; 4] {
 		*value = f32::from_le_bytes(frame.data[i * 4..i * 4 + 4].try_into().unwrap());
 	}
 	out
+}
+
+#[test]
+fn host_honours_temporal_input_times() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("temporal").expect("the bundled test plugin must exist");
+	let client = host(bin, &dir, Vec::new(), 3);
+	let solid = |time: f64, level: f32| {
+		let mut frame =
+			generate_frame(Rational::from_double(time), (2, 2), PixelFormat::F32).unwrap();
+		for pixel in frame.data.chunks_exact_mut(16) {
+			for (channel, value) in pixel.chunks_exact_mut(4).zip([level, level, level, 1.0]) {
+				channel.copy_from_slice(&value.to_le_bytes());
+			}
+		}
+		Texture::wrap_frame(frame)
+	};
+	let current = solid(1.0, 0.5);
+	let spec = JobSpec::Plugin {
+		instance: 0,
+		type_id: "org.quercus.test-plugin.temporal".into(),
+		time: 1.0,
+		effect_input_id: Some("Source".into()),
+		inputs: vec![("Source".into(), current.clone())],
+		temporal_inputs: vec![
+			(
+				"Source".into(),
+				1.0 - 1.0 / 30.0,
+				solid(1.0 - 1.0 / 30.0, 0.25),
+			),
+			(
+				"Source".into(),
+				1.0 + 1.0 / 30.0,
+				solid(1.0 + 1.0 / 30.0, 0.75),
+			),
+		],
+		project: quercus_render::eval::ProjectMetadata {
+			frame_rate: 30.0,
+			..Default::default()
+		},
+		metadata: quercus_render::eval::ClipMetadata {
+			interval: Some([0., 2.]),
+			..Default::default()
+		},
+		values: Vec::new(),
+		animations: Vec::new(),
+	};
+	let mut probe = spec.clone();
+	if let JobSpec::Plugin {
+		temporal_inputs, ..
+	} = &mut probe
+	{
+		temporal_inputs.clear();
+	}
+	// A fresh worker must install both the custom parameter and per-input
+	// aspect before asking the plugin for temporal dependencies.
+	let mut wide_source = current.clone();
+	if let Texture::Cpu(frame) = &mut wide_source {
+		frame.params.pixel_aspect_num = 2;
+	}
+	let mut wide = probe.clone();
+	if let JobSpec::Plugin { values, inputs, .. } = &mut wide {
+		values.push((
+			"sampling".into(),
+			quercus_node::value::NodeValue::Binary(b"aspect".to_vec()),
+		));
+		let Texture::Cpu(frame) = &mut inputs[0].1 else {
+			panic!()
+		};
+		frame.params.pixel_aspect_num = 2;
+	}
+	assert_eq!(
+		client.plan(&wide, &wide_source).unwrap(),
+		vec![("Source".to_string(), vec![(28., 32.)])]
+	);
+	assert_eq!(
+		client.plan(&probe, &current).unwrap(),
+		vec![("Source".to_string(), vec![(29., 31.)])]
+	);
+	let output = client
+		.submit(&spec, &current)
+		.expect("worker renders previous and next input frames");
+	assert_eq!(first_pixel(&output), [0.625, 0.625, 0.625, 1.0]);
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -457,6 +549,8 @@ fn host_cancels_an_in_flight_slow_render() {
 		time: 0.0,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
@@ -600,6 +694,151 @@ fn backend_cpu_is_headless_but_fully_operational() {
 	);
 }
 
+/// At a cut the previous and next frames come from different clips. Planning
+/// and rendering must both use the worker, even with a local planner installed.
+#[test]
+fn isolated_graph_adjustment_samples_both_sides_of_a_cut() {
+	use quercus_node::{
+		block::{self, AdjustmentBlockBehavior, ClipBlockBehavior},
+		input::Input,
+		node::NodeCore,
+		nodes::plugin::{PluginInstanceHandle, PluginNode},
+		sequence::SequenceBehavior,
+		track::{TrackBehavior, TrackListBehavior},
+		value::{NodeValue, ValueType},
+	};
+	use quercus_render::{eval, ofxhost};
+	let Some(bin) = worker_binary() else {
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("adjustment").unwrap();
+	let client = host(bin, &dir, Vec::new(), 1);
+	let project = quercus_node::project::Project::new();
+	let (viewer, lower) = {
+		let mut guard = project.lock().unwrap();
+		let graph = &mut guard.graph;
+		let (core, mut lower) = TrackBehavior::create();
+		for (start, level) in [(0, 0.25_f32), (1, 0.75_f32)] {
+			let (mut clip, mut behavior) = block::clip_create();
+			let mut frame =
+				generate_frame(Rational::new(start, 1), (2, 2), PixelFormat::F32).unwrap();
+			for pixel in frame.data.chunks_exact_mut(16) {
+				for (channel, value) in pixel.chunks_exact_mut(4).zip([level, level, level, 1.0]) {
+					channel.copy_from_slice(&value.to_le_bytes());
+				}
+			}
+			clip.set_standard_value(
+				block::clip_input::TEXTURE_INPUT,
+				-1,
+				NodeValue::Texture(quercus_node::handle::make_owned(Texture::wrap_frame(frame))),
+			);
+			behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<ClipBlockBehavior>()
+				.unwrap()
+				.core
+				.range =
+				quercus_core::TimeRange::new(Rational::new(start, 1), Rational::new(start + 1, 1));
+			lower
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.append_block(graph.add_node(clip, behavior));
+		}
+		let lower = graph.add_node(core, lower);
+		let mut core = NodeCore::new();
+		core.add_input(Input::new("Source", ValueType::Texture, NodeValue::None));
+		core.effect_input = "Source".into();
+		let effect = graph.add_node(
+			core,
+			Box::new(PluginNode::new(
+				PluginInstanceHandle(u64::MAX),
+				"Temporal".into(),
+				"org.quercus.test-plugin.temporal".into(),
+				String::new(),
+				"Filter".into(),
+			)),
+		);
+		let (core, mut adjustment) = block::adjustment_create();
+		adjustment
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<AdjustmentBlockBehavior>()
+			.unwrap()
+			.core
+			.range = quercus_core::TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+		let adjustment = graph.add_node(core, adjustment);
+		graph
+			.connect(
+				effect,
+				adjustment,
+				block::adjustment_input::TEXTURE_INPUT,
+				-1,
+			)
+			.unwrap();
+		let (core, mut upper) = TrackBehavior::create();
+		upper
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.append_block(adjustment);
+		let upper = graph.add_node(core, upper);
+		let (core, mut list) = TrackListBehavior::create();
+		list.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackListBehavior>()
+			.unwrap()
+			.tracks
+			.extend([lower, upper]);
+		let list = graph.add_node(core, list);
+		let (core, mut seq) = SequenceBehavior::create();
+		seq.as_any_mut()
+			.unwrap()
+			.downcast_mut::<SequenceBehavior>()
+			.unwrap()
+			.track_lists
+			.push(list);
+		(graph.add_node(core, seq), lower)
+	};
+	let angle =
+		eval::render_graph_track_frame(&project, viewer, lower, Rational::new(1, 1), (2, 2))
+			.unwrap();
+	assert_eq!(
+		first_pixel(&angle.to_frame().unwrap()),
+		[0.75, 0.75, 0.75, 1.]
+	);
+	assert!(crate::preview_video::montage::requires_graph_mode(
+		&project.lock().unwrap(),
+		viewer,
+		Rational::new(1, 1)
+	));
+	let old_client = ofxhost::client();
+	let old_planner = eval::plugin_frames_needed();
+	ofxhost::install_client(Some(client.clone()));
+	eval::set_plugin_frames_needed(Some(Arc::new(|_, _, _, _| {
+		Err(quercus_render::error::Error::Invalid)
+	})));
+	let output = eval::render_graph_frame(
+		&project,
+		viewer,
+		Rational::new(1, 1),
+		(2, 2),
+		PixelFormat::F32,
+	);
+	eval::set_plugin_frames_needed(old_planner);
+	ofxhost::install_client(old_client);
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
+	assert_eq!(
+		first_pixel(&output.unwrap().to_frame().unwrap()),
+		[0.625, 0.625, 0.625, 1.0]
+	);
+}
+
 #[test]
 fn host_renders_source_free_generator_across_project_changes() {
 	let Some(bin) = worker_binary() else {
@@ -626,6 +865,7 @@ fn host_renders_source_free_generator_across_project_changes() {
 			time: 3. / rate,
 			effect_input_id: None,
 			inputs: vec![],
+			temporal_inputs: vec![],
 			values: vec![],
 			animations: vec![],
 			project,

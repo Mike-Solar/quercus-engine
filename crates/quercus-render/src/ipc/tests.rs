@@ -82,12 +82,20 @@ fn ofx_job_wire_roundtrip() {
 			OfxInputRef {
 				name: "Source".into(),
 				slot: 3,
+				time: None,
 			},
 			OfxInputRef {
 				name: "Background".into(),
 				slot: 4,
+				time: None,
+			},
+			OfxInputRef {
+				name: "Source".into(),
+				slot: 5,
+				time: Some(23.0 / 24.0),
 			},
 		],
+
 		values: vec![WireEffectParam {
 			input: "gain".into(),
 			value: WireNodeValue::Float(0.25),
@@ -118,6 +126,8 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(value["type_id"], "org.quercus.test-plugin");
 	assert_eq!(value["inputs"][0]["name"], "Source");
 	assert_eq!(value["inputs"][0]["slot"], 3);
+	assert_eq!(value["inputs"][2]["time"], 23.0 / 24.0);
+
 	assert_eq!(value["values"][0]["input"], "gain");
 	assert_eq!(value["src_slot"], 3);
 	assert_eq!(value["project"]["width"], 3840.0);
@@ -1213,6 +1223,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
+
 		src_slot: Some(0),
 		project: crate::eval::ProjectMetadata::default(),
 	};

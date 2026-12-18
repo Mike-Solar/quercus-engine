@@ -31,6 +31,31 @@
 
 use crate::host::{PROP_CONTINUOUS_SAMPLES, PROP_FRAME_RANGE, PROP_FRAME_RATE};
 use crate::instance::{OfxRangeD, OfxRectD, RenderScale};
+
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TimeKey(f64);
+
+impl TimeKey {
+	fn new(time: f64) -> Self {
+		Self(if time == 0.0 { 0.0 } else { time })
+	}
+}
+
+impl Eq for TimeKey {}
+
+impl PartialOrd for TimeKey {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for TimeKey {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+		self.0.total_cmp(&other.0)
+	}
+}
 use crate::property::{PropertySet, Value};
 use quercus_render::eval::ClipMetadata;
 use std::ffi::CString;
@@ -74,10 +99,15 @@ pub struct ClipInstance {
 	pub props: PropertySet,
 	/// The clip name.
 	pub name: String,
+	/// Input textures keyed by OFX time in seconds. Replaced as one snapshot for
+	/// each render job and released when that job finishes.
+	input_frames: std::sync::Mutex<BTreeMap<TimeKey, std::sync::Arc<crate::render::Texture>>>,
+	/// The current render time, used by the GL single-texture compatibility path.
+	current_time: std::sync::Mutex<f64>,
+	/// Frame rate used to expose the cached time domain in OFX frame units.
+	input_frame_rate: std::sync::Mutex<f64>,
 	pub(crate) continuous_default: i32,
-	/// The current input texture (a quercusrender value; None for the output clip).
 	pub(crate) effect_tiles: std::sync::atomic::AtomicBool,
-	input_texture: std::sync::Mutex<Option<crate::render::Texture>>,
 	/// Linux zero-copy: the GL texture imported from the input's
 	/// `OPAQUE_FD` memory (same pixels, no CPU download/upload).
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -159,7 +189,9 @@ impl ClipInstance {
 			props,
 			name,
 			effect_tiles: std::sync::atomic::AtomicBool::new(true),
-			input_texture: std::sync::Mutex::new(None),
+			input_frames: std::sync::Mutex::new(BTreeMap::new()),
+			current_time: std::sync::Mutex::new(0.0),
+			input_frame_rate: std::sync::Mutex::new(24.0),
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			input_gl_texture: std::sync::Mutex::new(None),
 			output_texture: std::sync::Mutex::new(None),
@@ -261,23 +293,92 @@ impl ClipInstance {
 		);
 	}
 
-	/// Attach this clip's input texture and sync OFX's "connected" state.
+	/// Attach one current input texture and sync OFX's "connected" state.
 	///
 	/// `Some` sets `OfxImageClipPropConnected` to 1 and `None` sets it to 0 (an
 	/// optional mask clip has no input, so the plugin side's `Clip::isConnected()`
 	/// returns false). Called by the param/render bridge when the input value of
 	/// this clip changes on the quercusnode side; texture ownership moves into the
-	/// clip. `_time` is currently unused (the single-slot model).
-	pub fn set_input_texture(&self, texture: Option<crate::render::Texture>, _time: f64) {
-		// The connection state follows the texture hand-off (the render
-		// driver only feeds clips that have input; optional mask clips
-		// stay 0, so `Clip::isConnected()` answers false for them).
-		let connected = i32::from(texture.is_some());
+	/// clip. Use `set_input_frames` when a render job supplies temporal inputs.
+	pub fn set_input_texture(&self, texture: Option<crate::render::Texture>, time: f64) {
+		self.set_input_frames(
+			texture.into_iter().map(|texture| (time, texture)),
+			24.0,
+			time,
+		);
+	}
+
+	/// Replaces the clip's input snapshot with a time-keyed set of frames.
+	pub fn set_input_frames(
+		&self,
+		frames: impl IntoIterator<Item = (f64, crate::render::Texture)>,
+		frame_rate: f64,
+		current_time: f64,
+	) {
+		let frame_rate = if frame_rate.is_finite() && frame_rate > 0.0 {
+			frame_rate
+		} else {
+			24.0
+		};
+		let mut snapshot = BTreeMap::new();
+		for (time, texture) in frames {
+			if time.is_finite() {
+				snapshot.insert(TimeKey::new(time), std::sync::Arc::new(texture));
+			}
+		}
+		let connected = i32::from(!snapshot.is_empty());
 		self.props.set_one(
 			crate::host::PROP_CLIP_CONNECTED,
 			crate::property::Value::Int(connected),
 		);
-		*self.input_texture.lock().unwrap_or_else(|e| e.into_inner()) = texture;
+		*self.current_time.lock().unwrap_or_else(|e| e.into_inner()) = current_time;
+		*self
+			.input_frame_rate
+			.lock()
+			.unwrap_or_else(|e| e.into_inner()) = frame_rate;
+		*self.input_frames.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	pub(crate) fn is_current_sample(&self, time: f64) -> bool {
+		let current = *self.current_time.lock().unwrap_or_else(|e| e.into_inner());
+		let rate = *self
+			.input_frame_rate
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		(current - time).abs() * rate < 1e-9
+	}
+
+	/// Returns whether this job supplied an input frame at exactly `time`.
+	pub fn has_input_time(&self, time: f64) -> bool {
+		self.input_at_time(time).is_some()
+	}
+
+	fn input_at_time(&self, time: f64) -> Option<std::sync::Arc<crate::render::Texture>> {
+		let key = TimeKey::new(time);
+		let frame_rate = *self
+			.input_frame_rate
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let frames = self.input_frames.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(texture) = frames.get(&key) {
+			return Some(texture.clone());
+		}
+		// The host and plug-in may perform the same frame/second conversion in
+		// a different order. Tolerate one nanosecond, never a different frame.
+		frames
+			.iter()
+			.filter(|(candidate, _)| (candidate.0 - time).abs() * frame_rate < 1e-9)
+			.min_by(|(a, _), (b, _)| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))
+			.map(|(_, texture)| texture.clone())
+	}
+
+	/// Releases every input frame attached for the current render job.
+	pub fn clear_input_frames(&self) {
+		self.input_frames
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.clear();
 	}
 
 	/// Linux zero-copy: attach the GL texture imported from this clip's
@@ -304,10 +405,8 @@ impl ClipInstance {
 	/// A clone of the current input texture (keeps the backend token alive; used by
 	/// the zero-copy input branch).
 	pub fn input_texture_value(&self) -> Option<crate::render::Texture> {
-		self.input_texture
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.clone()
+		let time = *self.current_time.lock().unwrap_or_else(|e| e.into_inner());
+		self.input_at_time(time).map(|t| (*t).clone())
 	}
 
 	/// Attach this clip's output texture (passed in by the render driver after it
@@ -360,7 +459,6 @@ impl ClipInstance {
 		use crate::error::Error;
 		use crate::render::PIXEL_FORMAT_F32;
 
-		let _ = time;
 		if !(0. < scale.x && scale.x <= 2. && 0. < scale.y && scale.y <= 2.) {
 			return Err(Error::Invalid);
 		}
@@ -369,17 +467,20 @@ impl ClipInstance {
 		}) {
 			return Err(Error::Failed("invalid canonical image region".into()));
 		}
-		// Borrow CPU pixels in place instead of cloning the full frame per tile.
-		let input = self.input_texture.lock().unwrap_or_else(|e| e.into_inner());
-		let texture = input
-			.as_ref()
-			.filter(|t| !t.is_dummy())
-			.ok_or(Error::NotFound)?;
+		if !time.is_finite() {
+			return Err(Error::Failed("clip image time must be finite".into()));
+		}
+		let texture = self.input_at_time(time).ok_or(Error::NotFound)?;
+		// Placeholder texture (dummy): treated as no input.
+		if texture.is_dummy() {
+			return Err(Error::NotFound);
+		}
+		// Texture → CPU frame (GPU textures downloaded via the backend; frame released on drop).
 		let downloaded;
-		let frame = match texture {
+		let frame = match texture.as_ref() {
 			crate::render::Texture::Cpu(frame) => frame,
-			_ => {
-				downloaded = crate::render::texture_get_frame(texture)?;
+			other => {
+				downloaded = crate::render::texture_get_frame(other)?;
 				&downloaded
 			}
 		};

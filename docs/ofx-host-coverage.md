@@ -20,7 +20,7 @@ Legend:
 
 ## 1. Headline findings
 
-1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`) and the `GetFramesNeeded` action is never sent. Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
+1. **Random temporal access is implemented.** The host advertises `kOfxImageEffectPropTemporalClipAccess = 1`, asks for `GetFramesNeeded`, evaluates the requested upstream times, and stores each job's input textures in a time-keyed clip cache. The same frames cross the isolated-worker protocol, and the cache is released after rendering.
 2. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
 3. **Spatial rendering** supports scaled CPU windows and canonical region fetches. Input RoI is advisory.
 4. **Custom parameter interacts** are available through the host, C ABI and Rust SDK.
@@ -29,7 +29,7 @@ Legend:
 
 | Host property | Declared | Actual behaviour | Risk |
 | --- | --- | --- | --- |
-| `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded` | **High** — wrong frames for temporal effects |
+| `kOfxImageEffectPropTemporalClipAccess` | `1` | Time-keyed input snapshots honour non-current `clipGetImage` and `GetFramesNeeded` ranges | OK |
 | `kOfxImageEffectPropSupportsMultiResolution` | 1 | CPU proxy render with independently sized inputs | GPU renders stay at full scale |
 | `kOfxImageEffectPropSupportsTiles` | 1 | CPU tile window and cropped input fetch | Full output backing |
 | `kOfxImageEffectPropSupportsMultipleClipPARs` | 1 | Per-clip PAR in CPU and GL images and canonical geometry | Invalid preferences use project PAR |
@@ -92,7 +92,7 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 | `kOfxImageEffectActionRender` | Full | CPU and GL paths |
 | `kOfxImageEffectActionBeginSequenceRender` | Full | |
 | `kOfxImageEffectActionEndSequenceRender` | Full | |
-| `kOfxImageEffectActionGetFramesNeeded` | Missing | Not implemented; temporal access cannot work correctly |
+| `kOfxImageEffectActionGetFramesNeeded` | Full | Sent before rendering for effects declaring temporal access. Requested ranges drive upstream evaluation and worker input slots |
 | `kOfxImageEffectActionGetTimeDomain` | Partial | General context only, before clip preferences. Valid ranges replace the default duration. |
 | `kOfxImageEffectActionGetOutputColourspace` | Full | ofxColour path |
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
@@ -205,8 +205,11 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 - Input requests are canonical. The host converts to scaled pixel coordinates with each negotiated PAR and clips to the source raster.
 - A tile has its own pixel bounds and stride. The image RoD covers the full scaled raster.
+- `clipGetImage(time, region)` looks up `time` in the job's time-keyed cache and returns `kOfxStatFailed` when it is absent. Region requests crop the selected sample when tiles are supported.
+- Temporal preview uses graph evaluation for ordinary clips and adjustments so upstream animation follows each sample. The host estimates seven retained copies per CPU frame across the memo, job and isolated rendering stages and accounts for additional upstream tables. Requests over the 4 GiB estimate fail before rendering. This is a planning limit, not an operating system memory guarantee.
+- Graph jobs reuse upstream samples within a traversal. Montage clips and adjustment layers replay the lower stack at requested times. Isolated graph and montage jobs ask the worker for ranges before dispatching frames. Graph adjustments re-evaluate lower tracks across cuts. Montage snapshots can only sample clips included in the snapshot. Missing samples fail explicitly. Each clip request is capped at 256 samples. Graph traversal also limits additional upstream pulls to 256 and nested temporal depth to 32. Graph adjustment sampling stops after eight nested sweeps. Each temporal plan, graph adjustment stack, graph traversal memo and worker pool payload has its own 4 GiB budget. These limits do not cap total process memory. An oversized job leaves the worker crash budget intact.
 - The region of definition is stored in a single slot per clip; `set_region_of_definition` ignores its `time` argument (`src/clip.rs:162-173`), so time-varying RoDs collapse to the last write.
-- `set_input_texture` also ignores `time` (`src/clip.rs:176-190`): one texture per clip, not a frame-indexed cache.
+- `set_input_frames` replaces the clip's snapshot for each render job; the render guard releases all time-keyed input textures on every exit path.
 - Clip preferences are re-negotiated on every render, so `ClipPreferencesSlaveParam` has no practical effect.
 
 ### 5.3 Images
@@ -288,7 +291,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 **P0 — wrong output for conforming plug-ins**
 
-1. Either implement random temporal access (`time`-keyed clip fetches, `GetFramesNeeded`, clip frame rate/range) or set `kOfxImageEffectPropTemporalClipAccess = 0` so temporal plug-ins decline to load instead of producing wrong frames.
+1. Random temporal access is implemented.
 2. Clip instance metadata is implemented (see §5).
 3. Spatial requests are supported by the CPU driver (see §6).
 
@@ -296,7 +299,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 5. Custom parameter controls are implemented (see §4.3).
 6. Explicit ordered sequences are supported (see §6.3).
-7. Add `GetFramesNeeded`.
+7. Temporal access is implemented.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
 9. CPU images carry the negotiated PAR.
 
@@ -314,8 +317,8 @@ The functional gaps above are tracked in the upstream repository:
 
 | Gap | Issue |
 | --- | --- |
-| Random temporal access / `GetFramesNeeded` | [#32](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/32) |
-| Clip instance metadata | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
+| Random temporal access / `GetFramesNeeded` implemented | [#32](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/32) |
+| Clip instance metadata implemented | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
 | Project metadata / `GetTimeDomain` | Implemented for [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
 | Tiles / multi-resolution / multiple-clip PAR / RoI | [#35](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/35) |
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |

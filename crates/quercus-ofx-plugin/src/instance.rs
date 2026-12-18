@@ -700,6 +700,87 @@ impl Instance {
 		}
 	}
 
+	/// Whether the effect descriptor opts into non-current input frames.
+	pub fn uses_temporal_access(&self) -> bool {
+		use crate::descriptor::CLIP_TEMPORAL_ACCESS;
+		let flag = self
+			.props
+			.get(CLIP_TEMPORAL_ACCESS, 0)
+			.or_else(|| self.plugin.descriptor.props.get(CLIP_TEMPORAL_ACCESS, 0));
+		matches!(flag, Some(Value::Int(1)))
+	}
+
+	/// Asks which input frame ranges the effect needs for `time` (in seconds).
+	/// Returned ranges use OFX frame units, converted with `frame_rate`.
+	pub fn get_frames_needed(
+		&self,
+		time: f64,
+		frame_rate: f64,
+	) -> crate::error::Result<Vec<(String, Vec<OfxRangeD>)>> {
+		if !time.is_finite() || !frame_rate.is_finite() || frame_rate <= 0.0 {
+			return Err(crate::error::Error::Invalid);
+		}
+		if !self.uses_temporal_access() {
+			return Ok(Vec::new());
+		}
+		let current_frame = time * frame_rate;
+		let in_args = PropertySet::new();
+		in_args.set_one(crate::host::PROP_TIME, Value::Double(current_frame));
+		let out = PropertySet::new();
+		for clip in &self.clips {
+			if clip.name == "Output" {
+				continue;
+			}
+			out.define(
+				&format!("OfxImageClipPropFrameRange_{}", clip.name),
+				vec![Value::Double(current_frame), Value::Double(current_frame)],
+			);
+		}
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
+		let stat = unsafe {
+			self.plugin.call_action(
+				crate::host::ACTION_GET_FRAMES_NEEDED,
+				inst_handle,
+				Some(&in_args),
+				Some(&out),
+			)
+		};
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
+			return Err(crate::error::Error::OfxAction {
+				action: crate::host::ACTION_GET_FRAMES_NEEDED,
+				status: stat,
+			});
+		}
+		let mut result = Vec::new();
+		for clip in &self.clips {
+			if clip.name == "Output" {
+				continue;
+			}
+			let name = format!("OfxImageClipPropFrameRange_{}", clip.name);
+			let count = out.dimension(&name);
+			if count % 2 != 0 {
+				return Err(crate::error::Error::Failed(format!(
+					"GetFramesNeeded returned an invalid range count for {}",
+					clip.name
+				)));
+			}
+			let mut ranges = Vec::with_capacity(count / 2);
+			for index in (0..count).step_by(2) {
+				let min = match out.get(&name, index) {
+					Some(Value::Double(value)) if value.is_finite() => value,
+					_ => return Err(crate::error::Error::Invalid),
+				};
+				let max = match out.get(&name, index + 1) {
+					Some(Value::Double(value)) if value.is_finite() && value >= min => value,
+					_ => return Err(crate::error::Error::Invalid),
+				};
+				ranges.push(OfxRangeD { min, max });
+			}
+			result.push((clip.name.clone(), ranges));
+		}
+		Ok(result)
+	}
+
 	/// getClipPreferences action, returning the negotiation result (the
 	/// output clip's components/bit depth/pixel aspect/field and the frame
 	/// rate). The negotiation order follows HS: ofxhImageEffect.cpp

@@ -269,7 +269,10 @@ static OfxStatus checkAbiDuringLoad(void)
         (const OfxMessageSuiteV2 *)g_host->fetchSuite(g_host->host, kOfxMessageSuite, 2);
     if (!messages)
         return kOfxStatFailed;
-    return messages->message(NULL, kOfxMessageMessage, "abi-check", "message-v2=%d", 2);
+    OfxStatus st = messages->message(NULL, kOfxMessageMessage, "abi-check", "message-v2=%d", 2);
+    if (st != kOfxStatOK)
+        return st;
+    return kOfxStatOK;
 }
 
 static OfxStatus checkAbiCreateInstance(const void *handle)
@@ -297,8 +300,10 @@ static OfxStatus checkAbiCreateInstance(const void *handle)
 
 /* ---------- action implementations ---------- */
 
-static OfxStatus actionDescribe(const void *handle, int is_gl)
+static OfxStatus describeFilter(const void *handle, int is_gl, int temporal)
 {
+    if (temporal)
+        g_propSuite->propSetInt(handle, kOfxImageEffectPropTemporalClipAccess, 0, 1);
     const char *comps[] = { kOfxImageComponentRGBA, kOfxImageComponentRGB, kOfxImageComponentAlpha };
 
     propSetString(handle, kOfxPropLabel, 0, "Quercus Test Plugin");
@@ -379,12 +384,19 @@ static OfxStatus actionDescribe(const void *handle, int is_gl)
         return st;
     propSetStringN(clipProps, kOfxImageEffectPropSupportedComponents, 3, comps);
     propSetString(clipProps, kOfxPropLabel, 0, "Source");
+    if (temporal)
+        g_propSuite->propSetInt(clipProps, kOfxImageEffectPropTemporalClipAccess, 0, 1);
 
     st = g_imageEffectSuite->clipDefine((OfxImageEffectHandle)handle, "Output", &clipProps);
     if (st != kOfxStatOK)
         return st;
     propSetStringN(clipProps, kOfxImageEffectPropSupportedComponents, 3, comps);
     return kOfxStatOK;
+}
+
+static OfxStatus actionDescribe(const void *handle, int is_gl)
+{
+    return describeFilter(handle, is_gl, 0);
 }
 
 static OfxStatus actionGetClipPreferences(OfxPropertySetHandle outArgs)
@@ -1727,6 +1739,138 @@ static OfxStatus mainEntryMask(const char *action, const void *handle,
     return mainEntry(action, handle, inArgs, outArgs);
 }
 
+/* ---------- random temporal access fixture ---------- */
+
+static void temporal_record(const char *stage, double a, double b)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_TEMPORAL_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s %g %g\n", stage, a, b);
+    fclose(f);
+}
+
+static OfxStatus actionTemporalFramesNeeded(const void *handle, OfxPropertySetHandle inArgs,
+                                            OfxPropertySetHandle outArgs)
+{
+    double time = 0.0;
+    OfxStatus st = propGetDouble(inArgs, kOfxPropTime, 0, &time);
+    if (st != kOfxStatOK)
+        return st;
+    const double current = time;
+    OfxParamHandle mode = NULL;
+    char *value = NULL;
+    if (g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "sampling", &mode, NULL) != kOfxStatOK ||
+        g_paramSuite->paramGetValue(mode, &value) != kOfxStatOK || !value)
+        return kOfxStatFailed;
+    double radius = 1.0;
+    if (strcmp(value, "aspect") == 0) {
+        OfxImageClipHandle clip = NULL;
+        OfxPropertySetHandle props = NULL;
+        if (g_imageEffectSuite->clipGetHandle((OfxImageEffectHandle)handle, "Source", &clip, &props) != kOfxStatOK ||
+            propGetDouble(props, kOfxImagePropPixelAspectRatio, 0, &radius) != kOfxStatOK)
+            return kOfxStatFailed;
+    }
+    const double range[2] = { current - radius, current + radius };
+    temporal_record("getFramesNeeded", range[0], range[1]);
+    return propSetDoubleN(outArgs, "OfxImageClipPropFrameRange_Source", 2, range);
+}
+
+static OfxStatus temporal_read_first(OfxImageClipHandle clip, double time, float rgba[4])
+{
+    OfxPropertySetHandle image = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetImage(clip, time, NULL, &image);
+    if (st != kOfxStatOK)
+        return st;
+    void *data = NULL;
+    propGetPointer(image, kOfxImagePropData, 0, &data);
+    if (!data) {
+        g_imageEffectSuite->clipReleaseImage(image);
+        return kOfxStatFailed;
+    }
+    for (int c = 0; c < 4; ++c)
+        rgba[c] = ((const float *)data)[c];
+    return g_imageEffectSuite->clipReleaseImage(image);
+}
+
+static OfxStatus actionRenderTemporal(OfxImageEffectHandle handle,
+                                      OfxPropertySetHandle inArgs)
+{
+    double time = 0.0;
+    OfxStatus st = propGetDouble(inArgs, kOfxPropTime, 0, &time);
+    if (st != kOfxStatOK)
+        return st;
+    OfxImageClipHandle source = NULL, output = NULL;
+    OfxPropertySetHandle sourceProps = NULL, outputProps = NULL;
+    st = g_imageEffectSuite->clipGetHandle(handle, "Source", &source, &sourceProps);
+    if (st != kOfxStatOK)
+        return st;
+    st = g_imageEffectSuite->clipGetHandle(handle, "Output", &output, &outputProps);
+    if (st != kOfxStatOK)
+        return st;
+    double range[2] = { 0.0, 0.0 };
+    st = g_propSuite->propGetDoubleN(sourceProps, kOfxImageEffectPropFrameRange, 2, range);
+    if (st != kOfxStatOK)
+        return st;
+    temporal_record("frameRange", range[0], range[1]);
+
+    float previous[4] = { 0 }, next[4] = { 0 };
+    st = temporal_read_first(source, time - 1.0, previous);
+    if (st != kOfxStatOK)
+        return st;
+    st = temporal_read_first(source, time + 1.0, next);
+    if (st != kOfxStatOK)
+        return st;
+    temporal_record("render", previous[0], next[0]);
+
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(output, time, NULL, &image);
+    if (st != kOfxStatOK)
+        return st;
+    void *data = NULL;
+    int rowBytes = 0, bounds[4] = { 0 };
+    propGetPointer(image, kOfxImagePropData, 0, &data);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &rowBytes);
+    propGetIntN(image, kOfxImagePropBounds, 4, bounds);
+    const int w = bounds[2] - bounds[0], h = bounds[3] - bounds[1];
+    if (data) {
+        for (int y = 0; y < h; ++y) {
+            float *row = (float *)((char *)data + (size_t)y * (size_t)rowBytes);
+            for (int x = 0; x < w; ++x) {
+                for (int c = 0; c < 3; ++c)
+                    row[x * 4 + c] = previous[c] * 0.25f + next[c] * 0.75f;
+                row[x * 4 + 3] = 1.0f;
+            }
+        }
+    }
+    return g_imageEffectSuite->clipReleaseImage(image);
+}
+
+static OfxStatus mainEntryTemporal(const char *action, const void *handle,
+                                   OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    /* Opt in only in the context descriptor, leaving the root at its default. */
+    if (strcmp(action, kOfxImageEffectActionDescribeInContext) == 0)
+    {
+        OfxStatus st = describeFilter(handle, 0, 1);
+        OfxPropertySetHandle props = NULL;
+        if (st != kOfxStatOK)
+            return st;
+        st = g_paramSuite->paramDefine((OfxParamSetHandle)handle, kOfxParamTypeCustom, "sampling", &props);
+        if (st != kOfxStatOK)
+            return st;
+        return propSetString(props, kOfxParamPropDefault, 0, "unit");
+    }
+    if (strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
+        return actionTemporalFramesNeeded(handle, inArgs, outArgs);
+    if (strcmp(action, kOfxImageEffectActionRender) == 0)
+        return actionRenderTemporal((OfxImageEffectHandle)handle, inArgs);
+    return mainEntry(action, handle, inArgs, outArgs);
+}
+
 /* ---------- project metadata / GetTimeDomain fixtures ---------- */
 
 static void metadata_record(const char *stage, const void *handle)
@@ -1995,6 +2139,16 @@ static const OfxPlugin test_plugin_cuda = {
     /* mainEntry */ mainEntryCuda,
 };
 
+static const OfxPlugin test_plugin_temporal = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.temporal",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryTemporal,
+};
+
 static OfxStatus mainEntryMetadataGeneral(const char *action, const void *handle,
                                           OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
 {
@@ -2041,7 +2195,7 @@ OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 11 : 0;
+    return g_binary_host_seen ? 12 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2068,5 +2222,7 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_metadata_general;
     if (nth == 10)
         return (OfxPlugin *)&test_plugin_animation;
+    if (nth == 11)
+        return (OfxPlugin *)&test_plugin_temporal;
     return NULL;
 }

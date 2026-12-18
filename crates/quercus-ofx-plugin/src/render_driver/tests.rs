@@ -456,6 +456,8 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		effect_input_id: Some("Source".into()),
 		project: quercus_render::eval::ProjectMetadata::default(),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
@@ -1222,6 +1224,7 @@ fn render_frame_cancel_short_circuits() {
 		.store(true, std::sync::atomic::Ordering::Relaxed);
 	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	assert!(matches!(render_frame(&inst, &j), Err(Error::Failed(_))));
+	assert!(!inst.clips[0].has_input_time(j.time));
 }
 
 /// render_frame: returns before any plugin call when destination texture validation fails.
@@ -1376,6 +1379,21 @@ fn render_frame_propagates_time_changed_failure() {
 	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	j.animations.push(("gain".into(), track));
 	assert!(matches!(
+		frames_needed_for_job(
+			&inst,
+			&j.values,
+			&j.animations,
+			j.time,
+			j.project,
+			&j.metadata,
+			&j.inputs
+		),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
+	assert!(matches!(
 		render_frame(&inst, &j),
 		Err(Error::OfxAction {
 			action: crate::host::ACTION_INSTANCE_CHANGED,
@@ -1384,15 +1402,15 @@ fn render_frame_propagates_time_changed_failure() {
 	));
 }
 
-/// render_frame: isIdentity hit → passthrough the referenced input clip's
-/// frame; a reference to an unknown clip → explicit failure.
+/// render_frame: same-time isIdentity hit → passthrough the referenced input
+/// clip's frame; a reference to an unknown clip → explicit failure.
 #[test]
 fn render_frame_identity_passthrough() {
 	let inst = make_instance(
 		vec![],
 		vec![
 			("test.identity_clip", Value::String(cs("Source"))),
-			("test.identity_time", Value::Double(7.0)),
+			("test.identity_time", Value::Double(0.0)),
 		],
 		&["Source", "Output"],
 		vec![],
@@ -1732,6 +1750,12 @@ impl quercus_core::backend::GpuContextLike for FakeUpload {
 }
 
 #[test]
+fn ordinary_effects_do_not_request_temporal_inputs() {
+	let inst = make_instance(vec![], vec![], &["Source", "Output"], vec![]);
+	assert!(inst.get_frames_needed(1.0, 30.0).unwrap().is_empty());
+}
+
+#[test]
 fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	use crate::host::{PROP_CLIP_CONNECTED, PROP_CONTINUOUS_SAMPLES, PROP_FRAME_RATE};
 	let inst = make_instance(vec![], vec![], &["Source", "Mask", "Output"], vec![]);
@@ -2068,4 +2092,34 @@ fn square_input_keeps_its_own_aspect_in_anamorphic_project() {
 		.unwrap()
 		.bounds();
 	assert_eq!((bounds.x1, bounds.x2), (2., 4.));
+}
+
+#[test]
+fn temporal_region_samples_the_selected_frame_at_proxy_scale() {
+	let inst = make_instance(vec![], vec![], &["Source", "Output"], vec![]);
+	let clip = &inst.clips[0];
+	clip.set_input_frames(
+		[(0., f32_texture(4, 4, 0.25)), (1., f32_texture(4, 4, 0.75))],
+		24.,
+		1.,
+	);
+	clip.set_video_params(4, 4);
+	let region = OfxRectD {
+		x1: 2.,
+		x2: 4.,
+		y1: 0.,
+		y2: 4.,
+	};
+	for (t, expected) in [(0., 0.25), (1., 0.75)] {
+		let image = clip
+			.fetch_image(t, RenderScale { x: 0.5, y: 0.5 }, Some(region))
+			.unwrap();
+		assert_eq!((image.bounds().x1, image.bounds().x2), (1., 2.));
+		assert_eq!(
+			f32::from_le_bytes(image.data[..4].try_into().unwrap()),
+			expected
+		);
+	}
+	clip.clear_input_frames();
+	assert!(!clip.has_input_time(0.));
 }

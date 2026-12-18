@@ -11,6 +11,8 @@ impl RenderEvalHooks {
 			frame_size: None,
 			sequence_size: None,
 			layer_progress: None,
+			adjustment: None,
+			stack: None,
 		}
 	}
 
@@ -133,6 +135,7 @@ impl RenderEvalHooks {
 			time,
 			effect_input_id,
 			inputs,
+			temporal_inputs: _,
 			metadata: _,
 			values,
 			animations: _,
@@ -200,7 +203,11 @@ impl RenderEvalHooks {
 		value: &mut NodeValue,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) {
 		/// Job-nesting recursion ceiling (defensive; real graphs nest a
 		/// generator job inside a merge job and stop there).
@@ -235,7 +242,11 @@ impl RenderEvalHooks {
 		job: &Job,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) -> Option<NodeValue> {
 		match job {
 			Job::FootageJob(payload) => self.process_footage_job_value(payload),
@@ -413,11 +424,104 @@ impl RenderEvalHooks {
 		Some(Texture::wrap_frame(frame))
 	}
 
-	/// Resolve one plugin job (C++ JobEnginePlugin processing in
-	/// jobmanager.cpp): recurse into the payload's tagged values, split
-	/// them into clip input textures and scalar param overrides, then
-	/// dispatch the render through the installed executor. A failed render
-	/// leaves the box in the row (the executor has already reported it).
+	/// Plan with the same backend that will execute the job.
+	fn expand_temporal_inputs(
+		&mut self,
+		payload: &PluginJobPayload,
+		spec: &JobSpec,
+		src: &Texture,
+		graph: &quercus_node::graph::Graph,
+		node: quercus_node::id::NodeId,
+		memo: &mut quercus_node::traverser::EvaluationMemo,
+	) -> Result<Vec<(String, f64, Texture)>> {
+		let JobSpec::Plugin {
+			inputs,
+			metadata,
+			project,
+			..
+		} = spec
+		else {
+			return Err(Error::Invalid);
+		};
+		let needed = if let Some(host) = crate::ofxhost::client() {
+			host.plan(spec, src)?
+		} else if let Some(planner) = plugin_frames_needed() {
+			planner(payload, *project, metadata, inputs)?
+		} else {
+			return Ok(Vec::new());
+		};
+		let connections = graph.input_connections(node);
+		let mut requests = Vec::new();
+		let mut seen = HashSet::new();
+		let rate = project.sanitized().frame_rate;
+		for (clip, ranges) in needed {
+			let source = connections
+				.iter()
+				.find(|(_, input, _)| input == &clip)
+				.map(|(id, _, _)| *id);
+			if source.is_none()
+				&& !self
+					.adjustment
+					.as_ref()
+					.is_some_and(|input| input.head == node && input.name == clip)
+			{
+				continue;
+			}
+			for frame in temporal_samples(ranges)? {
+				let time = frame / rate;
+				if (time - payload.time.to_f64()).abs() * rate < 1e-9 {
+					continue;
+				}
+				let at = Rational::from_double(time);
+				if seen.insert((clip.clone(), at)) {
+					requests.push((clip.clone(), source, time, at));
+				}
+			}
+		}
+		crate::ofxhost::check_temporal_capacity(src, inputs, requests.len())?;
+		let mut frames = Vec::with_capacity(requests.len());
+		for (clip, source, time, at) in requests {
+			let Some(source) = source else {
+				let input = self.adjustment.as_mut().ok_or(Error::NotFound)?;
+				frames.push((clip, time, input.sample(graph, at)?));
+				continue;
+			};
+			let current = inputs
+				.iter()
+				.find(|(name, _)| name == &clip)
+				.map(|(_, texture)| texture)
+				.unwrap_or(src);
+			memo.reserve_sample(
+				source,
+				at,
+				(crate::ofxhost::texture_bytes(current) as u64)
+					.saturating_mul(crate::ofxhost::TEMPORAL_COPIES - 1),
+				crate::ofxhost::MAX_POOL_BYTES,
+			)
+			.map_err(|_| Error::NoMem)?;
+			let table = memo
+				.sample(graph, source, at, self)
+				.map_err(|error| Error::Failed(error.to_string()))?;
+			let Some(NodeValue::Texture(handle)) =
+				table.get(quercus_node::value::ValueType::Texture)
+			else {
+				return Err(Error::Failed(format!(
+					"upstream of clip {clip} produced no texture at {time}"
+				)));
+			};
+			let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }
+				.cloned()
+				.ok_or_else(|| {
+					Error::Failed(format!(
+						"upstream of clip {clip} produced an invalid texture at {time}"
+					))
+				})?;
+			frames.push((clip, time, texture));
+		}
+		Ok(frames)
+	}
+
+	/// Resolve a standalone plugin job without graph traversal.
 	#[cfg(test)]
 	pub(crate) fn process_plugin_job_value(
 		&mut self,
@@ -433,7 +537,11 @@ impl RenderEvalHooks {
 		payload: &PluginJobPayload,
 		depth: usize,
 		in_flight: &mut HashSet<usize>,
-		context: Option<(&quercus_node::graph::Graph, quercus_node::id::NodeId)>,
+		context: Option<(
+			&quercus_node::graph::Graph,
+			quercus_node::id::NodeId,
+			&mut quercus_node::traverser::EvaluationMemo,
+		)>,
 	) -> Option<NodeValue> {
 		let mut payload = payload.clone();
 		for value in payload.values.values_mut() {
@@ -469,7 +577,11 @@ impl RenderEvalHooks {
 		let src = effect_src
 			.or_else(|| inputs.first().map(|(_, t)| t.clone()))
 			.unwrap_or_else(Texture::dummy);
-		let spec = JobSpec::Plugin {
+		let metadata = ClipMetadata::for_graph(
+			self.clip_interval,
+			context.as_ref().map(|(g, n, _)| (*g, *n)),
+		);
+		let mut spec = JobSpec::Plugin {
 			instance: payload.instance.0,
 			type_id: payload.type_id.clone(),
 			time: payload.time.to_f64(),
@@ -479,11 +591,28 @@ impl RenderEvalHooks {
 				Some(payload.effect_input_id.clone())
 			},
 			inputs,
-			metadata: ClipMetadata::for_graph(self.clip_interval, context),
+			temporal_inputs: Vec::new(),
+			metadata,
 			values,
 			animations: payload.animations.clone(),
 			project: self.project.sanitized(),
 		};
+		if let Some((graph, node, memo)) = context {
+			match self.expand_temporal_inputs(&payload, &spec, &src, graph, node, memo) {
+				Ok(frames) => {
+					if let JobSpec::Plugin {
+						temporal_inputs, ..
+					} = &mut spec
+					{
+						*temporal_inputs = frames;
+					}
+				}
+				Err(error) => {
+					eprintln!("temporal input evaluation failed: {error:#}");
+					return Some(texture_value(purple_frame(payload.time, src.size())));
+				}
+			}
+		}
 		match self.process_plugin_job(src, &spec) {
 			Ok(texture) => Some(texture_value(texture)),
 			Err(err) => {
@@ -839,7 +968,12 @@ impl RenderEvalHooks {
 			if needs_progress {
 				anchored_row.insert(
 					"progress_in".to_string(),
-					NodeValue::Float(self.layer_progress.unwrap()),
+					NodeValue::Float(
+						self.adjustment
+							.as_ref()
+							.map(|a| layer_progress(a.span.in_(), a.span.out(), payload.time))
+							.unwrap_or_else(|| self.layer_progress.unwrap()),
+					),
 				);
 			}
 			&anchored_row

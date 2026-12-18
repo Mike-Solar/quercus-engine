@@ -596,6 +596,16 @@ pub(crate) fn render_video(
 			(width, height)
 		}
 	};
+	if let Some(id) = track {
+		let temporal =
+			montage::temporal_angle(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);
+		if temporal {
+			let frame = eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
+				.and_then(|texture| Ok(texture.to_frame()?))
+				.map_err(|e| e.to_string())?;
+			return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
+		}
+	}
 	if let Some(manager) = RenderManager::global() {
 		let (montage, adjustments, footage, graph_project) = {
 			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
@@ -636,9 +646,8 @@ pub(crate) fn render_video(
 			} else {
 				viewer.identity()
 			},
-			// Media-only sequences keep the semantic montage path. Generated
-			// clips need the graph evaluator: they have no media filename and
-			// would otherwise be skipped as an empty montage.
+			// Generated clips and temporal adjustments need the full
+			// sequence, including media outside the current montage.
 			project: graph_project.unwrap_or_default(),
 			time,
 			force_size: Some((width, height)),

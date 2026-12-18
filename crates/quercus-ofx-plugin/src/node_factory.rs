@@ -1354,6 +1354,55 @@ fn set_text_param(inst: &Instance, key: &str, text: &str) {
 	}
 }
 
+// Both temporal planning and execution read these values under the instance lock.
+fn install_non_pod(inst: &Instance, key: &str, nv: &NodeValue) {
+	match nv {
+		NodeValue::Binary(_) => {
+			if let Some(param) = inst.params.find(key) {
+				if let Some(value) = param.value_from_node_value(nv) {
+					param.set_ofx(value);
+				}
+			}
+		}
+		NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(inst, key, s),
+		_ => {}
+	}
+}
+
+fn plugin_frames_needed(
+	payload: &quercus_node::nodes::plugin::PluginJobPayload,
+	project: quercus_render::eval::ProjectMetadata,
+	metadata: &quercus_render::eval::ClipMetadata,
+	inputs: &[(String, crate::render::Texture)],
+) -> quercus_render::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let inst = instance_from_id(payload.instance.0)
+		.ok_or_else(|| quercus_render::error::Error::NotFound)?;
+	if !inst.value.uses_temporal_access() {
+		return Ok(Vec::new());
+	}
+	let mut values = Vec::new();
+	for (key, value) in payload.values.iter() {
+		if let Some(value) = crate::node::Value::from_node_value(value) {
+			values.push((key.clone(), value));
+		}
+	}
+	let _sequence_lock = crate::param::lock_instance_action(&inst.value, true)
+		.map_err(|_| quercus_render::error::Error::State)?;
+	for (key, nv) in &payload.values {
+		install_non_pod(&inst.value, key, nv);
+	}
+	crate::render_driver::frames_needed_for_job(
+		&inst.value,
+		&values,
+		&payload.animations,
+		payload.time.to_f64(),
+		project,
+		metadata,
+		inputs,
+	)
+	.map_err(|error| quercus_render::error::Error::Failed(error.to_string()))
+}
+
 /// Render-executor slot implementation: hands a `PluginJobRequest` to the
 /// plugin render path.
 ///
@@ -1389,6 +1438,7 @@ fn execute_plugin_job(
 		time,
 		effect_input_id,
 		inputs,
+		temporal_inputs,
 		metadata,
 		values,
 		animations,
@@ -1491,6 +1541,7 @@ fn execute_plugin_job(
 		src: (!generator).then(|| req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
+		temporal_inputs: temporal_inputs.clone(),
 		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
@@ -1515,17 +1566,7 @@ fn execute_plugin_job(
 	// action. Replace it only after excluding every other render on this
 	// instance, and keep the lock through begin/render/end.
 	for (key, nv) in values {
-		match nv {
-			NodeValue::Binary(_) => {
-				if let Some(param) = inst.value.params.find(key) {
-					if let Some(value) = param.value_from_node_value(nv) {
-						param.set_ofx(value);
-					}
-				}
-			}
-			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
-			_ => {}
-		}
+		install_non_pod(&inst.value, key, nv);
 	}
 	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
@@ -1608,9 +1649,8 @@ pub fn install_render_executor() {
 			crate::node::destroy_ofx_instance,
 		)));
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
-		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
-			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),
-		)));
+		quercus_render::eval::set_plugin_frames_needed(Some(Arc::new(plugin_frames_needed)));
+		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {
 				return false;

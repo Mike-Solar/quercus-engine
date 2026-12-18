@@ -87,6 +87,8 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Additional named inputs with sample times in seconds.
+	pub temporal_inputs: Vec<(String, f64, Texture)>,
 	/// Composition interval and original clip parameters.
 	pub metadata: quercus_render::eval::ClipMetadata,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
@@ -113,6 +115,7 @@ impl Default for RenderJob {
 			src: None,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			temporal_inputs: Vec::new(),
 			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
@@ -169,6 +172,18 @@ impl<'a> AnimationSnapshotGuard<'a> {
 			saved.push((param, prev_override, prev_anim));
 		}
 		Self { saved }
+	}
+}
+
+struct InputFramesGuard<'a> {
+	clips: &'a [Box<crate::clip::ClipInstance>],
+}
+
+impl Drop for InputFramesGuard<'_> {
+	fn drop(&mut self) {
+		for clip in self.clips {
+			clip.clear_input_frames();
+		}
 	}
 }
 
@@ -364,6 +379,102 @@ pub fn render_frame(
 	render_frame_locked(inst, job)
 }
 
+// A plugin may cache its temporal radius in InstanceChanged. Install the
+// same time-dependent state before planning and validating the render.
+fn notify_animated_params(
+	inst: &Instance,
+	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
+	time: f64,
+) -> crate::error::Result<()> {
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
+		}
+	}
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, time, RenderScale { x: 1.0, y: 1.0 }) {
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
+	}
+
+	Ok(())
+}
+
+/// Runs GetFramesNeeded with the same parameter snapshot used for rendering.
+pub(crate) fn frames_needed_for_job(
+	inst: &Instance,
+	values: &[(String, crate::node::Value)],
+	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
+	time: f64,
+	project: quercus_render::eval::ProjectMetadata,
+	metadata: &quercus_render::eval::ClipMetadata,
+	inputs: &[(String, Texture)],
+) -> crate::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
+	let rate = project.sanitized().frame_rate;
+	let _clock = crate::suites::FrameClock::enter(rate)?;
+	inst.set_project_metadata(project);
+	for clip in &inst.clips {
+		let input = inputs
+			.iter()
+			.find(|(name, t)| name == &clip.name && usable(t))
+			.map(|(_, t)| t);
+		clip.apply_metadata(metadata, input, time, rate);
+		prepare_aspect(clip, input, project);
+		if clip.name != "Output" {
+			clip.props.set_one(
+				crate::host::PROP_CLIP_CONNECTED,
+				crate::property::Value::Int(i32::from(input.is_some())),
+			);
+		}
+	}
+	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
+	apply_param_overrides(inst, values);
+	notify_animated_params(inst, animations, time)?;
+	inst.get_time_domain()?;
+	Ok(inst
+		.get_frames_needed(time, rate)?
+		.into_iter()
+		.map(|(clip, ranges)| {
+			(
+				clip,
+				ranges
+					.into_iter()
+					.map(|range| (range.min, range.max))
+					.collect(),
+			)
+		})
+		.collect())
+}
+fn prepare_aspect(
+	clip: &crate::clip::ClipInstance,
+	texture: Option<&Texture>,
+	project: quercus_render::eval::ProjectMetadata,
+) {
+	let par = match texture {
+		Some(Texture::Cpu(frame))
+			if clip.name != "Output"
+				&& frame.params.pixel_aspect_num > 0
+				&& frame.params.pixel_aspect_den > 0 =>
+		{
+			pixel_aspect(&frame.params)
+		}
+		_ => project.sanitized().pixel_aspect_ratio,
+	};
+	clip.props.set_one(
+		"OfxImagePropPixelAspectRatio",
+		crate::property::Value::Double(par),
+	);
+}
+
 pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
@@ -375,22 +486,14 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 			input.as_ref()
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
-		let par = match texture {
-			Some(Texture::Cpu(frame))
-				if clip.name != "Output"
-					&& frame.params.pixel_aspect_num > 0
-					&& frame.params.pixel_aspect_den > 0 =>
-			{
-				pixel_aspect(&frame.params)
-			}
-			_ => job.project.sanitized().pixel_aspect_ratio,
-		};
-		clip.props.set_one(
-			"OfxImagePropPixelAspectRatio",
-			crate::property::Value::Double(par),
-		);
+		prepare_aspect(clip, texture, job.project);
 		if clip.name != "Output" {
-			clip.set_input_texture(input, job.time);
+			// Only publish connection state before Begin. The guarded render
+			// scope owns the actual textures, including all temporal samples.
+			clip.props.set_one(
+				crate::host::PROP_CLIP_CONNECTED,
+				crate::property::Value::Int(i32::from(input.is_some())),
+			);
 		}
 	}
 }
@@ -545,6 +648,29 @@ fn render_pixels_locked(
 	// value-type textures: assembly writes back to the copy and returns it (job.dst read-only).
 	let (dst_params, w, h) = read_dst(&job.dst)?;
 	let mut dst = job.dst.clone();
+	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
+	for clip in &inst.clips {
+		if clip.name == "Output" {
+			continue;
+		}
+		let current = pick_input(&clip.name, job).filter(|tex| usable(tex));
+		let mut frames = Vec::new();
+		if let Some(texture) = current {
+			frames.push((job.time, texture));
+		}
+		frames.extend(
+			job.temporal_inputs
+				.iter()
+				.filter(|(name, _, texture)| name == &clip.name && usable(texture))
+				.map(|(_, time, texture)| (*time, texture.clone())),
+		);
+		clip.set_input_frames(frames, job.project.sanitized().frame_rate, job.time);
+	}
+	let _input_frames = InputFramesGuard { clips: &inst.clips };
+
+	// Install render-time keyframe snapshots before any plugin actions
+	// (getTimeDomain, getFramesNeeded, getClipPreferences, getRoI, isIdentity, render) and
+	// restore on drop.
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 
 	// Apply this job's metadata before any plugin action or input fetch. The
@@ -575,6 +701,33 @@ fn render_pixels_locked(
 	inst.check_frame_order(job.time)?;
 	inst.get_time_domain()?;
 
+	// Fetching an image outside the ranges requested here is an explicit error;
+	// missing frames in a requested range are a job construction error, never a
+	// silent substitution of the current frame.
+	for (clip_name, ranges) in
+		inst.get_frames_needed(job.time, job.project.sanitized().frame_rate)?
+	{
+		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
+			continue;
+		};
+		if !matches!(
+			clip.props.get(crate::host::PROP_CLIP_CONNECTED, 0),
+			Some(crate::property::Value::Int(1))
+		) {
+			continue;
+		}
+		for frame in
+			quercus_render::eval::temporal_samples(ranges.into_iter().map(|r| (r.min, r.max)))
+				.map_err(|e| Error::Failed(e.to_string()))?
+		{
+			let time = frame / job.project.sanitized().frame_rate;
+			if !clip.has_input_time(time) {
+				return Err(Error::Failed(format!(
+					"missing input frame {frame} for clip {clip_name} (time {time})"
+				)));
+			}
+		}
+	}
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {

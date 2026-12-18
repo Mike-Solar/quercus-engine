@@ -264,10 +264,58 @@ pub(crate) fn video_montage_with_adjustments(
 	(clips, adjustments)
 }
 
+fn has_temporal_effect(project: &Project, block: NodeId) -> bool {
+	use quercus_node::nodes::plugin::PluginNode;
+	use quercus_ofx_plugin::node_factory;
+
+	effect::chain(&project.graph, block).into_iter().any(|id| {
+		let Some(plugin) = project
+			.graph
+			.get(id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<PluginNode>())
+		else {
+			return false;
+		};
+		// Worker-only instances may have no descriptor in this process.
+		effect::is_enabled(&project.graph, id)
+			&& node_factory::instance_from_id(plugin.instance_handle().0)
+				.is_none_or(|instance| instance.value.uses_temporal_access())
+	})
+}
+
+/// A montage snapshots effect parameters only at the requested time.
+pub(super) fn temporal_angle(project: &Project, track: NodeId, time: Rational) -> bool {
+	let Some(t) = project
+		.graph
+		.get(track)
+		.and_then(|e| e.behavior.as_any())
+		.and_then(|a| a.downcast_ref::<TrackBehavior>())
+	else {
+		return false;
+	};
+	!t.muted
+		&& t.blocks.iter().any(|block| {
+			project
+				.graph
+				.get(*block)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+				.is_some_and(|clip| {
+					clip.core.enabled
+						&& time >= clip.core.in_()
+						&& time < clip.core.out()
+						&& has_temporal_effect(project, *block)
+				})
+		})
+}
+
 /// Whether this sequence needs node-graph rendering at `time`: an active
 /// clip has a texture source but no footage ancestor (text generators,
 /// nested sequences, and other generated content). Such a clip is omitted
 /// by the media montage and must not fall through to an empty frame.
+/// Temporal adjustments sample across cuts. Temporal clips must also evaluate
+/// upstream animated effects at each sample time, not reuse a montage snapshot.
 pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rational) -> bool {
 	let Some(sequence) = project
 		.graph
@@ -302,6 +350,21 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				continue;
 			}
 			for block_id in &track.blocks {
+				if let Some(adjustment) = project
+					.graph
+					.get(*block_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|a| a.downcast_ref::<AdjustmentBlockBehavior>())
+				{
+					if adjustment.core.enabled
+						&& time >= adjustment.core.in_()
+						&& time < adjustment.core.out()
+						&& has_temporal_effect(project, *block_id)
+					{
+						return true;
+					}
+					continue;
+				}
 				let Some(clip) = project
 					.graph
 					.get(*block_id)
@@ -312,6 +375,9 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				};
 				if !clip.core.enabled || time < clip.core.in_() || time >= clip.core.out() {
 					continue;
+				}
+				if has_temporal_effect(project, *block_id) {
+					return true;
 				}
 				let has_texture_source = project
 					.graph

@@ -948,6 +948,9 @@ pub struct OfxInputRef {
 	pub name: String,
 	/// Input-pool slot index.
 	pub slot: u32,
+	/// OFX time in seconds; `None` is the job's current frame.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub time: Option<f64>,
 }
 
 /// `ofx_job` (main->ofx-host, M3) — one OpenFX `PluginJob` render request.

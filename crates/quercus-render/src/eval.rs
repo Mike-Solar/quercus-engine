@@ -301,6 +301,8 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
+		/// Additional named inputs with sample times in seconds.
+		temporal_inputs: Vec<(String, f64, Texture)>,
 		/// Clip timing and original media formats before OFX negotiation.
 		metadata: ClipMetadata,
 		/// Param overrides: input id -> node value (the tagged values
@@ -343,6 +345,8 @@ pub struct RenderEvalHooks {
 	/// fade its result across the layer's span. Only shaders declaring a
 	/// `progress_in` uniform consume it.
 	pub layer_progress: Option<f64>,
+	adjustment: Option<AdjustmentInput>,
+	stack: Option<StackSample>,
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +373,80 @@ pub struct PluginJobRequest<'a> {
 /// texture. Implemented by the quercusplugin crate on top of its render
 /// driver.
 pub type PluginExecutor = dyn Fn(&PluginJobRequest<'_>) -> Result<Texture> + Send + Sync;
+
+/// Expand inclusive frame requests on the sample grid anchored at the
+/// first requested frame. Preserve fractional endpoints and bound work.
+pub fn temporal_samples(ranges: impl IntoIterator<Item = (f64, f64)>) -> Result<Vec<f64>> {
+	let mut frames = Vec::new();
+	for (start, end) in ranges {
+		if !start.is_finite() || !end.is_finite() || end < start {
+			return Err(Error::Invalid);
+		}
+		let span = end - start;
+		if span >= 256. {
+			return Err(Error::Failed("GetFramesNeeded exceeds 256 frames".into()));
+		}
+		for i in 0..=(span + 1e-9).ceil() as usize {
+			let frame = start + i as f64;
+			let last = frame >= end - 1e-9;
+			let sample = if last { end } else { frame };
+			if !frames.contains(&sample) {
+				frames.push(sample);
+			}
+			if frames.len() > 256 {
+				return Err(Error::Failed("GetFramesNeeded exceeds 256 frames".into()));
+			}
+			if last {
+				break;
+			}
+		}
+	}
+	Ok(frames)
+}
+
+#[test]
+fn temporal_ranges_preserve_subframes_and_limit_work() {
+	assert_eq!(
+		temporal_samples([(1.5, 3.5), (2.5, 2.5), (7.25, 7.25)]).unwrap(),
+		[1.5, 2.5, 3.5, 7.25]
+	);
+	assert!(temporal_samples([(0., 256.)]).is_err());
+	assert!(temporal_samples([(f64::NAN, 0.)]).is_err());
+}
+
+/// Temporal planner installed by quercusplugin. It runs GetFramesNeeded and
+/// returns `(clip, [(first frame, last frame)])` in OFX frame units.
+pub type PluginFramesNeeded = dyn Fn(
+		&PluginJobPayload,
+		ProjectMetadata,
+		&ClipMetadata,
+		&[(String, Texture)],
+	) -> Result<Vec<(String, Vec<(f64, f64)>)>>
+	+ Send
+	+ Sync;
+
+static PLUGIN_FRAMES_NEEDED: std::sync::OnceLock<
+	std::sync::Mutex<Option<Arc<PluginFramesNeeded>>>,
+> = std::sync::OnceLock::new();
+
+fn frames_needed_slot() -> &'static std::sync::Mutex<Option<Arc<PluginFramesNeeded>>> {
+	PLUGIN_FRAMES_NEEDED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Installs the GetFramesNeeded planner used by graph evaluation.
+pub fn set_plugin_frames_needed(planner: Option<Arc<PluginFramesNeeded>>) {
+	*frames_needed_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = planner;
+}
+
+/// Returns the installed GetFramesNeeded planner.
+pub fn plugin_frames_needed() -> Option<Arc<PluginFramesNeeded>> {
+	frames_needed_slot()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clone()
+}
 
 static PLUGIN_EXECUTOR: std::sync::OnceLock<std::sync::Mutex<Option<Arc<PluginExecutor>>>> =
 	std::sync::OnceLock::new();
@@ -517,6 +595,22 @@ fn purple_frame(time: Rational, size: (i32, i32)) -> Texture {
 }
 
 impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
+	fn prepare_inputs(
+		&mut self,
+		graph: &quercus_node::graph::Graph,
+		node: quercus_node::id::NodeId,
+		time: Rational,
+		row: &mut NodeValueRow,
+	) -> quercus_node::error::Result<()> {
+		if let Some(input) = self.adjustment.as_mut().filter(|input| input.head == node) {
+			let texture = input
+				.sample(graph, time)
+				.map_err(|e| quercus_node::error::Error::Failed(e.to_string()))?;
+			row.insert(input.name.clone(), texture_value(texture));
+		}
+		Ok(())
+	}
+
 	fn use_cache(&self) -> bool {
 		self.use_cache
 	}
@@ -539,12 +633,28 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		}
 	}
 
+	fn retained_bytes(&self, table: &NodeValueTable) -> u64 {
+		table
+			.rows
+			.iter()
+			.filter_map(|(_, v, _)| {
+				let NodeValue::Texture(handle) = v else {
+					return None;
+				};
+				// SAFETY: the table retains the handle and get_checked verifies its type.
+				unsafe { quercus_node::handle::get_checked::<Texture>(handle) }
+					.map(|texture| crate::ofxhost::texture_bytes(texture) as u64)
+			})
+			.fold(0, u64::saturating_add)
+	}
+
 	fn resolve_in_graph(
 		&mut self,
 		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
 		_row: &NodeValueRow,
 		table: &mut NodeValueTable,
+		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) {
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
@@ -552,7 +662,7 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
-			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node)));
+			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node, &mut *memo)));
 		}
 	}
 }
@@ -1765,6 +1875,7 @@ enum TrackRenderStep {
 	/// underneath). `progress` is the block's position across its own
 	/// span, in `0..=1`.
 	Adjustment {
+		track: quercus_node::id::NodeId,
 		block: quercus_node::id::NodeId,
 		progress: f64,
 	},
@@ -1980,20 +2091,71 @@ fn adjustment_chain_head(
 	}
 }
 
-/// Run the effect chain of the adjustment `block` over `below` (the
-/// frames of every track underneath it, topmost first): composite them,
-/// stand up a temporary texture source holding the result, wire it into
-/// the chain head, evaluate the block, and tear the temporary node back
-/// down before returning — the graph is part of the live project, so
-/// anything inspecting it concurrently must never see a half-wired
-/// sweep.
+/// Every temporal pull re-plans only tracks below the requesting adjustment.
+/// All descendants share the sample budget, even across separate traversers.
+#[derive(Clone)]
+struct StackSample {
+	only_track: Option<quercus_node::id::NodeId>,
+	interactive: bool,
+	viewer: quercus_node::id::NodeId,
+	stop_before: Option<quercus_node::id::NodeId>,
+	depth: usize,
+	remaining: Arc<Mutex<usize>>,
+}
+
+struct AdjustmentInput {
+	span: TimeRange,
+	head: quercus_node::id::NodeId,
+	name: String,
+	size: (i32, i32),
+	stack: Option<StackSample>,
+	frames: std::collections::HashMap<Rational, Texture>,
+}
+
+// All composites in a stack have the same F32 output geometry. Reserve
+// room for the current frame too, even across nested adjustment sweeps.
+fn adjustment_sample_limit(size: (i32, i32)) -> usize {
+	let bytes = (size.0 as u64)
+		.saturating_mul(size.1 as u64)
+		.saturating_mul(16);
+	(crate::ofxhost::MAX_POOL_BYTES / bytes.max(1) / crate::ofxhost::TEMPORAL_COPIES)
+		.saturating_sub(1)
+		.min(256) as usize
+}
+
+impl AdjustmentInput {
+	fn sample(&mut self, graph: &quercus_node::graph::Graph, time: Rational) -> Result<Texture> {
+		if let Some(texture) = self.frames.get(&time) {
+			return Ok(texture.clone());
+		}
+		let stack = self
+			.stack
+			.as_ref()
+			.ok_or_else(|| Error::Failed("no lower track context".into()))?;
+		{
+			let mut remaining = stack.remaining.lock().unwrap_or_else(|e| e.into_inner());
+			if stack.depth > 8 || *remaining == 0 {
+				return Err(Error::Failed(
+					"adjustment temporal sampling limit exceeded".into(),
+				));
+			}
+			*remaining -= 1;
+		}
+		let frame = render_graph_stack(graph, time, self.size, stack.clone())?;
+		self.frames.insert(time, frame.clone());
+		Ok(frame)
+	}
+}
+
+/// Feed the lower composite through a virtual input at the open chain head.
+/// The live graph remains immutable while nested samples are evaluated.
 ///
 /// `Ok(None)` means the boundary changes nothing (no effect chain, or the
 /// chain produced no texture); `Ok(Some(texture))` is the chain's output,
 /// which replaces the lower layers. The sweep stays on the GPU when the
 /// collected layers are GPU textures (M2).
 fn flush_adjustment_layer(
-	graph: &mut quercus_node::graph::Graph,
+	graph: &quercus_node::graph::Graph,
 	traverser: &mut quercus_node::traverser::Traverser,
 	hooks: &mut RenderEvalHooks,
 	block: quercus_node::id::NodeId,
@@ -2005,22 +2167,31 @@ fn flush_adjustment_layer(
 	let Some((head, head_input)) = adjustment_chain_head(graph, block) else {
 		return Ok(None);
 	};
-	let below = composite_tracks(below.to_vec(), size);
-	let (core, behavior) = quercus_node::nodes::compositesource::create();
-	let source = graph.add_node(core, behavior);
-	if let Some(entry) = graph.get_mut(source) {
-		entry.core.set_standard_value(
-			quercus_node::nodes::compositesource::TEXTURE_INPUT,
-			-1,
-			texture_value(below),
-		);
-	}
-	if let Err(err) = graph.connect(source, head, &head_input, -1) {
-		let _ = graph.remove_node(source);
+	use quercus_node::input::flags::{ARRAY, NOT_CONNECTABLE};
+	let input = graph
+		.get(head)
+		.and_then(|entry| entry.core.get_input(&head_input))
+		.ok_or(Error::NotFound)?;
+	if input.flags & (ARRAY | NOT_CONNECTABLE) != 0 {
 		return Err(Error::Failed(format!(
-			"adjustment layer {block:?}: cannot feed {head_input} of {head:?}: {err:?}"
+			"adjustment layer {block:?}: cannot feed {head_input} of {head:?}"
 		)));
 	}
+	let span = graph
+		.get(block)
+		.and_then(|entry| entry.behavior.as_any())
+		.and_then(|b| b.downcast_ref::<quercus_node::block::AdjustmentBlockBehavior>())
+		.ok_or(Error::NotFound)?
+		.core
+		.range;
+	hooks.adjustment = Some(AdjustmentInput {
+		span,
+		head,
+		name: head_input,
+		size,
+		stack: hooks.stack.take(),
+		frames: std::collections::HashMap::from([(time, composite_tracks(below.to_vec(), size))]),
+	});
 	hooks.layer_progress = Some(progress);
 	let evaluated = traverser.evaluate(
 		graph,
@@ -2028,7 +2199,7 @@ fn flush_adjustment_layer(
 		hooks,
 	);
 	hooks.layer_progress = None;
-	let _ = graph.remove_node(source);
+	hooks.adjustment = None;
 	let table = evaluated.map_err(|e| {
 		Error::Failed(format!(
 			"graph evaluation of adjustment layer {block:?} failed: {e:?}"
@@ -2094,22 +2265,65 @@ pub fn render_graph_frame_with_interactive(
 	if format != PixelFormat::F32 {
 		return Err(Error::Invalid);
 	}
+	render_selected_tracks(project, viewer, None, time, size, interactive)
+}
+
+/// Render a single video track through the graph for temporal angle previews.
+/// The track filter also applies to pulls at adjacent sample times.
+pub fn render_graph_track_frame(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	track: quercus_node::id::NodeId,
+	time: Rational,
+	size: (i32, i32),
+) -> Result<Texture> {
+	render_selected_tracks(project, viewer, Some(track), time, size, true)
+}
+
+fn render_selected_tracks(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	only_track: Option<quercus_node::id::NodeId>,
+	time: Rational,
+	size: (i32, i32),
+	interactive: bool,
+) -> Result<Texture> {
 	let (w, h) = size;
 	if w <= 0 || h <= 0 {
 		return Err(Error::Invalid);
 	}
-	let mut project_guard = project.lock().unwrap();
+	let project_guard = project.lock().unwrap();
+	render_graph_stack(
+		&project_guard.graph,
+		time,
+		size,
+		StackSample {
+			only_track,
+			interactive,
+			viewer,
+			stop_before: None,
+			depth: 0,
+			remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
+		},
+	)
+}
+
+fn render_graph_stack(
+	graph: &quercus_node::graph::Graph,
+	time: Rational,
+	size: (i32, i32),
+	stack: StackSample,
+) -> Result<Texture> {
+	let viewer = stack.viewer;
 
 	// Plan the video tracks bottommost-first, one step per track: the
 	// sequence's track lists (video then audio — C++ `Sequence` keeps them
 	// in the `k_track_input_format` array order), the video list's tracks
 	// in stacking order (the list's last track is the top of the stack;
 	// `composite_tracks` walks the frames in reverse and draws the first
-	// frame last), then each track's blocks. The plan holds plain ids so
-	// the evaluation pass below can borrow the graph mutably for an
-	// adjustment sweep's temporary source node.
+	// frame last), then each track's blocks. Stop before the requesting adjustment
+	// track when rendering one of its neighboring input frames.
 	let (steps, sequence_size, project_metadata) = {
-		let graph = &project_guard.graph;
 		let entry = graph.get(viewer).ok_or(Error::NotFound)?;
 		let sequence = entry
 			.behavior
@@ -2118,7 +2332,7 @@ pub fn render_graph_frame_with_interactive(
 			.ok_or(Error::NotFound)?;
 
 		let mut steps: Vec<TrackRenderStep> = Vec::new();
-		for tl_id in &sequence.track_lists {
+		'lists: for tl_id in &sequence.track_lists {
 			let Some(tl) = graph.get(*tl_id) else {
 				continue;
 			};
@@ -2133,6 +2347,12 @@ pub fn render_graph_frame_with_interactive(
 				continue;
 			}
 			for track_id in &tl.tracks {
+				if stack.only_track.is_some_and(|id| id != *track_id) {
+					continue;
+				}
+				if stack.stop_before == Some(*track_id) {
+					break 'lists;
+				}
 				let Some(track) = graph.get(*track_id) else {
 					continue;
 				};
@@ -2163,6 +2383,7 @@ pub fn render_graph_frame_with_interactive(
 						&& time < adjustment.core.out()
 					{
 						step = Some(TrackRenderStep::Adjustment {
+							track: *track_id,
 							block: *block_id,
 							progress: layer_progress(
 								adjustment.core.in_(),
@@ -2273,7 +2494,7 @@ pub fn render_graph_frame_with_interactive(
 			.video_params
 			.first()
 			.map(|p| (p.width.max(1), p.height.max(1)));
-		let mut metadata = ProjectMetadata::for_sequence(sequence, interactive);
+		let mut metadata = ProjectMetadata::for_sequence(sequence, stack.interactive);
 		metadata.render_size = Some(size);
 		(steps, sequence_size, metadata.sanitized())
 	};
@@ -2296,20 +2517,14 @@ pub fn render_graph_frame_with_interactive(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for clip in clips {
-					hooks.clip_interval = clip_metadata::block_interval(
-						&project_guard.graph,
-						clip,
-						project_metadata.frame_rate,
-					);
-					hooks.project.effect_duration = block_effect_duration(
-						&project_guard.graph,
-						clip,
-						project_metadata.effect_duration,
-					);
+					hooks.clip_interval =
+						clip_metadata::block_interval(graph, clip, project_metadata.frame_rate);
+					hooks.project.effect_duration =
+						block_effect_duration(graph, clip, project_metadata.effect_duration);
 					let clip_sw = perf.then(std::time::Instant::now);
 					let request = quercus_node::traverser::EvalRequest::new(clip, time);
 					let table = traverser
-						.evaluate(&project_guard.graph, &request, &mut hooks)
+						.evaluate(graph, &request, &mut hooks)
 						.map_err(|e| {
 							Error::Failed(format!(
 								"graph evaluation of clip {clip:?} failed: {e:?}"
@@ -2351,19 +2566,13 @@ pub fn render_graph_frame_with_interactive(
 				progress,
 				shader,
 			} => {
-				hooks.clip_interval = clip_metadata::block_interval(
-					&project_guard.graph,
-					block,
-					project_metadata.frame_rate,
-				);
-				hooks.project.effect_duration = block_effect_duration(
-					&project_guard.graph,
-					block,
-					project_metadata.effect_duration,
-				);
+				hooks.clip_interval =
+					clip_metadata::block_interval(graph, block, project_metadata.frame_rate);
+				hooks.project.effect_duration =
+					block_effect_duration(graph, block, project_metadata.effect_duration);
 				let transition_sw = perf.then(std::time::Instant::now);
 				let blended = blend_transition(
-					&project_guard.graph,
+					graph,
 					&mut traverser,
 					&mut hooks,
 					out_block,
@@ -2389,20 +2598,23 @@ pub fn render_graph_frame_with_interactive(
 					frames.insert(0, frame);
 				}
 			}
-			TrackRenderStep::Adjustment { block, progress } => {
-				hooks.clip_interval = clip_metadata::block_interval(
-					&project_guard.graph,
-					block,
-					project_metadata.frame_rate,
-				);
-				hooks.project.effect_duration = block_effect_duration(
-					&project_guard.graph,
-					block,
-					project_metadata.effect_duration,
-				);
+			TrackRenderStep::Adjustment {
+				track,
+				block,
+				progress,
+			} => {
+				hooks.stack = Some(StackSample {
+					stop_before: Some(track),
+					depth: stack.depth + 1,
+					..stack.clone()
+				});
+				hooks.clip_interval =
+					clip_metadata::block_interval(graph, block, project_metadata.frame_rate);
+				hooks.project.effect_duration =
+					block_effect_duration(graph, block, project_metadata.effect_duration);
 				let sweep_sw = perf.then(std::time::Instant::now);
 				let swept = flush_adjustment_layer(
-					&mut project_guard.graph,
+					graph,
 					&mut traverser,
 					&mut hooks,
 					block,
@@ -2703,7 +2915,7 @@ fn render_montage_frame_gpu(
 					acc_owned = false;
 					initialized = true;
 				}
-				current = apply_effect_list(current, &span.effects, time);
+				current = apply_adjustment_effects(current, span, time, params, &mut 256, 0);
 			}
 		}
 		if time < clip.in_time || time >= clip.out_time {
@@ -2740,7 +2952,7 @@ fn render_montage_frame_gpu(
 				acc_owned = false;
 				initialized = true;
 			}
-			current = apply_effect_list(current, &span.effects, time);
+			current = apply_adjustment_effects(current, span, time, params, &mut 256, 0);
 		}
 	}
 	if !initialized {
@@ -2860,6 +3072,18 @@ pub fn render_montage_frame_into(
 	dst: &mut [u8],
 	dst_stride: i32,
 ) -> Result<()> {
+	render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0)
+}
+
+fn render_montage_sample(
+	time: Rational,
+	params: &crate::ticket::VideoTicketParams,
+	size: (i32, i32),
+	dst: &mut [u8],
+	dst_stride: i32,
+	budget: &mut usize,
+	depth: usize,
+) -> Result<()> {
 	let (w, h) = size;
 	let need = (h as usize).saturating_mul(dst_stride as usize);
 	if w <= 0 || h <= 0 || dst.len() < need {
@@ -2874,7 +3098,15 @@ pub fn render_montage_frame_into(
 		// so far grades the accumulated frame before this clip lands.
 		while spans.peek().is_some_and(|span| span.track_index <= index) {
 			let span = spans.next().expect("peeked");
-			apply_adjustment_span(dst, dst_stride, w, h, span, time);
+			apply_adjustment_span(
+				dst,
+				dst_stride,
+				w,
+				h,
+				span,
+				time,
+				Some((params, budget, depth)),
+			);
 		}
 		if time < clip.in_time || time >= clip.out_time {
 			continue;
@@ -2916,7 +3148,15 @@ pub fn render_montage_frame_into(
 	// Layers above every clip (their boundary is the montage end): they
 	// grade the final composite.
 	for span in spans {
-		apply_adjustment_span(dst, dst_stride, w, h, span, time);
+		apply_adjustment_span(
+			dst,
+			dst_stride,
+			w,
+			h,
+			span,
+			time,
+			Some((params, budget, depth)),
+		);
 	}
 	Ok(())
 }
@@ -2944,6 +3184,7 @@ fn apply_adjustment_span(
 	h: i32,
 	span: &crate::ticket::AdjustmentSpan,
 	time: Rational,
+	context: Option<(&crate::ticket::VideoTicketParams, &mut usize, usize)>,
 ) {
 	// Spans are baked for the ticket's own time; one that does not cover
 	// it (a stale or foreign list) is inert, matching the graph path's
@@ -2991,7 +3232,13 @@ fn apply_adjustment_span(
 	) {
 		return;
 	}
-	let tex = apply_effect_list(Texture::wrap_frame(frame), &span.effects, time);
+	let src = Texture::wrap_frame(frame);
+	let tex = match context {
+		Some((params, budget, depth)) => {
+			apply_adjustment_effects(src, span, time, params, budget, depth)
+		}
+		None => apply_effect_list(src, &span.effects, time),
+	};
 	if let Texture::Cpu(out) = &tex {
 		copy_rows(
 			dst,
@@ -3200,7 +3447,84 @@ fn warn_missing_colorimetry_once() {
 /// effect input through unchanged). Effects the montage path cannot
 /// evaluate log a warning once and pass the frame through.
 fn apply_clip_effects(src: Texture, clip: &crate::ticket::MontageClip, time: Rational) -> Texture {
-	apply_effect_list(src, &clip.effects, time)
+	apply_clip_prefix(src, clip, &clip.effects, time, &mut 256)
+}
+
+// For a temporal effect, decode the requested media time and replay only
+// the preceding effects. Bound total recursive requests per output sample.
+fn apply_clip_prefix(
+	mut src: Texture,
+	clip: &crate::ticket::MontageClip,
+	effects: &[crate::ticket::MontageEffect],
+	time: Rational,
+	budget: &mut usize,
+) -> Texture {
+	for (index, effect) in effects.iter().enumerate() {
+		if !effect.enabled {
+			continue;
+		}
+		let size = src.size();
+		let mut sample = |at: Rational| -> Result<Texture> {
+			*budget = budget.checked_sub(1).ok_or(Error::Invalid)?;
+			let decoded = render_footage_frame_staged(
+				&clip.filename,
+				clip.stream_index,
+				clip.media_in + (at - clip.in_time),
+				size,
+				PixelFormat::F32,
+			)?;
+			Ok(apply_clip_prefix(
+				decoded,
+				clip,
+				&effects[..index],
+				at,
+				budget,
+			))
+		};
+		src = apply_effect_with_source(src, effect, time, Some(&mut sample));
+	}
+	src
+}
+
+// Reconstruct the lower composite at the requested time. Exclude later
+// spans and the requesting effect itself, even at a shared track boundary.
+fn apply_adjustment_effects(
+	mut src: Texture,
+	span: &crate::ticket::AdjustmentSpan,
+	time: Rational,
+	params: &crate::ticket::VideoTicketParams,
+	budget: &mut usize,
+	depth: usize,
+) -> Texture {
+	let Some(index) = params
+		.adjustments
+		.iter()
+		.position(|s| std::ptr::eq(s, span))
+	else {
+		return src;
+	};
+	for (fx, effect) in span.effects.iter().enumerate() {
+		if !effect.enabled {
+			continue;
+		}
+		let size = src.size();
+		let mut sample = |at: Rational| -> Result<Texture> {
+			if depth >= 32 {
+				return Err(Error::Invalid);
+			}
+			*budget = budget.checked_sub(1).ok_or(Error::Invalid)?;
+			let mut lower = params.clone();
+			lower.montage.truncate(span.track_index);
+			lower.adjustments.truncate(index + 1);
+			lower.adjustments[index].effects.truncate(fx);
+			let mut frame = generate_frame(at, size, PixelFormat::F32)?;
+			let stride = frame.linesize_bytes() as i32;
+			render_montage_sample(at, &lower, size, &mut frame.data, stride, budget, depth + 1)?;
+			Ok(Texture::wrap_frame(frame))
+		};
+		src = apply_effect_with_source(src, effect, time, Some(&mut sample));
+	}
+	src
 }
 
 /// Run an effect stack (source-first) over `src`; the clip stacks and the
@@ -3295,6 +3619,15 @@ fn apply_montage_effect(
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,
 ) -> Texture {
+	apply_effect_with_source(src, effect, time, None)
+}
+
+fn apply_effect_with_source(
+	src: Texture,
+	effect: &crate::ticket::MontageEffect,
+	time: Rational,
+	source: Option<&mut dyn FnMut(Rational) -> Result<Texture>>,
+) -> Texture {
 	// Built-in Opacity: multiply every channel by the opacity factor
 	// (C++ `:/shaders/opacity.frag`: `frag_color = texture(tex_in, …) *
 	// opacity_in` — the shader scales the whole vec4, alpha included).
@@ -3377,17 +3710,79 @@ fn apply_montage_effect(
 		};
 		instance
 	};
-	let spec = JobSpec::Plugin {
+	// Never load a worker-only plug-in in the parent for planning.
+	let mut spec = JobSpec::Plugin {
 		instance,
 		type_id: effect.type_id.clone(),
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
 		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
 		project: effect.project,
 	};
+	let mut temporal_inputs = Vec::new();
+	if let Some(sample) = source {
+		let name = effect
+			.effect_input_id
+			.clone()
+			.unwrap_or_else(|| "Source".into());
+		let payload = PluginJobPayload {
+			instance: quercus_node::nodes::plugin::PluginInstanceHandle(instance),
+			type_id: effect.type_id.clone(),
+			time,
+			effect_input_id: name.clone(),
+			values: effect.params.iter().cloned().collect(),
+			animations: Vec::new(),
+		};
+		let plan = || -> Result<Vec<f64>> {
+			let requests = if let Some(host) = crate::ofxhost::client() {
+				host.plan(&spec, &src)?
+			} else if let Some(planner) = plugin_frames_needed() {
+				planner(
+					&payload,
+					effect.project,
+					&effect.metadata,
+					&[(name.clone(), src.clone())],
+				)?
+			} else {
+				return Ok(Vec::new());
+			};
+			temporal_samples(
+				requests
+					.into_iter()
+					.filter(|(clip, _)| clip == &name)
+					.flat_map(|(_, ranges)| ranges),
+			)
+		};
+		let rate = effect.project.sanitized().frame_rate;
+		let result = plan().and_then(|mut frames| {
+			frames.retain(|frame| (*frame - time.to_f64() * rate).abs() >= 1e-9);
+			crate::ofxhost::check_temporal_capacity(&src, &[], frames.len())?;
+			for frame in frames {
+				let seconds = frame / rate;
+				temporal_inputs.push((
+					name.clone(),
+					seconds,
+					sample(Rational::from_double(seconds))?,
+				));
+			}
+			Ok(())
+		});
+		if let Err(err) = result {
+			eprintln!("montage frame request failed: {err}");
+			return purple_frame(time, src.size());
+		}
+	}
+	if let JobSpec::Plugin {
+		temporal_inputs: frames,
+		..
+	} = &mut spec
+	{
+		*frames = temporal_inputs;
+	}
 	let size = src.size();
 	match RenderEvalHooks::new().process_plugin_job(src, &spec) {
 		Ok(texture) => texture,

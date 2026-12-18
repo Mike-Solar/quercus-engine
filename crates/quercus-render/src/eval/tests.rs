@@ -282,6 +282,8 @@ fn plugin_spec() -> JobSpec {
 		time: 0.5,
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
+		temporal_inputs: Vec::new(),
+
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
@@ -2927,7 +2929,15 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 	// Opacity-only: the fast in-place scale.
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(0, 2, 0, vec![opacity_effect(true, 0.5)]);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	let px = read_f32_px(&dst, stride, 0, 0);
 	assert!((px[0] - 0.4).abs() < 1e-6, "{px:?}");
 	assert!((px[3] - 0.5).abs() < 1e-6, "{px:?}");
@@ -2947,14 +2957,30 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 			unknown_effect("com.example.eval-unknown"),
 		],
 	);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	assert_eq!(read_f32_px(&dst, stride, 0, 0), [0.8, 0.4, 0.2, 1.0]);
 	set_plugin_instance_factory(None);
 
 	// A span that does not cover the time is inert.
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(5, 6, 0, vec![opacity_effect(true, 0.5)]);
-	apply_adjustment_span(&mut dst, stride as i32, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(
+		&mut dst,
+		stride as i32,
+		2,
+		1,
+		&span,
+		Rational::new(0, 1),
+		None,
+	);
 	assert_eq!(read_f32_px(&dst, stride, 0, 0), [0.8, 0.4, 0.2, 1.0]);
 }
 
@@ -4765,12 +4791,12 @@ fn adjustment_span_degenerate_geometry_is_inert() {
 
 	// w == 0: the staging frame cannot be generated.
 	let mut dst = vec![0xABu8; 16];
-	apply_adjustment_span(&mut dst, 16, 0, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(&mut dst, 16, 0, 1, &span, Rational::new(0, 1), None);
 	assert!(dst.iter().all(|&b| b == 0xAB), "zero width is inert");
 
 	// The destination is shorter than the staged frame geometry.
 	let mut dst = vec![0xCDu8; 8];
-	apply_adjustment_span(&mut dst, 8, 2, 1, &span, Rational::new(0, 1));
+	apply_adjustment_span(&mut dst, 8, 2, 1, &span, Rational::new(0, 1), None);
 	assert!(dst.iter().all(|&b| b == 0xCD), "a short buffer is inert");
 }
 
@@ -4800,6 +4826,63 @@ fn test_context_stubs_report_their_contracts() {
 	assert!(behavior
 		.duplicate(&quercus_node::node::NodeCore::new())
 		.is_some());
+}
+
+#[test]
+fn montage_plans_neighbors_from_media_time() {
+	let _env = ENV_TEST_LOCK.lock().unwrap();
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	let path = std::env::temp_dir().join(format!(
+		"quercus_montage_temporal_{}.mp4",
+		std::process::id()
+	));
+	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).unwrap();
+	crate::ofxhost::install_client(None);
+	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
+	set_plugin_frames_needed(Some(Arc::new(|payload, _, _, _| {
+		Ok(vec![(payload.effect_input_id.clone(), vec![(4., 6.)])])
+	})));
+	let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let seen = observed.clone();
+	set_plugin_executor(Some(Arc::new(move |req| {
+		let JobSpec::Plugin {
+			temporal_inputs, ..
+		} = req.spec
+		else {
+			return Err(Error::Invalid);
+		};
+		assert_eq!(
+			temporal_inputs
+				.iter()
+				.map(|(_, t, _)| *t)
+				.collect::<Vec<_>>(),
+			[0.4, 0.6]
+		);
+		seen.store(true, std::sync::atomic::Ordering::Relaxed);
+		Ok(req.src.clone())
+	})));
+	let mut params = montage_params_with_effect(&path.to_string_lossy(), "com.example.temporal");
+	params.montage[0].effects[0].project.frame_rate = 10.;
+	let mut dst = vec![0; 16 * 16 * 16];
+	let result = render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
+	let effects = std::mem::take(&mut params.montage[0].effects);
+	let clip_seen = observed.swap(false, std::sync::atomic::Ordering::Relaxed);
+	params.adjustments.push(crate::ticket::AdjustmentSpan {
+		track_index: 1,
+		in_time: Rational::new(0, 1),
+		out_time: Rational::new(1, 1),
+		effects,
+	});
+	let adjustment_result =
+		render_montage_frame_into(Rational::new(1, 2), &params, (16, 16), &mut dst, 256);
+	set_plugin_frames_needed(None);
+	set_plugin_executor(None);
+	set_plugin_instance_factory(None);
+	let _ = std::fs::remove_file(path);
+	result.unwrap();
+	adjustment_result.unwrap();
+	assert!(clip_seen);
+	assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 #[test]
@@ -4875,4 +4958,49 @@ fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
 	assert_eq!((project.frame_rate, project.effect_duration), (25.0, 5.0));
 	assert_eq!(hooks.project.effect_duration, 2.0);
 	assert_eq!(hooks.clip_interval, Some([4.0, 6.0]));
+}
+
+#[test]
+fn stacked_temporal_requests_share_a_byte_limit() {
+	let size = (3840, 2160);
+	assert_eq!(adjustment_sample_limit(size), 3);
+	assert_eq!(adjustment_sample_limit((16, 16)), 256);
+	let mut memo = quercus_node::traverser::EvaluationMemo::default();
+	let mut graph = quercus_node::graph::Graph::new();
+	let clip = add_bare_clip(&mut graph, Rational::new(0, 1), Rational::new(2, 1));
+	for frame in 0..33 {
+		let reserved = memo.reserve_sample(
+			clip,
+			Rational::new(frame, 24),
+			3840 * 2160 * 16,
+			crate::ofxhost::MAX_POOL_BYTES,
+		);
+		assert_eq!(reserved.is_ok(), frame < 32);
+	}
+}
+
+#[test]
+fn oversized_temporal_plan_is_rejected_before_sampling() {
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	crate::ofxhost::install_client(None);
+	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
+	set_plugin_frames_needed(Some(Arc::new(|_, _, _, _| {
+		Ok(vec![("Source".into(), vec![(1.0, 64.0)])])
+	})));
+	let effect =
+		montage_params_with_effect("", "com.example.temporal").montage[0].effects[0].clone();
+	let mut calls = 0;
+	let output = apply_effect_with_source(
+		filled_frame((1024, 1024), [0.0; 4]),
+		&effect,
+		Rational::new(0, 1),
+		Some(&mut |_| {
+			calls += 1;
+			Err(Error::Invalid)
+		}),
+	);
+	set_plugin_frames_needed(None);
+	set_plugin_instance_factory(None);
+	assert_eq!(calls, 0);
+	assert_eq!(first_pixel(&output), [1., 0., 1., 1.]);
 }

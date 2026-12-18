@@ -186,6 +186,60 @@ fn fetch_image_rejects_region_and_unusable_input() {
 	));
 }
 
+#[test]
+fn fetch_image_uses_time_keyed_frames() {
+	let c = test_clip("Source");
+	c.set_input_frames(
+		[
+			(
+				1.0,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.25)),
+			),
+			(
+				1.25,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.5)),
+			),
+			(
+				1.5,
+				crate::render::Texture::wrap_frame(f32_frame(1, 1, 0.75)),
+			),
+		],
+		24.0,
+		1.25,
+	);
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		let _clock = crate::suites::FrameClock::enter(24.).unwrap();
+		assert!(c.is_current_sample(crate::suites::seconds(30.)));
+		assert!(!c.is_current_sample(crate::suites::seconds(24.)));
+	}
+	let previous = c
+		.fetch_image(
+			1.0,
+			RenderScale { x: 1.0, y: 1.0 },
+			Some(OfxRectD {
+				x1: 0.,
+				y1: 0.,
+				x2: 1.,
+				y2: 1.,
+			}),
+		)
+		.unwrap();
+	assert_eq!(samples(&previous)[0], 0.25);
+	let next = c
+		.fetch_image(1.5, RenderScale { x: 1.0, y: 1.0 }, None)
+		.unwrap();
+	assert_eq!(samples(&next)[0], 0.75);
+	assert!(matches!(
+		c.fetch_image(2.0, RenderScale { x: 1.0, y: 1.0 }, None),
+		Err(crate::error::Error::NotFound)
+	));
+	let range = c.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (0., 0.));
+	c.clear_input_frames();
+	assert_eq!(c.frame_range().unwrap().max, 0.);
+}
+
 /// fetch_image: all four input conversion paths U8/U16/F16/F32 plus NaN/Inf
 /// scrubbing.
 #[test]
