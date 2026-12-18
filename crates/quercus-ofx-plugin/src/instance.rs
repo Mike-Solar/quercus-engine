@@ -723,7 +723,11 @@ impl Instance {
 		if !self.uses_temporal_access() {
 			return Ok(Vec::new());
 		}
+		let _clock = crate::suites::FrameClock::enter(frame_rate)?;
 		let current_frame = time * frame_rate;
+		if !current_frame.is_finite() {
+			return Err(crate::error::Error::Invalid);
+		}
 		let in_args = PropertySet::new();
 		in_args.set_one(crate::host::PROP_TIME, Value::Double(current_frame));
 		let out = PropertySet::new();
@@ -750,6 +754,18 @@ impl Instance {
 				action: crate::host::ACTION_GET_FRAMES_NEEDED,
 				status: stat,
 			});
+		}
+		if stat == status::REPLY_DEFAULT && self.context == crate::host::RETIMER {
+			let sample = crate::suites::param::retimer_sample(
+				self.params
+					.find("SourceTime")
+					.ok_or(crate::error::Error::Invalid)?,
+				current_frame,
+			)?;
+			out.define(
+				"OfxImageClipPropFrameRange_Source",
+				vec![Value::Double(sample.floor()), Value::Double(sample.ceil())],
+			);
 		}
 		let mut result = Vec::new();
 		for clip in &self.clips {

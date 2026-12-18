@@ -1598,7 +1598,7 @@ impl PluginCache {
 						|| overlay_interact_entry(&plugin.descriptor.props).is_some())
 			})
 			.collect();
-		contexts.sort_by_key(|c| interactive_context(c));
+		contexts.sort_by_key(|c| interactive_context(c) || c.as_str() == RETIMER);
 		if contexts.is_empty() {
 			eprintln!(
 				"[ofx] {}: no standard contexts after describe",
@@ -1879,7 +1879,7 @@ impl Host {
 				order.push(c);
 			}
 		}
-		order.sort_by_key(|c| interactive_context(c));
+		order.sort_by_key(|c| interactive_context(c) || *c == RETIMER);
 		let mut last_err = error::Error::Failed("plugin has no supported context".into());
 		for ctx in order {
 			match self.create_instance(identifier, Some(ctx)) {
@@ -1943,7 +1943,7 @@ impl Host {
 				status: stat,
 			});
 		}
-		if interactive_context(&context)
+		if (interactive_context(&context) || context == RETIMER)
 			&& !["Source", "Output"]
 				.iter()
 				.all(|name| ctx_desc.clips.iter().any(|c| &c.name == name))
@@ -1954,6 +1954,24 @@ impl Host {
 			});
 		}
 
+		if context == RETIMER {
+			match ctx_desc.param("SourceTime") {
+				Some(p) if p.ofx_type != param::TYPE_DOUBLE => {
+					return Err(error::Error::OfxAction {
+						action: ACTION_DESCRIBE_IN_CONTEXT,
+						status: status::ERR_UNSUPPORTED,
+					})
+				}
+				None => ctx_desc.params.push(Box::new(param::ParamDef::new(
+					"SourceTime",
+					param::TYPE_DOUBLE,
+				))),
+				_ => {}
+			}
+			ctx_desc
+				.props
+				.set_one(crate::descriptor::CLIP_TEMPORAL_ACCESS, Value::Int(1));
+		}
 		// populate (HS: Instance::populate: clip instances + param instances,
 		// ofxhImageEffect.cpp:389-460).
 		let clips = ctx_desc
@@ -2119,6 +2137,7 @@ impl Host {
 	}
 }
 
+pub(crate) const RETIMER: &str = "OfxImageEffectContextRetimer";
 pub(crate) const TRACKER: &str = "OfxImageEffectContextTracker";
 pub(crate) const PAINT: &str = "OfxImageEffectContextPaint";
 
@@ -2261,6 +2280,12 @@ fn publish_contexts(props: &PropertySet) {
 			names.push(TRACKER);
 		}
 		names.push(PAINT);
+	}
+	if matches!(
+		props.get(crate::descriptor::CLIP_TEMPORAL_ACCESS, 0),
+		Some(Value::Int(1))
+	) {
+		names.push(RETIMER);
 	}
 	props.define(
 		"OfxImageEffectPropSupportedContexts",

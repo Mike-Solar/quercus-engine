@@ -98,7 +98,7 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
 | `kOfxActionOpenGLContextDetached` | Full | Called around GL renders (`src/instance.rs:860`) |
 
-Filter, Generator, Transition and General retain their existing preference and render paths. Retimer remains unsupported. Paint requires overlay support. The Tracker extension also requires temporal clip access and sequence support. Both interactive contexts require a root overlay entry and Source and Output clips. Explicit selection of an unavailable context returns ErrUnsupported.
+Filter, Generator, Transition and General retain their existing preference and render paths. Retimer requires temporal access. Its mandatory SourceTime Double is measured in project frames, with keys evaluated at effect time in seconds. An explicit GetFramesNeeded request wins. ReplyDefault requests floor and ceil of SourceTime and the fixture interpolates those samples. At 24 fps, SourceTime 12 selects 0.5 seconds even for 48 fps media (native frame 24). The mapped clip interval [a,b) exposes frames a × fps through b × fps − 1 for aligned endpoints, with original rate and bounds in UnmappedFrameRate and UnmappedFrameRange. Sequence order applies to output requests, so source sampling can move backward. Missing input samples fail the job. Paint requires overlay support. The Tracker extension also requires temporal clip access and sequence support. Both interactive contexts require a root overlay entry and Source and Output clips. Explicit selection of an unavailable context returns ErrUnsupported.
 
 #### Interactive contexts
 
@@ -309,7 +309,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 5. Custom parameter controls are implemented (see §4.3).
 6. Explicit ordered sequences are supported (see §6.3).
 7. Temporal access is implemented.
-8. Support the Retimer context (or document the narrower context set as a product limitation).
+8. Extend retimer region negotiation to variable-size source frames.
 9. CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**

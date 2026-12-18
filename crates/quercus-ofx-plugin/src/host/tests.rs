@@ -743,7 +743,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 13 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 14 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
@@ -796,7 +796,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 13 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 14 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.
@@ -933,7 +933,7 @@ unsafe extern "C" fn entry_bogus_contexts(
 		props.define(
 			PROP_SUPPORTED_CONTEXTS,
 			vec![Value::String(
-				CString::new("OfxImageEffectContextRetimer").unwrap(),
+				CString::new("OfxImageEffectContextUnsupported").unwrap(),
 			)],
 		);
 	}
@@ -1226,13 +1226,17 @@ fn interactive_contexts_require_overlay_and_temporal_capabilities() {
 		props.set_one(PROP_SEQUENTIAL, Value::Int(seq));
 		publish_contexts(&props);
 		let contexts = read_contexts(&props);
+		assert_eq!(contexts.contains(&RETIMER.to_owned()), temporal == 1);
 		assert_eq!(contexts.contains(&PAINT.to_owned()), overlays == 1);
 		assert_eq!(
 			contexts.contains(&TRACKER.to_owned()),
 			overlays == 1 && temporal == 1 && seq > 0
 		);
 		assert_eq!(
-			contexts.iter().filter(|s| !interactive_context(s)).count(),
+			contexts
+				.iter()
+				.filter(|s| !interactive_context(s) && s.as_str() != RETIMER)
+				.count(),
 			4
 		);
 	}

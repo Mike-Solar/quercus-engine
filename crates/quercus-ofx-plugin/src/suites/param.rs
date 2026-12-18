@@ -512,7 +512,14 @@ fn resolve_track(p: &ParamInstance) -> Option<quercus_node::keyframe::KeyframeTr
 	p.animation_track()
 }
 
-/// Evaluates a parameter at `time` (seconds).
+pub(crate) fn retimer_sample(p: &ParamInstance, frame: f64) -> crate::error::Result<f64> {
+	match eval_param_at_time(&ParamRef::Instance(p), frame) {
+		Ok(ParamValue::Double(v, 1)) if v[0].is_finite() => Ok(v[0]),
+		_ => Err(crate::error::Error::Invalid),
+	}
+}
+
+/// Evaluates a parameter at OFX frame time.
 fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
 	let time = crate::suites::seconds(time);
 	let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;

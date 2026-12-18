@@ -2208,11 +2208,44 @@ static const OfxPlugin test_plugin_animation = {
 
 #include "interactive_fixtures.h"
 
+static OfxStatus retimeEntry(const char *action, const void *handle,
+                             OfxPropertySetHandle in, OfxPropertySetHandle out)
+{
+    if (!strcmp(action,kOfxActionDescribe) || !strcmp(action,kOfxImageEffectActionDescribeInContext)) {
+        OfxStatus st=describeFilter(handle,0,1);
+        if (st) return st;
+        return propSetString(handle,kOfxImageEffectPropSupportedContexts,0,kOfxImageEffectContextRetimer);
+    }
+    /* Exercise the default dependency planner for a fractional SourceTime. */
+    if (!strcmp(action,kOfxImageEffectActionGetFramesNeeded)) return kOfxStatReplyDefault;
+    if (strcmp(action,kOfxImageEffectActionRender)) return mainEntry(action,handle,in,out);
+    double t, sample;
+    if (propGetDouble(in,kOfxPropTime,0,&t) ||
+        g_paramSuite->paramGetValueAtTime(animation_param(handle,kOfxImageEffectRetimerParamName),t,&sample))
+        return kOfxStatFailed;
+    OperationImage images[3]={0};
+    OfxStatus st=operationImage(handle,"Output",t,images);
+    if (!st) st=operationImage(handle,"Source",floor(sample),images+1);
+    if (!st) st=operationImage(handle,"Source",ceil(sample),images+2);
+    if (!st) {
+        double f=sample-floor(sample);
+        int *b=images[0].bounds;
+        for(int y=b[1]; y<b[3] && !st; ++y) for(int x=b[0]; x<b[2]; ++x) {
+            float *dst=operationPixel(images,x,y), *a=operationPixel(images+1,x,y), *z=operationPixel(images+2,x,y);
+            if (!a || !z) { st=kOfxStatFailed; break; }
+            for(int k=0;k<4;++k) dst[k]=(float)(a[k]+f*(z[k]-a[k]));
+        }
+    }
+    for(int i=0;i<3;++i) if(images[i].image) g_imageEffectSuite->clipReleaseImage(images[i].image);
+    return st;
+}
+static const OfxPlugin retimer={kOfxImageEffectPluginApi,1,"org.quercus.test-plugin.retimer",1,0,setHost,retimeEntry};
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 14 : 0;
+    return g_binary_host_seen ? 15 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2243,5 +2276,6 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_temporal;
     if (nth == 12) return (OfxPlugin *)&tracker;
     if (nth == 13) return (OfxPlugin *)&paint;
+    if (nth == 14) return (OfxPlugin *)&retimer;
     return NULL;
 }

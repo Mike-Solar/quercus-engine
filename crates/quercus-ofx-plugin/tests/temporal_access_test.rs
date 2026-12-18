@@ -256,3 +256,135 @@ fn graph_evaluates_requested_upstream_times() {
 		let _ = fs::remove_file(marker);
 	});
 }
+
+#[test]
+fn retimer_maps_fractional_offsets_and_reverse_keys_in_project_frames() {
+	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_ofx_plugin::{node, property::Value};
+	common::with_host(|| {
+		if !scan() {
+			return;
+		}
+		let (context, inst) = Host::global()
+			.create_instance_preferred("org.quercus.test-plugin.retimer")
+			.unwrap();
+		assert_eq!(context, "OfxImageEffectContextRetimer");
+		let source = inst
+			.value
+			.clips
+			.iter()
+			.find(|c| c.name == "Source")
+			.unwrap();
+		let mut job = direct_job(1.);
+		job.metadata.sources.insert(
+			"Source".into(),
+			eval::SourceMetadata {
+				frame_rate: 48.,
+				duration_seconds: 3.,
+				channels: 4,
+				pixel_format: 4,
+			},
+		);
+		for rate in [30., 24.] {
+			job.project.frame_rate = rate;
+			job.values = vec![("SourceTime".into(), node::Value::float(rate - 1.5))];
+			job.temporal_inputs = vec![
+				("Source".into(), (rate - 2.) / rate, solid(0., 0.25)),
+				("Source".into(), (rate - 1.) / rate, solid(0., 0.75)),
+			];
+			assert_eq!(
+				first_pixel(&render_driver::render_frame(&inst.value, &job).unwrap().0),
+				[0.5, 0.5, 0.5, 1.]
+			);
+			let planned = inst.value.get_frames_needed(1., rate).unwrap();
+			assert_eq!(
+				(planned[0].1[0].min, planned[0].1[0].max),
+				(rate - 2., rate - 1.)
+			);
+			for (prop, index, expected) in [
+				("OfxImageEffectPropFrameRate", 0, rate),
+				("OfxImageEffectPropUnmappedFrameRate", 0, 48.),
+				("OfxImageEffectPropFrameRange", 0, 0.),
+				("OfxImageEffectPropFrameRange", 1, rate * 2. - 1.),
+				("OfxImageEffectPropUnmappedFrameRange", 1, 143.),
+			] {
+				assert!(
+					matches!(source.props.get(prop,index),Some(Value::Double(v)) if v==expected),
+					"{prop}"
+				);
+			}
+			job.temporal_inputs.pop();
+			assert!(render_driver::render_frame(&inst.value, &job).is_err());
+		}
+		let mut track = KeyframeTrack::default();
+		for (t, val) in [(0, 24.), (1, 0.)] {
+			track.set_key(Keyframe {
+				time: Rational::new(t, 1),
+				value: NodeValue::Float(val),
+				interpolation: Interpolation::Linear,
+				bezier_in: (0., 0.),
+				bezier_out: (0., 0.),
+			});
+		}
+		job.animations = vec![("SourceTime".into(), track)];
+		for t in [0., 0.25, 0.75, 1., 0.] {
+			job.time = t;
+			job.temporal_inputs = vec![("Source".into(), 1. - t, solid(1. - t, (1. - t) as f32))];
+			assert_eq!(
+				first_pixel(&render_driver::render_frame(&inst.value, &job).unwrap().0)[0],
+				(1. - t) as f32
+			);
+		}
+		inst.value
+			.props
+			.set_one("OfxImageEffectInstancePropSequentialRender", Value::Int(1));
+		let range = quercus_ofx_plugin::instance::OfxRangeD {
+			min: 0.,
+			max: 1. / 24.,
+		};
+		render_driver::begin_sequence(&inst.value, range, None).unwrap();
+		for i in 0..=1 {
+			job.time = i as f64 / 24.;
+			let t = 1. - job.time;
+			job.temporal_inputs = vec![("Source".into(), t, solid(t, t as f32))];
+			assert_eq!(
+				first_pixel(&render_driver::render_frame(&inst.value, &job).unwrap().0)[0],
+				t as f32
+			);
+		}
+		render_driver::end_sequence(&inst.value, range, None).unwrap();
+	});
+}
+
+#[test]
+fn retimer_graph_pulls_both_interpolation_samples() {
+	common::with_host(|| {
+		if !scan() {
+			return;
+		}
+		node_factory::register_plugin_nodes();
+		let (mut core, behavior) = quercus_node::factory::Factory::global()
+			.create_any("org.quercus.test-plugin.retimer")
+			.unwrap();
+		core.set_standard_value("SourceTime", -1, NodeValue::Float(29.5));
+		let mut graph = quercus_node::graph::Graph::new();
+		let source = graph.add_node(NodeCore::new(), Box::new(TimeSource));
+		let output = graph.add_node(core, behavior);
+		graph.connect(source, output, "Source", -1).unwrap();
+		let mut hooks = eval::RenderEvalHooks::new();
+		hooks.project.frame_rate = 30.;
+		hooks.clip_interval = Some([0., 2.]);
+		let table = quercus_node::traverser::Traverser::new()
+			.evaluate(
+				&graph,
+				&quercus_node::traverser::EvalRequest::new(output, Rational::new(1, 1)),
+				&mut hooks,
+			)
+			.unwrap();
+		let NodeValue::Texture(handle) = table.get(ValueType::Texture).unwrap() else {
+			panic!("missing retimed output")
+		};
+		let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }.unwrap();
+		assert_eq!(first_pixel(texture), [0.375, 0.375, 0.375, 1.]);
+	});
+}
