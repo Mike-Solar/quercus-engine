@@ -3,8 +3,8 @@
 use quercus_engine_rs::audio::SampleFormat;
 use quercus_engine_rs::codec::{Codec, EncoderSession, EncodingParams as CodecParams, Format};
 use quercus_engine_rs::edit::EditCommand;
-use quercus_engine_rs::editor::{EditorSession, TrackKind};
-use quercus_engine_rs::node::{NodeId, Project};
+use quercus_engine_rs::editor::{EditorSession, KeyframeInterpolation, TrackKind};
+use quercus_engine_rs::node::{NodeId, NodeKind, Project};
 use quercus_engine_rs::preview::PreviewSession;
 use quercus_engine_rs::preview_audio::AudioBlock;
 use quercus_engine_rs::render::{RenderBackend, manager_init, manager_is_initialized};
@@ -48,12 +48,11 @@ fn one_sec() -> TimeRange {
 	TimeRange::new(Rational::new(0, 1), Rational::new(1, 1))
 }
 
-fn write_wav_fixture(
+fn write_wav_fixture_with(
 	tag: &str,
 	sample_rate: i32,
 	channel_layout: u64,
-	freq_hz: f32,
-	amp: f32,
+	mut sample_at: impl FnMut(usize) -> f32,
 ) -> TempFile {
 	let file = temp_path(tag, "wav");
 	let channels = channel_layout.count_ones().max(1) as usize;
@@ -72,7 +71,7 @@ fn write_wav_fixture(
 	session.open().expect("open wav encoder");
 	let mut samples = Vec::with_capacity(sample_rate as usize * channels);
 	for frame in 0..sample_rate as usize {
-		let v = (frame as f32 * freq_hz * TAU / sample_rate as f32).sin() * amp;
+		let v = sample_at(frame);
 		for _ in 0..channels {
 			samples.push(v);
 		}
@@ -83,6 +82,27 @@ fn write_wav_fixture(
 	session.flush().expect("flush wav encoder");
 	session.close().expect("close wav encoder");
 	file
+}
+
+fn write_wav_fixture(
+	tag: &str,
+	sample_rate: i32,
+	channel_layout: u64,
+	freq_hz: f32,
+	amp: f32,
+) -> TempFile {
+	write_wav_fixture_with(tag, sample_rate, channel_layout, |frame| {
+		(frame as f32 * freq_hz * TAU / sample_rate as f32).sin() * amp
+	})
+}
+
+fn write_constant_wav_fixture(
+	tag: &str,
+	sample_rate: i32,
+	channel_layout: u64,
+	amp: f32,
+) -> TempFile {
+	write_wav_fixture_with(tag, sample_rate, channel_layout, |_| amp)
 }
 
 fn setup_audio_sequence(name: &str, media_path: &Path) -> (EditorSession, NodeId, NodeId) {
@@ -150,15 +170,114 @@ fn export_audio_only(
 	assert!(size > 0, "exported audio file must not be empty");
 }
 
+fn render_sequence_range(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+	rate: i32,
+	layout: u64,
+) -> AudioBlock {
+	let task = render_audio(project, sequence, range, rate, layout).expect("render_audio");
+	assert!(task.wait(), "render_audio failed: {}", task.error());
+	task.take_audio().expect("take rendered audio")
+}
+
 fn render_sequence_block(
 	project: &Project,
 	sequence: NodeId,
 	rate: i32,
 	layout: u64,
 ) -> AudioBlock {
-	let task = render_audio(project, sequence, one_sec(), rate, layout).expect("render_audio");
-	assert!(task.wait(), "render_audio failed: {}", task.error());
-	task.take_audio().expect("take rendered audio")
+	render_sequence_range(project, sequence, one_sec(), rate, layout)
+}
+
+fn render_sequence_chunked(
+	project: &Project,
+	sequence: NodeId,
+	boundaries: &[Rational],
+	rate: i32,
+	layout: u64,
+) -> (Vec<f32>, Vec<usize>) {
+	let channels = layout.count_ones().max(1) as usize;
+	let mut stitched = Vec::new();
+	let mut split_frames = Vec::new();
+	for window in boundaries.windows(2) {
+		let block = render_sequence_range(
+			project,
+			sequence,
+			TimeRange::new(window[0], window[1]),
+			rate,
+			layout,
+		);
+		assert_eq!(block.info().sample_rate, rate);
+		assert_eq!(block.info().channel_count, channels as i32);
+		stitched.extend_from_slice(&block.samples());
+		split_frames.push(stitched.len() / channels);
+	}
+	split_frames.pop();
+	(stitched, split_frames)
+}
+
+fn render_preview_one_sec(session: &EditorSession, sequence: NodeId) -> Vec<f32> {
+	let preview_session = EditorSession::from_project(session.project()).expect("preview session");
+	let mut program =
+		PreviewSession::program(preview_session, sequence, (16, 16)).expect("program preview");
+	program
+		.seek(Rational::new(0, 1))
+		.expect("seek preview to 0");
+	let preview_req = program.request_audio(1.0).expect("request preview audio");
+	assert!(preview_req.wait(), "preview audio wait");
+	preview_req.take().expect("take preview").block.samples()
+}
+
+fn save_and_reopen_sequence_and_clip(
+	session: EditorSession,
+	tag: &str,
+	sequence_name: &str,
+) -> (TempFile, EditorSession, NodeId, NodeId) {
+	let ove = temp_path(tag, "ove");
+	let ove_str = ove.0.to_str().expect("utf-8 ove path");
+	session.save(ove_str).expect("save .ove project");
+	session.close();
+	drop(session);
+
+	let reopened = EditorSession::open(ove_str).expect("reopen .ove project");
+	let snapshot = reopened.snapshot();
+	let seq_snapshot = snapshot
+		.sequences
+		.iter()
+		.find(|s| s.name == sequence_name)
+		.expect("reloaded sequence in snapshot");
+	let sequence = seq_snapshot.id;
+	let clip = seq_snapshot
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.flat_map(|t| t.clips.iter())
+		.find(|c| c.kind == Some(NodeKind::Clip))
+		.expect("reloaded audio clip in snapshot")
+		.id;
+	assert!(sequence.is_valid());
+	assert!(clip.is_valid());
+	assert!(reopened.set_current_sequence(sequence));
+	(ove, reopened, sequence, clip)
+}
+
+fn assert_all_finite(samples: &[f32], label: &str) {
+	assert!(
+		samples.iter().all(|s| s.is_finite()),
+		"{label}: sample buffer contains NaN or Inf"
+	);
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+	assert_eq!(a.len(), b.len());
+	assert_all_finite(a, "max_abs_diff(lhs)");
+	assert_all_finite(b, "max_abs_diff(rhs)");
+	a.iter()
+		.zip(b)
+		.map(|(x, y)| (x - y).abs())
+		.fold(0.0f32, f32::max)
 }
 
 fn decode_audio_file(path: &Path, rate: i32, layout: u64) -> AudioBlock {
@@ -213,7 +332,9 @@ fn channel_rms(
 	let count = end.saturating_sub(start).max(1) as f64;
 	let sum_sq: f64 = (start..end)
 		.map(|f| {
-			let s = samples[f * channels + ch] as f64;
+			let s = samples[f * channels + ch];
+			assert!(s.is_finite(), "channel_rms: non-finite sample at frame {f}");
+			let s = s as f64;
 			s * s
 		})
 		.sum();
@@ -230,7 +351,14 @@ fn channel_peak(
 	let total_frames = samples.len() / channels.max(1);
 	let start = start_frame.min(total_frames);
 	let end = end_frame.min(total_frames);
-	(start..end).fold(0.0f32, |acc, f| acc.max(samples[f * channels + ch].abs()))
+	(start..end).fold(0.0f32, |acc, f| {
+		let s = samples[f * channels + ch];
+		assert!(
+			s.is_finite(),
+			"channel_peak: non-finite sample at frame {f}"
+		);
+		acc.max(s.abs())
+	})
 }
 
 fn max_step_delta(
@@ -248,8 +376,16 @@ fn max_step_delta(
 	}
 	let mut max_delta = 0.0f32;
 	let mut prev = samples[start * channels + ch];
+	assert!(
+		prev.is_finite(),
+		"max_step_delta: non-finite sample at frame {start}"
+	);
 	for f in (start + 1)..end {
 		let cur = samples[f * channels + ch];
+		assert!(
+			cur.is_finite(),
+			"max_step_delta: non-finite sample at frame {f}"
+		);
 		max_delta = max_delta.max((cur - prev).abs());
 		prev = cur;
 	}
@@ -543,11 +679,7 @@ fn preview_render_audio_and_wav_m4a_exports_match_and_unknown_effect_bypasses() 
 	let rendered = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
 	let render_samples = rendered.samples();
 	assert_eq!(preview_samples.len(), render_samples.len());
-	let max_preview_diff = preview_samples
-		.iter()
-		.zip(&render_samples)
-		.map(|(a, b)| (a - b).abs())
-		.fold(0.0f32, f32::max);
+	let max_preview_diff = max_abs_diff(&preview_samples, &render_samples);
 	assert!(
 		max_preview_diff < 1e-6,
 		"preview_audio and task::render_audio diverged by {max_preview_diff}"
@@ -555,11 +687,7 @@ fn preview_render_audio_and_wav_m4a_exports_match_and_unknown_effect_bypasses() 
 
 	let wav_samples =
 		export_and_decode_wav(&session.project(), sequence, "parity_wav", 48_000, 0x3).samples();
-	let max_wav_diff = render_samples
-		.iter()
-		.zip(&wav_samples)
-		.map(|(a, b)| (a - b).abs())
-		.fold(0.0f32, f32::max);
+	let max_wav_diff = max_abs_diff(&render_samples, &wav_samples);
 	assert!(
 		max_wav_diff < 1e-3,
 		"WAV export diverged from render_audio by {max_wav_diff}"
@@ -612,21 +740,9 @@ fn preview_render_audio_and_wav_m4a_exports_match_and_unknown_effect_bypasses() 
 	let wav_u = export_and_decode_wav(&session.project(), sequence, "parity_unknown", 48_000, 0x3)
 		.samples();
 
-	let diff_preview_u = preview_u
-		.iter()
-		.zip(&render_samples)
-		.map(|(a, b)| (a - b).abs())
-		.fold(0.0f32, f32::max);
-	let diff_render_u = render_u
-		.iter()
-		.zip(&render_samples)
-		.map(|(a, b)| (a - b).abs())
-		.fold(0.0f32, f32::max);
-	let diff_wav_u = wav_u
-		.iter()
-		.zip(&render_samples)
-		.map(|(a, b)| (a - b).abs())
-		.fold(0.0f32, f32::max);
+	let diff_preview_u = max_abs_diff(&preview_u, &render_samples);
+	let diff_render_u = max_abs_diff(&render_u, &render_samples);
+	let diff_wav_u = max_abs_diff(&wav_u, &render_samples);
 	assert!(diff_preview_u < 1e-6);
 	assert!(diff_render_u < 1e-6);
 	assert!(diff_wav_u < 1e-3);
@@ -1082,4 +1198,310 @@ fn track_audio_effects_parity_isolation_ordering_and_mute_solo() {
 		silent_block.samples().iter().all(|&s| s == 0.0),
 		"when no track is audible, output must be exact 0.0 silence"
 	);
+}
+
+#[test]
+fn audio_keyframe_base_gain_ramp_persists_and_matches_across_render_paths() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	const RATE: i32 = 48_000;
+	const LAYOUT: u64 = 0x3;
+	const CHANNELS: usize = 2;
+	const AMP: f64 = 0.5;
+
+	let src = write_constant_wav_fixture("kf_gain_src", RATE, LAYOUT, AMP as f32);
+	let (session, _sequence, clip) = setup_audio_sequence("KeyframeBaseGain", &src.0);
+
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		None,
+		"audio_gain",
+		Rational::new(0, 1),
+		1.0,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		None,
+		"audio_gain",
+		Rational::new(1, 1),
+		0.0,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+
+	let (_ove, reopened, sequence, _reloaded_clip) =
+		save_and_reopen_sequence_and_clip(session, "kf_gain_proj", "KeyframeBaseGain");
+	let project = reopened.project();
+
+	// 1. Full preview audio output.
+	let preview_samples = render_preview_one_sec(&reopened, sequence);
+	// 2. Full render_audio output.
+	let rendered = render_sequence_block(&project, sequence, RATE, LAYOUT);
+	assert_eq!(rendered.frame_count(), RATE as usize);
+	let render_samples = rendered.samples();
+	// 3. Adjacent chunked render_audio stitched across non-integer sample boundaries
+	//    (1001/30000 -> 1601.6 frames, 7007/10000 -> 33633.6 frames) and the
+	//    midpoint (1/2 -> 24000 frames).
+	let boundaries = [
+		Rational::new(0, 1),
+		Rational::new(1001, 30_000),
+		Rational::new(1, 2),
+		Rational::new(7007, 10_000),
+		Rational::new(1, 1),
+	];
+	let (chunked_samples, split_frames) =
+		render_sequence_chunked(&project, sequence, &boundaries, RATE, LAYOUT);
+	assert_eq!(split_frames, vec![1_602, 24_000, 33_634]);
+	// 4. PCM WAV export and decode.
+	let wav_block = export_and_decode_wav(&project, sequence, "kf_gain_export", RATE, LAYOUT);
+	assert_eq!(wav_block.frame_count(), RATE as usize);
+	let wav_samples = wav_block.samples();
+
+	assert_eq!(preview_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(render_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(chunked_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(wav_samples.len(), RATE as usize * CHANNELS);
+
+	let preview_diff = max_abs_diff(&preview_samples, &render_samples);
+	let chunked_diff = max_abs_diff(&chunked_samples, &render_samples);
+	let wav_diff = max_abs_diff(&wav_samples, &render_samples);
+	assert!(
+		preview_diff < 1e-6,
+		"preview vs render_audio diverged by {preview_diff}"
+	);
+	assert!(
+		chunked_diff < 1e-6,
+		"chunked vs full render_audio diverged by {chunked_diff}"
+	);
+	assert!(
+		wav_diff < 1e-3,
+		"PCM WAV export vs render_audio diverged by {wav_diff}"
+	);
+
+	// Analytical envelope check: 0.5 * (1.0 - i / 48000.0) on both channels.
+	let expected_at = |frame: usize| (AMP * (1.0 - frame as f64 / RATE as f64)) as f32;
+	for (label, samples, tol) in [
+		("preview", &preview_samples, 1e-6f32),
+		("render_audio", &render_samples, 1e-6f32),
+		("chunked_render_audio", &chunked_samples, 1e-6f32),
+		("wav_export", &wav_samples, 1e-3f32),
+	] {
+		assert_all_finite(samples, label);
+		let mut max_err = 0.0f32;
+		for frame in 0..RATE as usize {
+			let expected = expected_at(frame);
+			for ch in 0..CHANNELS {
+				let err = (samples[frame * CHANNELS + ch] - expected).abs();
+				max_err = max_err.max(err);
+			}
+		}
+		assert!(
+			max_err < tol,
+			"{label}: max envelope error {max_err} >= {tol}"
+		);
+
+		// Early window: starts at full 0.5 amplitude.
+		for ch in 0..CHANNELS {
+			assert!(
+				(samples[ch] - 0.5).abs() < tol,
+				"{label} ch{ch} frame 0 = {}",
+				samples[ch]
+			);
+			// Midpoint: half of input amplitude (~0.25).
+			let mid = samples[24_000 * CHANNELS + ch];
+			assert!(
+				(mid - 0.25).abs() < tol,
+				"{label} ch{ch} midpoint = {mid} (expected ~0.25)"
+			);
+			// Tail window: approaches silence cleanly.
+			let tail_peak = channel_peak(samples, CHANNELS, ch, 47_900, 48_000);
+			assert!(tail_peak < 0.002, "{label} ch{ch} tail peak = {tail_peak}");
+			let last = samples[(RATE as usize - 1) * CHANNELS + ch];
+			assert!(
+				(last - expected_at(RATE as usize - 1)).abs() < tol,
+				"{label} ch{ch} last frame = {last}"
+			);
+		}
+	}
+
+	// Cross-chunk boundary continuity & per-sample accuracy around every split frame.
+	let expected_step = (AMP / RATE as f64) as f32;
+	for &split in &split_frames {
+		let start = split.saturating_sub(4);
+		let end = (split + 4).min(RATE as usize);
+		for ch in 0..CHANNELS {
+			for frame in start..end {
+				let sample = chunked_samples[frame * CHANNELS + ch];
+				let expected = expected_at(frame);
+				assert!(
+					(sample - expected).abs() < 1e-6,
+					"chunk boundary {split} ch{ch} frame {frame}: got {sample}, expected {expected}"
+				);
+			}
+			let step = max_step_delta(&chunked_samples, CHANNELS, ch, start, end);
+			assert!(
+				(step - expected_step).abs() < 1e-5,
+				"chunk boundary {split} ch{ch}: step delta {step} != expected slope {expected_step}"
+			);
+		}
+	}
+}
+
+#[test]
+fn audio_keyframe_volume_and_pan_effects_persist_and_match_across_render_paths() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	const RATE: i32 = 48_000;
+	const LAYOUT: u64 = 0x3;
+	const CHANNELS: usize = 2;
+	const AMP: f64 = 0.5;
+
+	let src = write_constant_wav_fixture("kf_fx_src", RATE, LAYOUT, AMP as f32);
+	let (session, _sequence, clip) = setup_audio_sequence("KeyframeVolPan", &src.0);
+
+	// Volume ramps linearly 0.5 -> 1.5; Pan sweeps linearly -1.0 (left) -> +1.0 (right).
+	assert!(session.add_clip_audio_effect(clip, AUDIO_VOLUME_ID, 0));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(0),
+		"volume_in",
+		Rational::new(0, 1),
+		0.5,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(0),
+		"volume_in",
+		Rational::new(1, 1),
+		1.5,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_PAN_ID, 1));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(1),
+		"panning_in",
+		Rational::new(0, 1),
+		-1.0,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(1),
+		"panning_in",
+		Rational::new(1, 1),
+		1.0,
+		KeyframeInterpolation::Linear,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+
+	let (_ove, reopened, sequence, reloaded_clip) =
+		save_and_reopen_sequence_and_clip(session, "kf_fx_proj", "KeyframeVolPan");
+	let state = reopened
+		.clip_audio(reloaded_clip)
+		.expect("reloaded clip audio");
+	assert_eq!(state.effects.len(), 2);
+	assert_eq!(state.effects[0].type_id, AUDIO_VOLUME_ID);
+	assert_eq!(state.effects[1].type_id, AUDIO_PAN_ID);
+
+	let project = reopened.project();
+	let preview_samples = render_preview_one_sec(&reopened, sequence);
+	let render_samples = render_sequence_block(&project, sequence, RATE, LAYOUT).samples();
+	let boundaries = [
+		Rational::new(0, 1),
+		Rational::new(1001, 30_000),
+		Rational::new(1, 2),
+		Rational::new(7007, 10_000),
+		Rational::new(1, 1),
+	];
+	let (chunked_samples, split_frames) =
+		render_sequence_chunked(&project, sequence, &boundaries, RATE, LAYOUT);
+	assert_eq!(split_frames, vec![1_602, 24_000, 33_634]);
+	let wav_samples =
+		export_and_decode_wav(&project, sequence, "kf_fx_export", RATE, LAYOUT).samples();
+
+	assert_eq!(preview_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(render_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(chunked_samples.len(), RATE as usize * CHANNELS);
+	assert_eq!(wav_samples.len(), RATE as usize * CHANNELS);
+
+	assert!(max_abs_diff(&preview_samples, &render_samples) < 1e-6);
+	assert!(max_abs_diff(&chunked_samples, &render_samples) < 1e-6);
+	assert!(max_abs_diff(&wav_samples, &render_samples) < 1e-3);
+
+	let expected_lr = |frame: usize| -> (f32, f32) {
+		let t = frame as f64 / RATE as f64;
+		let v = AMP * (0.5 + t);
+		let pan = -1.0 + 2.0 * t;
+		let l = if pan > 0.0 { v * (1.0 - pan) } else { v };
+		let r = if pan < 0.0 { v * (1.0 + pan) } else { v };
+		(l as f32, r as f32)
+	};
+
+	for (label, samples, tol) in [
+		("preview", &preview_samples, 1e-6f32),
+		("render_audio", &render_samples, 1e-6f32),
+		("chunked_render_audio", &chunked_samples, 1e-6f32),
+		("wav_export", &wav_samples, 1e-3f32),
+	] {
+		assert_all_finite(samples, label);
+		let mut max_err = 0.0f32;
+		for frame in 0..RATE as usize {
+			let (el, er) = expected_lr(frame);
+			max_err = max_err
+				.max((samples[frame * CHANNELS] - el).abs())
+				.max((samples[frame * CHANNELS + 1] - er).abs());
+		}
+		assert!(
+			max_err < tol,
+			"{label}: Volume/Pan max envelope error {max_err} >= {tol}"
+		);
+
+		// Start (pan = -1, vol = 0.5): L = 0.25, R = 0.0.
+		assert!((samples[0] - 0.25).abs() < tol, "{label} start L");
+		assert!(samples[1].abs() < tol, "{label} start R");
+		// Midpoint (pan = 0, vol = 1.0): L = 0.5, R = 0.5.
+		assert!(
+			(samples[24_000 * CHANNELS] - 0.5).abs() < tol,
+			"{label} mid L"
+		);
+		assert!(
+			(samples[24_000 * CHANNELS + 1] - 0.5).abs() < tol,
+			"{label} mid R"
+		);
+		// End (pan ~= +1, vol ~= 1.5): L ~= 0.0, R ~= 0.75.
+		let last_base = (RATE as usize - 1) * CHANNELS;
+		let (end_l, end_r) = expected_lr(RATE as usize - 1);
+		assert!((samples[last_base] - end_l).abs() < tol, "{label} end L");
+		assert!(
+			(samples[last_base + 1] - end_r).abs() < tol,
+			"{label} end R"
+		);
+	}
+
+	for &split in &split_frames {
+		let start = split.saturating_sub(4);
+		let end = (split + 4).min(RATE as usize);
+		for ch in 0..CHANNELS {
+			let step = max_step_delta(&chunked_samples, CHANNELS, ch, start, end);
+			assert!(
+				step < 1e-4,
+				"Volume/Pan chunk boundary {split} ch{ch} discontinuity step {step}"
+			);
+		}
+	}
 }

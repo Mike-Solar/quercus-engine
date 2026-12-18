@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `8597eb95c212bd29493165b914445ef6562a6fbf565bbc91286fc237d22df9ff` |
-| Header lines | 1621 |
-| Functions | 766 |
+| Header SHA-256 | `2804001d49ae15ce9d70939fa906fc557ad7f0c96d8d5ff01ca6b36883f949b1` |
+| Header lines | 1625 |
+| Functions | 768 |
 | Modules | 26 |
 | Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 106 |
+| [`editor`](#module-editor) | 108 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 10 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **766** |
+| **Total** | **768** |
 
 ## Enums (15)
 
@@ -317,6 +317,8 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_CREATEMULTICAMSEQUENCE 73U
 #define QUERCUS_EDITOP_CREATENODE 74U
 #define QUERCUS_EDITOP_SETTRACKSOLO 75U
+#define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
+#define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
 ```
 
 ### `RetrieveAudioStatus`
@@ -1993,7 +1995,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (106 functions)
+## Module: `editor` (108 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2331,6 +2333,10 @@ bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
 ```c
 bool quercus_editor_remove_clip_audio_effect(const void* session, uint64_t clip, int32_t index);
 ```
+### `quercus_editor_remove_clip_audio_keyframe` — Removes one audio keyframe at exact rational `time` from a clip's base gain or built-in audio effect parameter, as one undo entry.
+```c
+bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den);
+```
 ### `quercus_editor_remove_track_audio_effect` — Removes one entry of an audio track's effect chain as one undo entry.
 ```c
 bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t track, int32_t index);
@@ -2414,6 +2420,10 @@ bool quercus_editor_track_audio_effect_param(const void* session, uint64_t track
 ### `quercus_editor_unbind` — Explicitly flushes pending writes and removes the library binding.
 ```c
 bool quercus_editor_unbind(void* session);
+```
+### `quercus_editor_upsert_clip_audio_keyframe` — Inserts or replaces one audio keyframe on a clip's base gain or built-in audio effect parameter, as one undo entry.
+```c
+bool quercus_editor_upsert_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den, double value, int32_t interpolation, double in_x, double in_y, double out_x, double out_y);
 ```
 ### `quercus_editor_workarea` — The session's work area: the enabled flag and its range (the range is meaningful even while disabled).
 ```c
@@ -4665,6 +4675,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 699 | 766 |
-| Functions (neutral fallback) | 67 | 766 |
+| Functions (Rust SDK summary) | 701 | 768 |
+| Functions (neutral fallback) | 67 | 768 |
 | Types and callbacks (Rust SDK summary) | 68 | 91 |

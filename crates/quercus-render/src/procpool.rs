@@ -2063,6 +2063,10 @@ impl ProcessDispatcher {
 						&& !caps.is_some_and(|c| c.track_audio_effects)
 					{
 						Some("worker does not support track audio effects")
+					} else if audio.has_audio_keyframes()
+						&& !caps.is_some_and(|c| c.clip_audio_keyframes)
+					{
+						Some("worker does not support clip audio keyframes")
 					} else {
 						None
 					}
@@ -2421,6 +2425,24 @@ fn workers_support_cap(workers: &[WorkerHandle], cap: impl Fn(&HelloCapsMsg) -> 
 	any_alive
 }
 
+/// True when at least one worker is `Alive` and every alive worker explicitly
+/// advertised `clip_audio_keyframes: true` in its `hello_caps`. Returning
+/// `false` causes `ProcessDispatcher::post` to decline audio tickets carrying
+/// active clip keyframe automation so the caller falls back to inline
+/// rendering instead of letting a legacy worker silently render static audio.
+fn workers_support_clip_audio_keyframes(workers: &[WorkerHandle]) -> bool {
+	let mut any_alive = false;
+	for w in workers {
+		if matches!(w.state, WorkerState::Alive) {
+			any_alive = true;
+			if !w.caps.as_ref().is_some_and(|c| c.clip_audio_keyframes) {
+				return false;
+			}
+		}
+	}
+	any_alive
+}
+
 /// The handshake reply the dispatcher sends a worker (startup and M15 S3
 /// segment-grow re-attach): the worker's current shm geometry.
 fn handshake_for(handle: &WorkerHandle) -> Value {
@@ -2470,6 +2492,11 @@ impl JobDispatch for ProcessDispatcher {
 				}
 				if audio.has_active_track_buses()
 					&& !workers_support_cap(&inner.workers, |c| c.track_audio_effects)
+				{
+					return false;
+				}
+				if audio.has_audio_keyframes()
+					&& !workers_support_clip_audio_keyframes(&inner.workers)
 				{
 					return false;
 				}

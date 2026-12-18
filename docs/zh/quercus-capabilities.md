@@ -154,7 +154,7 @@ export.wait();
 - `Merge` 目前是 alpha-over，没有 multiply/screen 等混合模式。
 - 调色缺 **Curves / HSL 二级校色 / qualifier**；一级调色与 OCIO/LUT 完整。
 - 字幕目前以 **Text3 片段**实现，不是独立字幕块；样式部分字段受限。
-- 音频效果参数目前为静态值；音量/效果关键帧包络、
+- 片段增益及 Volume/Pan 效果支持关键帧。轨道和总线自动化、
   子混音/路由、环绕声和音频 OFX 尚未提供。
 - `render_frame_f32` 返回工作色彩空间像素，调用方需做显示变换（`utils::working_to_display_target`）。
 - 撤销栈是进程级全局的。

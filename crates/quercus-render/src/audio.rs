@@ -191,6 +191,7 @@ impl StoredBusEffect {
 				.iter()
 				.map(|param| (param.input.clone(), NodeValue::Float(param.value)))
 				.collect(),
+			..Default::default()
 		}
 	}
 }
@@ -280,7 +281,8 @@ fn true_peak(samples: &[f32], channels: usize) -> f64 {
 				let t = step as f64 / 4.0;
 				let value = 0.5
 					* ((2.0 * p1)
-						+ (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+						+ (-p0 + p2) * t
+						+ (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
 						+ (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
 				peak = peak.max(value.abs());
 			}
@@ -636,6 +638,7 @@ mod tests {
 				("ceiling_db".into(), NodeValue::Float(-1.0)),
 				("release_ms".into(), NodeValue::Float(50.0)),
 			],
+			..Default::default()
 		};
 		store_bus_effects(&mut settings, 42, &[effect.clone()]).expect("store");
 		assert!(settings.contains_key(AUDIO_BUS_EFFECTS_SETTING));

@@ -364,4 +364,20 @@ pub enum EditCommand {
 		offsets: Vec<f64>,
 		name: String,
 	},
+	UpsertClipAudioKeyframe {
+		clip: u64,
+		effect_index: i32,
+		input_id: String,
+		time: WireRational,
+		value: f64,
+		interpolation: i32,
+		bezier_in: (f64, f64),
+		bezier_out: (f64, f64),
+	},
+	RemoveClipAudioKeyframe {
+		clip: u64,
+		effect_index: i32,
+		input_id: String,
+		time: WireRational,
+	},
 }

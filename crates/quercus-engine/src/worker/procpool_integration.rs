@@ -498,6 +498,7 @@ fn montage_effects_render_through_the_worker() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		gain_keyframes: Default::default(),
 		effects,
 		audio_effects: Vec::new(),
 	};
@@ -1338,6 +1339,20 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 		sample_rate: 48_000,
 		channel_layout: 0x3,
 		montage: vec![MontageClip {
+			gain_keyframes: {
+				use quercus_node::keyframe::*;
+				let mut t = KeyframeTrack::new();
+				for i in 0..=1 {
+					t.set_key(Keyframe {
+						time: Rational::new(i, 20),
+						value: quercus_node::value::NodeValue::Float(i as f64),
+						interpolation: Interpolation::Linear,
+						bezier_in: (0., 0.),
+						bezier_out: (0., 0.),
+					});
+				}
+				t
+			},
 			filename: path_str,
 			stream_index: 0,
 			in_time: Rational::new(0, 1),
@@ -1354,6 +1369,7 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 			clip_start: 0,
 			clip_end: 1,
 			effects: vec![MontageAudioEffect {
+				keyframes: Default::default(),
 				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
 				enabled: true,
 				params: vec![(
@@ -1370,6 +1386,9 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 		_ => panic!("expected Audio payload"),
 	};
 
+	for (i, (sample, src)) in inline.iter().zip(&pcm).enumerate() {
+		assert!((sample - src * 0.25 * (i / 2) as f32 / frames as f32).abs() < 1e-5);
+	}
 	let dispatcher = ProcessDispatcher::new(config(1, 4)).expect("dispatcher config");
 	dispatcher.start().expect("worker starts");
 	let results = Arc::new(Mutex::new(Vec::new()));

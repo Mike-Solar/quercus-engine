@@ -32,6 +32,8 @@ mod audio_bus;
 pub use audio_bus::*;
 mod track_audio;
 pub use track_audio::*;
+mod audio_keyframes;
+pub use audio_keyframes::*;
 mod multicam_wizard;
 pub use multicam_wizard::*;
 mod edit_menu;

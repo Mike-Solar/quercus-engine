@@ -1831,3 +1831,57 @@ fn extrapolation_behavior_roundtrip() {
 		Some(NodeValue::Float(-0.25))
 	);
 }
+
+mod audio_xml {
+	use quercus_core::Rational;
+	use quercus_node::{
+		block::ClipBlockBehavior,
+		keyframe::*,
+		node::{NodeBehavior, NodeCore},
+		serializer::*,
+		value::NodeValue,
+	};
+	#[test]
+	fn audio_extrapolation_survives_xml_reopen() {
+		let mut clip = ClipBlockBehavior::new();
+		let tr = &mut clip.core.audio_gain_keyframes;
+		tr.behavior.pre = ExtrapolationMode::PingPong;
+		tr.behavior.post = ExtrapolationMode::Loop;
+		for i in 0..=1 {
+			tr.set_key(Keyframe {
+				time: Rational::new(i, 1),
+				value: NodeValue::Float(i as f64),
+				interpolation: Interpolation::Linear,
+				bezier_in: (0., 0.),
+				bezier_out: (0., 0.),
+			});
+		}
+		let t = Rational::new(3, 2);
+		let before = tr.value_at(t);
+		let mut fx = quercus_node::block::ClipAudioEffect::new(
+			quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+		);
+		*fx.keyframe_track_mut("volume_in") = tr.clone();
+		clip.core.audio_effects.push(fx);
+		let mut writer = XmlWriterBridge::new().unwrap();
+		writer.start_element("custom");
+		clip.save_custom(&NodeCore::new(), &mut writer);
+		writer.end_element();
+		let mut reader = XmlReaderBridge::new(&writer.output()).unwrap();
+		assert!(reader.next_start_element());
+		let mut reopened = ClipBlockBehavior::new();
+		assert!(reopened.load_custom(&mut NodeCore::new(), &mut reader));
+		let after = reopened.core.audio_gain_keyframes.value_at(t);
+		assert_eq!(before, after);
+		assert_eq!(
+			reopened.core.audio_effects[0]
+				.keyframe_track("volume_in")
+				.unwrap(),
+			&clip.core.audio_gain_keyframes
+		);
+		assert_eq!(
+			reopened.core.audio_gain_keyframes,
+			clip.core.audio_gain_keyframes
+		);
+	}
+}

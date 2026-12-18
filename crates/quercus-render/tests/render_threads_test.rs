@@ -160,6 +160,7 @@ fn montage_params(filename: &Path, time: Rational) -> VideoTicketParams {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			gain_keyframes: Default::default(),
 			effects: Vec::new(),
 			audio_effects: Vec::new(),
 		}],

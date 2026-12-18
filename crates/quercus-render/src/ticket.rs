@@ -27,6 +27,7 @@
 use crate::procpool;
 use quercus_core::frame;
 use quercus_node::block;
+use quercus_node::keyframe;
 use quercus_node::value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,6 +92,8 @@ pub struct MontageAudioEffect {
 	pub enabled: bool,
 	/// Static parameter values (input id -> value).
 	pub params: Vec<(String, value::NodeValue)>,
+	/// Animated parameter keyframe tracks keyed by the node input id.
+	pub keyframes: Vec<(String, keyframe::KeyframeTrack)>,
 }
 
 impl MontageAudioEffect {
@@ -111,6 +114,20 @@ impl MontageAudioEffect {
 			.find(|(id, _)| id == input)
 			.map(|(_, value)| value)
 	}
+
+	/// Looks up the animated keyframe track stored for `input`, if any.
+	pub fn keyframe_track(&self, input: &str) -> Option<&keyframe::KeyframeTrack> {
+		self.keyframes
+			.iter()
+			.find(|(id, _)| id == input)
+			.map(|(_, track)| track)
+	}
+
+	/// Whether this effect is enabled and carries at least one non-empty
+	/// parameter keyframe track.
+	pub fn has_active_keyframes(&self) -> bool {
+		self.enabled && self.keyframes.iter().any(|(_, track)| !track.is_empty())
+	}
 }
 
 /// The audio parameters shared by every montage builder.
@@ -129,6 +146,8 @@ pub struct MontageAudio {
 	pub fade_in: Rational,
 	/// Linear fade-out duration.
 	pub fade_out: Rational,
+	/// Animated clip gain keyframe track (empty when static).
+	pub gain_keyframes: keyframe::KeyframeTrack,
 	/// Ordered effect chain.
 	pub effects: Vec<MontageAudioEffect>,
 }
@@ -140,6 +159,7 @@ impl Default for MontageAudio {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			gain_keyframes: keyframe::KeyframeTrack::new(),
 			effects: Vec::new(),
 		}
 	}
@@ -164,6 +184,7 @@ impl MontageAudio {
 			},
 			fade_in: normalize_duration(core.audio_fade_in),
 			fade_out: normalize_duration(core.audio_fade_out),
+			gain_keyframes: core.audio_gain_keyframes.clone(),
 			effects: core
 				.audio_effects
 				.iter()
@@ -171,6 +192,7 @@ impl MontageAudio {
 					type_id: effect.type_id.clone(),
 					enabled: effect.enabled,
 					params: effect.params.clone(),
+					keyframes: effect.keyframes.clone(),
 				})
 				.collect(),
 		}
@@ -213,12 +235,27 @@ pub struct MontageClip {
 	pub fade_in: Rational,
 	/// Linear fade-out duration, anchored at [`Self::out_time`].
 	pub fade_out: Rational,
+	/// Animated clip gain keyframe track (empty when static).
+	pub gain_keyframes: keyframe::KeyframeTrack,
 	/// The clip's video effect stack (source-first; empty for audio clips
 	/// and for montage builders that do not resolve effect chains).
 	pub effects: Vec<MontageEffect>,
 	/// The clip's audio effect chain (source-first; applied after
 	/// gain/pan/fades). Empty for video montage clips.
 	pub audio_effects: Vec<MontageAudioEffect>,
+}
+
+impl MontageClip {
+	/// Whether this clip carries active audio keyframe automation (non-empty
+	/// base gain keyframes or at least one enabled audio effect with a
+	/// non-empty keyframe track).
+	pub fn has_audio_keyframes(&self) -> bool {
+		!self.gain_keyframes.is_empty()
+			|| self
+				.audio_effects
+				.iter()
+				.any(MontageAudioEffect::has_active_keyframes)
+	}
 }
 
 /// One adjustment layer of a sequence montage (M14 W3): a time range
@@ -284,6 +321,7 @@ impl AudioTrackBus {
 			effects: effects
 				.iter()
 				.map(|effect| MontageAudioEffect {
+					keyframes: Default::default(),
 					type_id: effect.type_id.clone(),
 					enabled: effect.enabled,
 					params: effect.params.clone(),
@@ -333,6 +371,12 @@ impl AudioTicketParams {
 				&& bus.clip_start < self.montage.len()
 				&& bus.effects.iter().any(|e| e.enabled)
 		})
+	}
+
+	/// Whether any clip in the montage carries active audio keyframe
+	/// automation.
+	pub fn has_audio_keyframes(&self) -> bool {
+		self.montage.iter().any(MontageClip::has_audio_keyframes)
 	}
 }
 

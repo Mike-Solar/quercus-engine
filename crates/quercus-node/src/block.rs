@@ -24,6 +24,7 @@ use std::any;
 
 use crate::id::NodeId;
 use crate::input::Input;
+use crate::keyframe::KeyframeTrack;
 use crate::node::{Category, NodeBehavior, NodeCore};
 use crate::value::{NodeValue, NodeValueRow, NodeValueTable, ValueType};
 
@@ -52,6 +53,9 @@ pub const AUDIO_EFFECT_GATE_TYPE_ID: &str = "org.olivevideoeditor.Olive.gate";
 /// the already-mixed sequence accumulator at that clip's position (see
 /// [`ClipAudioEffect`] and the renderer docs).
 pub const AUDIO_EFFECT_DUCKING_TYPE_ID: &str = "org.olivevideoeditor.Olive.ducking";
+
+/// Base clip audio gain keyframe input id (`audio_gain`).
+pub const AUDIO_GAIN_INPUT: &str = "audio_gain";
 
 /// Volume effect parameter input id (`volume_in`).
 pub const AUDIO_VOLUME_INPUT: &str = "volume_in";
@@ -110,7 +114,7 @@ pub const AUDIO_DUCKING_RELEASE_INPUT: &str = "release_ms";
 /// sequence accumulator at this clip's position (clips are mixed in
 /// montage order, so earlier dialogue ducks later music). It never reads
 /// future clips and is bypassed on the master bus, which has no sidechain.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipAudioEffect {
 	/// Effect type id (`org.olivevideoeditor.Olive.volume` / `.pan`).
 	pub type_id: String,
@@ -118,6 +122,8 @@ pub struct ClipAudioEffect {
 	pub enabled: bool,
 	/// Static parameter values keyed by the node input id.
 	pub params: Vec<(String, NodeValue)>,
+	/// Animated parameter keyframe tracks keyed by the node input id.
+	pub keyframes: Vec<(String, KeyframeTrack)>,
 }
 
 impl ClipAudioEffect {
@@ -128,6 +134,7 @@ impl ClipAudioEffect {
 			type_id: type_id.into(),
 			enabled: true,
 			params: Vec::new(),
+			keyframes: Vec::new(),
 		}
 	}
 
@@ -157,6 +164,25 @@ impl ClipAudioEffect {
 			self.params.push((input.to_string(), value));
 		}
 	}
+
+	/// Looks up the keyframe track stored for the node input `input`.
+	pub fn keyframe_track(&self, input: &str) -> Option<&KeyframeTrack> {
+		self.keyframes
+			.iter()
+			.find(|(id, _)| id == input)
+			.map(|(_, track)| track)
+	}
+
+	/// Mutable keyframe track for `input`, creating an empty track if absent.
+	pub fn keyframe_track_mut(&mut self, input: &str) -> &mut KeyframeTrack {
+		if let Some(pos) = self.keyframes.iter().position(|(id, _)| id == input) {
+			&mut self.keyframes[pos].1
+		} else {
+			self.keyframes
+				.push((input.to_string(), KeyframeTrack::new()));
+			&mut self.keyframes.last_mut().unwrap().1
+		}
+	}
 }
 
 /// Block core data (C++ `Block` members): timeline span + media range.
@@ -182,6 +208,8 @@ pub struct BlockCore {
 	pub track: Option<NodeId>,
 	/// Per-clip audio gain (1.0 = unity).
 	pub audio_gain: f64,
+	/// Animated keyframe track for per-clip audio gain (empty when static).
+	pub audio_gain_keyframes: KeyframeTrack,
 	/// Per-clip stereo pan (-1 = hard left, 0 = centre, 1 = hard right).
 	/// The mixer uses the constant-power (equal-power) law, so centre is
 	/// -3 dB on both channels rather than unity.
@@ -208,6 +236,7 @@ impl Default for BlockCore {
 			loop_mode: 0,
 			track: None,
 			audio_gain: 1.0,
+			audio_gain_keyframes: KeyframeTrack::new(),
 			audio_pan: 0.0,
 			audio_fade_in: Rational::new(0, 1),
 			audio_fade_out: Rational::new(0, 1),
@@ -428,9 +457,88 @@ pub(crate) fn save_audio_effects(
 			writer.characters(&text);
 			writer.end_element(); // param
 		}
+		save_audio_keyframes(
+			writer,
+			effect
+				.keyframes
+				.iter()
+				.map(|(input, track)| (input.as_str(), track)),
+		);
 		writer.end_element(); // audio_effect
 	}
 	writer.end_element(); // audio_effects
+}
+
+/// Write non-empty `(input, KeyframeTrack)` pairs inside an `<audio_keyframes>`
+/// wrapper. Empty tracks produce no XML so legacy/static clips stay compact.
+fn save_audio_keyframes<'a>(
+	writer: &mut dyn serializer::XmlWrite,
+	tracks: impl IntoIterator<Item = (&'a str, &'a KeyframeTrack)>,
+) {
+	let mut opened = false;
+	for (input, track) in tracks {
+		if input.is_empty() || track.is_empty() {
+			continue;
+		}
+		if !opened {
+			writer.start_element("audio_keyframes");
+			opened = true;
+		}
+		writer.start_element("track");
+		writer.attribute("input", input);
+		for (attr, mode) in [
+			("pre_extrapolation", track.behavior.pre),
+			("post_extrapolation", track.behavior.post),
+		] {
+			if mode != crate::keyframe::ExtrapolationMode::Hold {
+				writer.attribute(attr, &u8::from(mode).to_string());
+			}
+		}
+		serializer::save_keyframe_track_keys(writer, input, track, ValueType::Float);
+		writer.end_element(); // track
+	}
+	if opened {
+		writer.end_element(); // audio_keyframes
+	}
+}
+
+/// Read an `<audio_keyframes>` element's `<track input="...">` children into
+/// non-empty `(input, KeyframeTrack)` pairs. Unknown children are skipped.
+fn load_audio_keyframes(reader: &mut dyn serializer::XmlRead) -> Vec<(String, KeyframeTrack)> {
+	let mut tracks: Vec<(String, KeyframeTrack)> = Vec::new();
+	while reader.next_start_element() {
+		if reader.name() != "track" {
+			reader.skip_current_element();
+			continue;
+		}
+		let input = reader.attribute("input").unwrap_or_default();
+		let mode = |name: &str| {
+			crate::keyframe::ExtrapolationMode::from(
+				reader
+					.attribute(name)
+					.and_then(|v| v.parse::<u8>().ok())
+					.unwrap_or(0),
+			)
+		};
+		let pre = mode("pre_extrapolation");
+		let post = mode("post_extrapolation");
+		let keys = serializer::load_keyframe_track_keys(reader, ValueType::Float);
+		if input.is_empty() || keys.is_empty() {
+			continue;
+		}
+		let track = if let Some((_, existing)) = tracks.iter_mut().find(|(id, _)| id == &input) {
+			existing
+		} else {
+			tracks.push((input, KeyframeTrack::new()));
+			&mut tracks.last_mut().unwrap().1
+		};
+		track.behavior.pre = pre;
+		track.behavior.post = post;
+		for key in keys {
+			track.set_key(key);
+		}
+	}
+	tracks
 }
 
 /// Writes the shared [`BlockCore`] fields as the block's custom segment.
@@ -462,6 +570,7 @@ fn save_block_core(writer: &mut dyn serializer::XmlWrite, core: &BlockCore) {
 	writer.text_element("audio_pan", &core.audio_pan.to_string());
 	writer.text_element("audio_fade_in", &core.audio_fade_in.to_display_string());
 	writer.text_element("audio_fade_out", &core.audio_fade_out.to_display_string());
+	save_audio_keyframes(writer, [(AUDIO_GAIN_INPUT, &core.audio_gain_keyframes)]);
 	save_audio_effects(writer, &core.audio_effects);
 	if let Some(t) = core.track {
 		writer.text_element("track", &t.identity().to_string());
@@ -487,17 +596,27 @@ pub(crate) fn load_audio_effects(
 			.map(|v| v != "0")
 			.unwrap_or(true);
 		while reader.next_start_element() {
-			if reader.name() != "param" {
-				reader.skip_current_element();
-				continue;
-			}
-			let input = reader.attribute("input").unwrap_or_default();
-			let kind = reader.attribute("type").unwrap_or_else(|| "float".into());
-			let text = reader.read_element_text();
-			if !input.is_empty() {
-				effect
-					.params
-					.push((input, audio_param_from_text(&kind, &text)));
+			match reader.name() {
+				"param" => {
+					let input = reader.attribute("input").unwrap_or_default();
+					let kind = reader.attribute("type").unwrap_or_else(|| "float".into());
+					let text = reader.read_element_text();
+					if !input.is_empty() {
+						effect
+							.params
+							.push((input, audio_param_from_text(&kind, &text)));
+					}
+				}
+				"audio_keyframes" => {
+					for (input, loaded_track) in load_audio_keyframes(reader) {
+						let target = effect.keyframe_track_mut(&input);
+						target.behavior = loaded_track.behavior.clone();
+						for key in loaded_track.keys() {
+							target.set_key(key.clone());
+						}
+					}
+				}
+				_ => reader.skip_current_element(),
 			}
 		}
 		effects.push(effect);
@@ -569,6 +688,13 @@ fn load_block_core(
 			}
 			"audio_fade_out" => {
 				core.audio_fade_out = Rational::from_string(&reader.read_element_text())
+			}
+			"audio_keyframes" => {
+				core.audio_gain_keyframes = load_audio_keyframes(reader)
+					.into_iter()
+					.find(|(input, _)| input == AUDIO_GAIN_INPUT)
+					.map(|(_, track)| track)
+					.unwrap_or_default();
 			}
 			"audio_effects" => load_audio_effects(reader, &mut core.audio_effects),
 			"track" => core.track = serializer::parse_node_ref(&reader.read_element_text()),

@@ -34,7 +34,7 @@
 | 变换/变形 | ✅ | Transform、Position、Corner Pin、Crop、Flip、Mirror、Swirl、Ripple、Wave、Tile、Mask（feather/invert） |
 | 生成器 | ✅ | Solid、Ramp、Checkerboard、Color Bars、Noise、Text、Shape、Polygon |
 | 基础滤镜 | ◐ | Blur、Directional Blur、Sharpen、Mosaic、Edge Detect、Dilate/Erode、Drop Shadow、Stroke、Opacity；缺 Glow、Vignette、Grain、Lens Flare、Chromatic Aberration |
-| 音频后期 | ◐ | 片段 gain/pan/fade、片段/轨道/主总线静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化和子混音/路由 |
+| 音频后期 | ◐ | 片段 gain/pan/fade、片段/轨道/主总线静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；片段增益及 Volume/Pan 效果支持关键帧，尚缺其他参数自动化和子混音/路由 |
 | 跟踪/稳定/降噪 | ❌ | 没有 tracker、stabilizer、降噪节点 |
 | OFX | ✅ | 有 OFX host（scan/register/instance），可以补风格化/高级滤镜 |
 
@@ -69,7 +69,7 @@
 | Log→709 输入变换 | ✅ OCIO LUT / Display Transform 可做；但没有自动识别/LUT 资产管理 |
 | 二级校色（局部肤色/天空） | ◐ 缺 HSL qualifier/Curves，只能靠 Mask + 一级调色近似 |
 | 烧录中文字幕 | ✅ SRT 可导入为 Text3 片段并随预览/导出烧录；复杂字幕样式与独立字幕轨仍受限 |
-| 音乐/旁白/ducking | ◐ 静态 gain/pan/fade、效果链和 ducking 可用；自动化与显式 sidechain 未完成 |
+| 音乐/旁白/ducking | ◐ 静态 gain/pan/fade、效果链和 ducking 可用；支持片段增益及 Volume/Pan 关键帧，缺显式 sidechain |
 | 标题/角标 | ✅ Text + Shape + Stroke/Drop Shadow |
 | 转场 | ✅ 4 种基础类型足够（原片以硬切为主） |
 | 风格化滤镜（辉光/暗角/颗粒） | ◐ 缺，需 OFX 补 |
@@ -100,7 +100,7 @@
 - 73 个内置效果覆盖了 **剪辑、一级调色、变换、键控、生成器、文字、基础滤镜**，
   对一个纪录片式短片（原片主要靠硬切 + 一级调色 + 字幕 + 音乐）来说，
   **调色和标题够用**。
-- 基础音频后期和 SRT 烧录工作流已经可用；剩余关键是 **音频自动化**、
+- 基础音频后期和 SRT 烧录工作流已经可用；剩余关键是 **轨道和总线自动化**、
   **完整字幕样式与交付模式**。另外 **二级校色/示波器**、**跟踪/降噪**、
   **混合模式** 属于专业能力缺口。
 - 风格化/高级视频滤镜可以走 OFX；音频 OFX 与复杂路由仍是后续工作。

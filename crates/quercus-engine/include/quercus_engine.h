@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 62 POD structs, 15 enums, 766 functions. */
+/* 62 POD structs, 15 enums, 768 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -168,6 +168,8 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_CREATEMULTICAMSEQUENCE 73U
 #define QUERCUS_EDITOP_CREATENODE 74U
 #define QUERCUS_EDITOP_SETTRACKSOLO 75U
+#define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
+#define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
 typedef enum NodeCategory {
     QUERCUS_NODECATEGORY_OUTPUT = 0,
     QUERCUS_NODECATEGORY_EFFECT = 1,
@@ -1191,6 +1193,7 @@ bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxy
 void quercus_editor_release(const void* session);
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
 bool quercus_editor_remove_clip_audio_effect(const void* session, uint64_t clip, int32_t index);
+bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den);
 bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t track, int32_t index);
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
 bool quercus_editor_set_audio_bus_effect_enabled(const void* session, int32_t index, bool enabled);
@@ -1212,6 +1215,7 @@ int32_t quercus_editor_track_audio_effect_count(const void* session, uint64_t tr
 bool quercus_editor_track_audio_effect_info(const void* session, uint64_t track, int32_t index, QuercusClipAudioEffectInfo* out);
 bool quercus_editor_track_audio_effect_param(const void* session, uint64_t track, int32_t index, const uint8_t* input, size_t input_len, double* out);
 bool quercus_editor_unbind(void* session);
+bool quercus_editor_upsert_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den, double value, int32_t interpolation, double in_x, double in_y, double out_x, double out_y);
 bool quercus_editor_workarea(const void* session, TimeRange* out);
 uint64_t quercus_effect_chain_at(const void* project, uint64_t host, int32_t index);
 int32_t quercus_effect_chain_count(const void* project, uint64_t host);

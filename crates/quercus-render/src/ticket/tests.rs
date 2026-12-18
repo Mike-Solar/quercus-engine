@@ -267,4 +267,83 @@ fn montage_audio_reads_and_clamps_clip_fields() {
 	let audio = MontageAudio::from_block_core(&core);
 	assert_eq!(audio.gain, 1.0);
 	assert_eq!(audio.pan, 0.0);
+	assert!(audio.gain_keyframes.is_empty());
+}
+
+/// `MontageAudio::from_block_core` copies base gain keyframes and per-effect
+/// keyframe tracks (including Bezier handles and duplicate effect types)
+/// without disturbing static field clamping.
+#[test]
+fn montage_audio_copies_gain_and_effect_keyframes_from_block_core() {
+	use quercus_node::block::{
+		BlockCore, ClipAudioEffect, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT,
+	};
+	use quercus_node::keyframe::{Interpolation, Keyframe};
+	use quercus_node::value::NodeValue;
+
+	let mut core = BlockCore {
+		audio_gain: 0.75,
+		audio_pan: -0.25,
+		audio_fade_in: Rational::new(1, 4),
+		audio_fade_out: Rational::new(1, 2),
+		..BlockCore::default()
+	};
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.1, 0.2),
+		bezier_out: (0.3, -0.4),
+	});
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(2, 1),
+		value: NodeValue::Float(0.25),
+		interpolation: Interpolation::Hold,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let mut vol_a = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_a.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.5));
+	vol_a
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(1, 4),
+			value: NodeValue::Float(0.4),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+	let mut vol_b = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_b.enabled = false;
+	vol_b
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(3, 4),
+			value: NodeValue::Float(1.6),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-0.25, 0.125),
+			bezier_out: (0.5, -0.75),
+		});
+	core.audio_effects = vec![vol_a.clone(), vol_b.clone()];
+
+	let audio = MontageAudio::from_block_core(&core);
+	assert_eq!(audio.gain, 0.75);
+	assert_eq!(audio.pan, -0.25);
+	assert_eq!(audio.fade_in, Rational::new(1, 4));
+	assert_eq!(audio.fade_out, Rational::new(1, 2));
+	assert_eq!(audio.gain_keyframes, core.audio_gain_keyframes);
+	assert_eq!(audio.effects.len(), 2);
+	assert_eq!(
+		audio.effects[0].keyframe_track(AUDIO_VOLUME_INPUT),
+		vol_a.keyframe_track(AUDIO_VOLUME_INPUT)
+	);
+	assert_eq!(
+		audio.effects[1].keyframe_track(AUDIO_VOLUME_INPUT),
+		vol_b.keyframe_track(AUDIO_VOLUME_INPUT)
+	);
+	assert_ne!(
+		audio.effects[0].keyframe_track(AUDIO_VOLUME_INPUT),
+		audio.effects[1].keyframe_track(AUDIO_VOLUME_INPUT)
+	);
 }

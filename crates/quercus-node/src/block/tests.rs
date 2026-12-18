@@ -296,4 +296,240 @@ fn block_audio_fields_keep_defaults_for_old_files() {
 	assert_eq!(loaded.audio_pan, 0.75);
 	assert_eq!(loaded.audio_fade_in, Rational::new(3, 1));
 	assert_eq!(loaded.audio_effects.len(), 1);
+	assert!(loaded.audio_gain_keyframes.is_empty());
+}
+
+fn roundtrip_block_core(core: &BlockCore) -> (String, BlockCore) {
+	let mut writer = crate::serializer::XmlWriterBridge::new().unwrap();
+	writer.start_element("custom");
+	save_block_core(&mut writer, core);
+	writer.end_element();
+	let xml = writer.output();
+	let mut reader = crate::serializer::XmlReaderBridge::new(&xml).unwrap();
+	assert!(reader.next_start_element());
+	let mut loaded = BlockCore::default();
+	load_block_core(&mut reader, &mut loaded, &mut |_, _| false);
+	(xml, loaded)
+}
+
+/// Base clip gain keyframes and Volume effect keyframes survive XML save/load
+/// losslessly, and empty tracks omit `<audio_keyframes>` altogether.
+#[test]
+fn block_audio_keyframes_linear_gain_and_volume_roundtrip() {
+	use crate::keyframe::{Interpolation, Keyframe};
+
+	let plain = BlockCore::default();
+	let (plain_xml, plain_loaded) = roundtrip_block_core(&plain);
+	assert!(
+		!plain_xml.contains("audio_keyframes"),
+		"empty tracks must not emit XML: {plain_xml}"
+	);
+	assert!(plain_loaded.audio_gain_keyframes.is_empty());
+
+	let mut core = BlockCore {
+		audio_gain: 0.75,
+		..BlockCore::default()
+	};
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(3, 2),
+		value: NodeValue::Float(0.25),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+
+	let mut volume = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	volume.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.8));
+	let volume_track = volume.keyframe_track_mut(AUDIO_VOLUME_INPUT);
+	volume_track.set_key(Keyframe {
+		time: Rational::new(1, 4),
+		value: NodeValue::Float(0.5),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	volume_track.set_key(Keyframe {
+		time: Rational::new(5, 4),
+		value: NodeValue::Float(1.5),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	// Empty track on an effect must not be emitted.
+	let mut static_pan = ClipAudioEffect::new(AUDIO_EFFECT_PAN_TYPE_ID);
+	static_pan.set_param(AUDIO_PAN_INPUT, NodeValue::Float(-0.2));
+	static_pan.keyframe_track_mut(AUDIO_PAN_INPUT);
+	core.audio_effects = vec![volume, static_pan];
+
+	let (xml, loaded) = roundtrip_block_core(&core);
+	assert!(xml.contains("<audio_keyframes>"));
+	assert!(xml.contains("<track input=\"audio_gain\">"));
+	assert!(xml.contains("<track input=\"volume_in\">"));
+	assert!(
+		!xml.contains("input=\"panning_in\"><key"),
+		"empty effect track must not serialize"
+	);
+	assert!(xml.contains("type=\"0\""), "XML encodes Linear as type=0");
+
+	assert_eq!(loaded.audio_gain, 0.75);
+	assert_eq!(loaded.audio_gain_keyframes, core.audio_gain_keyframes);
+	assert_eq!(loaded.audio_effects.len(), 2);
+	assert_eq!(loaded.audio_effects[0], core.audio_effects[0]);
+	assert_eq!(
+		loaded.audio_effects[1].param(AUDIO_PAN_INPUT),
+		Some(&NodeValue::Float(-0.2))
+	);
+	assert!(loaded.audio_effects[1].keyframes.is_empty());
+}
+
+/// Non-zero Bezier handles and all three interpolation modes (Hold, Linear,
+/// Bezier) survive XML save/load with exact `.ove` type codes, including on an
+/// effect that carries keyframes without any static `<param>`.
+#[test]
+fn block_audio_keyframes_preserve_bezier_handles_and_all_interpolations() {
+	use crate::keyframe::{Interpolation, Keyframe};
+
+	let mut core = BlockCore::default();
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.25),
+		interpolation: Interpolation::Hold,
+		bezier_in: (-0.1, 0.05),
+		bezier_out: (0.2, -0.15),
+	});
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(1, 2),
+		value: NodeValue::Float(0.9),
+		interpolation: Interpolation::Linear,
+		bezier_in: (-0.25, 0.3),
+		bezier_out: (0.35, -0.4),
+	});
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(2, 1),
+		value: NodeValue::Float(1.25),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.5, 0.75),
+		bezier_out: (0.6, -0.85),
+	});
+
+	// Effect with no static `<param>` and only `<audio_keyframes>`.
+	let mut pan = ClipAudioEffect::new(AUDIO_EFFECT_PAN_TYPE_ID);
+	let pan_track = pan.keyframe_track_mut(AUDIO_PAN_INPUT);
+	pan_track.set_key(Keyframe {
+		time: Rational::new(1, 3),
+		value: NodeValue::Float(-0.75),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.125, 0.25),
+		bezier_out: (0.375, -0.5),
+	});
+	pan_track.set_key(Keyframe {
+		time: Rational::new(4, 3),
+		value: NodeValue::Float(0.75),
+		interpolation: Interpolation::Hold,
+		bezier_in: (-0.2, 0.4),
+		bezier_out: (0.1, -0.3),
+	});
+	core.audio_effects = vec![pan];
+
+	let (xml, loaded) = roundtrip_block_core(&core);
+	// `.ove` XML encoding: Linear = 0, Hold = 1, Bezier = 2.
+	assert!(xml.contains("type=\"0\""));
+	assert!(xml.contains("type=\"1\""));
+	assert!(xml.contains("type=\"2\""));
+	assert_eq!(loaded.audio_gain_keyframes, core.audio_gain_keyframes);
+	assert_eq!(loaded.audio_effects, core.audio_effects);
+	assert!(loaded.audio_effects[0].params.is_empty());
+}
+
+/// Two audio effects of the same type_id persist their keyframe tracks inside
+/// their own `<audio_effect>` elements and never cross-talk on reload.
+#[test]
+fn block_audio_keyframes_two_same_type_effects_stay_isolated() {
+	use crate::keyframe::{Interpolation, Keyframe};
+
+	let mut vol_a = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_a.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.5));
+	vol_a
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(0, 1),
+			value: NodeValue::Float(0.25),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+	vol_a
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(1, 1),
+			value: NodeValue::Float(0.75),
+			interpolation: Interpolation::Hold,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+
+	let mut vol_b = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_b.enabled = false;
+	vol_b.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(1.5));
+	vol_b
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(1, 2),
+			value: NodeValue::Float(2.0),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-0.1, 0.2),
+			bezier_out: (0.3, -0.4),
+		});
+
+	let core = BlockCore {
+		audio_effects: vec![vol_a.clone(), vol_b.clone()],
+		..BlockCore::default()
+	};
+	let (_xml, loaded) = roundtrip_block_core(&core);
+	assert_eq!(loaded.audio_effects.len(), 2);
+	assert_eq!(loaded.audio_effects[0], vol_a);
+	assert_eq!(loaded.audio_effects[1], vol_b);
+	assert_ne!(
+		loaded.audio_effects[0].keyframe_track(AUDIO_VOLUME_INPUT),
+		loaded.audio_effects[1].keyframe_track(AUDIO_VOLUME_INPUT)
+	);
+}
+
+/// Legacy project XML without `<audio_keyframes>` loads empty keyframe tracks
+/// while leaving every static audio field and effect parameter intact.
+#[test]
+fn block_audio_legacy_xml_without_keyframes_keeps_static_values() {
+	let xml = "<custom><range in=\"0/1\" out=\"4/1\"/><media_in>1/2</media_in>\
+			<speed>1</speed><reversed>0</reversed><enabled>1</enabled>\
+			<maintain_audio_pitch>0</maintain_audio_pitch><loop_mode>0</loop_mode>\
+			<audio_gain>0.6</audio_gain><audio_pan>-0.4</audio_pan>\
+			<audio_fade_in>1/4</audio_fade_in><audio_fade_out>3/4</audio_fade_out>\
+			<audio_effects>\
+				<audio_effect type_id=\"org.olivevideoeditor.Olive.volume\" enabled=\"1\">\
+					<param input=\"volume_in\" type=\"float\">1.25</param>\
+				</audio_effect>\
+			</audio_effects></custom>";
+	let mut reader = crate::serializer::XmlReaderBridge::new(xml).unwrap();
+	assert!(reader.next_start_element());
+	let mut loaded = BlockCore::default();
+	load_block_core(&mut reader, &mut loaded, &mut |_, _| false);
+
+	assert_eq!(loaded.audio_gain, 0.6);
+	assert_eq!(loaded.audio_pan, -0.4);
+	assert_eq!(loaded.audio_fade_in, Rational::new(1, 4));
+	assert_eq!(loaded.audio_fade_out, Rational::new(3, 4));
+	assert!(loaded.audio_gain_keyframes.is_empty());
+	assert_eq!(loaded.audio_effects.len(), 1);
+	assert_eq!(
+		loaded.audio_effects[0].param(AUDIO_VOLUME_INPUT),
+		Some(&NodeValue::Float(1.25))
+	);
+	assert!(loaded.audio_effects[0].keyframes.is_empty());
 }

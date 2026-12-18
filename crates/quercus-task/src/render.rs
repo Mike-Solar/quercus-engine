@@ -543,6 +543,7 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						gain_keyframes: audio.gain_keyframes,
 						effects: Self::clip_effects(&guard.graph, seq, *block_id, time),
 						audio_effects: audio.effects,
 					});
@@ -610,7 +611,7 @@ impl RenderTask {
 	}
 
 	/// Resolve every audible clip of `sequence` that overlaps the half-open
-	/// range `[range_in, range_out)` along with any active per-track audio
+	/// range `[range_in, range_out)` plus DSP preroll along with any active per-track audio
 	/// effect buses.
 	///
 	/// Export renders the audio of a whole range in one ticket, so the
@@ -637,92 +638,59 @@ impl RenderTask {
 		else {
 			return (Vec::new(), Vec::new());
 		};
-		let any_solo = quercus_node::track::any_audio_track_solo(&guard.graph, &seq.track_lists);
+		let (tracks, history) =
+			quercus_node::track::audible_tracks_with_history(&guard.graph, &seq.track_lists);
+		let decode_start = range_in - history;
 		let mut montage = Vec::new();
 		let mut track_buses = Vec::new();
-		for list_id in seq.track_lists.iter().filter(|i| i.valid()) {
-			let Some(le) = guard.graph.get(*list_id) else {
-				continue;
-			};
-			let Some(list) = le
-				.behavior
-				.as_any()
-				.and_then(|a| a.downcast_ref::<TrackListBehavior>())
-			else {
-				continue;
-			};
-			if list.kind != TrackType::Audio {
-				continue;
-			}
-			for track_id in &list.tracks {
-				let Some(te) = guard.graph.get(*track_id) else {
+		for track in tracks {
+			let clip_start = montage.len();
+			for block_id in &track.blocks {
+				let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
 					continue;
 				};
-				let Some(track) = te
+				if core.out() <= decode_start || core.in_() >= range_out {
+					continue;
+				}
+				let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {
+					continue;
+				};
+				let Some(fe) = guard.graph.get(footage_id) else {
+					continue;
+				};
+				let Some(footage) = fe
 					.behavior
 					.as_any()
-					.and_then(|a| a.downcast_ref::<TrackBehavior>())
+					.and_then(|a| a.downcast_ref::<FootageBehavior>())
 				else {
 					continue;
 				};
-				if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
+				let Some((filename, stream_index)) = Self::audio_media(footage) else {
 					continue;
-				}
-				let clip_start = montage.len();
-				let decode_start = range_in
-					- quercus_node::block::track_preroll(
-						track
-							.audio_effects
-							.iter()
-							.filter(|e| e.enabled)
-							.map(|e| e.type_id.as_str()),
-					);
-				for block_id in &track.blocks {
-					let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
-						continue;
-					};
-					if core.out() <= decode_start || core.in_() >= range_out {
-						continue;
-					}
-					let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {
-						continue;
-					};
-					let Some(fe) = guard.graph.get(footage_id) else {
-						continue;
-					};
-					let Some(footage) = fe
-						.behavior
-						.as_any()
-						.and_then(|a| a.downcast_ref::<FootageBehavior>())
-					else {
-						continue;
-					};
-					let Some((filename, stream_index)) = Self::audio_media(footage) else {
-						continue;
-					};
-					let audio = MontageAudio::from_block_core(&core);
-					montage.push(MontageClip {
-						filename,
-						stream_index,
-						in_time: core.in_(),
-						out_time: core.out(),
-						media_in: core.media_in,
-						gain: audio.gain,
-						pan: audio.pan,
-						fade_in: audio.fade_in,
-						fade_out: audio.fade_out,
-						// Audio clips carry no video effect stack; the
-						// clip's audio chain is `audio_effects` below.
-						effects: Vec::new(),
-						audio_effects: audio.effects,
-					});
-				}
-				let clip_end = montage.len();
-				if let Some(bus) =
-					AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
-				{
-					track_buses.push(bus);
-				}
+				};
+				let audio = MontageAudio::from_block_core(&core);
+				montage.push(MontageClip {
+					filename,
+					stream_index,
+					in_time: core.in_(),
+					out_time: core.out(),
+					media_in: core.media_in,
+					gain: audio.gain,
+					pan: audio.pan,
+					fade_in: audio.fade_in,
+					fade_out: audio.fade_out,
+					gain_keyframes: audio.gain_keyframes,
+					// Audio clips carry no video effect stack; the
+					// clip's audio chain is `audio_effects` below.
+					effects: Vec::new(),
+					audio_effects: audio.effects,
+				});
+			}
+			let clip_end = montage.len();
+			if let Some(bus) =
+				AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
+			{
+				track_buses.push(bus);
 			}
 		}
 		(montage, track_buses)

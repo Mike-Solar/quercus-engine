@@ -37,7 +37,7 @@ use quercus_core::Rational;
 
 use crate::graph::Graph;
 use crate::id::NodeId;
-use crate::keyframe::{Interpolation, Keyframe};
+use crate::keyframe::{Interpolation, Keyframe, KeyframeTrack};
 use crate::node::NodeCore;
 use crate::project::Project;
 use crate::value::{NodeValue, ValueType};
@@ -327,6 +327,89 @@ pub fn interpolation_from_c(t: i32) -> Interpolation {
 	}
 }
 
+/// Interpolation to the XML `type` attribute (C++ `NodeKeyframe::Type`:
+/// `Linear = 0`, `Hold = 1`, `Bezier = 2`).
+pub(crate) fn interpolation_to_c(interpolation: Interpolation) -> i32 {
+	match interpolation {
+		Interpolation::Linear => 0,
+		Interpolation::Hold => 1,
+		Interpolation::Bezier => 2,
+	}
+}
+
+/// Write the `<key>` elements of `track` inside an already-opened `<track>`
+/// element, using the `.ove` XML attribute encoding (`Linear = 0`,
+/// `Hold = 1`, `Bezier = 2`).
+pub(crate) fn save_keyframe_track_keys(
+	writer: &mut dyn XmlWrite,
+	input_id: &str,
+	track: &KeyframeTrack,
+	declared: ValueType,
+) {
+	for key in track.keys() {
+		writer.start_element("key");
+		writer.attribute("input", input_id);
+		writer.attribute("time", &key.time.to_display_string());
+		writer.attribute("type", &interpolation_to_c(key.interpolation).to_string());
+		writer.attribute("inhandlex", &format!("{}", key.bezier_in.0));
+		writer.attribute("inhandley", &format!("{}", key.bezier_in.1));
+		writer.attribute("outhandlex", &format!("{}", key.bezier_out.0));
+		writer.attribute("outhandley", &format!("{}", key.bezier_out.1));
+		writer_text_chars(writer, &value_to_string(declared, &key.value, false));
+		writer.end_element(); // key
+	}
+}
+
+/// Read the `<key>` elements inside an already-entered `<track>` element,
+/// decoding the `.ove` XML interpolation codes (`Linear = 0`, `Hold = 1`,
+/// `Bezier = 2`) and all four Bezier handle coordinates.
+pub(crate) fn load_keyframe_track_keys(
+	reader: &mut dyn XmlRead,
+	declared: ValueType,
+) -> Vec<Keyframe> {
+	let mut keys = Vec::new();
+	while reader.next_start_element() {
+		if reader.name() == "key" {
+			let time = reader
+				.attribute("time")
+				.map(|t| Rational::from_string(&t))
+				.unwrap_or_else(|| Rational::new(0, 1));
+			let type_c = reader
+				.attribute("type")
+				.and_then(|t| t.parse::<i32>().ok())
+				.unwrap_or(0);
+			let in_x = reader
+				.attribute("inhandlex")
+				.and_then(|v| v.parse::<f64>().ok())
+				.unwrap_or(0.0);
+			let in_y = reader
+				.attribute("inhandley")
+				.and_then(|v| v.parse::<f64>().ok())
+				.unwrap_or(0.0);
+			let out_x = reader
+				.attribute("outhandlex")
+				.and_then(|v| v.parse::<f64>().ok())
+				.unwrap_or(0.0);
+			let out_y = reader
+				.attribute("outhandley")
+				.and_then(|v| v.parse::<f64>().ok())
+				.unwrap_or(0.0);
+			let text = reader.read_element_text();
+			let value = string_to_value(declared, &text);
+			keys.push(Keyframe {
+				time,
+				value,
+				interpolation: interpolation_from_c(type_c),
+				bezier_in: (in_x, in_y),
+				bezier_out: (out_x, out_y),
+			});
+		} else {
+			reader.skip_current_element();
+		}
+	}
+	keys
+}
+
 /// Parse a serialized node identity (a `<node>` `ptr` value or a
 /// timeline reference) into a packed [`NodeId`]. The id is not resolved
 /// to a live graph slot until the serializer's post-load pass maps it
@@ -576,23 +659,7 @@ fn save_immediate(writer: &mut dyn XmlWrite, core: &NodeCore, id: &str, element:
 					&u8::from(track.behavior.post).to_string(),
 				);
 			}
-			for key in track.keys() {
-				writer.start_element("key");
-				writer.attribute("input", id);
-				writer.attribute("time", &key.time.to_display_string());
-				let type_c = match key.interpolation {
-					Interpolation::Hold => 1,
-					Interpolation::Bezier => 2,
-					Interpolation::Linear => 0,
-				};
-				writer.attribute("type", &type_c.to_string());
-				writer.attribute("inhandlex", &format!("{}", key.bezier_in.0));
-				writer.attribute("inhandley", &format!("{}", key.bezier_in.1));
-				writer.attribute("outhandlex", &format!("{}", key.bezier_out.0));
-				writer.attribute("outhandley", &format!("{}", key.bezier_out.1));
-				writer_text_chars(writer, &value_to_string(declared, &key.value, false));
-				writer.end_element(); // key
-			}
+			save_keyframe_track_keys(writer, id, track, declared);
 			writer.end_element(); // track
 		}
 		writer.end_element(); // keyframes
@@ -1069,47 +1136,7 @@ fn load_immediate(
 							.and_then(|value| value.parse::<u8>().ok())
 							.map(crate::keyframe::ExtrapolationMode::from)
 							.unwrap_or(crate::keyframe::ExtrapolationMode::Hold);
-						let mut track = Vec::new();
-						while reader.next_start_element() {
-							if reader.name() == "key" {
-								let time = reader
-									.attribute("time")
-									.map(|t| Rational::from_string(&t))
-									.unwrap_or_else(|| Rational::new(0, 1));
-								let type_c = reader
-									.attribute("type")
-									.and_then(|t| t.parse::<i32>().ok())
-									.unwrap_or(0);
-								let in_x = reader
-									.attribute("inhandlex")
-									.and_then(|v| v.parse::<f64>().ok())
-									.unwrap_or(0.0);
-								let in_y = reader
-									.attribute("inhandley")
-									.and_then(|v| v.parse::<f64>().ok())
-									.unwrap_or(0.0);
-								let out_x = reader
-									.attribute("outhandlex")
-									.and_then(|v| v.parse::<f64>().ok())
-									.unwrap_or(0.0);
-								let out_y = reader
-									.attribute("outhandley")
-									.and_then(|v| v.parse::<f64>().ok())
-									.unwrap_or(0.0);
-								let text = reader.read_element_text();
-								let value = string_to_value(declared, &text);
-								track.push(Keyframe {
-									time,
-									value,
-									interpolation: interpolation_from_c(type_c),
-									bezier_in: (in_x, in_y),
-									bezier_out: (out_x, out_y),
-								});
-							} else {
-								reader.skip_current_element();
-							}
-						}
-						keyframe_tracks.push(track);
+						keyframe_tracks.push(load_keyframe_track_keys(reader, declared));
 					} else {
 						reader.skip_current_element();
 					}

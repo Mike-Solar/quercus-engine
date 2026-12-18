@@ -244,14 +244,32 @@ fn hello_caps_wire_roundtrip() {
 		"max_slot_bytes": 8_294_400i64,
 	});
 	// Parse the wire line (the `"type"` field is tolerated by serde's
-	// default behavior of ignoring unknown fields).
+	// default behavior of ignoring unknown fields). Legacy peers omit
+	// additive caps like `clip_audio_keyframes`, which default to false.
 	let parsed: HelloCapsMsg = serde_json::from_value(line.clone()).unwrap();
 	assert_eq!(parsed, caps);
+	assert!(!parsed.clip_audio_keyframes);
 	// And the field names are the canonical wire names.
 	let value = serde_json::to_value(&caps).unwrap();
 	assert_eq!(value["protocol_version"], 1);
 	assert_eq!(value["formats"], json!([4, SLOT_FORMAT_BGRA8]));
 	assert_eq!(value["max_slot_bytes"], 8_294_400i64);
+	assert_eq!(value["clip_audio_keyframes"], false);
+
+	// Upgraded workers advertise `clip_audio_keyframes: true`.
+	let upgraded_line = json!({
+		"type": TYPE_HELLO_CAPS,
+		"protocol_version": 1,
+		"formats": [4, SLOT_FORMAT_BGRA8, SLOT_FORMAT_AUDIO_F32],
+		"max_slot_bytes": 8_294_400i64,
+		"unclipped_audio": true,
+		"clip_audio_keyframes": true,
+	});
+	let upgraded: HelloCapsMsg = serde_json::from_value(upgraded_line).unwrap();
+	assert!(upgraded.unclipped_audio);
+	assert!(upgraded.clip_audio_keyframes);
+	let upgraded_value = serde_json::to_value(&upgraded).unwrap();
+	assert_eq!(upgraded_value["clip_audio_keyframes"], true);
 }
 
 #[test]
@@ -303,6 +321,7 @@ fn render_batch_wire_roundtrip() {
 					fade_in_den: 4,
 					fade_out_num: 0,
 					fade_out_den: 1,
+					gain_keyframes: None,
 					audio_effects: vec![WireMontageAudioEffect {
 						type_id: "org.olivevideoeditor.Olive.volume".into(),
 						enabled: true,
@@ -310,6 +329,7 @@ fn render_batch_wire_roundtrip() {
 							input: "volume_in".into(),
 							value: WireNodeValue::Float(0.25),
 						}],
+						keyframes: Vec::new(),
 					}],
 					effects: vec![WireMontageEffect {
 						metadata: Default::default(),
@@ -469,6 +489,7 @@ fn montage_clip_effects_are_additive_and_values_roundtrip() {
 			"panning_in".into(),
 			quercus_node::value::NodeValue::Float(-0.25),
 		)],
+		..Default::default()
 	}];
 	let wire = wire_montage_clip_from(&ticket_clip);
 	assert_eq!(wire.pan, 0.25);
@@ -570,6 +591,7 @@ fn render_audio_batch_wire_roundtrip() {
 				fade_in_den: 24,
 				fade_out_num: 0,
 				fade_out_den: 24,
+				gain_keyframes: None,
 				audio_effects: vec![],
 				effects: vec![],
 			}],
@@ -580,6 +602,7 @@ fn render_audio_batch_wire_roundtrip() {
 					input: "ceiling_db".into(),
 					value: WireNodeValue::Float(-1.0),
 				}],
+				keyframes: Vec::new(),
 			}],
 			..Default::default()
 		}],
@@ -621,6 +644,7 @@ fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() 
 		clip_start: 1,
 		clip_end: 4,
 		effects: vec![crate::ticket::MontageAudioEffect {
+			keyframes: Default::default(),
 			type_id: "org.olivevideoeditor.Olive.compressor".into(),
 			enabled: true,
 			params: vec![(
@@ -664,6 +688,162 @@ fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() 
 	)
 	.unwrap();
 	assert!(modern_caps.track_audio_effects);
+}
+
+/// Full end-to-end round-trip: `BlockCore -> MontageAudio -> MontageClip ->
+/// Wire JSON -> MontageClip`, covering base gain keyframes, Volume effect
+/// keyframes, Bezier handles, Hold/Linear/Bezier, and two same-type effects.
+#[test]
+fn audio_keyframes_block_to_wire_json_roundtrip() {
+	use quercus_core::Rational;
+	use quercus_node::block::{
+		BlockCore, ClipAudioEffect, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_GAIN_INPUT,
+		AUDIO_VOLUME_INPUT,
+	};
+	use quercus_node::keyframe::{Interpolation, Keyframe};
+	use quercus_node::value::NodeValue;
+
+	let mut core = BlockCore {
+		audio_gain: 0.8,
+		audio_pan: 0.25,
+		audio_fade_in: Rational::new(1, 8),
+		audio_fade_out: Rational::new(3, 8),
+		..BlockCore::default()
+	};
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Hold,
+		bezier_in: (-0.1, 0.05),
+		bezier_out: (0.15, -0.2),
+	});
+	core.audio_gain_keyframes.set_key(Keyframe {
+		time: Rational::new(3, 2),
+		value: NodeValue::Float(0.5),
+		interpolation: Interpolation::Bezier,
+		bezier_in: (-0.25, 0.5),
+		bezier_out: (0.35, -0.45),
+	});
+
+	let mut vol_a = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_a.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.6));
+	vol_a
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(1, 4),
+			value: NodeValue::Float(0.25),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0.0, 0.0),
+			bezier_out: (0.0, 0.0),
+		});
+	vol_a
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(5, 4),
+			value: NodeValue::Float(1.25),
+			interpolation: Interpolation::Bezier,
+			bezier_in: (-0.125, 0.25),
+			bezier_out: (0.25, -0.375),
+		});
+
+	let mut vol_b = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol_b.enabled = false;
+	vol_b.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(1.4));
+	vol_b
+		.keyframe_track_mut(AUDIO_VOLUME_INPUT)
+		.set_key(Keyframe {
+			time: Rational::new(1, 2),
+			value: NodeValue::Float(2.0),
+			interpolation: Interpolation::Hold,
+			bezier_in: (-0.3, 0.1),
+			bezier_out: (0.2, -0.1),
+		});
+	core.audio_effects = vec![vol_a, vol_b];
+
+	let audio = crate::ticket::MontageAudio::from_block_core(&core);
+	let clip = crate::ticket::MontageClip {
+		filename: "dialogue.wav".into(),
+		stream_index: 0,
+		in_time: Rational::new(0, 1),
+		out_time: Rational::new(4, 1),
+		media_in: Rational::new(1, 2),
+		gain: audio.gain,
+		pan: audio.pan,
+		fade_in: audio.fade_in,
+		fade_out: audio.fade_out,
+		gain_keyframes: audio.gain_keyframes,
+		effects: Vec::new(),
+		audio_effects: audio.effects,
+	};
+
+	let wire = wire_montage_clip_from(&clip);
+	assert_eq!(
+		wire.gain_keyframes.as_ref().map(|a| a.input.as_str()),
+		Some(AUDIO_GAIN_INPUT)
+	);
+	let json_str = serde_json::to_string(&wire).unwrap();
+	let wire_back: WireMontageClip = serde_json::from_str(&json_str).unwrap();
+	assert_eq!(wire_back, wire);
+
+	let back = montage_clip_from(&wire_back);
+	assert_eq!(back.gain, clip.gain);
+	assert_eq!(back.pan, clip.pan);
+	assert_eq!(back.fade_in, clip.fade_in);
+	assert_eq!(back.fade_out, clip.fade_out);
+	assert_eq!(back.gain_keyframes, clip.gain_keyframes);
+	assert_eq!(back.audio_effects, clip.audio_effects);
+	assert_ne!(
+		back.audio_effects[0].keyframe_track(AUDIO_VOLUME_INPUT),
+		back.audio_effects[1].keyframe_track(AUDIO_VOLUME_INPUT)
+	);
+}
+
+/// Legacy JSON payloads without `gain_keyframes` or effect `keyframes`
+/// deserialize to empty tracks while keeping every static field unchanged;
+/// static clips omit those additive keys when serialized.
+#[test]
+fn audio_keyframes_legacy_json_defaults_and_static_omits_keys() {
+	let legacy_json = r#"{
+		"filename": "legacy.wav",
+		"stream_index": 1,
+		"in_num": 0, "in_den": 1,
+		"out_num": 2, "out_den": 1,
+		"media_in_num": 1, "media_in_den": 4,
+		"gain": 0.75,
+		"pan": -0.5,
+		"fade_in_num": 1, "fade_in_den": 8,
+		"fade_out_num": 1, "fade_out_den": 4,
+		"audio_effects": [
+			{
+				"type_id": "org.olivevideoeditor.Olive.volume",
+				"enabled": true,
+				"params": [{"input": "volume_in", "value": {"t": "float", "v": 1.25}}]
+			}
+		]
+	}"#;
+	let parsed: WireMontageClip = serde_json::from_str(legacy_json).unwrap();
+	assert!(parsed.gain_keyframes.is_none());
+	assert_eq!(parsed.audio_effects.len(), 1);
+	assert!(parsed.audio_effects[0].keyframes.is_empty());
+
+	let clip = montage_clip_from(&parsed);
+	assert_eq!(clip.gain, 0.75);
+	assert_eq!(clip.pan, -0.5);
+	assert_eq!(clip.fade_in, quercus_core::Rational::new(1, 8));
+	assert_eq!(clip.fade_out, quercus_core::Rational::new(1, 4));
+	assert!(clip.gain_keyframes.is_empty());
+	assert_eq!(clip.audio_effects.len(), 1);
+	assert_eq!(
+		clip.audio_effects[0].param("volume_in"),
+		Some(&quercus_node::value::NodeValue::Float(1.25))
+	);
+	assert!(clip.audio_effects[0].keyframes.is_empty());
+
+	// Re-serializing a static clip omits the additive keyframe fields.
+	let wire = wire_montage_clip_from(&clip);
+	let value = serde_json::to_value(&wire).unwrap();
+	assert!(value.get("gain_keyframes").is_none());
+	assert!(value["audio_effects"][0].get("keyframes").is_none());
 }
 
 #[test]

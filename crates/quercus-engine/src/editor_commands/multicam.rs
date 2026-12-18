@@ -407,7 +407,7 @@ pub fn switch_multicam(
 /// Returns a message when `gain` is non-finite or out of range, when the node
 /// is not a clip, or when the command cannot be pushed.
 pub fn set_clip_gain(project: &ProjectRef, clip: NodeId, gain: f64) -> Result<(), String> {
-	set_clip_gain_with_label(project, clip, gain, "Set Clip Gain").map(|_| ())
+	set_clip_gain_with_label(project, clip, gain, "Set Clip Gain", None).map(|_| ())
 }
 
 /// Set a clip's audio gain (`0.0..=4.0`) under a custom undo label.
@@ -419,27 +419,41 @@ pub(crate) fn set_clip_gain_with_label(
 	clip: NodeId,
 	gain: f64,
 	label: &'static str,
+	measured_gain: Option<f64>,
 ) -> Result<bool, String> {
 	if !gain.is_finite() || !(0.0..=4.0).contains(&gain) {
 		return Err("audio gain must be finite and within 0..=4".into());
 	}
-	let old = {
-		let guard = lock(project);
-		guard
-			.graph
-			.get(clip)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<quercus_node::block::ClipBlockBehavior>())
-			.map(|clip| clip.core.audio_gain)
-			.ok_or_else(|| "the node is not a clip".to_string())?
-	};
-	if (old - gain).abs() < f64::EPSILON {
-		return Ok(false);
-	}
-	let redo_project = project.clone();
-	let undo_project = project.clone();
-	super::media::push_command(
-		quercus_undo::undocommand::UndoCommand::from_closures(
+	let mut applied = false;
+	super::media::prepare_edit(label, || {
+		let old = {
+			let guard = lock(project);
+			guard
+				.graph
+				.get(clip)
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|behavior| {
+					behavior.downcast_ref::<quercus_node::block::ClipBlockBehavior>()
+				})
+				.map(|clip| {
+					if measured_gain.is_some_and(|old| {
+						old != f64::from(clip.core.audio_gain as f32)
+							|| !clip.core.audio_gain_keyframes.is_empty()
+					}) {
+						Err("clip gain changed during loudness measurement".to_string())
+					} else {
+						Ok(clip.core.audio_gain)
+					}
+				})
+				.ok_or_else(|| "the node is not a clip".to_string())??
+		};
+		if (old - gain).abs() < f64::EPSILON {
+			return Ok(None);
+		}
+		let redo_project = project.clone();
+		let undo_project = project.clone();
+		applied = true;
+		Ok(Some(quercus_undo::undocommand::UndoCommand::from_closures(
 			move || {
 				let mut guard = lock(&redo_project);
 				if let Some(clip) = guard
@@ -466,10 +480,9 @@ pub(crate) fn set_clip_gain_with_label(
 					guard.modified = true;
 				}
 			},
-		),
-		label,
-	)?;
-	Ok(true)
+		)))
+	})?;
+	Ok(applied)
 }
 
 /// Replace one clip's whole [`BlockCore`] (undo/redo hook for the
@@ -497,30 +510,29 @@ fn update_clip_core(
 	label: &'static str,
 	update: impl FnOnce(&mut BlockCore) -> Result<bool, String>,
 ) -> Result<(), String> {
-	let (old, new) = {
-		let guard = lock(project);
-		let old = guard
-			.graph
-			.get(clip)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
-			.map(|clip| clip.core.clone())
-			.ok_or_else(|| "the node is not a clip".to_string())?;
-		let mut new = old.clone();
-		if !update(&mut new)? {
-			return Ok(());
-		}
-		(old, new)
-	};
-	let redo_project = project.clone();
-	let undo_project = project.clone();
-	push_command(
-		quercus_undo::undocommand::UndoCommand::from_closures(
+	super::media::prepare_edit(label, || {
+		let (old, new) = {
+			let guard = lock(project);
+			let old = guard
+				.graph
+				.get(clip)
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+				.map(|clip| clip.core.clone())
+				.ok_or_else(|| "the node is not a clip".to_string())?;
+			let mut new = old.clone();
+			if !update(&mut new)? {
+				return Ok(None);
+			}
+			(old, new)
+		};
+		let redo_project = project.clone();
+		let undo_project = project.clone();
+		Ok(Some(quercus_undo::undocommand::UndoCommand::from_closures(
 			move || set_clip_core(&redo_project, clip, &new),
 			move || set_clip_core(&undo_project, clip, &old),
-		),
-		label,
-	)
+		)))
+	})
 }
 
 /// Validate a fade duration: finite and non-negative. A fade longer than

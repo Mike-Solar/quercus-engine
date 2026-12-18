@@ -656,3 +656,17 @@ pub fn connect_command(
 		},
 	))
 }
+
+/// Build a command while holding the undo lock, before the first redo.
+pub(super) fn prepare_edit(
+	label: &str,
+	prepare: impl FnOnce() -> Result<Option<quercus_undo::undocommand::UndoCommand>, String>,
+) -> Result<(), String> {
+	quercus_undo::global::push_prepared(label, || {
+		prepare().map_err(quercus_undo::error::Error::Failed)
+	})
+	.map_err(|e| match e {
+		quercus_undo::error::Error::Failed(message) => message,
+		other => other.to_string(),
+	})
+}

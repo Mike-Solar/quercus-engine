@@ -20,6 +20,47 @@ pub fn render_audio_samples(
 	))
 }
 
+/// Round a rational sequence time to the nearest absolute sample index at
+/// `rate` Hz (matching [`audio_layout`] and the decode side's
+/// `round(time * rate)` grid). Non-finite times fall back to `0`.
+pub(crate) fn round_sample(time: Rational, rate: u32) -> i64 {
+	let sample = (time.to_f64() * f64::from(rate)).round();
+	if sample.is_finite() {
+		sample as i64
+	} else {
+		0
+	}
+}
+
+/// Clamp a non-finite `f32` audio sample into finite bounds (`NaN` -> `0.0`,
+/// `±Inf` -> `±f32::MAX`) so downstream multiplicative stages (such as hard
+/// pan `* 0.0`) or delivery clamping never introduce or leak `NaN`.
+#[inline]
+fn sanitize_f32(value: f32) -> f32 {
+	if value.is_nan() {
+		0.0
+	} else if value.is_infinite() {
+		if value.is_sign_positive() {
+			f32::MAX
+		} else {
+			-f32::MAX
+		}
+	} else {
+		value
+	}
+}
+
+/// Convert a computed `f64` sample into a finite `f32`, clamping overflow to
+/// `±f32::MAX` and mapping `NaN` to `0.0`.
+#[inline]
+fn finite_f32_sample(value: f64) -> f32 {
+	if value.is_nan() {
+		0.0
+	} else {
+		value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+	}
+}
+
 /// The output layout an audio render produces: `(sample_rate,
 /// channel_layout, channel_count, total_sample_frames)`.
 fn audio_layout(params: &crate::ticket::AudioTicketParams) -> Result<(i32, u64, i32, usize)> {
@@ -43,9 +84,10 @@ fn audio_layout(params: &crate::ticket::AudioTicketParams) -> Result<(i32, u64, 
 	// anchoring keeps the total exact and matches the decode side
 	// (`FFmpegDecoder::retrieve_audio_to` fills `round(out·rate) -
 	// round(in·rate)` samples).
-	let total_frames = ((params.range.out().to_f64() * rate as f64).round()
-		- (params.range.in_().to_f64() * rate as f64).round())
-	.max(0.0) as usize;
+	let rate_u32 = rate as u32;
+	let range_start = round_sample(params.range.in_(), rate_u32);
+	let range_end = round_sample(params.range.out(), rate_u32);
+	let total_frames = range_end.saturating_sub(range_start).max(0) as usize;
 	Ok((rate, params.channel_layout, channels, total_frames))
 }
 
@@ -62,13 +104,14 @@ pub fn audio_samples_byte_len(params: &crate::ticket::AudioTicketParams) -> Resu
 
 /// Apply one clip's audio parameters to a decoded interleaved chunk.
 ///
-/// Order (audio-post Phase 1): per-frame gain, stereo balance pan
-/// (-3 dB at centre), linear fade-in/fade-out anchored at the clip's
-/// timeline in/out, then the clip's audio effect chain in source-first
-/// order. `first_time` is the absolute sequence time (seconds) of frame 0;
-/// `channels` is the output channel count. Pan affects the first two
-/// channels only (mono output is unpanned; extra channels only get the
-/// gain/fade/effects).
+/// Order (audio-post Phase 1): per-frame gain (static or keyframe-animated),
+/// stereo balance pan (unity at centre), linear fade-in/fade-out anchored at
+/// the clip's timeline in/out, then the clip's audio effect chain in
+/// source-first order. `first_sample` is the absolute sequence output sample
+/// index of frame 0 at `rate` Hz (every frame evaluates at
+/// `Rational::new(first_sample + frame, rate)`); `channels` is the output
+/// channel count. Base pan affects the first two channels only (mono output is
+/// unpanned; extra channels only get the gain/fade/effects).
 ///
 /// `sidechain` is the already-mixed sequence accumulator over the same
 /// frame window (the previous clips in montage order, interleaved exactly
@@ -79,17 +122,20 @@ pub(crate) fn process_clip_audio(
 	frames: usize,
 	channels: usize,
 	clip: &crate::ticket::MontageClip,
-	first_time: f64,
+	first_sample: i64,
 	rate: i32,
 	sidechain: Option<&[f32]>,
 ) {
 	let channels = channels.max(1);
-	let rate = rate.max(1) as f64;
-	let gain = if clip.gain.is_finite() {
-		clip.gain as f64
+	let rate_u32 = rate.max(1) as u32;
+	let rate_i64 = i64::from(rate_u32);
+	let rate_f64 = f64::from(rate_u32);
+	let static_gain = if clip.gain.is_finite() {
+		f64::from(clip.gain)
 	} else {
 		1.0
 	};
+	let animated_gain = !clip.gain_keyframes.is_empty();
 	let pan = if clip.pan.is_finite() {
 		clip.pan.clamp(-1.0, 1.0) as f64
 	} else {
@@ -124,28 +170,121 @@ pub(crate) fn process_clip_audio(
 	};
 
 	for frame in 0..frames {
-		let t = first_time + frame as f64 / rate;
-		let mut factor = gain;
-		if fade_in > 0.0 {
-			factor *= ((t - in_time) / fade_in).clamp(0.0, 1.0);
-		}
-		if fade_out > 0.0 {
-			factor *= ((out_time - t) / fade_out).clamp(0.0, 1.0);
+		let sample_index = first_sample.saturating_add(frame as i64);
+		let mut factor = if animated_gain {
+			let time = Rational::new(sample_index, rate_i64);
+			let raw =
+				crate::audio::audio_envelope_at(Some(&clip.gain_keyframes), static_gain, time);
+			if raw.is_finite() { raw } else { static_gain }.clamp(0.0, 4.0)
+		} else {
+			static_gain
+		};
+		if fade_in > 0.0 || fade_out > 0.0 {
+			let t = sample_index as f64 / rate_f64;
+			if fade_in > 0.0 {
+				factor *= ((t - in_time) / fade_in).clamp(0.0, 1.0);
+			}
+			if fade_out > 0.0 {
+				factor *= ((out_time - t) / fade_out).clamp(0.0, 1.0);
+			}
 		}
 		let base = frame * channels;
 		if channels >= 2 {
-			buf[base] *= (factor * left_pan) as f32;
-			buf[base + 1] *= (factor * right_pan) as f32;
+			buf[base] = finite_f32_sample(f64::from(sanitize_f32(buf[base])) * (factor * left_pan));
+			buf[base + 1] =
+				finite_f32_sample(f64::from(sanitize_f32(buf[base + 1])) * (factor * right_pan));
 			for channel in 2..channels {
-				buf[base + channel] *= factor as f32;
+				buf[base + channel] =
+					finite_f32_sample(f64::from(sanitize_f32(buf[base + channel])) * factor);
 			}
 		} else {
-			buf[base] *= factor as f32;
+			buf[base] = finite_f32_sample(f64::from(sanitize_f32(buf[base])) * factor);
 		}
 	}
 
 	for effect in &clip.audio_effects {
-		apply_audio_effect(buf, frames, channels, effect, rate, sidechain);
+		if !effect.enabled {
+			continue;
+		}
+		if effect.type_id == quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID {
+			if let Some(track) = effect
+				.keyframe_track(quercus_node::block::AUDIO_VOLUME_INPUT)
+				.filter(|track| !track.is_empty())
+			{
+				apply_animated_volume(buf, frames, channels, effect, track, first_sample, rate_u32);
+				continue;
+			}
+		} else if effect.type_id == quercus_node::block::AUDIO_EFFECT_PAN_TYPE_ID {
+			if let Some(track) = effect
+				.keyframe_track(quercus_node::block::AUDIO_PAN_INPUT)
+				.filter(|track| !track.is_empty())
+			{
+				apply_animated_pan(buf, frames, channels, effect, track, first_sample, rate_u32);
+				continue;
+			}
+		}
+		apply_audio_effect(buf, frames, channels, effect, rate_f64, sidechain);
+	}
+}
+
+/// Evaluate a keyframe-animated Volume audio effect per output sample frame.
+///
+/// Mirrors `quercus_node::nodes::volume::VolumeNode::process_samples`: every
+/// channel of a frame is scaled by the frame's evaluated `volume_in` factor
+/// (clamped to `>= 0.0`, with the static explicit `volume_in` parameter or
+/// `1.0` as fallback for missing/non-finite samples).
+fn apply_animated_volume(
+	buf: &mut [f32],
+	frames: usize,
+	channels: usize,
+	effect: &crate::ticket::MontageAudioEffect,
+	track: &quercus_node::keyframe::KeyframeTrack,
+	first_sample: i64,
+	rate: u32,
+) {
+	let fallback = effect_param(effect, quercus_node::block::AUDIO_VOLUME_INPUT, 1.0);
+	let rate_i64 = i64::from(rate);
+	for frame in 0..frames {
+		let time = Rational::new(first_sample.saturating_add(frame as i64), rate_i64);
+		let raw = crate::audio::audio_envelope_at(Some(track), fallback, time);
+		let volume = if raw.is_finite() { raw } else { fallback }.max(0.0);
+		let base = frame * channels;
+		for channel in 0..channels {
+			buf[base + channel] =
+				finite_f32_sample(f64::from(sanitize_f32(buf[base + channel])) * volume);
+		}
+	}
+}
+
+/// Evaluate a keyframe-animated Pan audio effect per output sample frame.
+///
+/// Mirrors `quercus_node::nodes::pan::PanNode::process_samples`: positive pan
+/// attenuates channel 0 by `1.0 - p`, negative pan attenuates channel 1 (when
+/// present) by `1.0 - |p|`, and extra channels pass through unchanged. Values
+/// are clamped to `-1.0..=1.0`, falling back to the static explicit
+/// `panning_in` parameter or `0.0` when non-finite.
+fn apply_animated_pan(
+	buf: &mut [f32],
+	frames: usize,
+	channels: usize,
+	effect: &crate::ticket::MontageAudioEffect,
+	track: &quercus_node::keyframe::KeyframeTrack,
+	first_sample: i64,
+	rate: u32,
+) {
+	let fallback = effect_param(effect, quercus_node::block::AUDIO_PAN_INPUT, 0.0);
+	let rate_i64 = i64::from(rate);
+	for frame in 0..frames {
+		let time = Rational::new(first_sample.saturating_add(frame as i64), rate_i64);
+		let raw = crate::audio::audio_envelope_at(Some(track), fallback, time);
+		let pan = if raw.is_finite() { raw } else { fallback }.clamp(-1.0, 1.0);
+		let base = frame * channels;
+		if pan > 0.0 {
+			buf[base] = finite_f32_sample(f64::from(sanitize_f32(buf[base])) * (1.0 - pan));
+		} else if pan < 0.0 && channels >= 2 {
+			buf[base + 1] =
+				finite_f32_sample(f64::from(sanitize_f32(buf[base + 1])) * (1.0 - pan.abs()));
+		}
 	}
 }
 
@@ -411,7 +550,11 @@ pub(crate) fn apply_audio_effect(
 	};
 	for channel in 0..channels {
 		for frame in 0..frames {
-			input.set_sample_value(channel, frame, buf[frame * channels + channel] as f64);
+			input.set_sample_value(
+				channel,
+				frame,
+				f64::from(sanitize_f32(buf[frame * channels + channel])),
+			);
 		}
 	}
 	let mut output = input.clone();
@@ -425,6 +568,7 @@ pub(crate) fn apply_audio_effect(
 	behavior.process_samples(&core, &inputs, range, &mut output);
 	for channel in 0..channels {
 		for frame in 0..frames {
+			// Static node overflow must not produce a full-scale output spike.
 			let sample = output.sample_value(channel, frame) as f32;
 			buf[frame * channels + channel] = if sample.is_finite() { sample } else { 0.0 };
 		}
@@ -447,18 +591,26 @@ fn mix_clip_into(
 	dest: &mut [f32],
 	sidechain: Option<&[f32]>,
 ) -> Result<bool> {
+	let rate_u32 = rate.max(1) as u32;
+	let range_start = round_sample(params.range.in_(), rate_u32);
 	// Overlap of the clip with the requested range.
 	let in_time = params.range.in_().max(clip.in_time);
 	let out_time = params.range.out().min(clip.out_time);
 	if out_time <= in_time {
 		return Ok(false);
 	}
-	// Round to the absolute sample grid like the decode side (which
-	// anchors at `round(media_start·rate)`): truncation would shift a
-	// clip's mix by up to one sample per chunk.
-	let start_frame = ((in_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
-	let end_frame = ((out_time - params.range.in_()).to_f64() * rate as f64).round() as usize;
-	if start_frame >= total_frames {
+	// Anchor every overlap to the absolute output sample grid matching
+	// `audio_layout` and the decode side (`round(time * rate)`), so
+	// adjacent chunks at fractional frame boundaries stitch with zero
+	// drift and evaluate keyframes at exact integer sample positions.
+	let clip_start = round_sample(in_time, rate_u32);
+	let clip_end = round_sample(out_time, rate_u32);
+	if clip_end <= clip_start {
+		return Ok(false);
+	}
+	let start_frame = clip_start.saturating_sub(range_start).max(0) as usize;
+	let end_frame = clip_end.saturating_sub(range_start).max(0) as usize;
+	if start_frame >= total_frames || end_frame <= start_frame {
 		return Ok(false);
 	}
 	let frames = (end_frame - start_frame).min(total_frames - start_frame);
@@ -466,47 +618,75 @@ fn mix_clip_into(
 		return Ok(false);
 	}
 
-	// Media time of the overlap start; the media-out is
-	// media_start + (overlap duration).
-	let media_start = clip.media_in + (in_time - clip.in_time);
-	let media_end = media_start + (out_time - in_time);
-	let mut buf = vec![0.0f32; frames * channels];
+	// Anchor source media sample positions to the exact same integer sample
+	// grid as the output window (`round_sample(media_in, rate) + first_sample
+	// - round_sample(clip.in_time, rate)`), so full renders and arbitrary
+	// fractional-boundary chunk renders always read identical source samples
+	// with zero off-by-one skips or resampler resets.
+	let first_sample = clip_start.max(range_start);
+	let clip_origin_sample = round_sample(clip.in_time, rate_u32);
+	let media_origin_sample = round_sample(clip.media_in, rate_u32);
+	let signed_media_start =
+		media_origin_sample.saturating_add(first_sample.saturating_sub(clip_origin_sample));
+	let frames_i64 = i64::try_from(frames).unwrap_or(i64::MAX);
+	let signed_media_end = signed_media_start.saturating_add(frames_i64);
+	if signed_media_end <= 0 {
+		// Entire overlap lies before source sample 0 (pure leading silence).
+		return Ok(false);
+	}
+	let leading_silence_frames = if signed_media_start < 0 {
+		usize::try_from(signed_media_start.saturating_neg())
+			.unwrap_or(frames)
+			.min(frames)
+	} else {
+		0
+	};
+	let decode_frames = frames - leading_silence_frames;
+	if decode_frames == 0 {
+		return Ok(false);
+	}
+	let decode_media_start = signed_media_start.max(0);
+	let rate_i64 = i64::from(rate_u32);
+	let decode_frames_i64 = i64::try_from(decode_frames).unwrap_or(i64::MAX);
+	let media_start = Rational::new(decode_media_start, rate_i64);
+	let media_end = Rational::new(
+		decode_media_start.saturating_add(decode_frames_i64),
+		rate_i64,
+	);
+	let channels_usize = channels;
+	let mut buf = vec![0.0f32; frames * channels_usize];
 	let decoder = open_decoder(&clip.filename, clip.stream_index)?;
 	let range = TimeRange::new(media_start, media_end);
+	let decode_slice = &mut buf[leading_silence_frames * channels_usize..];
 	let status = decoder
-		.retrieve_audio(&mut buf, &range, rate, params.channel_layout)
+		.retrieve_audio(decode_slice, &range, rate, params.channel_layout)
 		.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?;
 	let written = match status {
 		RetrieveAudioStatus::Success => frames,
 		_ => 0,
 	};
-	if written == 0 {
-		return Ok(false);
-	}
 	// Gain, stereo balance pan, clip fades and the audio effect chain
-	// all run through the shared per-clip processor. The first decoded
-	// frame sits at the rounded absolute sequence time. Ducking reads
-	// the accumulator over this clip's window: it holds exactly the
-	// clips already mixed (montage order), never future clips.
-	let first_time = params.range.in_().to_f64() + start_frame as f64 / rate as f64;
+	// all run through the shared per-clip processor anchored at the
+	// absolute sequence sample index `first_sample`. Ducking reads the
+	// accumulator over this clip's window: it holds exactly the clips
+	// already mixed (montage order), never future clips.
 	let start_sample = start_frame * channels;
 	let sample_count = written * channels;
-	let sc = match sidechain {
-		Some(sc) => &sc[start_sample..start_sample + sample_count],
-		None => &dest[start_sample..start_sample + sample_count],
-	};
+	let sidechain = &sidechain.unwrap_or(dest)[start_sample..start_sample + sample_count];
 	process_clip_audio(
 		&mut buf,
 		written,
 		channels,
 		clip,
-		first_time,
+		first_sample,
 		rate,
-		Some(sc),
+		Some(sidechain),
 	);
-	// Mix into the destination buffer.
+	// Mix into the accumulator.
 	for i in 0..sample_count {
-		dest[start_sample + i] += buf[i];
+		dest[start_sample + i] = finite_f32_sample(
+			f64::from(sanitize_f32(dest[start_sample + i])) + f64::from(sanitize_f32(buf[i])),
+		);
 	}
 	Ok(true)
 }
@@ -639,7 +819,9 @@ fn mix_audio_window(
 					);
 				}
 				for (dst, src) in acc.iter_mut().zip(track_buf.iter()) {
-					*dst += *src;
+					*dst = finite_f32_sample(
+						f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+					);
 				}
 			}
 		}
@@ -667,17 +849,11 @@ fn mix_audio_window(
 	// samples (NaN/Inf) are sanitized to 0.0 in both modes.
 	if !params.unclipped {
 		for sample in acc.iter_mut() {
-			*sample = if sample.is_finite() {
-				sample.clamp(-1.0, 1.0)
-			} else {
-				0.0
-			};
+			*sample = sanitize_f32(*sample).clamp(-1.0, 1.0);
 		}
 	} else {
 		for sample in acc.iter_mut() {
-			if !sample.is_finite() {
-				*sample = 0.0;
-			}
+			*sample = sanitize_f32(*sample);
 		}
 	}
 	Ok(())

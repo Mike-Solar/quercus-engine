@@ -9,7 +9,9 @@ use quercus_node::footage::FootageBehavior;
 use quercus_node::id::NodeId;
 use quercus_node::project::Project;
 use quercus_node::sequence::SequenceBehavior;
-use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
+#[cfg(test)]
+use quercus_node::track::TrackType;
+use quercus_node::track::{TrackBehavior, TrackListBehavior};
 use quercus_render::audio;
 use quercus_render::eval;
 use quercus_render::manager::RenderManager;
@@ -228,7 +230,7 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// node yields an empty vector). Only audio track lists are walked; when any
 /// audio track has `solo == true`, only unmuted soloed tracks contribute,
 /// otherwise all unmuted audio tracks contribute (`muted` always takes
-/// precedence over `solo`). Clips entirely outside `range` (no time overlap)
+/// precedence over `solo`). Clips outside the range and its DSP preroll
 /// and clips whose footage cannot be resolved are skipped. Each surviving clip
 /// carries its timeline in/out, media in point, gain/pan/fades and audio
 /// effects, with the preview media chosen by [`preview_media`].
@@ -252,83 +254,54 @@ fn audio_montage(
 	else {
 		return (Vec::new(), Vec::new());
 	};
-	let any_solo = quercus_node::track::any_audio_track_solo(&project.graph, &sequence.track_lists);
+	let (tracks, history) =
+		quercus_node::track::audible_tracks_with_history(&project.graph, &sequence.track_lists);
+	let decode_start = range.in_() - history;
 	let mut clips = Vec::new();
 	let mut track_buses = Vec::new();
-	for list_id in &sequence.track_lists {
-		let Some(list) = project
-			.graph
-			.get(*list_id)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<TrackListBehavior>())
-		else {
-			continue;
-		};
-		if list.kind != TrackType::Audio {
-			continue;
-		}
-		for track_id in &list.tracks {
-			let Some(track) = project
+	for track in tracks {
+		let clip_start = clips.len();
+		for block_id in &track.blocks {
+			let Some(clip) = project
 				.graph
-				.get(*track_id)
+				.get(*block_id)
 				.and_then(|entry| entry.behavior.as_any())
-				.and_then(|behavior| behavior.downcast_ref::<TrackBehavior>())
+				.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
 			else {
 				continue;
 			};
-			if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
+			let in_time = clip.core.in_();
+			let out_time = clip.core.out();
+			if out_time <= decode_start || in_time >= range.out() {
 				continue;
 			}
-			let clip_start = clips.len();
-			let decode_start = range.in_()
-				- quercus_node::block::track_preroll(
-					track
-						.audio_effects
-						.iter()
-						.filter(|e| e.enabled)
-						.map(|e| e.type_id.as_str()),
-				);
-			for block_id in &track.blocks {
-				let Some(clip) = project
-					.graph
-					.get(*block_id)
-					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
-				else {
-					continue;
-				};
-				let in_time = clip.core.in_();
-				let out_time = clip.core.out();
-				if out_time <= decode_start || in_time >= range.out() {
-					continue;
-				}
-				let Some(footage) = footage_of(project, *block_id) else {
-					continue;
-				};
-				let Some((filename, stream_index)) = preview_media(footage) else {
-					continue;
-				};
-				let audio = MontageAudio::from_block_core(&clip.core);
-				clips.push(MontageClip {
-					filename,
-					stream_index,
-					in_time,
-					out_time,
-					media_in: clip.core.media_in,
-					gain: audio.gain,
-					pan: audio.pan,
-					fade_in: audio.fade_in,
-					fade_out: audio.fade_out,
-					effects: Vec::new(),
-					audio_effects: audio.effects,
-				});
-			}
-			let clip_end = clips.len();
-			if let Some(bus) =
-				AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
-			{
-				track_buses.push(bus);
-			}
+			let Some(footage) = footage_of(project, *block_id) else {
+				continue;
+			};
+			let Some((filename, stream_index)) = preview_media(footage) else {
+				continue;
+			};
+			let audio = MontageAudio::from_block_core(&clip.core);
+			clips.push(MontageClip {
+				filename,
+				stream_index,
+				in_time,
+				out_time,
+				media_in: clip.core.media_in,
+				gain: audio.gain,
+				pan: audio.pan,
+				fade_in: audio.fade_in,
+				fade_out: audio.fade_out,
+				gain_keyframes: audio.gain_keyframes,
+				effects: Vec::new(),
+				audio_effects: audio.effects,
+			});
+		}
+		let clip_end = clips.len();
+		if let Some(bus) =
+			AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
+		{
+			track_buses.push(bus);
 		}
 	}
 	(clips, track_buses)
@@ -393,6 +366,7 @@ fn render_audio_with_clamp(
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						gain_keyframes: audio.gain_keyframes,
 						effects: Vec::new(),
 						audio_effects: audio.effects,
 					}],
@@ -570,6 +544,7 @@ pub(crate) fn render_clip_audio(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
 				audio_effects: audio.effects,
 			}],
@@ -769,6 +744,49 @@ mod tests {
 		assert!(names().is_empty());
 	}
 
+	#[test]
+	fn ducking_keeps_previous_track_as_detector_across_seek() {
+		let (project, seq, first, second) = setup_two_track_project();
+		let mut p = project.lock().unwrap();
+
+		let source = p
+			.graph
+			.get(first)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<TrackBehavior>()
+			.unwrap()
+			.blocks[0];
+		let clip = p
+			.graph
+			.get_mut(source)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<ClipBlockBehavior>()
+			.unwrap();
+		clip.core.range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 1));
+		let range = TimeRange::new(Rational::new(1, 1), Rational::new(2, 1));
+		assert_eq!(audio_montage(&p, seq, range).0.len(), 1);
+		p.graph
+			.get_mut(second)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.audio_effects
+			.push(quercus_node::block::ClipAudioEffect::new(
+				quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID,
+			));
+		let (clips, buses) = audio_montage(&p, seq, range);
+		assert_eq!(clips.len(), 2);
+		assert_eq!(buses[0].clip_start, 1);
+	}
 	#[test]
 	fn audio_montage_collects_track_buses_and_omits_inactive_tracks() {
 		use quercus_node::block::{
