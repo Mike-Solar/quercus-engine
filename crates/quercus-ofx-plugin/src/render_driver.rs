@@ -444,7 +444,7 @@ pub(crate) fn frames_needed_for_job(
 			.find(|(name, t)| name == &clip.name && usable(t))
 			.map(|(_, t)| t);
 		clip.apply_metadata(metadata, input, time, rate);
-		prepare_aspect(clip, input, project);
+		prepare_aspect(clip, input, project, metadata);
 		fields::set_order(clip, input.map_or(0, fields::order));
 		if clip.name != "Output" {
 			clip.props.set_one(
@@ -479,6 +479,7 @@ fn prepare_aspect(
 	clip: &crate::clip::ClipInstance,
 	texture: Option<&Texture>,
 	project: quercus_render::eval::ProjectMetadata,
+	metadata: &quercus_render::eval::ClipMetadata,
 ) {
 	let par = match texture {
 		Some(Texture::Cpu(frame))
@@ -492,7 +493,13 @@ fn prepare_aspect(
 	};
 	clip.props.set_one(
 		"OfxImagePropPixelAspectRatio",
-		crate::property::Value::Double(par),
+		crate::property::Value::Double(
+			metadata
+				.mask_aspects
+				.get(&clip.name)
+				.copied()
+				.unwrap_or(par),
+		),
 	);
 }
 
@@ -505,14 +512,14 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
 	for clip in &inst.clips {
-		let input = pick_input(&clip.name, job).filter(usable);
+		let input = clip_input(clip, job).filter(usable);
 		let texture = if clip.name == "Output" {
 			Some(&job.dst)
 		} else {
 			input.as_ref()
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
-		prepare_aspect(clip, texture, job.project);
+		prepare_aspect(clip, texture, job.project, &job.metadata);
 		fields::set_order(
 			clip,
 			if clip.name == "Output" {
@@ -708,7 +715,7 @@ fn render_pixels_locked(
 		if clip.name == "Output" {
 			continue;
 		}
-		let current = pick_input(&clip.name, job).filter(|tex| usable(tex));
+		let current = clip_input(clip, job).filter(|tex| usable(tex));
 		let mut frames = Vec::new();
 		if let Some(texture) = current {
 			frames.push((job.time, texture));
@@ -917,7 +924,7 @@ fn render_pixels_locked(
 		}
 		clip.effect_tiles
 			.store(tile_enabled, std::sync::atomic::Ordering::Relaxed);
-		if let Some(input) = pick_input(&clip.name, job).filter(usable) {
+		if let Some(input) = clip_input(clip, job).filter(usable) {
 			if !(input.size().0 as f64 * clip.pixel_aspect()).is_finite() {
 				return Err(Error::Invalid);
 			}
@@ -1506,7 +1513,7 @@ fn try_render_gl_zerocopy(
 		if clip.name == "Output" {
 			continue;
 		}
-		let Some(tex) = pick_input(&clip.name, job) else {
+		let Some(tex) = clip_input(clip, job) else {
 			continue;
 		};
 		if !usable(&tex) {
@@ -1758,6 +1765,18 @@ fn instance_supports_cpu(inst: &Instance) -> bool {
 /// dummy; frame/Renderer are guaranteed by quercusrender).
 fn usable(tex: &Texture) -> bool {
 	!tex.is_dummy()
+}
+
+/// Optional masks only receive an explicitly connected named input.
+fn clip_input(clip: &crate::clip::ClipInstance, job: &RenderJob) -> Option<Texture> {
+	if clip.optional_mask() {
+		return job
+			.inputs
+			.iter()
+			.find(|(name, _)| name == &clip.name)
+			.map(|(_, t)| t.clone());
+	}
+	pick_input(&clip.name, job)
 }
 
 /// Pick a texture for an input clip using the priority order of C++

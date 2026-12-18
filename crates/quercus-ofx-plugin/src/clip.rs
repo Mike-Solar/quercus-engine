@@ -144,6 +144,14 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 impl ClipInstance {
+	pub(crate) fn optional_mask(&self) -> bool {
+		[
+			crate::descriptor::CLIP_OPTIONAL,
+			crate::descriptor::CLIP_IS_MASK,
+		]
+		.iter()
+		.all(|key| matches!(self.props.get(key, 0), Some(Value::Int(1))))
+	}
 	/// Instantiate from a descriptor (called by the createInstance path; public:
 	/// both the host and tests need to construct clip instances). The instance props
 	/// are a deep copy of the descriptor props (HS: ClipBase's instance constructor,

@@ -637,6 +637,45 @@ pub fn connect_command(
 		if !input.is_connectable() {
 			return Err(format!("connect: input \"{input_id}\" is not connectable"));
 		}
+		if input.properties.iter().any(|(name, _)| name == "ofx_mask") {
+			if from == to
+				|| !footage_behavior(&g.graph, from)
+					.is_some_and(|f| !f.filename.is_empty() && f.streams.iter().any(|s| s.is_video))
+			{
+				return Err("An OFX mask needs a video or still image from the project bin".into());
+			}
+			let previous = g.graph.connected_output(to, input_id, -1);
+			if previous == Some(from) {
+				return Err("Mask already connected".into());
+			}
+			// Validate the actual graph, including cycle detection, before pushing
+			// one reversible replacement. No observer can see the temporary edge.
+			let mut seen = std::collections::HashSet::new();
+			let mut stack = vec![to];
+			while let Some(id) = stack.pop() {
+				if id == from {
+					return Err("Mask would create a graph cycle".into());
+				}
+				if seen.insert(id) {
+					stack.extend(g.graph.output_connections(id).into_iter().map(|e| e.0));
+				}
+			}
+			let apply = |source: Option<NodeId>| {
+				let p = p.clone();
+				let name = input_id.to_string();
+				move || {
+					let mut g = lock(&p);
+					g.graph.disconnect_input(to, &name, -1);
+					if let Some(id) = source {
+						let _ = g.graph.connect(id, to, &name, -1);
+					}
+				}
+			};
+			return Ok(quercus_undo::undocommand::UndoCommand::from_closures(
+				apply(Some(from)),
+				apply(previous),
+			));
+		}
 		if g.graph.connected_output(to, input_id, -1).is_some() {
 			return Err(format!(
 				"connect: input \"{input_id}\" is already connected"

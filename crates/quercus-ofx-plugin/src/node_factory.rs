@@ -1158,20 +1158,47 @@ fn build_core(inst: &Instance) -> NodeCore {
 		}
 		let mut input = Input::new(&clip.name, ValueType::Texture, NodeValue::None);
 		input.display_name = clip_label_for_name(&clip.name, Some(&clip.props));
+		if clip.optional_mask() {
+			input.flags |= input_flags::NOT_KEYFRAMABLE;
+			input
+				.properties
+				.push(("ofx_mask".into(), NodeValue::Boolean(true)));
+		}
 		core.add_input(input);
 		has_texture_input = true;
 	}
 
 	// effect_input selection (plugin.cpp:503-514).
-	if core.has_input(SOURCE_CLIP) {
-		core.effect_input = SOURCE_CLIP.to_string();
-	} else if core.has_input(TEXTURE_INPUT) {
-		core.effect_input = TEXTURE_INPUT.to_string();
+	let primary = |name: &str| {
+		core.get_input(name).is_some_and(|i| {
+			i.value_type == ValueType::Texture && !i.properties.iter().any(|(k, _)| k == "ofx_mask")
+		})
+	};
+	if primary(SOURCE_CLIP) {
+		core.effect_input = SOURCE_CLIP.into();
+	} else if primary(TEXTURE_INPUT) {
+		core.effect_input = TEXTURE_INPUT.into();
 	} else if has_texture_input {
-		let mut input = Input::new(TEXTURE_INPUT, ValueType::Texture, NodeValue::None);
-		input.display_name = "Texture".to_string();
-		core.add_input(input);
-		core.effect_input = TEXTURE_INPUT.to_string();
+		// General effects may name the optional mask Source or tex_in.
+		// Reserve their actual image input for the chain in that case.
+		let collision = core.has_input(SOURCE_CLIP) || core.has_input(TEXTURE_INPUT);
+		if let Some(clip) = inst.clips.iter().find(|c| {
+			collision
+				&& c.name != "Output"
+				&& !c.optional_mask()
+				&& prop_int(&c.props, crate::descriptor::CLIP_OPTIONAL, 0) == 0
+		}) {
+			core.effect_input = clip.name.clone();
+		} else {
+			let mut name = TEXTURE_INPUT.to_string();
+			while core.has_input(&name) {
+				name.push('_');
+			}
+			let mut input = Input::new(&name, ValueType::Texture, NodeValue::None);
+			input.display_name = "Texture".into();
+			core.add_input(input);
+			core.effect_input = name;
+		}
 	}
 
 	core

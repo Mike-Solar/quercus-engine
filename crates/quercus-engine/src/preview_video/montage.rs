@@ -266,7 +266,7 @@ pub(crate) fn video_montage_with_adjustments(
 	(clips, adjustments)
 }
 
-fn has_temporal_effect(project: &Project, block: NodeId) -> bool {
+fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 	use quercus_node::nodes::plugin::PluginNode;
 	use quercus_ofx_plugin::node_factory;
 
@@ -283,8 +283,14 @@ fn has_temporal_effect(project: &Project, block: NodeId) -> bool {
 			};
 			// Worker-only instances may have no descriptor in this process.
 			effect::is_enabled(&project.graph, id)
-				&& node_factory::instance_from_id(plugin.instance_handle().0)
+				&& (node_factory::instance_from_id(plugin.instance_handle().0)
 					.is_none_or(|instance| instance.value.uses_temporal_access())
+					|| project.graph.get(id).is_some_and(|entry| {
+						entry.core.inputs.iter().any(|input| {
+							input.properties.iter().any(|(key, _)| key == "ofx_mask")
+								&& project.graph.is_input_connected(id, &input.id, -1)
+						})
+					}))
 		})
 }
 
@@ -309,7 +315,7 @@ pub(super) fn temporal_angle(project: &Project, track: NodeId, time: Rational) -
 					clip.core.enabled
 						&& time >= clip.core.in_()
 						&& time < clip.core.out()
-						&& has_temporal_effect(project, *block)
+						&& needs_effect_graph(project, *block)
 				})
 		})
 }
@@ -363,7 +369,7 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 					if adjustment.core.enabled
 						&& time >= adjustment.core.in_()
 						&& time < adjustment.core.out()
-						&& has_temporal_effect(project, *block_id)
+						&& needs_effect_graph(project, *block_id)
 					{
 						return true;
 					}
@@ -380,7 +386,7 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				if !clip.core.enabled || time < clip.core.in_() || time >= clip.core.out() {
 					continue;
 				}
-				if has_temporal_effect(project, *block_id) {
+				if needs_effect_graph(project, *block_id) {
 					return true;
 				}
 				let has_texture_source = project

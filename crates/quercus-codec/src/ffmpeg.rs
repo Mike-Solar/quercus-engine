@@ -2915,7 +2915,17 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 					}
 					_ => Interlacing::None,
 				};
-				vp.set_pixel_aspect_ratio(1, 1);
+				// SAFETY: stream and raw are borrowed from the live input above.
+				let mut sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
+				if sar.num <= 0 || sar.den <= 0 {
+					// SAFETY: codec parameters remain valid throughout this iteration.
+					sar = unsafe { (*raw).sample_aspect_ratio };
+				}
+				if sar.num > 0 && sar.den > 0 {
+					vp.set_pixel_aspect_ratio(sar.num, sar.den);
+				} else {
+					vp.set_pixel_aspect_ratio(1, 1);
+				}
 				vp.set_frame_rate(frame_rate.0, frame_rate.1);
 				vp.start_time = stream.start_time();
 				vp.set_time_base(tb.0, tb.1);

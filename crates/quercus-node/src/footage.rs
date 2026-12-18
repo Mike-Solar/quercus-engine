@@ -498,6 +498,7 @@ impl NodeBehavior for FootageBehavior {
 					writer.attribute("width", &v.width.to_string());
 					writer.attribute("height", &v.height.to_string());
 					writer.attribute("framerate", &v.frame_rate.to_display_string());
+					writer.attribute("pixelaspect", &v.pixel_aspect_ratio.to_display_string());
 					writer.attribute("pixelformat", &v.pixel_format.to_string());
 					writer.attribute("channels", &v.channels.to_string());
 					writer.attribute("interlaced", if v.interlaced { "1" } else { "0" });
@@ -643,6 +644,15 @@ impl NodeBehavior for FootageBehavior {
 												.unwrap_or_else(|| {
 													quercus_core::Rational::new(0, 1)
 												}),
+											pixel_aspect_ratio: reader
+												.attribute("pixelaspect")
+												.map(|v| quercus_core::Rational::from_string(&v))
+												.filter(|v| {
+													v.numerator() > 0 && v.denominator() > 0
+												})
+												.unwrap_or_else(|| {
+													quercus_core::Rational::new(1, 1)
+												}),
 											pixel_format: reader
 												.attribute("pixelformat")
 												.and_then(|v| v.parse().ok())
@@ -742,6 +752,10 @@ fn streams_from_description(
 				height: vp.height,
 				frame_rate: quercus_core::Rational::new(num as i64, den as i64),
 				pixel_format: vp.format.code(),
+				pixel_aspect_ratio: quercus_core::Rational::new(
+					vp.pixel_aspect_ratio.0 as i64,
+					vp.pixel_aspect_ratio.1 as i64,
+				),
 				channels: vp.channel_count,
 				interlaced: false,
 				..Default::default()

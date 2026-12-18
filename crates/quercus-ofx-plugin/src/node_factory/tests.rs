@@ -1172,6 +1172,33 @@ fn build_core_selects_effect_input_from_clips() {
 	assert!(core.get_input("Mask").is_some());
 }
 
+#[test]
+fn optional_mask_names_never_replace_the_primary_edge() {
+	for name in [SOURCE_CLIP, TEXTURE_INPUT] {
+		let mask = clip(name);
+		for property in [
+			crate::descriptor::CLIP_OPTIONAL,
+			crate::descriptor::CLIP_IS_MASK,
+		] {
+			mask.props.set_one(property, PropValue::Int(1));
+		}
+		let inst = fake_instance(
+			"test.mask.collision",
+			ok_entry,
+			param_set(vec![]),
+			vec![mask, clip("Picture"), clip("Output")],
+		);
+		let core = build_core(&inst);
+		assert_eq!(core.effect_input, "Picture");
+		assert!(core
+			.get_input(name)
+			.unwrap()
+			.properties
+			.iter()
+			.any(|(k, _)| k == "ofx_mask"));
+	}
+}
+
 /// Color input properties (semantic/min/max/tooltip) and the combo option
 /// table (enum fallback, ChoiceOrder sorting, StrCombo value table).
 #[test]

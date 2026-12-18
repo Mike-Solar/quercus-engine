@@ -126,8 +126,8 @@ impl RenderEvalHooks {
 	/// the job's effect input, else the first clip texture, else a dummy
 	/// 1×1); `spec` must be a [`JobSpec::Plugin`] — any other variant
 	/// returns `Error::Invalid`. The job's `size` comes from `src`.
-	/// Only a non-plugin spec is an `Err`; plugin render failures are
-	/// logged and reported as [`purple_frame`] so the graph continues.
+	/// Missing connected masks and non-plugin specs are errors. Other failures
+	/// supply a diagnostic texture and are tracked by the frame evaluator.
 	pub(crate) fn process_plugin_job(&mut self, src: Texture, spec: &JobSpec) -> Result<Texture> {
 		let JobSpec::Plugin {
 			instance,
@@ -136,7 +136,7 @@ impl RenderEvalHooks {
 			effect_input_id,
 			inputs,
 			temporal_inputs: _,
-			metadata: _,
+			metadata,
 			values,
 			animations: _,
 			project: _,
@@ -144,6 +144,17 @@ impl RenderEvalHooks {
 		else {
 			return Err(Error::Invalid);
 		};
+		if !metadata.mask_aspects.is_empty() {
+			if let Some(missing) = metadata
+				.mask_aspects
+				.keys()
+				.find(|name| !inputs.iter().any(|(key, t)| key == *name && !t.is_dummy()))
+			{
+				let reason = format!("Missing frame for connected mask {missing}");
+				plugin_failure(type_id, &reason);
+				return Err(Error::Failed(reason));
+			}
+		}
 		note_context(type_id);
 		let size = src.size();
 		if let Some(host) = crate::ofxhost::client() {
@@ -585,6 +596,7 @@ impl RenderEvalHooks {
 			self.clip_interval,
 			context.as_ref().map(|(g, n, _)| (*g, *n)),
 		);
+		note_masks(&metadata);
 		let mut spec = JobSpec::Plugin {
 			instance: payload.instance.0,
 			type_id: payload.type_id.clone(),

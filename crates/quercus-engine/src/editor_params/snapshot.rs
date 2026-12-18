@@ -80,10 +80,12 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 		.inputs
 		.iter()
 		.filter(|input| {
-			!matches!(
-				input.value_type,
-				ValueType::Texture | ValueType::Samples | ValueType::Matrix
-			) && input.flags & input::flags::HIDDEN == 0
+			(input.properties.iter().any(|(name, _)| name == "ofx_mask")
+				|| !matches!(
+					input.value_type,
+					ValueType::Texture | ValueType::Samples | ValueType::Matrix
+				))
+				&& input.flags & input::flags::HIDDEN == 0
 				&& input.id != ENABLED_INPUT
 		})
 		.map(|input| {
@@ -101,6 +103,17 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 					value: self::value(value.value_type(), value),
 				})
 				.collect();
+			if input.value_type == ValueType::Texture {
+				if let Some(source) = guard.graph.connected_output(node, &input.id, -1) {
+					properties.push(ParamProperty {
+						key: "ofx_mask_source".into(),
+						value: ParamValue {
+							text: Some(source.identity().to_string()),
+							pod: None,
+						},
+					});
+				}
+			}
 			if input.value_type == ValueType::Combo
 				&& !properties
 					.iter()

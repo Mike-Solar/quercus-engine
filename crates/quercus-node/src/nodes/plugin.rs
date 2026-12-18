@@ -253,6 +253,17 @@ impl NodeBehavior for PluginNode {
 		time: Rational,
 		table: &mut NodeValueTable,
 	) {
+		// A disabled multi-input effect forwards only the primary texture.
+		// Its mask must not be rendered as the picture or dispatched as a job.
+		if matches!(
+			core.standard_value(crate::node::ENABLED_INPUT, -1),
+			NodeValue::Boolean(false)
+		) {
+			if let Some(texture @ NodeValue::Texture(_)) = inputs.get(&core.effect_input) {
+				table.push(crate::value::ValueType::Texture, texture.clone(), None);
+			}
+			return;
+		}
 		// Re-push every non-texture, non-none input value, tagged with
 		// its input id.
 		for (id, v) in inputs.iter() {

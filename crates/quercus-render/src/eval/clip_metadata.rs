@@ -49,6 +49,9 @@ pub struct ClipMetadata {
 	pub interval: Option<[f64; 2]>,
 	/// Original media by input name.
 	pub sources: BTreeMap<String, SourceMetadata>,
+	/// Connected optional masks and their native pixel aspect ratios. A
+	/// connected input with no decoded frame must never become disconnected.
+	pub mask_aspects: BTreeMap<String, f64>,
 }
 
 impl ClipMetadata {
@@ -59,6 +62,21 @@ impl ClipMetadata {
 		};
 		if let Some((graph, node)) = context {
 			for (source, input, _) in graph.input_connections(node) {
+				if graph
+					.get(node)
+					.and_then(|e| e.core.get_input(&input))
+					.is_some_and(|i| i.properties.iter().any(|(name, _)| name == "ofx_mask"))
+				{
+					let par = graph
+						.get(source)
+						.and_then(|e| e.behavior.as_any())
+						.and_then(|a| a.downcast_ref::<FootageBehavior>())
+						.and_then(|f| f.streams.iter().find_map(|s| s.video))
+						.map(|v| v.pixel_aspect_ratio.to_f64())
+						.filter(|v| v.is_finite() && *v > 0.)
+						.unwrap_or(1.);
+					job.mask_aspects.insert(input.clone(), par);
+				}
 				if let Some(media) = source_metadata(graph, source) {
 					job.sources.insert(input, media);
 				}

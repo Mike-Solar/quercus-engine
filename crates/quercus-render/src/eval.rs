@@ -95,7 +95,20 @@ mod job_hooks;
 struct FrameDiagnostics {
 	ordered: bool,
 	retimer: bool,
+	masked: bool,
 	first_error: Option<String>,
+}
+
+// Mark strict frame handling before planning any temporal samples, since
+// a failed request can return a diagnostic texture before dispatch.
+fn note_masks(metadata: &ClipMetadata) {
+	if !metadata.mask_aspects.is_empty() {
+		PLUGIN_FAILURE.with_borrow_mut(|slot| {
+			if let Some(frame) = slot {
+				frame.masked = true;
+			}
+		});
+	}
 }
 
 fn note_context(type_id: &str) {
@@ -138,18 +151,22 @@ fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Resu
 	PLUGIN_FAILURE.set(Some(FrameDiagnostics {
 		ordered,
 		retimer: false,
+		masked: false,
 		first_error: None,
 	}));
 	let result = render();
 	if let Some(FrameDiagnostics {
 		ordered,
 		retimer,
+		masked,
 		first_error: Some(message),
 	}) = PLUGIN_FAILURE.take()
 	{
-		if ordered || retimer {
+		if ordered || retimer || masked {
 			let detail = if message.starts_with("ofx:retimer:") {
 				"OFX Retimer failed. Check SourceTime and source frame availability and geometry"
+			} else if masked {
+				"OFX mask render failed. Check the connected media and input format"
 			} else if retimer {
 				"OFX plug-in failed while rendering a frame containing a Retimer"
 			} else {
@@ -3806,6 +3823,7 @@ fn apply_effect_with_source(
 		return tex;
 	}
 
+	note_masks(&effect.metadata);
 	// Everything else: an OFX plugin effect. The montage carries the
 	// plugin identifier; the rendering process resolves it to a live
 	// instance through the quercusplugin-installed factory (lazily created
