@@ -3018,6 +3018,7 @@ dependencies = [
  "quercus-codec",
  "quercus-core",
  "quercus-node",
+ "quercus-ofx-plugin",
  "quercus-otio",
  "quercus-render",
  "quercus-undo",

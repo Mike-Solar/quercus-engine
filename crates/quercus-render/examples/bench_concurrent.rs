@@ -38,6 +38,7 @@ fn params(media: &str, width: i32, height: i32, cpu_effect: bool) -> VideoTicket
 			effects: if cpu_effect {
 				vec![MontageEffect {
 					metadata: Default::default(),
+					project: Default::default(),
 					type_id: "example.CpuOnlyEffect".into(),
 					enabled: true,
 					effect_input_id: None,

@@ -158,6 +158,35 @@ static void record_button_instance_changed(void)
     fclose(f);
 }
 
+static void record_parameter_instance_changed(const char *name, OfxPropertySetHandle inArgs)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_CHANGE_MARKER");
+    if (!marker)
+        return;
+    char *reason = NULL;
+    double time = 0.0;
+    g_propSuite->propGetString(inArgs, kOfxPropChangeReason, 0, &reason);
+    g_propSuite->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "instanceChanged name=%s reason=%s time=%g\n", name ? name : "",
+            reason ? reason : "", time);
+    fclose(f);
+}
+
+static void record_parameter_change_action(const char *action)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_CHANGE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", action);
+    fclose(f);
+}
+
 static OfxStatus propSetString(OfxPropertySetHandle h, const char *name, int index, const char *v)
 {
     return g_propSuite->propSetString(h, name, index, v);
@@ -1029,12 +1058,226 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
          * (other parameter changes stay silent). */
         char *name = NULL;
         g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
+        record_parameter_instance_changed(name, inArgs);
         if (name && strcmp(name, "button") == 0) {
             record_button_instance_changed();
         }
         return kOfxStatOK;
     }
+    if (strcmp(action, kOfxActionBeginInstanceChanged) == 0 ||
+        strcmp(action, kOfxActionEndInstanceChanged) == 0) {
+        /* A change bracket may cover multiple parameters. */
+        record_parameter_change_action(action);
+        return kOfxStatOK;
+    }
     return kOfxStatReplyDefault;
+}
+
+/* ---------- animation capability probe ----------
+ *
+ * A separate effect keeps the original descriptor stable while exercising
+ * every ordinary parameter family. Two push buttons trigger deterministic
+ * animation queries/writes and dynamic property writes. The trace is appended
+ * to QUERCUS_TEST_PLUGIN_ANIMATION_MARKER when that variable is set. */
+static void animation_record(const char *fmt, ...)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_ANIMATION_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fclose(f);
+}
+
+static OfxStatus actionDescribeAnimation(const void *handle)
+{
+    OfxStatus st = actionDescribe(handle, 0);
+    if (st != kOfxStatOK)
+        return st;
+
+    static const struct
+    {
+        const char *type;
+        const char *name;
+    } params[] = {
+        { kOfxParamTypeDouble, "probeDouble" },
+        { kOfxParamTypeDouble2D, "probeDouble2D" },
+        { kOfxParamTypeDouble3D, "probeDouble3D" },
+        { kOfxParamTypeInteger, "probeInteger" },
+        { kOfxParamTypeInteger2D, "probeInteger2D" },
+        { kOfxParamTypeInteger3D, "probeInteger3D" },
+        { kOfxParamTypeRGB, "probeRGB" },
+        { kOfxParamTypeRGBA, "probeRGBA" },
+        { kOfxParamTypeBoolean, "probeBool" },
+        { kOfxParamTypeChoice, "probeChoice" },
+        { kOfxParamTypeString, "probeString" },
+        { "OfxParamTypeParametric", "probeParametric" },
+        { kOfxParamTypeDouble, "probeStaticDouble" },
+        { kOfxParamTypePushButton, "animationProbe" },
+        { kOfxParamTypePushButton, "dynamicProbe" },
+    };
+    for (size_t i = 0; i < sizeof(params) / sizeof(params[0]); ++i) {
+        OfxPropertySetHandle props = NULL;
+        st = g_paramSuite->paramDefine((OfxParamSetHandle)handle, params[i].type,
+                                       params[i].name, &props);
+        if (st != kOfxStatOK)
+            return st;
+        if (strcmp(params[i].name, "probeStaticDouble") == 0)
+            g_propSuite->propSetInt(props, kOfxParamPropAnimates, 0, 0);
+        if (strcmp(params[i].name, "probeChoice") == 0) {
+            const char *options[] = { "Fast", "High" };
+            g_propSuite->propSetStringN(props, kOfxParamPropChoiceOption, 2, options);
+        }
+    }
+    return kOfxStatOK;
+}
+
+static OfxParamHandle animation_param(const void *handle, const char *name)
+{
+    OfxParamHandle param = NULL;
+    if (g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, name, &param, NULL) != kOfxStatOK)
+        return NULL;
+    return param;
+}
+
+static void animation_probe_values(const void *handle)
+{
+    static const struct
+    {
+        const char *name;
+        int kind; /* 0 = double/color, 1 = integer/bool/choice, 2 = string, 3 = parametric */
+    } params[] = {
+        { "probeDouble", 0 },     { "probeDouble2D", 0 },
+        { "probeDouble3D", 0 },   { "probeInteger", 1 },
+        { "probeInteger2D", 1 },  { "probeInteger3D", 1 },
+        { "probeRGB", 0 },        { "probeRGBA", 0 },
+        { "probeBool", 1 },       { "probeChoice", 1 },
+        { "probeString", 2 },     { "probeParametric", 3 },
+        { "probeStaticDouble", 0 },
+    };
+    for (size_t i = 0; i < sizeof(params) / sizeof(params[0]); ++i) {
+        OfxParamHandle param = animation_param(handle, params[i].name);
+        if (!param) {
+            animation_record("lookup %s failed\n", params[i].name);
+            continue;
+        }
+
+        unsigned int keys = 99;
+        OfxStatus st = g_paramSuite->paramGetNumKeys(param, &keys);
+        animation_record("keys %s status=%d count=%u\n", params[i].name, st, keys);
+        if (params[i].kind == 3)
+            continue;
+
+        if (params[i].kind == 2) {
+            char *value = NULL;
+            st = g_paramSuite->paramGetValueAtTime(param, 0.25, &value);
+            animation_record("value %s status=%d value=%s\n", params[i].name, st,
+                             value ? value : "");
+            st = g_paramSuite->paramSetValueAtTime(param, -0.5, "animated");
+            animation_record("set %s status=%d\n", params[i].name, st);
+            continue;
+        }
+
+        if (params[i].kind == 0) {
+            double value[4] = { -9.0, -9.0, -9.0, -9.0 };
+            st = g_paramSuite->paramGetValueAtTime(param, 0.25, &value[0], &value[1],
+                                                   &value[2], &value[3]);
+            animation_record("value %s status=%d value=%g\n", params[i].name, st, value[0]);
+            st = g_paramSuite->paramSetValueAtTime(param, -0.5, 1.0, 2.0, 3.0, 4.0);
+        } else {
+            int value[3] = { -9, -9, -9 };
+            st = g_paramSuite->paramGetValueAtTime(param, 0.25, &value[0], &value[1],
+                                                   &value[2]);
+            animation_record("value %s status=%d value=%d\n", params[i].name, st, value[0]);
+            st = g_paramSuite->paramSetValueAtTime(param, -0.5, 1, 2, 3);
+        }
+        animation_record("set %s status=%d\n", params[i].name, st);
+        keys = 99;
+        OfxStatus key_st = g_paramSuite->paramGetNumKeys(param, &keys);
+        animation_record("keys-after-set %s status=%d count=%u\n", params[i].name, key_st,
+                         keys);
+    }
+
+    OfxParamHandle scalar = animation_param(handle, "probeDouble");
+    double derivative = -9.0;
+    OfxStatus st = g_paramSuite->paramGetDerivative(scalar, 0.25, &derivative);
+    animation_record("derivative probeDouble status=%d value=%g\n", st, derivative);
+    double integral = -9.0;
+    st = g_paramSuite->paramGetIntegral(scalar, -1.0, 0.25, &integral);
+    animation_record("integral probeDouble status=%d value=%g\n", st, integral);
+
+    OfxParamHandle rgb = animation_param(handle, "probeRGB");
+    double rgb_derivative[3] = { -9.0, -9.0, -9.0 };
+    st = g_paramSuite->paramGetDerivative(rgb, 0.25, &rgb_derivative[0], &rgb_derivative[1],
+                                          &rgb_derivative[2]);
+    animation_record("derivative probeRGB status=%d value=%g\n", st, rgb_derivative[0]);
+    double rgb_integral[3] = { -9.0, -9.0, -9.0 };
+    st = g_paramSuite->paramGetIntegral(rgb, -1.0, 0.25, &rgb_integral[0], &rgb_integral[1],
+                                        &rgb_integral[2]);
+    animation_record("integral probeRGB status=%d value=%g\n", st, rgb_integral[0]);
+}
+
+static void animation_probe_dynamic_properties(const void *handle)
+{
+    OfxParamHandle scalar = animation_param(handle, "probeDouble");
+    OfxPropertySetHandle props = NULL;
+    OfxStatus st = g_paramSuite->paramGetPropertySet(scalar, &props);
+    animation_record("dynamic property-set status=%d\n", st);
+    if (st != kOfxStatOK)
+        return;
+
+    st = g_propSuite->propSetInt(props, kOfxParamPropSecret, 0, 1);
+    animation_record("dynamic Secret status=%d\n", st);
+    st = g_propSuite->propSetInt(props, kOfxParamPropEnabled, 0, 0);
+    animation_record("dynamic Enabled status=%d\n", st);
+    st = propSetString(props, kOfxPropLabel, 0, "Dynamic Gain");
+    animation_record("dynamic Label status=%d\n", st);
+    st = propSetString(props, kOfxParamPropHint, 0, "Dynamic hint");
+    animation_record("dynamic Hint status=%d\n", st);
+    st = g_propSuite->propSetDouble(props, kOfxParamPropMin, 0, -4.0);
+    animation_record("dynamic Min status=%d\n", st);
+    st = g_propSuite->propSetDouble(props, kOfxParamPropMax, 0, 4.0);
+    animation_record("dynamic Max status=%d\n", st);
+
+    OfxParamHandle choice = animation_param(handle, "probeChoice");
+    props = NULL;
+    st = g_paramSuite->paramGetPropertySet(choice, &props);
+    if (st == kOfxStatOK) {
+        const char *options[] = { "One", "Two", "Three" };
+        st = g_propSuite->propSetStringN(props, kOfxParamPropChoiceOption, 3, options);
+    }
+    animation_record("dynamic ChoiceOption status=%d\n", st);
+}
+
+static OfxStatus mainEntryAnimation(const char *action, const void *handle,
+                                    OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    animation_record("action %s\n", action);
+    if (strcmp(action, kOfxActionDescribe) == 0 ||
+        strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        return actionDescribeAnimation(handle);
+    }
+    if (strcmp(action, kOfxActionInstanceChanged) == 0) {
+        char *name = NULL;
+        char *reason = NULL;
+        double time = 0.0;
+        g_propSuite->propGetString(inArgs, kOfxPropName, 0, &name);
+        g_propSuite->propGetString(inArgs, kOfxPropChangeReason, 0, &reason);
+        propGetDouble(inArgs, kOfxPropTime, 0, &time);
+        animation_record("instanceChanged name=%s reason=%s time=%g\n",
+                         name ? name : "", reason ? reason : "", time);
+        if (name && strcmp(name, "animationProbe") == 0)
+            animation_probe_values(handle);
+        if (name && strcmp(name, "dynamicProbe") == 0)
+            animation_probe_dynamic_properties(handle);
+        return kOfxStatOK;
+    }
+    return mainEntry(action, handle, inArgs, outArgs);
 }
 
 /* GL variant entry: describe includes GL declarations; render goes through the
@@ -1414,6 +1657,191 @@ static OfxStatus mainEntryMask(const char *action, const void *handle,
     return mainEntry(action, handle, inArgs, outArgs);
 }
 
+/* ---------- project metadata / GetTimeDomain fixtures ---------- */
+
+static void metadata_record(const char *stage, const void *handle)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_METADATA_MARKER");
+    if (!marker)
+        return;
+    double size[2] = { 0, 0 }, offset[2] = { 0, 0 }, extent[2] = { 0, 0 };
+    double par = 0.0, fps = 0.0, duration = 0.0;
+    int interactive = 0;
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectSize, 2, size);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectOffset, 2, offset);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectExtent, 2, extent);
+    propGetDouble(handle, kOfxImageEffectPropProjectPixelAspectRatio, 0, &par);
+    propGetDouble(handle, kOfxImageEffectPropFrameRate, 0, &fps);
+    propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &duration);
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f,
+            "%s size=%g,%g offset=%g,%g extent=%g,%g par=%g fps=%g duration=%g interactive=%d\n",
+            stage, size[0], size[1], offset[0], offset[1], extent[0], extent[1], par, fps,
+            duration, interactive);
+    fclose(f);
+}
+
+static OfxStatus actionDescribeMetadata(const void *handle, int transition)
+{
+    const char *comps[] = { kOfxImageComponentRGBA };
+    const char *context = transition == 2 ? kOfxImageEffectContextGeneral : (transition ? kOfxImageEffectContextTransition : kOfxImageEffectContextGenerator);
+    propSetString(handle, kOfxPropLabel, 0, transition ? "Metadata Transition" : "Metadata Generator");
+    propSetStringN(handle, kOfxImageEffectPropSupportedContexts, 1, &context);
+    OfxPropertySetHandle source = NULL;
+    OfxStatus st = g_imageEffectSuite->clipDefine((OfxImageEffectHandle)handle, "Source", &source);
+    if (st != kOfxStatOK)
+        return st;
+    propSetStringN(source, kOfxImageEffectPropSupportedComponents, 1, comps);
+    g_propSuite->propSetInt(source, kOfxImageClipPropOptional, 0, 1);
+    OfxPropertySetHandle output = NULL;
+    st = g_imageEffectSuite->clipDefine((OfxImageEffectHandle)handle, "Output", &output);
+    if (st != kOfxStatOK)
+        return st;
+    propSetStringN(output, kOfxImageEffectPropSupportedComponents, 1, comps);
+    return kOfxStatOK;
+}
+
+static OfxStatus actionMetadataTimeDomain(const void *handle, OfxPropertySetHandle outArgs,
+                                          int transition)
+{
+    (void)handle;
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_METADATA_MARKER");
+    if (marker) {
+        FILE *f = fopen(marker, "a");
+        if (f) {
+            fprintf(f, "timeDomain\n");
+            fclose(f);
+        }
+    }
+    if (transition != 2)
+        return kOfxStatFailed;
+    int interactive = 0;
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    if (!interactive)
+        return kOfxStatReplyDefault;
+    const double range[2] = { 2.0, 6.0 };
+    propSetDoubleN(outArgs, kOfxImageEffectPropFrameRange, 2, range);
+    return kOfxStatOK;
+}
+
+static OfxStatus actionMetadataRender(const void *handle)
+{
+    metadata_record("render", handle);
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle clipProps = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetHandle(handle, "Output", &clip, &clipProps);
+    if (st != kOfxStatOK)
+        return st;
+    double time = 0.0;
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(clip, time, NULL, &image);
+    if (st != kOfxStatOK)
+        return st;
+    void *data = NULL;
+    int rowBytes = 0, bounds[4] = { 0, 0, 0, 0 };
+    propGetPointer(image, kOfxImagePropData, 0, &data);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &rowBytes);
+    propGetIntN(image, kOfxImagePropBounds, 4, bounds);
+    double size[2] = { 0, 0 }, par = 1.0, fps = 24.0, duration = 1.0, offset[2] = { 0, 0 };
+    int interactive = 0;
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectSize, 2, size);
+    propGetDouble(handle, kOfxImageEffectPropProjectPixelAspectRatio, 0, &par);
+    propGetDouble(handle, kOfxImageEffectPropFrameRate, 0, &fps);
+    propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &duration);
+    g_propSuite->propGetDoubleN(handle, kOfxImageEffectPropProjectOffset, 2, offset);
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    const float rgba[4] = {
+        (float)(size[0] / 3840.0),
+        (float)(size[1] / 2160.0),
+        (float)(fps / 25.0),
+        (float)(par / 1.5),
+    };
+    const float second[4] = {
+        (float)(duration / 8.0),
+        interactive ? 1.0f : 0.0f,
+        (float)(offset[0] / 10.0),
+        (float)(offset[1] / 20.0),
+    };
+    int w = bounds[2] - bounds[0], h = bounds[3] - bounds[1];
+    if (data && w > 0 && h > 0) {
+        for (int y = 0; y < h; y++) {
+            float *row = (float *)((char *)data + (size_t)y * (size_t)rowBytes);
+            for (int x = 0; x < w; x++) {
+                for (int c = 0; c < 4; c++)
+                    row[x * 4 + c] = rgba[c];
+            }
+            if (y == 0 && w > 1) {
+                for (int c = 0; c < 4; c++)
+                    row[4 + c] = second[c];
+            }
+        }
+    }
+    g_imageEffectSuite->clipReleaseImage(image);
+    return kOfxStatOK;
+}
+
+static OfxStatus mainEntryMetadata(const char *action, const void *handle,
+                                   OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs,
+                                   int transition)
+{
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        metadata_record("begin", handle);
+        return kOfxStatOK;
+    }
+    (void)inArgs;
+    if (strcmp(action, kOfxActionDescribe) == 0 ||
+        strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        return actionDescribeMetadata(handle, transition);
+    }
+    if (strcmp(action, kOfxActionCreateInstance) == 0) {
+        metadata_record("create", handle);
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionGetTimeDomain) == 0) {
+        return actionMetadataTimeDomain(handle, outArgs, transition);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0) {
+        metadata_record("preferences", handle);
+        return kOfxStatReplyDefault;
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+        double rod[4] = {0, 0, 0, 0};
+        propGetDouble(inArgs, kOfxPropTime, 0, &rod[2]);
+        propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &rod[3]);
+        propSetDoubleN(outArgs, kOfxImageEffectPropRegionOfDefinition, 4, rod);
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) {
+        return actionGetRoI((OfxImageEffectHandle)handle, inArgs, outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionRender) == 0) {
+        return actionMetadataRender(handle);
+    }
+    if (strcmp(action, kOfxActionLoad) == 0) {
+        return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
+        strcmp(action, kOfxActionUnload) == 0) {
+        return kOfxStatOK;
+    }
+    return kOfxStatReplyDefault;
+}
+
+static OfxStatus mainEntryMetadataGenerator(const char *action, const void *handle,
+                                            OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 0);
+}
+
+static OfxStatus mainEntryMetadataTransition(const char *action, const void *handle,
+                                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 1);
+}
+
 /* ---------- exports ---------- */
 
 OfxExport OfxStatus OfxSetHost(const OfxHost *host)
@@ -1495,11 +1923,53 @@ static const OfxPlugin test_plugin_cuda = {
     /* mainEntry */ mainEntryCuda,
 };
 
+static OfxStatus mainEntryMetadataGeneral(const char *action, const void *handle,
+                                          OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 2);
+}
+
+static const OfxPlugin test_plugin_metadata_general = {
+    kOfxImageEffectPluginApi, 1, "org.quercus.test-plugin.metadata.general",
+    1, 0, setHost, mainEntryMetadataGeneral,
+};
+
+static const OfxPlugin test_plugin_metadata_generator = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.metadata.generator",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryMetadataGenerator,
+};
+
+static const OfxPlugin test_plugin_metadata_transition = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.metadata.transition",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryMetadataTransition,
+};
+
+/* Ordinary-parameter capability matrix and dynamic-property probe. */
+static const OfxPlugin test_plugin_animation = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.animation",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryAnimation,
+};
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 7 : 0;
+    return g_binary_host_seen ? 11 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -1518,5 +1988,13 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_mask;
     if (nth == 6)
         return (OfxPlugin *)&test_plugin_cuda;
+    if (nth == 7)
+        return (OfxPlugin *)&test_plugin_metadata_generator;
+    if (nth == 8)
+        return (OfxPlugin *)&test_plugin_metadata_transition;
+    if (nth == 9)
+        return (OfxPlugin *)&test_plugin_metadata_general;
+    if (nth == 10)
+        return (OfxPlugin *)&test_plugin_animation;
     return NULL;
 }

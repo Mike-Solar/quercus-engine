@@ -504,6 +504,7 @@ fn montage_effects_render_through_the_worker() {
 		vec![clip(Vec::new())],
 		vec![clip(vec![quercus_render::ticket::MontageEffect {
 			metadata: Default::default(),
+			project: Default::default(),
 			type_id: "org.olivevideoeditor.Olive.opacity".into(),
 			enabled: true,
 			effect_input_id: Some("tex_in".into()),

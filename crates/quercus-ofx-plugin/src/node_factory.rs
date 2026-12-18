@@ -50,9 +50,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use quercus_node::factory::{DynNodeConstructor, DynamicNodeMeta};
+use quercus_node::id::NodeId;
 use quercus_node::input::{flags as input_flags, Input};
 use quercus_node::node::{Category, NodeBehavior, NodeCore};
 use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode, SOURCE_CLIP, TEXTURE_INPUT};
+use quercus_node::project::Project;
 use quercus_node::value::{NodeValue, ValueType};
 
 use crate::handle::RefBox;
@@ -118,10 +120,256 @@ pub fn instance_from_id(id: u64) -> Option<Arc<RefBox<Instance>>> {
 ///
 /// * `id` - Handle key to remove.
 pub fn unregister_instance(id: u64) {
-	instances()
+	let removed = instances()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.remove(&id);
+	drop(removed);
+}
+
+/// Synchronize one bound instance from its node after a history or project edit.
+///
+/// This only refreshes the local parameter mirror; it never creates an undo
+/// command or calls back into the plugin.
+pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	let Some(instance) = instance_from_node(&project, node_id) else {
+		return false;
+	};
+	let Ok(_guard) = instance.value.render_lock.try_lock() else {
+		return false;
+	};
+	sync_ofx_node_instance_changes_unlocked(project, node_id, &instance.value).is_ok()
+}
+
+pub(crate) fn sync_ofx_node_instance_changes(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Result<Vec<String>, String> {
+	let instance = instance_from_node(&project, node_id)
+		.ok_or_else(|| "OFX instance is not registered".to_string())?;
+	let _guard = crate::param::lock_instance_action(&instance.value, false)
+		.map_err(|_| "OFX instance lock is poisoned".to_string())?;
+	sync_ofx_node_instance_changes_unlocked(project, node_id, &instance.value)
+}
+
+fn instance_from_node(
+	project: &Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Option<Arc<RefBox<Instance>>> {
+	let handle = {
+		let guard = project.lock().ok()?;
+		guard
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+	};
+	instance_from_id(handle?.0)
+}
+
+pub(crate) fn sync_ofx_node_instance_changes_unlocked(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+	instance: &crate::instance::Instance,
+) -> Result<Vec<String>, String> {
+	let guard = project
+		.lock()
+		.map_err(|_| "OFX project lock is poisoned".to_string())?;
+	let entry = guard
+		.graph
+		.get(node_id)
+		.ok_or_else(|| "OFX node is stale".to_string())?;
+	let mut changed = Vec::new();
+	for param in &instance.params.params {
+		if let Some(input) = entry.core.get_input(&param.def.name) {
+			sync_metadata_properties(param, input);
+		}
+		let node_value = entry.core.standard_value(&param.def.name, -1);
+		if let Some(value) = param.value_from_node_value(&node_value) {
+			if param.get() != value {
+				param.set_ofx(value);
+				changed.push(param.def.name.clone());
+			}
+		} else if param.def.ofx_type == ofx::TYPE_PARAMETRIC {
+			if let NodeValue::Text(ref text) = node_value {
+				let previous = param.get();
+				set_text_param(instance, &param.def.name, &text);
+				if param.get() != previous {
+					changed.push(param.def.name.clone());
+				}
+			}
+		}
+		let track = entry
+			.core
+			.keyframe_track(&param.def.name, -1)
+			.cloned()
+			.filter(|track| !track.keys().is_empty());
+		if param.animation_track() != track && !changed.contains(&param.def.name) {
+			changed.push(param.def.name.clone());
+		}
+		param.set_animation_track(track);
+	}
+	Ok(changed)
+}
+
+fn property_values_equal(left: &[PropValue], right: &[PropValue]) -> bool {
+	left.len() == right.len()
+		&& left
+			.iter()
+			.zip(right)
+			.all(|(left, right)| match (left, right) {
+				(PropValue::Int(left), PropValue::Int(right)) => left == right,
+				(PropValue::Double(left), PropValue::Double(right)) => {
+					left.to_bits() == right.to_bits()
+				}
+				(PropValue::String(left), PropValue::String(right)) => {
+					left.as_bytes() == right.as_bytes()
+				}
+				(PropValue::Pointer(left), PropValue::Pointer(right)) => left == right,
+				_ => false,
+			})
+}
+
+fn replace_property(props: &PropertySet, name: &str, values: Vec<PropValue>) -> bool {
+	let current = props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == name)
+		.map(|property| property.values);
+	if current
+		.as_deref()
+		.is_some_and(|current| property_values_equal(current, &values))
+		|| (current.is_none() && values.is_empty())
+	{
+		return false;
+	}
+	props.define(name, values);
+	true
+}
+
+fn string_property(text: &str) -> Vec<PropValue> {
+	vec![PropValue::String(CString::new(text).unwrap_or_default())]
+}
+
+fn default_property(param: &crate::param::ParamInstance, name: &str) -> Vec<PropValue> {
+	param
+		.def
+		.props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == name)
+		.map(|property| property.values)
+		.unwrap_or_default()
+}
+
+fn sync_metadata_properties(param: &crate::param::ParamInstance, input: &Input) -> bool {
+	let mut changed = false;
+	changed |= replace_property(
+		&param.props,
+		ofx::P_SECRET,
+		vec![PropValue::Int(
+			(input.flags & input_flags::HIDDEN != 0) as i32,
+		)],
+	);
+	let enabled = input
+		.properties
+		.iter()
+		.find(|(name, _)| name == "enabled")
+		.is_none_or(|(_, value)| !matches!(value, NodeValue::Boolean(false)));
+	changed |= replace_property(
+		&param.props,
+		ofx::P_ENABLED,
+		vec![PropValue::Int(enabled as i32)],
+	);
+	changed |= replace_property(
+		&param.props,
+		ofx::PROP_LABEL,
+		string_property(&input.display_name),
+	);
+	let hint = input
+		.properties
+		.iter()
+		.find(|(name, _)| name == "tooltip")
+		.and_then(|(_, value)| match value {
+			NodeValue::Text(text) => Some(text.as_str()),
+			_ => None,
+		})
+		.unwrap_or("");
+	changed |= replace_property(&param.props, ofx::P_HINT, string_property(hint));
+
+	for (property_name, input_name) in [
+		(ofx::P_MIN, "min"),
+		(ofx::P_MAX, "max"),
+		(ofx::P_DISPLAY_MIN, "display_min"),
+		(ofx::P_DISPLAY_MAX, "display_max"),
+	] {
+		let value = input
+			.properties
+			.iter()
+			.find(|(name, _)| name == input_name)
+			.map(|(_, value)| value);
+		let values = match value {
+			Some(NodeValue::Int(value)) => vec![PropValue::Int(*value as i32)],
+			Some(value) => {
+				let mut components = value.split_into_tracks(value.value_type());
+				if param.def.ofx_type == crate::param::TYPE_RGB {
+					components.truncate(3);
+				}
+				components
+					.iter()
+					.map(|component| match param.def.ofx_type.as_str() {
+						crate::param::TYPE_INTEGER
+						| crate::param::TYPE_INTEGER2D
+						| crate::param::TYPE_INTEGER3D => PropValue::Int(component.to_double() as i32),
+						_ => PropValue::Double(component.to_double()),
+					})
+					.collect()
+			}
+			None => default_property(param, property_name),
+		};
+		changed |= replace_property(&param.props, property_name, values);
+	}
+
+	let labels = input
+		.properties
+		.iter()
+		.filter(|(name, _)| name == "combo_option")
+		.filter_map(|(_, value)| match value {
+			NodeValue::Text(text) => Some(string_property(text)),
+			_ => None,
+		})
+		.flatten()
+		.collect::<Vec<_>>();
+	let values = input
+		.properties
+		.iter()
+		.filter(|(name, _)| name == "combo_value")
+		.filter_map(|(_, value)| match value {
+			NodeValue::Text(text) => Some(string_property(text)),
+			_ => None,
+		})
+		.flatten()
+		.collect::<Vec<_>>();
+	changed |= replace_property(&param.props, ofx::P_CHOICE_OPTION, labels.clone());
+	if !values.is_empty() || param.def.ofx_type == crate::param::TYPE_STRCHOICE {
+		let values = if values.is_empty() {
+			labels.clone()
+		} else {
+			values
+		};
+		changed |= replace_property(&param.props, ofx::P_CHOICE_ENUM, values);
+	}
+	if param.props.dimension(ofx::P_CHOICE_ORDER) > 0 {
+		changed |= replace_property(
+			&param.props,
+			ofx::P_CHOICE_ORDER,
+			(0..labels.len())
+				.map(|index| PropValue::Int(index as i32))
+				.collect(),
+		);
+	}
+	changed
 }
 
 /// Current registration count (tests/diagnostics).
@@ -129,29 +377,31 @@ pub fn registered_instance_count() -> usize {
 	instances().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Triggers a push-button parameter (the Rust counterpart of the C++
-/// `quercusengine_plugin_node_push_button_clicked`; called by the
-/// inspector's button widget).
-///
+/// Triggers a push-button parameter; called by the inspector's button widget.
 /// OFX push buttons carry no value: the host's press signal is a single
 /// set on the parameter, then the press is routed to the plugin as
 /// `kOfxActionInstanceChanged` (UserEdited) so the plugin reacts in its
 /// own instanceChanged action (the OFX contract, ofxCore.h:405-435;
-/// real plugins such as CImg depend on that action). Locates the
-/// instance and parameter, type-checks, marks the value, then dispatches
-/// the action. Returns false when the instance/parameter is unknown or
-/// the parameter is not a push button; an instanceChanged failure is
-/// logged and still reported as a successful press (the value was set).
-pub fn push_button_clicked(instance: u64, param_name: &str) -> bool {
+/// real plugins such as CImg depend on that action). Unknown parameters and
+/// action failures are errors; the already-set value is not rolled back.
+pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String> {
 	let Some(inst) = instance_from_id(instance) else {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	};
 	let Some(p) = inst.value.params.find(param_name) else {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	};
 	if p.def.ofx_type != ofx::TYPE_PUSHBUTTON {
-		return false;
+		return Err(format!(
+			"push button: \"{param_name}\" is not a plugin button"
+		));
 	}
+	let _write_guard = crate::suites::param::instance_node_write_guard(&inst)
+		.map_err(|_| "push button: OFX instance is busy or its lock is poisoned".to_string())?;
 	p.set_ofx(ParamValue::PushButton);
 	// The current render context supplies the time / render scale when the
 	// press happens during a render; outside one, time 0 and scale 1:1.
@@ -165,8 +415,11 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> bool {
 		scale,
 	) {
 		eprintln!("push_button_clicked: instanceChanged failed for \"{param_name}\": {e}");
+		return Err(format!(
+			"push button: instanceChanged failed for \"{param_name}\": {e}"
+		));
 	}
-	true
+	Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -176,8 +429,6 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> bool {
 // C++ get_project_extent reads Current::current_video_params
 // (plugin.cpp:45-50); this crate has no project context, so the app injects it
 // via set_project_extent; if not injected, the HD default is used.
-
-static PROJECT_EXTENT: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
 
 /// Injects the project extent, used to convert default values of normalised
 /// coordinates into canonical values.
@@ -193,19 +444,17 @@ static PROJECT_EXTENT: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
 ///
 /// * `width` / `height` - Project canvas size (pixels, i.e. canonical units).
 pub fn set_project_extent(width: f64, height: f64) {
-	*project_extent_slot()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner()) = (width, height);
-}
-
-fn project_extent_slot() -> &'static Mutex<(f64, f64)> {
-	PROJECT_EXTENT.get_or_init(|| Mutex::new((1920.0, 1080.0)))
+	let mut project = crate::host::current_project_metadata();
+	project.width = width;
+	project.height = height;
+	project.extent_width = width;
+	project.extent_height = height;
+	crate::host::set_project_metadata(project);
 }
 
 fn project_extent() -> (f64, f64) {
-	*project_extent_slot()
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
+	let project = crate::host::current_project_metadata();
+	(project.extent_width, project.extent_height)
 }
 
 /// Converts normalised coordinates (0..1 values relative to the extent) into
@@ -403,6 +652,80 @@ fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 	}
 }
 
+pub(crate) fn numeric_input_property(
+	props: &PropertySet,
+	name: &str,
+	value_type: ValueType,
+) -> Option<NodeValue> {
+	let double = |index| prop_double(props, name, index);
+	match value_type {
+		ValueType::Int => Some(NodeValue::Int(prop_int(props, name, 0) as i64)),
+		ValueType::Float => Some(NodeValue::Float(double(0))),
+		ValueType::Vec2 => Some(NodeValue::Vec2([double(0), double(1)])),
+		ValueType::Vec3 => Some(NodeValue::Vec3([double(0), double(1), double(2)])),
+		ValueType::Color => Some(NodeValue::Color([
+			double(0),
+			double(1),
+			double(2),
+			if props.get(name, 3).is_some() {
+				double(3)
+			} else {
+				1.0
+			},
+		])),
+		_ => None,
+	}
+}
+
+pub(crate) fn choice_input_properties(
+	props: &PropertySet,
+	value_type: ValueType,
+) -> Vec<(String, NodeValue)> {
+	let mut option_labels = Vec::new();
+	let mut option_values = Vec::new();
+	for index in 0..props.dimension(ofx::P_CHOICE_OPTION) {
+		option_labels.push(prop_str(props, ofx::P_CHOICE_OPTION, index));
+	}
+	for index in 0..props.dimension(ofx::P_CHOICE_ENUM) {
+		option_values.push(prop_str(props, ofx::P_CHOICE_ENUM, index));
+	}
+	let option_labels_defined = props
+		.snapshot()
+		.iter()
+		.any(|property| property.name == ofx::P_CHOICE_OPTION);
+	if option_labels.is_empty() && !option_values.is_empty() && !option_labels_defined {
+		option_labels = option_values.clone();
+	}
+	if option_values.is_empty() && !option_labels.is_empty() {
+		option_values = option_labels.clone();
+	}
+
+	let order_count = props.dimension(ofx::P_CHOICE_ORDER);
+	if order_count == option_labels.len() && option_labels.len() == option_values.len() {
+		let mut indices: Vec<usize> = (0..option_labels.len()).collect();
+		indices.sort_by_key(|index| prop_int(props, ofx::P_CHOICE_ORDER, *index));
+		option_labels = indices
+			.iter()
+			.map(|index| option_labels[*index].clone())
+			.collect();
+		option_values = indices
+			.iter()
+			.map(|index| option_values[*index].clone())
+			.collect();
+	}
+
+	let mut properties = Vec::new();
+	for label in option_labels {
+		properties.push(("combo_option".to_string(), NodeValue::Text(label)));
+	}
+	if value_type == ValueType::StrCombo {
+		for value in option_values {
+			properties.push(("combo_value".to_string(), NodeValue::Text(value)));
+		}
+	}
+	properties
+}
+
 /// Per-plugin default-value cache (C++ g_plugin_param_defaults, plugin.cpp:37).
 static DEFAULTS: OnceLock<Mutex<HashMap<String, HashMap<String, NodeValue>>>> = OnceLock::new();
 
@@ -413,7 +736,7 @@ fn defaults_slot() -> &'static Mutex<HashMap<String, HashMap<String, NodeValue>>
 /// Returns the parameter default-value table for a plugin (process-level
 /// cache), built on first access.
 ///
-/// The cache key is the plugin identifier; when building, Group/Page/PushButton
+/// The cache key includes the plugin identifier and project extent; when building, Group/Page/PushButton
 /// and empty-name parameters are skipped and all others are written through
 /// [`default_value_for_param`] as `parameter name → NodeValue`. Returns a clone,
 /// which the caller may modify freely. Concurrent first access is serialised by
@@ -428,9 +751,12 @@ fn cached_defaults(
 	plugin_id: &str,
 	params: &crate::param::ParamSetInstance,
 ) -> HashMap<String, NodeValue> {
+	let (width, height) = project_extent();
+	let key = format!("{plugin_id}:{}:{}", width.to_bits(), height.to_bits());
+
 	{
 		let cache = defaults_slot().lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(hit) = cache.get(plugin_id) {
+		if let Some(hit) = cache.get(&key) {
 			return hit.clone();
 		}
 	}
@@ -453,7 +779,7 @@ fn cached_defaults(
 	defaults_slot()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(plugin_id.to_string(), defaults.clone());
+		.insert(key, defaults.clone());
 	defaults
 }
 
@@ -639,7 +965,9 @@ fn input_type_for(ofx_type: &str) -> Option<ValueType> {
 fn build_core(inst: &Instance) -> NodeCore {
 	let mut core = NodeCore::new();
 
-	let defaults = cached_defaults(&inst.plugin.identifier, &inst.params);
+	let defaults = crate::host::with_project_metadata(inst.creation_project, || {
+		cached_defaults(&inst.plugin.identifier, &inst.params)
+	});
 
 	// Pass 1: group/page labels and param→page mapping (plugin.cpp:300-330).
 	let mut group_labels: HashMap<String, String> = HashMap::new();
@@ -726,6 +1054,25 @@ fn build_core(inst: &Instance) -> NodeCore {
 				.push(("ui_page".to_string(), NodeValue::Text(page.clone())));
 		}
 
+		for (key, property) in [
+			("min", ofx::P_MIN),
+			("max", ofx::P_MAX),
+			("display_min", ofx::P_DISPLAY_MIN),
+			("display_max", ofx::P_DISPLAY_MAX),
+		] {
+			if def.props.dimension(property) > 0 {
+				if let Some(value) = numeric_input_property(&def.props, property, value_type) {
+					input.properties.push((key.to_string(), value));
+				}
+			}
+		}
+		let hint = prop_str(&def.props, ofx::P_HINT, 0);
+		if !hint.is_empty() {
+			input
+				.properties
+				.push(("tooltip".to_string(), NodeValue::Text(hint)));
+		}
+
 		// Parametric-specific properties (consumer = inspector curve editor;
 		// values moved over from the OfxParametricParameterSuite property
 		// table):
@@ -772,67 +1119,12 @@ fn build_core(inst: &Instance) -> NodeCore {
 				"color_semantic".to_string(),
 				NodeValue::Text(semantic.to_string()),
 			));
-			// display min/max taken from dimension 0 (plugin.cpp:418-424).
-			input.properties.push((
-				"min".to_string(),
-				NodeValue::Float(prop_double(&def.props, ofx::P_DISPLAY_MIN, 0)),
-			));
-			input.properties.push((
-				"max".to_string(),
-				NodeValue::Float(prop_double(&def.props, ofx::P_DISPLAY_MAX, 0)),
-			));
-			let hint = prop_str(&def.props, ofx::P_HINT, 0);
-			if !hint.is_empty() {
-				input
-					.properties
-					.push(("tooltip".to_string(), NodeValue::Text(hint)));
-			}
 		}
 
 		if matches!(value_type, ValueType::Combo | ValueType::StrCombo) {
-			let mut option_labels = Vec::new();
-			let mut option_values = Vec::new();
-			let label_count = def.props.dimension(ofx::P_CHOICE_OPTION);
-			let value_count = def.props.dimension(ofx::P_CHOICE_ENUM);
-			for i in 0..label_count {
-				option_labels.push(prop_str(&def.props, ofx::P_CHOICE_OPTION, i));
-			}
-			for i in 0..value_count {
-				option_values.push(prop_str(&def.props, ofx::P_CHOICE_ENUM, i));
-			}
-			if option_labels.is_empty() && !option_values.is_empty() {
-				option_labels = option_values.clone();
-			}
-			if option_values.is_empty() && !option_labels.is_empty() {
-				option_values = option_labels.clone();
-			}
-
-			// Stable sort by ChoiceOrder (plugin.cpp:449-472).
-			let order_count = def.props.dimension(ofx::P_CHOICE_ORDER);
-			if order_count == option_labels.len() && option_labels.len() == option_values.len() {
-				let mut indices: Vec<usize> = (0..option_labels.len()).collect();
-				indices.sort_by_key(|&i| prop_int(&def.props, ofx::P_CHOICE_ORDER, i));
-				option_labels = indices.iter().map(|&i| option_labels[i].clone()).collect();
-				option_values = indices.iter().map(|&i| option_values[i].clone()).collect();
-			}
-
-			// combo options are carried via repeated-key properties (NodeValue
-			// has no string-table variant; consumers collect all
-			// ("combo_option", _), and str_combo's value table is
-			// ("combo_value", _)—the equivalent of C++ set_combo_box_strings /
-			// "combo_value_str").
-			for label in &option_labels {
-				input
-					.properties
-					.push(("combo_option".to_string(), NodeValue::Text(label.clone())));
-			}
-			if matches!(value_type, ValueType::StrCombo) {
-				for value in &option_values {
-					input
-						.properties
-						.push(("combo_value".to_string(), NodeValue::Text(value.clone())));
-				}
-			}
+			input
+				.properties
+				.extend(choice_input_properties(&def.props, value_type));
 		}
 
 		core.add_input(input);
@@ -1099,6 +1391,7 @@ fn execute_plugin_job(
 		metadata,
 		values,
 		animations,
+		project,
 	} = req.spec
 	else {
 		return Err(Error::Invalid);
@@ -1110,7 +1403,8 @@ fn execute_plugin_job(
 		))
 	})?;
 
-	if req.src.is_dummy() {
+	let generator = inst.value.context == "OfxImageEffectContextGenerator" && req.src.is_dummy();
+	if req.src.is_dummy() && !generator {
 		return Err(Error::Failed(
 			"plugin job has no available input texture".into(),
 		));
@@ -1137,7 +1431,11 @@ fn execute_plugin_job(
 	// OpenFX GL zero-copy support, the output must also be a GPU texture on the
 	// same GpuContext; otherwise keep CPU F32 (the old path). Creation failure
 	// falls back to CPU without blocking the plugin.
-	let (w, h) = req.src.size();
+	let (w, h) = if generator {
+		project.generator_size()
+	} else {
+		req.src.size()
+	};
 	let dst = match &req.src {
 		quercus_core::texture::Texture::Gpu { ctx, .. } => {
 			let gpu = ctx
@@ -1189,12 +1487,13 @@ fn execute_plugin_job(
 	let job = crate::render_driver::RenderJob {
 		time: *time,
 		dst,
-		src: Some(req.src.clone()),
+		src: (!generator).then(|| req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
 		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
+		project: *project,
 		// GL render path: OpenGL-only plugins (CImg suite) return
 		// kOfxStatErrMissingHostFeature directly in isIdentity on the CPU path
 		// (the purple-frame root cause). The marker context only serves
@@ -1203,17 +1502,14 @@ fn execute_plugin_job(
 		// quercus-worker process).
 		renderer: Some(std::sync::Arc::new(crate::render::GlKindMarker)),
 		clear_destination: false,
-		interactive: false,
+		interactive: project.interactive,
 	};
 	let range = crate::instance::OfxRangeD {
 		min: *time,
 		max: *time,
 	};
-	let _sequence_lock = inst
-		.value
-		.render_lock
-		.lock()
-		.unwrap_or_else(|e| e.into_inner());
+	let _sequence_lock =
+		crate::param::lock_instance_action(&inst.value, true).map_err(|_| Error::State)?;
 	// String and curve storage is read through raw OFX pointers during the
 	// action. Replace it only after excluding every other render on this
 	// instance, and keep the lock through begin/render/end.
@@ -1223,8 +1519,9 @@ fn execute_plugin_job(
 			_ => {}
 		}
 	}
-	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)
 		.map_err(|_| Error::Invalid)?;
+	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
@@ -1291,13 +1588,19 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 /// render pipeline on its own.
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
+		crate::node::install_graph_lifecycle_observer();
+		quercus_node::nodes::plugin::set_plugin_destructor(Some(Arc::new(
+			crate::node::destroy_ofx_instance,
+		)));
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
-		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
+		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
+			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),
+		)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {
 				return false;
 			}
-			let Some(id) = shared_plugin_instance(identifier) else {
+			let Some(id) = shared_plugin_instance(identifier, 0) else {
 				return false;
 			};
 			instance_from_id(id)
@@ -1313,20 +1616,18 @@ pub fn install_render_executor() {
 // creates per plugin identifier + process-level cache)
 // ---------------------------------------------------------------------------
 
-/// A montage effect stack carries a plugin identifier rather than an instance
-/// id (the montage is resolved from the timeline in the main process, while
-/// instances live in the render process). The render process creates instances
-/// on demand through this factory and caches them: parameters are injected by
-/// the montage before every render (the values overrides of
-/// [`execute_plugin_job`]), and the worker renders sequentially on a single
-/// thread, so shared instances have no cross-frame state conflicts.
-fn shared_plugin_instance(identifier: &str) -> Option<u64> {
+/// A montage effect stack carries a plugin identifier and a stable instance key
+/// (zero when the caller has no node-specific key). The render process creates
+/// instances on demand and caches them by `(type_id, instance_key)`, so two OFX
+/// nodes using the same plugin never share private state.
+fn shared_plugin_instance(identifier: &str, instance_key: u64) -> Option<u64> {
 	static SHARED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 	let cache = SHARED.get_or_init(|| Mutex::new(HashMap::new()));
+	let cache_key = format!("{identifier}#{instance_key}");
 	if let Some(&id) = cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.get(identifier)
+		.get(&cache_key)
 	{
 		return Some(id);
 	}
@@ -1340,7 +1641,7 @@ fn shared_plugin_instance(identifier: &str) -> Option<u64> {
 	cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(identifier.to_string(), id);
+		.insert(cache_key, id);
 	Some(id)
 }
 

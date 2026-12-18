@@ -20,8 +20,8 @@ use quercus_node::project::Project;
 use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior};
 use quercus_storage::error::{
-	QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_OK, QUERCUSSTORAGE_TOO_NEW,
-	QUERCUSSTORAGE_TOO_OLD, QUERCUSSTORAGE_UNKNOWN_VERSION,
+	QUERCUSSTORAGE_E_FAILED, QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_OK,
+	QUERCUSSTORAGE_TOO_NEW, QUERCUSSTORAGE_TOO_OLD, QUERCUSSTORAGE_UNKNOWN_VERSION,
 };
 use quercus_timeline::util::GraphBlockRange;
 
@@ -468,6 +468,7 @@ impl NativeMirror for QuercusStreamVideoParams {
 			pixel_format: self.pixel_format,
 			channels: self.channels,
 			interlaced: self.interlaced != 0,
+			..Default::default()
 		}
 	}
 }
@@ -1260,7 +1261,7 @@ pub unsafe extern "C" fn quercus_generator_create(
 	let Some(type_id) = (unsafe { str_arg(type_id, type_id_len) }) else {
 		return QUERCUS_NODE_ID_INVALID;
 	};
-	with_project_mut(project, |g| {
+	let identity = with_project_mut(project, |g| {
 		let Some((core, behavior)) = quercus_node::factory::Factory::global().create_any(type_id)
 		else {
 			return QUERCUS_NODE_ID_INVALID;
@@ -1273,7 +1274,8 @@ pub unsafe extern "C" fn quercus_generator_create(
 		}
 		g.graph.add_node(core, behavior).identity()
 	})
-	.unwrap_or(QUERCUS_NODE_ID_INVALID)
+	.unwrap_or(QUERCUS_NODE_ID_INVALID);
+	identity
 }
 
 /// Removes a project setting key from the settings map.
@@ -2034,6 +2036,7 @@ pub unsafe extern "C" fn quercus_sequence_set_video_params(
 				pixel_format: quercus_core::PixelFormat::F32 as i32,
 				channels: 4,
 				interlaced: false,
+				..Default::default()
 			});
 		} else {
 			let v = &mut s.video_params[0];
@@ -2871,7 +2874,9 @@ pub(crate) fn set_standard_value_impl(
 		),
 		"Set Parameter",
 	)
-	.map_err(|e| e.to_string())
+	.map_err(|e| e.to_string())?;
+	crate::editor_commands::parameters::notify_user_edit(project_ref, id, &input, 0.0)?;
+	Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3298,6 +3303,10 @@ pub unsafe extern "C" fn quercus_project_load_from_bytes(
 	if probe == quercus_node::serializer::VersionProbe::Old {
 		*version_info = QUERCUSSTORAGE_TOO_OLD;
 	}
+	if quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(project.clone()).is_err() {
+		*error = QUERCUSSTORAGE_E_FAILED;
+		return std::ptr::null_mut();
+	}
 	crate::handle::into_ffi(ProjectHandle { inner: project }) as *mut ProjectHandle
 }
 
@@ -3537,7 +3546,13 @@ pub unsafe extern "C" fn quercus_project_deep_copy(
 		guard.deep_copy()
 	};
 	match copy {
-		Ok(inner) => crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle,
+		Ok(inner) => {
+			if quercus_ofx_plugin::node::rebind_ofx_nodes_silently(inner.clone()).is_ok() {
+				crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle
+			} else {
+				std::ptr::null_mut()
+			}
+		}
 		Err(_) => std::ptr::null_mut(),
 	}
 }

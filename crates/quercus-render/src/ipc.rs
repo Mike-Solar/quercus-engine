@@ -404,6 +404,10 @@ pub struct WireKeyframe {
 pub struct WireEffectAnimation {
 	/// Node input / OFX parameter id.
 	pub input: String,
+	/// Pre-first-key extrapolation (`0 = Hold`, `1 = Loop`, `2 = PingPong`, `3 = Relative`).
+	pub pre_extrapolation: u8,
+	/// Post-last-key extrapolation (`0 = Hold`, `1 = Loop`, `2 = PingPong`, `3 = Relative`).
+	pub post_extrapolation: u8,
 	/// Sorted keyframes on the primary track (`element = -1`).
 	pub keys: Vec<WireKeyframe>,
 }
@@ -434,6 +438,8 @@ impl WireEffectAnimation {
 			.collect();
 		Self {
 			input: input.to_string(),
+			pre_extrapolation: track.behavior.pre.into(),
+			post_extrapolation: track.behavior.post.into(),
 			keys,
 		}
 	}
@@ -442,6 +448,10 @@ impl WireEffectAnimation {
 	pub fn to_track(&self) -> (String, quercus_node::keyframe::KeyframeTrack) {
 		use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
 		let mut track = KeyframeTrack::default();
+		track.behavior = quercus_node::keyframe::TrackBehavior {
+			pre: quercus_node::keyframe::ExtrapolationMode::from(self.pre_extrapolation),
+			post: quercus_node::keyframe::ExtrapolationMode::from(self.post_extrapolation),
+		};
 		for k in &self.keys {
 			if k.time_den == 0 {
 				continue;
@@ -471,6 +481,9 @@ pub struct WireMontageEffect {
 	/// Original media and composition timing for OFX.
 	#[serde(default)]
 	pub metadata: crate::eval::ClipMetadata,
+	/// Native sequence geometry and effect duration.
+	#[serde(default)]
+	pub project: crate::eval::ProjectMetadata,
 	/// Built-in node type id or OFX plugin identifier.
 	pub type_id: String,
 	/// Enabled flag (disabled effects are bypassed).
@@ -670,6 +683,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEffect {
 	WireMontageEffect {
 		metadata: effect.metadata.clone(),
+		project: effect.project,
 		type_id: effect.type_id.clone(),
 		enabled: effect.enabled,
 		effect_input_id: effect.effect_input_id.clone().unwrap_or_default(),
@@ -696,6 +710,7 @@ pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEff
 pub fn montage_effect_from(wire: &WireMontageEffect) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
 		metadata: wire.metadata.clone(),
+		project: wire.project,
 		type_id: wire.type_id.clone(),
 		enabled: wire.enabled,
 		effect_input_id: if wire.effect_input_id.is_empty() {
@@ -759,6 +774,8 @@ pub fn adjustment_from_wire(wire: &WireAdjustmentSpan) -> crate::ticket::Adjustm
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct BatchTicketSpec {
+	/// Seek/playback tickets render interactively.
+	pub interactive: bool,
 	/// Ticket id (correlates with frame_ready / frame_failed).
 	pub ticket: i64,
 	/// Destination slot index in the worker->main output pool.
@@ -947,6 +964,9 @@ pub struct OfxJobMsg {
 	pub job: u64,
 	/// OFX plugin identifier (`org.quercus.test-plugin`, …).
 	pub type_id: String,
+	/// Stable instance key distinguishing nodes that use the same plugin.
+	#[serde(default)]
+	pub instance_key: u64,
 	/// Request time in seconds.
 	pub time: f64,
 	/// Effect input id the main source arrives on (`""` = none).
@@ -960,6 +980,9 @@ pub struct OfxJobMsg {
 	/// Keyframe tracks for animated inputs (empty for static jobs).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub animations: Vec<WireEffectAnimation>,
+	/// Project/composition metadata for this render.
+	#[serde(default)]
+	pub project: crate::eval::ProjectMetadata,
 	/// Input-pool slot of the main source frame.
 	pub src_slot: Option<u32>,
 }
@@ -971,12 +994,14 @@ impl OfxJobMsg {
 			"type": TYPE_OFX_JOB,
 			"job": self.job,
 			"type_id": self.type_id,
+			"instance_key": self.instance_key,
 			"time": self.time,
 			"effect_input_id": self.effect_input_id,
 			"inputs": self.inputs,
 			"metadata": self.metadata,
 			"values": self.values,
 			"animations": self.animations,
+			"project": self.project,
 			"src_slot": self.src_slot,
 		})
 	}
@@ -1415,6 +1440,23 @@ impl Clone for FrameSlotPool {
 }
 
 impl FrameSlotPool {
+	/// Validate the complete mapping, including alignment, rings and metadata,
+	/// before a resize can invalidate an existing host pool.
+	pub(crate) fn fits_mapping(slot_count: u32, slot_data_bytes: usize) -> bool {
+		let count = slot_count as usize;
+		// The worker protocol sends signed counts. Bound metadata first so
+		// both smaller index rings also fit on 32-bit targets.
+		if slot_count > i32::MAX as u32 || count > isize::MAX as usize / FRAME_SLOT_META_SIZE {
+			return false;
+		}
+		let overhead = Self::bytes_needed(slot_count, 0);
+		slot_data_bytes
+			.checked_next_multiple_of(K_ALIGN)
+			.and_then(|stride| stride.checked_mul(count))
+			.and_then(|pixels| overhead.checked_add(pixels))
+			.is_some_and(|total| total <= isize::MAX as usize)
+	}
+
 	/// Total bytes a region must provide to back a pool of
 	/// `slot_count` x `slot_data_bytes`
 	/// (`FrameSlotPool::bytes_needed`).

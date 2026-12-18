@@ -4,8 +4,8 @@ impl RenderEvalHooks {
 	/// A hook set with every optional hook unset (`use_cache` off).
 	pub fn new() -> Self {
 		Self {
-			frame_rate: 24.0,
 			clip_interval: None,
+			project: ProjectMetadata::default(),
 			use_cache: false,
 			ticket: None,
 			frame_size: None,
@@ -136,6 +136,7 @@ impl RenderEvalHooks {
 			metadata: _,
 			values,
 			animations: _,
+			project: _,
 		} = spec
 		else {
 			return Err(Error::Invalid);
@@ -478,9 +479,10 @@ impl RenderEvalHooks {
 				Some(payload.effect_input_id.clone())
 			},
 			inputs,
-			metadata: ClipMetadata::for_graph(self.frame_rate, self.clip_interval, context),
+			metadata: ClipMetadata::for_graph(self.clip_interval, context),
 			values,
 			animations: payload.animations.clone(),
+			project: self.project.sanitized(),
 		};
 		match self.process_plugin_job(src, &spec) {
 			Ok(texture) => Some(texture_value(texture)),

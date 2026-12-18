@@ -84,6 +84,12 @@ fn clip_effects(
 					clip,
 					sequence,
 				),
+				project: quercus_render::eval::ProjectMetadata::for_block(
+					&project.graph,
+					clip,
+					sequence,
+					true,
+				),
 				type_id: entry.behavior.type_id().to_string(),
 				enabled: effect::is_enabled(&project.graph, effect),
 				effect_input_id: effect::effect_input_of(&project.graph, effect),

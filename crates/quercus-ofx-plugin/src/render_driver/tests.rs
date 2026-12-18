@@ -135,6 +135,14 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
+	if out_args.is_null() {
+		if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+			if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+				return st;
+			}
+		}
+		return crate::suites::status::OK;
+	}
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
 	if matches!(
 		inst_props.get("test.record_actions", 0),
@@ -204,6 +212,10 @@ unsafe extern "C" fn test_entry(
 					out_args.set_one(crate::host::PROP_TIME, Value::Double(t));
 				}
 			}
+		}
+	} else if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+		if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+			return st;
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
@@ -316,9 +328,10 @@ fn make_instance(
 			})
 			.collect(),
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
-		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
-		destroyed: std::sync::atomic::AtomicBool::new(true),
+		// Lifecycle callbacks require a live instance, including TimeChanged.
+		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -335,6 +348,7 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		dst,
 		src,
 		effect_input_id: Some("Source".into()),
+		project: quercus_render::eval::ProjectMetadata::default(),
 		inputs: Vec::new(),
 		values: Vec::new(),
 		metadata: Default::default(),
@@ -1232,6 +1246,38 @@ fn render_frame_propagates_render_failure() {
 	}
 }
 
+/// A TimeChanged action failure is a render error, not a successful frame.
+#[test]
+fn render_frame_propagates_time_changed_failure() {
+	let param = ParamInstance::from_def(ParamDef::new("gain", crate::param::TYPE_DOUBLE));
+	let inst = make_instance(
+		vec![],
+		vec![(
+			"test.time_changed_status",
+			Value::Int(crate::suites::status::FAILED),
+		)],
+		&["Source", "Output"],
+		vec![Box::new(param)],
+	);
+	let mut track = quercus_node::keyframe::KeyframeTrack::default();
+	track.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: quercus_node::keyframe::Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	j.animations.push(("gain".into(), track));
+	assert!(matches!(
+		render_frame(&inst, &j),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
+}
+
 /// render_frame: isIdentity hit → passthrough the referenced input clip's
 /// frame; a reference to an unknown clip → explicit failure.
 #[test]
@@ -1585,7 +1631,7 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	let inst = make_instance(vec![], vec![], &["Source", "Mask", "Output"], vec![]);
 	let mut render = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	render.time = 1.25;
-	render.metadata.frame_rate = 30.0;
+	render.project.frame_rate = 30.0;
 	render.metadata.interval = Some([1.0, 3.0]);
 	render.metadata.sources.insert(
 		"Source".into(),
@@ -1649,7 +1695,7 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	render.time = 0.;
 	render_frame(&inst, &render).unwrap();
 	assert_eq!(output.frame_range().unwrap().max, 1.0);
-	render.metadata.frame_rate = f64::NAN;
+	render.project.frame_rate = f64::NAN;
 	render.time = 1.0;
 	render_frame(&inst, &render).unwrap();
 	assert!(matches!(

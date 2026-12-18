@@ -64,6 +64,18 @@ unsafe extern "C" {
 	fn quercus_ofx_register_plugin_nodes() -> i32;
 	fn quercus_ofx_install_render_executor();
 	fn quercus_ofx_set_project_extent(width: f64, height: f64);
+	fn quercus_ofx_set_project_metadata(
+		width: f64,
+		height: f64,
+		offset_x: f64,
+		offset_y: f64,
+		extent_width: f64,
+		extent_height: f64,
+		pixel_aspect_ratio: f64,
+		frame_rate: f64,
+		effect_duration: f64,
+		interactive: bool,
+	);
 	fn quercus_ofx_set_viewer_time(time: f64, range_min: f64, range_max: f64);
 	fn quercus_ofx_cancel_render();
 
@@ -482,6 +494,67 @@ pub fn install_render_executor() {
 /// * `height` - project height in canonical pixels.
 pub fn set_project_extent(width: f64, height: f64) {
 	unsafe { quercus_ofx_set_project_extent(width, height) }
+}
+
+/// Project/composition metadata used for OFX instances created outside a
+/// render job. Rendering uses an independent per-project snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OfxProjectMetadata {
+	/// Project width in canonical pixels.
+	pub width: f64,
+	/// Project height in canonical pixels.
+	pub height: f64,
+	/// Project x offset.
+	pub offset_x: f64,
+	/// Project y offset.
+	pub offset_y: f64,
+	/// Project extent width.
+	pub extent_width: f64,
+	/// Project extent height.
+	pub extent_height: f64,
+	/// Pixel aspect ratio.
+	pub pixel_aspect_ratio: f64,
+	/// Frames per second.
+	pub frame_rate: f64,
+	/// Effect duration in seconds.
+	pub effect_duration: f64,
+	/// Interactive versus background render status.
+	pub interactive: bool,
+}
+
+impl Default for OfxProjectMetadata {
+	fn default() -> Self {
+		Self {
+			width: 1920.0,
+			height: 1080.0,
+			offset_x: 0.0,
+			offset_y: 0.0,
+			extent_width: 1920.0,
+			extent_height: 1080.0,
+			pixel_aspect_ratio: 1.0,
+			frame_rate: 24.0,
+			effect_duration: 1.0,
+			interactive: false,
+		}
+	}
+}
+
+/// Pushes project/composition metadata for subsequently created OFX instances.
+pub fn set_project_metadata(metadata: OfxProjectMetadata) {
+	unsafe {
+		quercus_ofx_set_project_metadata(
+			metadata.width,
+			metadata.height,
+			metadata.offset_x,
+			metadata.offset_y,
+			metadata.extent_width,
+			metadata.extent_height,
+			metadata.pixel_aspect_ratio,
+			metadata.frame_rate,
+			metadata.effect_duration,
+			metadata.interactive,
+		)
+	}
 }
 
 /// Updates the active-viewer time snapshot the timeline suite falls
@@ -2086,10 +2159,11 @@ mod tests {
 			.find(|p| p.identifier == "org.quercus.test-plugin")
 			.expect("the test plugin is discovered");
 		assert_eq!(info.label, "Quercus Test Plugin");
-		assert!(info
-			.contexts
-			.iter()
-			.any(|c| c == "OfxImageEffectContextFilter"));
+		assert!(
+			info.contexts
+				.iter()
+				.any(|c| c == "OfxImageEffectContextFilter")
+		);
 
 		let inst = Instance::create("org.quercus.test-plugin", None).expect("instance");
 		assert_eq!(

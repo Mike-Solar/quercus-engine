@@ -75,6 +75,7 @@ fn ofx_job_wire_roundtrip() {
 	let job = OfxJobMsg {
 		job: 7,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 42,
 		time: 0.5,
 		effect_input_id: "Source".into(),
 		inputs: vec![
@@ -92,12 +93,24 @@ fn ofx_job_wire_roundtrip() {
 			value: WireNodeValue::Float(0.25),
 		}],
 		metadata: crate::eval::ClipMetadata {
-			frame_rate: 30.0,
 			interval: Some([0.5, 3.0]),
 			..Default::default()
 		},
 		animations: Vec::new(),
 		src_slot: Some(3),
+		project: crate::eval::ProjectMetadata {
+			render_size: Some((2, 2)),
+			width: 3840.0,
+			height: 2160.0,
+			offset_x: 10.0,
+			offset_y: 20.0,
+			extent_width: 3840.0,
+			extent_height: 2160.0,
+			pixel_aspect_ratio: 1.5,
+			frame_rate: 25.0,
+			effect_duration: 4.0,
+			interactive: true,
+		},
 	};
 	let value = job.to_json();
 	assert_eq!(value["type"], TYPE_OFX_JOB);
@@ -107,6 +120,13 @@ fn ofx_job_wire_roundtrip() {
 	assert_eq!(value["inputs"][0]["slot"], 3);
 	assert_eq!(value["values"][0]["input"], "gain");
 	assert_eq!(value["src_slot"], 3);
+	assert_eq!(value["project"]["width"], 3840.0);
+	assert_eq!(value["project"]["frame_rate"], 25.0);
+	assert_eq!(value["project"]["interactive"], true);
+	assert_eq!(
+		job.project,
+		serde_json::from_value(value["project"].clone()).unwrap()
+	);
 
 	// The typed form parses the same line (the type tag is ignored by
 	// serde's default unknown-field handling).
@@ -230,6 +250,7 @@ fn render_batch_wire_roundtrip() {
 		batch_id: 7,
 		tickets: vec![
 			BatchTicketSpec {
+				interactive: true,
 				ticket: 41,
 				slot: 0,
 				time_num: 3,
@@ -246,6 +267,7 @@ fn render_batch_wire_roundtrip() {
 				project_key: String::new(),
 			},
 			BatchTicketSpec {
+				interactive: false,
 				ticket: 42,
 				slot: 1,
 				time_num: 4,
@@ -281,6 +303,7 @@ fn render_batch_wire_roundtrip() {
 					}],
 					effects: vec![WireMontageEffect {
 						metadata: Default::default(),
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -298,6 +321,7 @@ fn render_batch_wire_roundtrip() {
 					track_index: 1,
 					effects: vec![WireMontageEffect {
 						metadata: Default::default(),
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -1154,7 +1178,9 @@ fn region_keys_are_isolation_safe() {
 #[test]
 fn ofx_job_msg_animation_snapshot_roundtrip() {
 	use quercus_core::Rational;
-	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_node::keyframe::{
+		ExtrapolationMode, Interpolation, Keyframe, KeyframeTrack, TrackBehavior,
+	};
 	use quercus_node::value::NodeValue;
 
 	let mut track = KeyframeTrack::default();
@@ -1172,10 +1198,15 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::PingPong,
+	};
 
 	let msg = OfxJobMsg {
 		job: 9,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 7,
 		time: 0.75,
 		effect_input_id: "Source".into(),
 		inputs: Vec::new(),
@@ -1183,6 +1214,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		metadata: Default::default(),
 		animations: vec![WireEffectAnimation::from_track("animatedGain", &track)],
 		src_slot: Some(0),
+		project: crate::eval::ProjectMetadata::default(),
 	};
 	let val = msg.to_json();
 	let round: OfxJobMsg = serde_json::from_value(val).unwrap();
@@ -1195,4 +1227,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 	assert_eq!(restored.keys()[0].bezier_out, (0.3, 0.5));
 	assert_eq!(restored.keys()[1].time, Rational::new(3, 2));
 	assert_eq!(restored.keys()[1].value, NodeValue::Float(1.0));
+	assert_eq!(restored.behavior.pre, ExtrapolationMode::Relative);
+	assert_eq!(restored.behavior.post, ExtrapolationMode::PingPong);
+	assert_eq!(round.instance_key, 7);
 }

@@ -485,7 +485,7 @@ pub unsafe extern "C" fn quercus_ofx_instance_push_button(
 	let Some(param) = (unsafe { str_arg(param, param_len) }) else {
 		return false;
 	};
-	node_factory::push_button_clicked(id, param)
+	node_factory::push_button_clicked(id, param).is_ok()
 }
 
 /// Sets or clears the instance's cooperative cancel flag.
@@ -543,7 +543,40 @@ pub extern "C" fn quercus_ofx_install_render_executor() {
 /// normalised-coordinate default conversion uses.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_set_project_extent(width: f64, height: f64) {
-	node_factory::set_project_extent(width.max(1.0), height.max(1.0));
+	let width = width.max(1.0);
+	let height = height.max(1.0);
+	node_factory::set_project_extent(width, height);
+}
+
+/// Sets the project/composition metadata used when creating OFX instances
+/// outside a render job. Render jobs carry an independent per-project snapshot.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn quercus_ofx_set_project_metadata(
+	width: f64,
+	height: f64,
+	offset_x: f64,
+	offset_y: f64,
+	extent_width: f64,
+	extent_height: f64,
+	pixel_aspect_ratio: f64,
+	frame_rate: f64,
+	effect_duration: f64,
+	interactive: bool,
+) {
+	quercus_ofx_plugin::host::set_project_metadata(quercus_render::eval::ProjectMetadata {
+		render_size: None,
+		width,
+		height,
+		offset_x,
+		offset_y,
+		extent_width,
+		extent_height,
+		pixel_aspect_ratio,
+		frame_rate,
+		effect_duration,
+		interactive,
+	});
 }
 
 // ---------------------------------------------------------------------------

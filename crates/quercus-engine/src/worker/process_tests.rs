@@ -70,10 +70,13 @@ fn worker_binary() -> Option<PathBuf> {
 		let path = PathBuf::from(path);
 		return path.is_file().then_some(path);
 	}
-	let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-	["debug/quercus-worker", "release/quercus-worker"]
+	let target = env::var_os("CARGO_TARGET_DIR")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+	let binary = format!("quercus-worker{}", env::consts::EXE_SUFFIX);
+	["debug", "release"]
 		.into_iter()
-		.map(|relative| target.join(relative))
+		.map(|profile| target.join(profile).join(&binary))
 		.find(|path| path.is_file())
 }
 
@@ -128,7 +131,97 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	}
+}
+
+fn animation_track() -> quercus_node::keyframe::KeyframeTrack {
+	use quercus_node::keyframe::{ExtrapolationMode, Interpolation, Keyframe, TrackBehavior};
+	let mut track = quercus_node::keyframe::KeyframeTrack::default();
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::PingPong,
+	};
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(0.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track
+}
+
+fn animated_spec(
+	src: &Texture,
+	instance: u64,
+	time: f64,
+	track: &quercus_node::keyframe::KeyframeTrack,
+) -> JobSpec {
+	let value = track
+		.value_at(Rational::from_double(time))
+		.expect("animated value");
+	JobSpec::Plugin {
+		metadata: Default::default(),
+		project: Default::default(),
+		instance,
+		type_id: "org.quercus.test-plugin".to_string(),
+		time,
+		effect_input_id: Some("Source".to_string()),
+		inputs: vec![("Source".to_string(), src.clone())],
+		values: vec![("animatedGain".to_string(), value)],
+		animations: vec![("animatedGain".to_string(), track.clone())],
+	}
+}
+
+fn main_process_render(
+	dir: &Path,
+	src: &Texture,
+	time: f64,
+	track: &quercus_node::keyframe::KeyframeTrack,
+) -> [f32; 4] {
+	let host = quercus_ofx_plugin::host::Host::global();
+	host.cache.scan_path(dir).expect("scan test plugin");
+	let instance = host
+		.create_instance("org.quercus.test-plugin", None)
+		.expect("main-process plugin instance");
+	let instance_id = quercus_ofx_plugin::node_factory::register_instance(instance.clone());
+	let (width, height) = src.size();
+	let dst = generate_frame(
+		Rational::from_double(time),
+		(width, height),
+		PixelFormat::F32,
+	)
+	.expect("destination frame");
+	let value = track
+		.value_at(Rational::from_double(time))
+		.expect("animated value")
+		.to_double();
+	let job = quercus_ofx_plugin::render_driver::RenderJob {
+		time,
+		dst: Texture::wrap_frame(dst),
+		src: Some(src.clone()),
+		effect_input_id: Some("Source".into()),
+		inputs: Vec::new(),
+		values: vec![(
+			"animatedGain".to_string(),
+			quercus_ofx_plugin::node::Value::float(value),
+		)],
+		animations: vec![("animatedGain".to_string(), track.clone())],
+		..Default::default()
+	};
+	let (out, _) = quercus_ofx_plugin::render_driver::render_frame(&instance.value, &job)
+		.expect("main-process render");
+	quercus_ofx_plugin::node_factory::unregister_instance(instance_id);
+	let frame = out.to_frame().expect("main-process frame");
+	first_pixel(&frame)
 }
 
 fn first_pixel(frame: &quercus_core::texture::Frame) -> [f32; 4] {
@@ -287,6 +380,68 @@ fn host_respawns_and_reposts_after_a_crash() {
 }
 
 #[test]
+fn host_animation_matches_main_process_random_seek_and_retry() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("animation-random")
+		.expect("the bundled test plugin must exist (build.rs compiles it)");
+	let client = host(bin.clone(), &dir, Vec::new(), 3);
+	let track = animation_track();
+	let src = source_texture(4, 4);
+	for time in [-1.25, -0.5, 0.0, 0.25, 0.75, 1.25, 2.5] {
+		let worker = client
+			.submit(&animated_spec(&src, 11, time, &track), &src)
+			.expect("worker animated render");
+		let expected = main_process_render(&dir, &src, time, &track);
+		let actual = first_pixel(&worker);
+		for (actual, expected) in actual.into_iter().zip(expected) {
+			assert!(
+				(actual - expected).abs() < 1e-5,
+				"time={time}: main={expected}, worker={actual}"
+			);
+		}
+	}
+	client.shutdown();
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_animation_retry_is_deterministic() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("animation-retry")
+		.expect("the bundled test plugin must exist (build.rs compiles it)");
+	let marker = dir.join("crash-once.marker");
+	let client = host(
+		bin.clone(),
+		&dir,
+		vec![
+			"--ofx-crash-once".to_string(),
+			marker.to_string_lossy().into_owned(),
+		],
+		3,
+	);
+	let track = animation_track();
+	let src = source_texture(4, 4);
+	let out = client
+		.submit(&animated_spec(&src, 77, 1.25, &track), &src)
+		.expect("the animated in-flight job is re-posted");
+	assert!(client.restarts() >= 1);
+	assert_eq!(client.failures(), 0);
+	let expected = main_process_render(&dir, &src, 1.25, &track);
+	assert_eq!(first_pixel(&out), expected);
+
+	client.shutdown();
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn host_cancels_an_in_flight_slow_render() {
 	let Some(bin) = worker_binary() else {
 		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
@@ -305,6 +460,7 @@ fn host_cancels_an_in_flight_slow_render() {
 		values: Vec::new(),
 		metadata: Default::default(),
 		animations: Vec::new(),
+		project: quercus_render::eval::ProjectMetadata::default(),
 	};
 	let submitter = client.clone();
 	let src_for_job = src.clone();
@@ -442,4 +598,106 @@ fn backend_cpu_is_headless_but_fully_operational() {
 		first.contains("\"protocol_version\":1"),
 		"protocol version 1, got: {first:?}"
 	);
+}
+
+#[test]
+fn host_renders_source_free_generator_across_project_changes() {
+	let Some(bin) = worker_binary() else {
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("metadata").unwrap();
+	let client = host(bin, &dir, Vec::new(), 3);
+	for (width, height, rate, par) in [(3840., 2160., 25., 1.5), (1920., 1080., 24., 1.)] {
+		let project = quercus_render::eval::ProjectMetadata {
+			width,
+			height,
+			extent_width: width,
+			extent_height: height,
+			frame_rate: rate,
+			pixel_aspect_ratio: par,
+			render_size: Some((2, 2)),
+			..Default::default()
+		};
+		let spec = JobSpec::Plugin {
+			metadata: Default::default(),
+			instance: 0,
+			type_id: "org.quercus.test-plugin.metadata.generator".into(),
+			time: 3. / rate,
+			effect_input_id: None,
+			inputs: vec![],
+			values: vec![],
+			animations: vec![],
+			project,
+		};
+		let out = client.submit(&spec, &Texture::dummy()).unwrap();
+		assert_eq!((out.width, out.height), (2, 2));
+		assert_eq!(
+			first_pixel(&out),
+			[
+				(width / 3840.) as f32,
+				(height / 2160.) as f32,
+				(rate / 25.) as f32,
+				(par / 1.5) as f32
+			]
+		);
+	}
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn direct_ofx_calls_use_the_creation_project_after_a_switch() {
+	use crate::ofx::render::*;
+	use quercus_ofx_plugin::{
+		host::{Host, with_project_metadata},
+		node_factory,
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(dir) = bundle_parent("direct-metadata") else {
+		return;
+	};
+	let host = Host::global();
+	host.cache.scan_path(&dir).unwrap();
+	let project = quercus_render::eval::ProjectMetadata {
+		width: 3840.,
+		height: 2160.,
+		extent_width: 3840.,
+		extent_height: 2160.,
+		frame_rate: 25.,
+		effect_duration: 8.,
+		pixel_aspect_ratio: 1.5,
+		..Default::default()
+	};
+	let inst = with_project_metadata(project, || {
+		host.create_instance(
+			"org.quercus.test-plugin.metadata.generator",
+			Some("OfxImageEffectContextGenerator"),
+		)
+		.unwrap()
+	});
+	let id = node_factory::register_instance(inst);
+	with_project_metadata(Default::default(), || {
+		assert!(quercus_ofx_instance_begin_sequence(id, 0., 2.));
+		let mut rod = QuercusOfxRectD::default();
+		assert!(unsafe { quercus_ofx_instance_get_rod(id, 2., &mut rod) });
+		assert_eq!((rod.x2, rod.y2), (50., 200.));
+		let mut pixels = [0f32; 8];
+		assert!(unsafe {
+			quercus_ofx_instance_render_frame(
+				id,
+				1.,
+				std::ptr::null(),
+				0,
+				0,
+				pixels.as_mut_ptr(),
+				2,
+				1,
+			)
+		});
+		assert_eq!(pixels[..5], [1., 1., 1., 1., 25.]);
+		assert!(quercus_ofx_instance_end_sequence(id, 0., 2.));
+	});
+	node_factory::unregister_instance(id);
+	let _ = fs::remove_dir_all(dir);
 }
