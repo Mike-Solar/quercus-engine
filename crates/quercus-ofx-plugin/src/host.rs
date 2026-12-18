@@ -1777,6 +1777,7 @@ fn init_descriptor_props(props: &PropertySet, bundle: &Path) {
 	// property suite during describe (same as HostSupport: propSet does not
 	// create properties; the host predefines the property universe).
 	props.set_one(PROP_GL_RENDER_SUPPORTED, Value::String(cs("false")));
+	props.set_one(crate::opencl::SUPPORT, Value::String(cs("false")));
 	props.define(PROP_GL_PIXEL_DEPTH, vec![]);
 	// ofxColour descriptor predefinition (M11 §4; ofxColour.h): style
 	// (default None) and available configs (empty array); the plugin declares
@@ -2260,6 +2261,14 @@ fn init_host_props(props: &PropertySet) {
 	// GL capability declaration (M11 §4; ofxGPURender.h "OpenGL House Keeping":
 	// the host sets "true" in the descriptor).
 	props.set_one(PROP_GL_RENDER_SUPPORTED, Value::String(cs("true")));
+	props.set_one(
+		crate::opencl::SUPPORT,
+		Value::String(cs(if crate::opencl::runtime().is_some() {
+			"true"
+		} else {
+			"false"
+		})),
+	);
 	// overlay capability declaration (ofxImageEffect.h:801): the host allows
 	// plugins to draw overlays on the output image (prerequisite for interact draw).
 	props.set_one(PROP_SUPPORTS_OVERLAYS, Value::Int(1));
@@ -2324,6 +2333,7 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 		LEGACY,
 		crate::descriptor::CLIP_TEMPORAL_ACCESS,
 		PROP_CPU_RENDER_SUPPORTED,
+		crate::opencl::SUPPORT,
 		PROP_CUDA_RENDER_SUPPORTED,
 		PROP_CUDA_STREAM_SUPPORTED,
 	] {

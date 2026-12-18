@@ -341,6 +341,9 @@ pub fn fetch_suite(name: &str, version: i32) -> Option<*const ffi::c_void> {
 		("OfxProgressSuite", 2) => ptr(progress::suite_v2()),
 		("OfxTimeLineSuite", 1) => ptr(timeline::suite_v1()),
 		("OfxMultiThreadSuite", 1) => ptr(multithread::suite_v1()),
+		("OfxOpenCLProgramSuite", 1) if crate::opencl::runtime().is_some() => {
+			ptr(&crate::opencl::SUITE)
+		}
 		("OfxImageEffectOpenGLRenderSuite", 1) => ptr(gl_render::suite_v1()),
 		("OfxInteractSuite", 1) => ptr(interact::suite_v1()),
 		("OfxDrawSuite", 1) => ptr(draw::suite_v1()),

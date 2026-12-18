@@ -78,6 +78,7 @@ pub mod image;
 pub mod instance;
 pub mod node;
 pub mod node_factory;
+mod opencl;
 pub mod param;
 pub mod param_curve;
 pub mod progress;

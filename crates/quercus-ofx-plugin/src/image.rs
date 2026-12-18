@@ -583,6 +583,8 @@ pub enum ImageBacking {
 	Cpu(Arc<Image>),
 	/// CUDA device allocation used when `CudaEnabled=1`.
 	Cuda(Arc<CudaImage>),
+	/// OpenCL buffer used with the host command queue.
+	OpenCl(Arc<crate::opencl::Buffer>),
 }
 
 impl ImageBacking {
@@ -590,6 +592,7 @@ impl ImageBacking {
 	pub(crate) fn props(&self) -> &PropertySet {
 		match self {
 			Self::Cpu(image) => &image.props,
+			Self::OpenCl(image) => &image.props,
 			Self::Cuda(image) => &image.props,
 		}
 	}

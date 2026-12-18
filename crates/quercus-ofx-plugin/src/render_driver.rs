@@ -302,6 +302,13 @@ pub(crate) fn begin_sequence_locked(
 			Err(err) => return Err(err),
 		}
 	}
+	if use_opencl(inst) {
+		let begin =
+			inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenCl, None);
+		if !begin.as_ref().is_err_and(crate::opencl::recoverable) || !instance_supports_cpu(inst) {
+			return begin;
+		}
+	}
 	if instance_supports_cpu(inst) {
 		inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)
 	} else if let Some(err) = gl_error {
@@ -351,6 +358,9 @@ pub(crate) fn end_sequence_locked(inst: &Instance, range: OfxRangeD) -> crate::e
 		}
 		Some(crate::instance::RenderMode::Cuda) => {
 			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::Cuda)
+		}
+		Some(crate::instance::RenderMode::OpenCl) => {
+			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::OpenCl)
 		}
 		Some(crate::instance::RenderMode::Cpu) | None => {
 			inst.end_sequence_inner_locked(range, crate::instance::RenderMode::Cpu)
@@ -621,7 +631,7 @@ fn render_pixels_locked(
 	}
 	if let Some(mode) = inst.sequence_mode() {
 		match mode {
-			crate::instance::RenderMode::Cpu => {
+			crate::instance::RenderMode::Cpu | crate::instance::RenderMode::OpenCl => {
 				use_opengl = false;
 				cuda_requested = false;
 			}
@@ -979,7 +989,7 @@ fn render_pixels_locked(
 
 	let fallback_result = (|| -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 		if !use_opengl {
-			if !allow_cpu_render {
+			if !allow_cpu_render && !use_opencl(inst) {
 				return Err(Error::Failed(
 				"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
 					.into(),
@@ -1184,7 +1194,7 @@ fn render_cpu_frame(
 	h: f64,
 	dst: &mut Texture,
 ) -> crate::error::Result<()> {
-	let output = Arc::new(Image::allocate(
+	let mut output = Arc::new(Image::allocate(
 		depth,
 		components,
 		OfxRectD {
@@ -1195,7 +1205,45 @@ fn render_cpu_frame(
 		},
 	));
 	output.set_geometry(par, scale, output.bounds());
-	inst.render_locked(time, scale, render_window, output.clone())?;
+	if use_opencl(inst) {
+		let result = (|| {
+			let buffer = Arc::new(crate::opencl::Buffer::upload(&output)?);
+			inst.render_with_backing_locked(
+				time,
+				scale,
+				render_window,
+				crate::image::ImageBacking::OpenCl(buffer.clone()),
+				crate::instance::RenderMode::OpenCl,
+				None,
+			)?;
+			if inst.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+				return Err(crate::error::Error::State);
+			}
+			buffer.download(Arc::get_mut(&mut output).ok_or(crate::error::Error::State)?)
+		})();
+		if let Err(err) = result {
+			if !crate::opencl::recoverable(&err)
+				|| !instance_supports_cpu(inst)
+				|| inst.ordered_sequence()
+				|| inst.requires_order()
+				|| inst.cancel.load(std::sync::atomic::Ordering::Relaxed)
+			{
+				return Err(err);
+			}
+			if inst.sequence_mode().is_some() {
+				let range = inst
+					.sequence_range
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.ok_or(crate::error::Error::State)?;
+				end_sequence_locked(inst, range)?;
+				inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::Cpu, None)?;
+			}
+			inst.render_locked(time, scale, render_window, output.clone())?;
+		}
+	} else {
+		inst.render_locked(time, scale, render_window, output.clone())?;
+	}
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() && depth == crate::image::BitDepth::Float {
 		let p = output.data.as_slice();
 		let dump: Vec<f32> = p
@@ -1639,6 +1687,13 @@ fn should_provide_cuda_stream(host: crate::host::CudaCapabilities, inst: &Instan
 /// Absence means true for compatibility with plug-ins created before
 /// `kOfxImageEffectPropCPURenderSupported` was introduced in OFX 1.5.1.
 /// An explicitly false or malformed property is not overridden by the host.
+fn use_opencl(inst: &Instance) -> bool {
+	if let Some(mode) = inst.sequence_mode() {
+		return mode == crate::instance::RenderMode::OpenCl;
+	}
+	matches!(inst.props.get(crate::opencl::SUPPORT,0),Some(Value::String(v)) if v.to_bytes()==b"true")
+		&& crate::opencl::runtime().is_some()
+}
 fn instance_supports_cpu(inst: &Instance) -> bool {
 	match inst.props.get(crate::host::PROP_CPU_RENDER_SUPPORTED, 0) {
 		None => true,

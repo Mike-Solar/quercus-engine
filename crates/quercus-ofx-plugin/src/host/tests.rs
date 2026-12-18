@@ -282,6 +282,7 @@ unsafe extern "C" fn entry_cuda_context_overrides(
 	if action_is(action, ACTION_DESCRIBE_IN_CONTEXT) {
 		let props = unsafe { &*(crate::suites::tag::strip(handle as *mut c_void)) };
 		props.set_one(PROP_CPU_RENDER_SUPPORTED, Value::String(cs("false")));
+		props.set_one(crate::opencl::SUPPORT, Value::String(cs("true")));
 		props.set_one(PROP_CUDA_RENDER_SUPPORTED, Value::String(cs("true")));
 		props.set_one(PROP_CUDA_STREAM_SUPPORTED, Value::String(cs("true")));
 	}
@@ -353,6 +354,11 @@ fn instance_inherits_cuda_capabilities_from_context_descriptor() {
 	let instance = host
 		.create_instance("test.cuda.inheritance", None)
 		.expect("CUDA test instance");
+	assert!(string_prop_is(
+		&instance.value.props,
+		crate::opencl::SUPPORT,
+		"true"
+	));
 	assert!(matches!(
 		instance.value.props.get(PROP_CPU_RENDER_SUPPORTED, 0),
 		Some(Value::String(ref value)) if value.to_bytes() == b"false"

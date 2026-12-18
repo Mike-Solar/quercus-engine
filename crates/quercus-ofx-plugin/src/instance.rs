@@ -227,6 +227,8 @@ pub(crate) enum RenderMode {
 	Cpu,
 	/// Images are accessed through the OpenGL render suite.
 	OpenGl,
+	/// OpenCL buffer handles.
+	OpenCl,
 	/// `OfxImagePropData` points to CUDA device memory.
 	Cuda,
 }
@@ -1316,10 +1318,17 @@ impl Instance {
 		// meaning outside a CUDA action and an absent stream is different
 		// from a present null pointer in the OFX contract.
 		let (gl_enabled, cuda_enabled) = match mode {
-			RenderMode::Cpu => (0, 0),
+			RenderMode::Cpu | RenderMode::OpenCl => (0, 0),
 			RenderMode::OpenGl => (1, 0),
 			RenderMode::Cuda => (0, 1),
 		};
+		let cl = mode == RenderMode::OpenCl;
+		in_args.set_one(crate::opencl::ENABLED, Value::Int(cl as i32));
+		if cl {
+			if let Some(rt) = crate::opencl::runtime() {
+				in_args.set_one(crate::opencl::QUEUE, Value::Pointer(rt.queue()));
+			}
+		}
 		in_args.set_one(PROP_GL_ENABLED, Value::Int(gl_enabled));
 		in_args.set_one(PROP_CUDA_RENDER_ENABLED, Value::Int(cuda_enabled));
 		if mode == RenderMode::Cuda {
@@ -1517,7 +1526,11 @@ impl Instance {
 				.call_action(ACTION_RENDER, inst_handle, Some(&in_args), Some(&out))
 		};
 
-		let sync_result = if let Some(context) = &_cuda_action {
+		let sync_result = if mode == RenderMode::OpenCl {
+			crate::opencl::runtime()
+				.ok_or(crate::error::Error::State)
+				.and_then(|rt| rt.finish())
+		} else if let Some(context) = &_cuda_action {
 			context.synchronize(cuda_stream)
 		} else {
 			Ok(())
@@ -1526,13 +1539,12 @@ impl Instance {
 		// Clean up TLS (the render context must disappear once the action returns).
 		set_current_output(None);
 		set_render_ctx(None);
-		let interrupted = self.ordered_interrupted();
+		let interrupted =
+			self.ordered_interrupted() || (mode == RenderMode::OpenCl && progress::is_cancelled());
 		progress::set_current(None);
 		if interrupted {
 			self.finish_ordered_frame(false);
-			return Err(crate::error::Error::Failed(
-				"ordered render interrupted".into(),
-			));
+			return Err(crate::error::Error::Failed("render interrupted".into()));
 		}
 		self.finish_ordered_frame(stat == status::OK && sync_result.is_ok());
 		if stat != status::OK {

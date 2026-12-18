@@ -344,7 +344,7 @@ destroy, props, swap_requested, redraw_requested}`, `host::KEY_*` key codes,
   conventional `Display` + `std::error::Error` impls for the crate error
   enum (src/error.rs); other modules in the project (quercusotio etc.)
   already use the same version ("2"), avoiding hand-written boilerplate.
-- **Dependency registration**: `libloading` (GL label entry points on all platforms) + `libc` (Linux only) —
+- **Dependency registration**: `libloading` (GL label and optional OpenCL entry points on all platforms) + `libc` (Linux only) —
   real GPU zero-copy for OpenFX GL needs EGL/GL dynamic loading (avoiding
   hard links in build environments without GL headers/libraries) and
   `dup(2)` to export fds; both compile only on Linux, without affecting

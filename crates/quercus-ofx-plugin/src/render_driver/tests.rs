@@ -182,6 +182,8 @@ unsafe extern "C" fn test_entry(
 					Some(Value::Int(1))
 				) {
 					"cuda"
+				} else if matches!(args.get(crate::opencl::ENABLED, 0), Some(Value::Int(1))) {
+					"opencl"
 				} else if matches!(
 					args.get(crate::host::PROP_GL_ENABLED, 0),
 					Some(Value::Int(1))
@@ -201,6 +203,11 @@ unsafe extern "C" fn test_entry(
 				Value::String(cs(&format!("{previous}{entry}"))),
 			);
 		}
+	}
+	if action_name == crate::host::ACTION_BEGIN_SEQUENCE
+		&& inst_props.get("test.fatal_begin", 0).is_some()
+	{
+		return crate::suites::status::ERR_FATAL;
 	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
 		if let Some(par) = inst_props.get("test.source_par", 0) {
@@ -240,6 +247,28 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		if matches!(in_args.get(crate::opencl::ENABLED, 0), Some(Value::Int(1))) {
+			if inst_props.get("test.fatal_render", 0).is_some() {
+				return crate::suites::status::ERR_FATAL;
+			}
+			let ran = crate::opencl::fixture::run(handle.cast_mut(), in_args).is_some();
+			if ran && inst_props.get("test.progress_cl", 0).is_some() {
+				unsafe { (crate::suites::progress::suite_v1().update)(handle.cast_mut(), 0.5) };
+				return crate::suites::status::FAILED;
+			}
+			if ran && inst_props.get("test.cancel_cl", 0).is_some() {
+				// SAFETY: the fixture handle identifies the synchronous render owner.
+				let inst =
+					unsafe { &*(crate::suites::tag::strip(handle.cast_mut()) as *const Instance) };
+				inst.cancel
+					.store(true, std::sync::atomic::Ordering::Relaxed);
+			}
+			return if ran && inst_props.get("test.decline", 0).is_none() {
+				0
+			} else {
+				crate::suites::status::FAILED
+			};
+		}
 		if inst_props.get("test.probe_inputs", 0).is_some() {
 			// SAFETY: this action receives the live fixture instance.
 			let inst =
@@ -2276,4 +2305,116 @@ fn explicit_gl_depth_is_independent_of_cpu_depth() {
 			"{depth:?}"
 		);
 	}
+}
+
+#[test]
+fn opencl_negotiation_and_frame() {
+	use crate::{opencl, suites::fetch_suite};
+	let enabled = opencl::runtime().is_some();
+	assert_eq!(fetch_suite("OfxOpenCLProgramSuite", 1).is_some(), enabled);
+	assert!(fetch_suite("OfxOpenCLProgramSuite", 2).is_none());
+	if std::env::var_os("QUERCUS_TEST_REQUIRE_OPENCL").is_some() {
+		assert!(enabled);
+	}
+	let request = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.25)));
+	let range = OfxRangeD { min: 0., max: 1. };
+	for (decline, cpu) in [(false, true), (true, true), (false, false), (true, false)] {
+		let inst = make_instance(
+			vec![],
+			vec![
+				(opencl::SUPPORT, Value::String(cs("true"))),
+				("test.record_actions", Value::Int(1)),
+				(
+					crate::host::PROP_CPU_RENDER_SUPPORTED,
+					Value::String(cs(if cpu { "true" } else { "false" })),
+				),
+			],
+			&["Source", "Output"],
+			vec![],
+		);
+		if decline {
+			inst.props.set_one("test.decline", Value::Int(1));
+		}
+		if !enabled && !cpu {
+			assert!(begin_sequence(&inst, range, None).is_err());
+			assert!(render_frame(&inst, &request).is_err());
+			continue;
+		}
+		begin_sequence(&inst, range, None).unwrap();
+		let result = render_frame(&inst, &request);
+		if decline && !cpu {
+			assert!(result.is_err())
+		} else {
+			assert_eq!(
+				first_pixel(&result.unwrap().0),
+				if enabled && !decline {
+					[0.75; 4]
+				} else {
+					[0.; 4]
+				}
+			);
+		}
+		end_sequence(&inst, range, None).unwrap();
+		let Some(Value::String(actions)) = inst.props.get("test.action_log", 0) else {
+			panic!()
+		};
+		assert_eq!(
+			actions.to_str().unwrap(),
+			if !enabled {
+				"begin.cpu;render.cpu;end.cpu;"
+			} else if decline && cpu {
+				"begin.opencl;render.opencl;end.opencl;begin.cpu;render.cpu;end.cpu;"
+			} else {
+				"begin.opencl;render.opencl;end.opencl;"
+			}
+		);
+		inst.cancel
+			.store(true, std::sync::atomic::Ordering::Relaxed);
+		assert!(render_frame(&inst, &request).is_err());
+	}
+
+	if enabled {
+		for flag in [
+			"test.fatal_begin",
+			"test.fatal_render",
+			"test.cancel_cl",
+			"test.progress_cl",
+		] {
+			let inst = make_instance(
+				vec![],
+				vec![
+					(opencl::SUPPORT, Value::String(cs("true"))),
+					("test.record_actions", Value::Int(1)),
+					(flag, Value::Int(1)),
+				],
+				&["Source", "Output"],
+				vec![],
+			);
+			if flag == "test.progress_cl" {
+				unsafe extern "C" fn cancel(_: f64, _: *mut std::ffi::c_void) -> i32 {
+					1
+				}
+				*inst.progress_cb.lock().unwrap() = Some((cancel, 0));
+			}
+			if flag == "test.fatal_begin" {
+				assert_eq!(
+					begin_sequence(&inst, range, None).unwrap_err().ofx_status(),
+					Some(crate::suites::status::ERR_FATAL)
+				);
+			} else {
+				let err = render_frame(&inst, &request).err().unwrap();
+				if flag == "test.progress_cl" {
+					assert!(matches!(err, Error::Failed(_)))
+				} else if flag == "test.cancel_cl" {
+					assert!(inst.cancel.load(std::sync::atomic::Ordering::Relaxed))
+				} else {
+					assert_eq!(err.ofx_status(), Some(crate::suites::status::ERR_FATAL));
+				}
+			}
+			assert!(
+				matches!(inst.props.get("test.action_log",0),Some(Value::String(v)) if !v.to_string_lossy().contains("cpu"))
+			);
+		}
+	}
+	assert_eq!(opencl::LIVE.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

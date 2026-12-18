@@ -474,7 +474,13 @@ unsafe extern "C" fn clip_get_image(
 				c.name
 			);
 		}
-		if let Some(ctx) = render_ctx.filter(|ctx| ctx.cuda_enabled) {
+		if matches!(
+			crate::suites::current_output(),
+			Some(ImageBacking::OpenCl(_))
+		) {
+			let buffer = crate::opencl::Buffer::upload(&image).map_err(|_| status::ERR_MEMORY)?;
+			unsafe { *out = register_image(ImageBacking::OpenCl(std::sync::Arc::new(buffer))) };
+		} else if let Some(ctx) = render_ctx.filter(|ctx| ctx.cuda_enabled) {
 			let stream = ctx.cuda_stream.map(|stream| stream as *mut c_void);
 			let cuda =
 				crate::image::CudaImage::from_image_on_stream(&image, stream).map_err(|err| {
@@ -516,9 +522,10 @@ unsafe extern "C" fn clip_release_image(image: *mut c_void) -> c_int {
 			.remove(&addr);
 		match image {
 			Some(image) => {
-				let retain_for_action = matches!(image._backing, ImageBacking::Cuda(_))
-					&& crate::suites::render_ctx()
-						.is_some_and(|ctx| ctx.cuda_enabled && ctx.id == image.owner);
+				let retain_for_action = matches!(image._backing, ImageBacking::OpenCl(_))
+					|| matches!(image._backing, ImageBacking::Cuda(_))
+						&& crate::suites::render_ctx()
+							.is_some_and(|ctx| ctx.cuda_enabled && ctx.id == image.owner);
 				if retain_for_action {
 					RETIRED_IMAGES
 						.lock()

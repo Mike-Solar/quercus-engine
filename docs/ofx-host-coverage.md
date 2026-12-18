@@ -268,7 +268,9 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 - **CUDA**: OFX 1.5 CUDA render properties and device-backed images are implemented on 64-bit Linux and Windows. The host advertises CUDA only after the NVIDIA Driver API, a device primary context, and an allocation/copy round trip succeed. Stream support is advertised separately only when non-blocking streams and asynchronous copies are available.
 - **CUDA formats**: Byte, Short, Half and Float depths with RGBA, RGB or Alpha components are supported and assembled back into the engine's F32 frames. Input upload, output initialization/readback, and released-image retention use the active sequence stream when one was negotiated. Recoverable CUDA render failures can retry on OpenGL or CPU when the plug-in permits them.
 - **CUDA limitations**: the host currently selects device ordinal 0 and its primary context, has no CUDA/Vulkan zero-copy interop, and reads the result back to CPU memory. CUDA is not provided on macOS; device pointers and stream state are valid only for the negotiated render action/sequence lifetime. Real-device tests remain opt-in through `QUERCUS_CUDA_TESTS=1`.
-- **Metal / OpenCL**: not implemented and not advertised. `OfxOpenCLProgramSuiteV1` is not provided.
+- **OpenCL buffers** are opt-in with `QUERCUS_OFX_OPENCL=1` before host initialization. Linux, Windows and macOS use the platform loader. Verified with NVIDIA on Linux. One GPU context and in-order queue serve the process. The host advertises buffer support and the v1 program suite only after setup. Programs build with `-cl-std=CL1.1`, with 16 cached source entries per context. Release the returned program reference after use.
+- Plugins receive `cl_mem` in `OfxImagePropData` with the negotiated packed RGBA, RGB or Alpha samples and row stride. Transfers use host staging. GL and CUDA take precedence. Failed ordinary frames can retry on CPU if permitted. Ordered renders fail without replay. OpenCL image objects and Metal remain unavailable.
+- The OFX library test `opencl_negotiation_and_frame` checks CPU fallback by default. Set both `QUERCUS_OFX_OPENCL=1` and `QUERCUS_TEST_REQUIRE_OPENCL=1` to require GPU execution.
 - **Colour management (ofxColour)**: host/instance/clip properties are set, and `GetOutputColourspace` is implemented (`src/instance.rs:893-970`). This crate records the negotiated space; pixel conversion is outside the OFX host layer.
 
 ## 8. Interact and Draw
@@ -290,7 +292,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 | `OfxProgressSuite` v1/v2 | Full | |
 | `OfxTimeLineSuite` | Partial | `getTime`/`getTimeBounds` work; `gotoTime` is an explicit no-op (`src/suites/timeline.rs:25-27`) |
 | `OfxDialogSuite` | Missing | Not provided; `RequestDialog`/`NotifyRedrawPending` unavailable |
-| `OfxOpenCLProgramSuite` | Missing | Not advertised |
+| `OfxOpenCLProgramSuite` | Supported | Opt-in, requires GPU queue |
 | `OfxImageEffectOpenGLRenderSuite` | Full | See §7 |
 | `OfxInteractSuite` | Full | |
 | `OfxDrawSuite` | Partial | Opaque labels |
@@ -315,7 +317,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P2 — feature breadth**
 
 10. Native non-Float GL textures.
-13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
+13. Dialog and Metal rendering.
 14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
@@ -334,7 +336,7 @@ The functional gaps above are tracked in the upstream repository:
 | Retimer context | Implemented for [#39](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/39) |
 | Byte/Short/Half pixel depths | Implemented for [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
 | `KeyRepeat` / `drawText` | Implemented for [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
-| OpenCL render / `OfxOpenCLProgramSuite` | [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
+| OpenCL render / `OfxOpenCLProgramSuite` | Buffer support for [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
