@@ -171,6 +171,28 @@ impl Interact {
 			};
 			return self.controlled_action(&owner.value, action, in_args, out_args);
 		}
+		// Regular overlays also call the timeline suite. The SDK supplies
+		// seconds, while OFX actions and suite callbacks use frame numbers.
+		// Tracker, paint and custom controls establish this scope above.
+		let _clock = if let Some(owner) = owner {
+			let rate = match owner.value.props.get(crate::host::PROP_FRAME_RATE, 0) {
+				Some(Value::Double(rate)) => rate,
+				_ => owner.value.creation_project.frame_rate,
+			};
+			let Ok(clock) = crate::suites::FrameClock::enter(rate) else {
+				return status::ERR_VALUE;
+			};
+			if let Some(Value::Double(time)) = in_args.get(crate::host::PROP_TIME, 0) {
+				let frame = crate::suites::frame_time(time);
+				if !frame.is_finite() {
+					return status::ERR_VALUE;
+				}
+				in_args.set_one(crate::host::PROP_TIME, Value::Double(frame));
+			}
+			Some(clock)
+		} else {
+			None
+		};
 		self.dispatch(action, in_args, out_args)
 	}
 

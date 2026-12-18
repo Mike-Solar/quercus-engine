@@ -599,7 +599,7 @@ pub extern "C" fn quercus_ofx_set_project_metadata(
 struct ViewerState {
 	info: Option<ViewerTimeInfo>,
 	pending: Option<f64>,
-	polling: bool,
+	poller: Option<std::thread::ThreadId>,
 }
 static VIEWER_TIME: OnceLock<Mutex<ViewerState>> = OnceLock::new();
 static VIEWER_PROVIDER: OnceLock<()> = OnceLock::new();
@@ -617,7 +617,7 @@ pub extern "C" fn quercus_ofx_set_viewer_time(time: f64, range_min: f64, range_m
 		})));
 		timeline::set_viewer_seek(Some(Arc::new(|time| {
 			let mut state = viewer_slot().lock().unwrap_or_else(|e| e.into_inner());
-			if !state.polling {
+			if state.poller != Some(std::thread::current().id()) {
 				return false;
 			}
 			let Some(info) = state.info.as_mut() else {
@@ -645,7 +645,7 @@ pub unsafe extern "C" fn quercus_ofx_take_viewer_seek(out: *mut f64) -> bool {
 		return false;
 	}
 	let mut state = viewer_slot().lock().unwrap_or_else(|e| e.into_inner());
-	state.polling = state.info.is_some();
+	state.poller = state.info.map(|_| std::thread::current().id());
 	let Some(time) = state.pending.take() else {
 		return false;
 	};
@@ -954,6 +954,16 @@ mod tests {
 		let h = std::ptr::dangling_mut();
 		unsafe {
 			assert_eq!((suite.goto_time)(h, 7.5), 5);
+			assert!(!quercus_ofx_take_viewer_seek(&mut value));
+			assert_eq!(
+				std::thread::spawn(|| (timeline::suite_v1().goto_time)(
+					std::ptr::dangling_mut(),
+					12.
+				))
+				.join()
+				.unwrap(),
+				5
+			);
 			assert!(!quercus_ofx_take_viewer_seek(&mut value));
 			assert_eq!((suite.goto_time)(h, 7.5), 0);
 			assert_eq!((suite.get_time)(h, &mut value), 0);

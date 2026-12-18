@@ -1024,6 +1024,11 @@ thread_local! {
 		const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Covers planning and sequence actions outside the per-frame render context.
+pub(crate) fn rendering_on_this_thread() -> bool {
+	INSTANCE_LOCKS.with(|locks| locks.borrow().iter().any(|state| state.in_render))
+}
+
 struct InstanceLockScope;
 
 impl InstanceLockScope {

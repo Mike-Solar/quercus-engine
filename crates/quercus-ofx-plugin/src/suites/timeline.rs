@@ -174,7 +174,10 @@ unsafe extern "C" fn timeline_goto_time(handle: *mut c_void, time: c_double) -> 
 			if !seconds.is_finite() {
 				return status::ERR_VALUE;
 			}
-			if render_ctx().is_some() || active_viewer().is_none() {
+			if crate::param::rendering_on_this_thread()
+				|| render_ctx().is_some()
+				|| active_viewer().is_none()
+			{
 				return status::ERR_UNSUPPORTED;
 			}
 			let seek = SEEK.lock().unwrap_or_else(|e| e.into_inner()).clone();
