@@ -3936,6 +3936,42 @@ fn apply_effect_with_source(
 	time: Rational,
 	source: Option<&mut dyn FnMut(Rational) -> Result<Texture>>,
 ) -> Texture {
+	// Clamp is a native shader node. Headless montage tickets already
+	// carry its evaluated bounds, and must never query the OFX registry.
+	if effect.type_id == "org.olivevideoeditor.Olive.clamp" {
+		let bound = |name: &str, default: f32| {
+			effect
+				.params
+				.iter()
+				.find(|(id, _)| id == name)
+				.map_or(default, |(_, v)| v.to_double() as f32)
+		};
+		let lo = bound("min_in", 0.);
+		let hi = bound("max_in", 1.);
+		let mut texture = if matches!(&src, Texture::Cpu(_)) {
+			src
+		} else {
+			match src.to_frame() {
+				Ok(frame) => Texture::Cpu(frame),
+				Err(err) => {
+					plugin_failure(&effect.type_id, err);
+					return src;
+				}
+			}
+		};
+		if let Texture::Cpu(frame) = &mut texture {
+			if frame.format != PixelFormat::F32 || frame.channels != 4 {
+				plugin_failure(&effect.type_id, "Clamp requires F32 RGBA");
+				return texture;
+			}
+			// Match the shader on all four channels, including inverted bounds.
+			for channel in frame.data.chunks_exact_mut(4) {
+				let value = f32::from_le_bytes(channel[..].try_into().unwrap());
+				channel.copy_from_slice(&value.max(lo).min(hi).to_le_bytes());
+			}
+		}
+		return texture;
+	}
 	// Built-in Opacity: multiply every channel by the opacity factor
 	// (C++ `:/shaders/opacity.frag`: `frag_color = texture(tex_in, …) *
 	// opacity_in` — the shader scales the whole vec4, alpha included).

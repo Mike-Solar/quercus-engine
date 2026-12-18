@@ -586,6 +586,33 @@ fn clip_with_effects(effects: Vec<crate::ticket::MontageEffect>) -> crate::ticke
 	}
 }
 
+#[test]
+fn montage_clamp_obeys_channel_bounds_without_plugin_dispatch() {
+	let mut effect = unknown_effect("org.olivevideoeditor.Olive.clamp");
+	let run = |fx: &crate::ticket::MontageEffect| {
+		let clip = clip_with_effects(vec![fx.clone()]);
+		let out = checked_plugins(false, || {
+			Ok(apply_clip_effects(
+				solid_texture(-0.25, 0.5, 1.5, 0.9),
+				&clip,
+				Rational::new(0, 1),
+			))
+		})
+		.unwrap();
+		first_pixel(&out)
+	};
+	assert_eq!(run(&effect), [0., 0.5, 1., 0.9]);
+	effect.params = vec![
+		("min_in".into(), NodeValue::Float(0.25)),
+		("max_in".into(), NodeValue::Float(0.75)),
+	];
+	assert_eq!(run(&effect), [0.25, 0.5, 0.75, 0.75]);
+	effect.params[0].1 = NodeValue::Float(1.);
+	assert_eq!(run(&effect), [0.75; 4]);
+	effect.enabled = false;
+	assert_eq!(run(&effect), [-0.25, 0.5, 1.5, 0.9]);
+}
+
 /// The built-in Opacity effect really scales the decoded pixels
 /// (every channel, C++ `opacity.frag` parity).
 #[test]
@@ -644,6 +671,23 @@ fn gpu_accumulator(ctx: &Arc<quercus_core::backend::GpuContext>, size: (i32, i32
 	let token = ctx.create_texture(size.0, size.1).unwrap();
 	ctx.clear_texture(token).unwrap();
 	Texture::gpu(ctx.clone(), token, size.0, size.1, PixelFormat::F32)
+}
+
+#[test]
+fn montage_clamp_reads_back_gpu_pixels_and_rejects_unresolved_planes() {
+	let effect = unknown_effect("org.olivevideoeditor.Olive.clamp");
+	let run = |src| {
+		checked_plugins(false, || {
+			Ok(apply_montage_effect(src, &effect, Rational::new(0, 1)))
+		})
+	};
+	assert!(run(planar_texture((2, 1))).is_err());
+	let Some(ctx) = quercus_core::backend::shared_gpu_or_skip("Clamp readback") else {
+		return;
+	};
+	let src = gpu_test_texture(&ctx, (2, 1), &[[-0.25, 0.5, 1.5, 0.75]; 2]);
+	let out = run(src).unwrap();
+	assert_eq!(first_pixel(&out), [0., 0.5, 1., 0.75]);
 }
 
 /// Built-in Opacity on a GPU texture runs as a GPU pass (no readback,
