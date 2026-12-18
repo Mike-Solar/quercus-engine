@@ -403,16 +403,215 @@ pub unsafe extern "C" fn quercus_editor_edit(
 		.inner
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
-	let (executed, code) = match execute(&mut session_guard, command) {
-		Ok(edit_result) => (true, write_result(edit_result, params, result)),
+	let outcome = execute(&mut session_guard, command);
+	drop(session_guard);
+	let executed = outcome.result.is_ok();
+	let mut code = match outcome.result {
+		Ok(edit_result) => write_result(edit_result, params, result),
 		Err(error_text) => {
 			copy_str_out(&error_text, error, error_len);
-			(false, -1)
+			-1
 		}
 	};
-	drop(session_guard);
-	if executed {
+	for action in outcome.actions {
+		if let Err(error_text) = action.run() {
+			copy_str_out(&error_text, error, error_len);
+			code = -1;
+		}
+	}
+	if executed || outcome.committed {
 		crate::editor::notify::notify(unsafe { &*session }, op as u32);
 	}
 	code
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use quercus_node::input::Input;
+	use quercus_node::node::NodeCore;
+	use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
+	use quercus_node::value::{NodeValue, ValueType};
+	use quercus_ofx_plugin::descriptor::EffectDescriptor;
+	use quercus_ofx_plugin::handle::RefBox;
+	use quercus_ofx_plugin::host::Plugin;
+	use quercus_ofx_plugin::instance::Instance;
+	use quercus_ofx_plugin::node_factory;
+	use quercus_ofx_plugin::param::{ParamDef, ParamInstance, ParamSetInstance};
+	use quercus_ofx_plugin::property::PropertySet;
+	use std::ffi::{CStr, c_char, c_void};
+	use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+
+	static OBSERVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+	static PLUGIN_SESSION: AtomicPtr<EditorSessionHandle> = AtomicPtr::new(ptr::null_mut());
+	static PLUGIN_CALLBACK_LOCKED: AtomicBool = AtomicBool::new(false);
+
+	unsafe extern "C" fn observer(_: *mut c_void, _: u32, _: i64) {
+		OBSERVER_CALLS.fetch_add(1, Ordering::SeqCst);
+	}
+
+	unsafe extern "C" fn failing_changed(
+		action: *const c_char,
+		_: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> i32 {
+		if !action.is_null()
+			&& unsafe { CStr::from_ptr(action) }.to_bytes() == b"OfxActionInstanceChanged"
+		{
+			let session = PLUGIN_SESSION.load(Ordering::SeqCst);
+			if !session.is_null() && unsafe { &*session }.inner.try_lock().is_err() {
+				PLUGIN_CALLBACK_LOCKED.store(true, Ordering::SeqCst);
+			}
+			return quercus_ofx_plugin::suites::status::ERR_FATAL;
+		}
+		quercus_ofx_plugin::suites::status::OK
+	}
+
+	fn failing_instance() -> Arc<RefBox<Instance>> {
+		Arc::new(RefBox {
+			refs: AtomicU32::new(1),
+			value: Instance {
+				props: PropertySet::new(),
+				plugin: Arc::new(Plugin {
+					identifier: "test.post-commit-failure".into(),
+					version: (1, 0),
+					bundle_path: Default::default(),
+					contexts: Vec::new(),
+					descriptor: EffectDescriptor::new(),
+					lib: ptr::null_mut(),
+					entry: failing_changed,
+					ofx_plugin: ptr::null_mut(),
+					unloaded: AtomicBool::new(false),
+				}),
+				context: "OfxImageEffectContextFilter".into(),
+				params: ParamSetInstance {
+					params: vec![Box::new(ParamInstance::from_def(ParamDef {
+						props: PropertySet::new(),
+						name: "gain".into(),
+						ofx_type: quercus_ofx_plugin::param::TYPE_DOUBLE.into(),
+						default: quercus_ofx_plugin::param::ParamValue::Container,
+					}))],
+				},
+				clips: Vec::new(),
+				node_identity: AtomicUsize::new(0),
+				destroyed: AtomicBool::new(false),
+				sequence_range: Mutex::new(None),
+				lifecycle: Default::default(),
+				cuda_sequence: Mutex::new(None),
+				progress_cb: Mutex::new(None),
+				cancel: AtomicBool::new(false),
+				edit: Mutex::new(quercus_ofx_plugin::instance::EditTransaction::new()),
+				render_lock: Mutex::new(()),
+				interact: Mutex::new(None),
+			},
+		})
+	}
+
+	fn folder(session: *mut EditorSessionHandle) -> i32 {
+		let params = QuercusEditParams {
+			name: b"folder".as_ptr(),
+			name_len: 6,
+			..Default::default()
+		};
+		unsafe {
+			quercus_editor_edit(
+				session,
+				QuercusEditOp::CreateFolder as u32,
+				&params,
+				&mut QuercusEditResult::default(),
+				ptr::null_mut(),
+				0,
+			)
+		}
+	}
+
+	fn failing_edit(session: *mut EditorSessionHandle, node: u64, value: f64) -> i32 {
+		let params = QuercusEditParams {
+			a: node,
+			element: -1,
+			node_value: value::QuercusNodeValue {
+				kind: 2,
+				num: 0,
+				den: 0,
+				f: [value, 0.0, 0.0, 0.0],
+			},
+			input_id: b"gain".as_ptr(),
+			input_id_len: 4,
+			..Default::default()
+		};
+		unsafe {
+			quercus_editor_edit(
+				session,
+				QuercusEditOp::SetNodeStandardValue as u32,
+				&params,
+				&mut QuercusEditResult::default(),
+				ptr::null_mut(),
+				0,
+			)
+		}
+	}
+
+	#[test]
+	fn post_commit_action_failure_notifies_at_cap_and_in_group() {
+		global::clear().unwrap();
+		OBSERVER_CALLS.store(0, Ordering::SeqCst);
+		PLUGIN_CALLBACK_LOCKED.store(false, Ordering::SeqCst);
+		let session = crate::editor::quercus_editor_new();
+		assert!(!session.is_null());
+		PLUGIN_SESSION.store(session, Ordering::SeqCst);
+		assert_ne!(
+			unsafe {
+				crate::editor::notify::quercus_editor_edit_subscribe(
+					session,
+					Some(observer),
+					ptr::null_mut(),
+					None,
+				)
+			},
+			0
+		);
+		let instance = failing_instance();
+		let instance_id = node_factory::register_instance(instance);
+		let (project, node) = {
+			let state = unsafe { &*session }.inner.lock().unwrap();
+			let mut project = state.project.lock().unwrap();
+			let mut core = NodeCore::empty();
+			core.add_input(Input::new("gain", ValueType::Float, NodeValue::Float(0.0)));
+			let id = project.graph.add_node(
+				core,
+				Box::new(PluginNode::new(
+					PluginInstanceHandle(instance_id),
+					"test".into(),
+					"test.post-commit-failure".into(),
+					"test".into(),
+					"test".into(),
+				)),
+			);
+			(state.project.clone(), id)
+		};
+		assert!(quercus_ofx_plugin::node::bind_ofx_node(project, node));
+		let node = node.identity();
+
+		for _ in 0..(quercus_undo::undostack::K_MAX_UNDO_COMMANDS - 1) {
+			assert_eq!(folder(session), 0);
+		}
+		assert_eq!(global::index().unwrap(), 200);
+		PLUGIN_CALLBACK_LOCKED.store(false, Ordering::SeqCst);
+		assert_eq!(failing_edit(session, node, 1.0), -1);
+		assert_eq!(OBSERVER_CALLS.load(Ordering::SeqCst), 200);
+		assert!(!PLUGIN_CALLBACK_LOCKED.load(Ordering::SeqCst), "cap edit");
+
+		global::group_begin("open group").unwrap();
+		assert_eq!(failing_edit(session, node, 2.0), -1);
+		assert_eq!(OBSERVER_CALLS.load(Ordering::SeqCst), 201);
+		global::group_end().unwrap();
+		assert!(!PLUGIN_CALLBACK_LOCKED.load(Ordering::SeqCst));
+
+		PLUGIN_SESSION.store(ptr::null_mut(), Ordering::SeqCst);
+		unsafe { crate::editor::quercus_editor_release(session) };
+		node_factory::unregister_instance(instance_id);
+		global::clear().unwrap();
+	}
 }

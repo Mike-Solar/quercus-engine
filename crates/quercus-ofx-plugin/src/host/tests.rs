@@ -750,6 +750,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 		"test plugin exports all compatible effects"
 	);
 	assert!(cache.find("org.quercus.test-plugin").is_some());
+	assert!(cache.find("org.quercus.test-plugin.animation").is_some());
 	if crate::host::Host::global().cuda_capabilities().render {
 		assert!(cache.find("org.quercus.test-plugin.cuda").is_some());
 	}

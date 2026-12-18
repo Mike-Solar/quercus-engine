@@ -135,6 +135,14 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
+	if out_args.is_null() {
+		if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+			if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+				return st;
+			}
+		}
+		return crate::suites::status::OK;
+	}
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
 	if matches!(
 		inst_props.get("test.record_actions", 0),
@@ -204,6 +212,10 @@ unsafe extern "C" fn test_entry(
 					out_args.set_one(crate::host::PROP_TIME, Value::Double(t));
 				}
 			}
+		}
+	} else if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+		if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+			return st;
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
@@ -316,8 +328,8 @@ fn make_instance(
 			})
 			.collect(),
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
-		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
-		destroyed: std::sync::atomic::AtomicBool::new(true),
+		// Lifecycle callbacks require a live instance, including TimeChanged.
+		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
@@ -1232,6 +1244,38 @@ fn render_frame_propagates_render_failure() {
 		let err = render_frame(&inst, &j).unwrap_err();
 		assert_eq!(err.ofx_status(), Some(status));
 	}
+}
+
+/// A TimeChanged action failure is a render error, not a successful frame.
+#[test]
+fn render_frame_propagates_time_changed_failure() {
+	let param = ParamInstance::from_def(ParamDef::new("gain", crate::param::TYPE_DOUBLE));
+	let inst = make_instance(
+		vec![],
+		vec![(
+			"test.time_changed_status",
+			Value::Int(crate::suites::status::FAILED),
+		)],
+		&["Source", "Output"],
+		vec![Box::new(param)],
+	);
+	let mut track = quercus_node::keyframe::KeyframeTrack::default();
+	track.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: quercus_node::keyframe::Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	j.animations.push(("gain".into(), track));
+	assert!(matches!(
+		render_frame(&inst, &j),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
 }
 
 /// render_frame: same-time isIdentity hit → passthrough the referenced input

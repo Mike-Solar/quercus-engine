@@ -169,6 +169,7 @@ pub struct OfxHost {
 /// crashes).
 struct HostJobFrames {
 	type_id: String,
+	instance_key: u64,
 	time: f64,
 	effect_input_id: String,
 	inputs: Vec<(String, Option<f64>, Frame)>,
@@ -424,6 +425,7 @@ impl OfxHost {
 		let msg = OfxJobMsg {
 			job,
 			type_id: frames.type_id.clone(),
+			instance_key: frames.instance_key,
 			time: frames.time,
 			effect_input_id: frames.effect_input_id.clone(),
 			inputs,
@@ -461,6 +463,7 @@ impl OfxHost {
 	/// re-identify by pointer.
 	fn read_job_frames(spec: &JobSpec, src: &Texture) -> Result<HostJobFrames> {
 		let JobSpec::Plugin {
+			instance,
 			type_id,
 			time,
 			effect_input_id,
@@ -506,6 +509,7 @@ impl OfxHost {
 			.collect();
 		Ok(HostJobFrames {
 			type_id: type_id.clone(),
+			instance_key: *instance,
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
 			inputs: frames,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::param::ParamInstance;
 
 /// Records what the mock plugin entry saw, so the push-button test can
 /// assert the kOfxActionInstanceChanged routing and its inArgs.
@@ -72,6 +73,173 @@ fn input_type_table_covers_all_ofx_kinds() {
 		input_type_for(ofx::TYPE_PARAMETRIC),
 		Some(ValueType::Parametric)
 	);
+}
+
+#[test]
+fn metadata_sync_preserves_property_types_dimensions_and_defaults() {
+	let integer = ParamInstance::from_def(ParamDef::new("i2", ofx::TYPE_INTEGER2D));
+	let defaults = integer.def.props.snapshot();
+	let mut input = Input::new("i2", ValueType::Vec2, NodeValue::Vec2([0.0, 0.0]));
+	input
+		.properties
+		.push(("min".into(), NodeValue::Vec2([-2.0, -3.0])));
+	sync_metadata_properties(&integer, &input);
+	let values = integer
+		.props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == ofx::P_MIN)
+		.unwrap()
+		.values;
+	assert!(matches!(
+		values.as_slice(),
+		[PropValue::Int(-2), PropValue::Int(-3)]
+	));
+	input.properties.clear();
+	sync_metadata_properties(&integer, &input);
+	let restored = integer
+		.props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == ofx::P_MIN)
+		.unwrap()
+		.values;
+	let expected = defaults
+		.into_iter()
+		.find(|property| property.name == ofx::P_MIN)
+		.unwrap()
+		.values;
+	assert!(property_values_equal(&restored, &expected));
+
+	let rgb = ParamInstance::from_def(ParamDef::new("rgb", ofx::TYPE_RGB));
+	let mut input = Input::new(
+		"rgb",
+		ValueType::Color,
+		NodeValue::Color([0.0, 0.0, 0.0, 1.0]),
+	);
+	input
+		.properties
+		.push(("max".into(), NodeValue::Color([1.0, 2.0, 3.0, 4.0])));
+	sync_metadata_properties(&rgb, &input);
+	let values = rgb
+		.props
+		.snapshot()
+		.into_iter()
+		.find(|property| property.name == ofx::P_MAX)
+		.unwrap()
+		.values;
+	assert!(matches!(
+		values.as_slice(),
+		[
+			PropValue::Double(1.0),
+			PropValue::Double(2.0),
+			PropValue::Double(3.0)
+		]
+	));
+
+	let choice = ParamInstance::from_def(ParamDef::new("choice", ofx::TYPE_CHOICE));
+	let mut input = Input::new("choice", ValueType::Combo, NodeValue::Combo(0));
+	input
+		.properties
+		.push(("combo_option".into(), NodeValue::Text("One".into())));
+	sync_metadata_properties(&choice, &input);
+	assert_eq!(choice.props.dimension(ofx::P_CHOICE_ENUM), 0);
+	assert_eq!(choice.props.dimension(ofx::P_CHOICE_OPTION), 1);
+}
+
+#[test]
+fn load_rebind_propagates_instance_changed_failure() {
+	unsafe extern "C" fn fail_changed(
+		action: *const c_char,
+		_: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> i32 {
+		if action_is(action, crate::host::ACTION_INSTANCE_CHANGED) {
+			crate::suites::status::ERR_FATAL
+		} else {
+			crate::suites::status::OK
+		}
+	}
+	let id = register_fake(fake_instance(
+		"test.load.failure",
+		fail_changed,
+		param_set(vec![ParamDef::new("gain", ofx::TYPE_DOUBLE)]),
+		Vec::new(),
+	));
+	let project = Project::new();
+	let mut core = NodeCore::empty();
+	core.add_input(Input::new("gain", ValueType::Float, NodeValue::Float(1.0)));
+	project.lock().unwrap().graph.add_node(
+		core,
+		Box::new(PluginNode::new(
+			PluginInstanceHandle(id),
+			"test".into(),
+			"test.load.failure".into(),
+			"test".into(),
+			"test".into(),
+		)),
+	);
+	let error = crate::node::rebind_ofx_nodes_for_load(project.clone()).unwrap_err();
+	assert!(error.contains("gain"), "{error}");
+	drop(project);
+	unregister_instance(id);
+}
+
+#[test]
+fn sync_and_load_reject_poisoned_locks() {
+	let project = Project::new();
+	let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _guard = project.lock().unwrap();
+		panic!("poison project lock");
+	}));
+	assert!(crate::node::rebind_ofx_nodes_for_load(project.clone()).is_err());
+
+	let id = register_fake(fake_instance(
+		"test.sync.poisoned",
+		ok_entry,
+		param_set(vec![ParamDef::new("gain", ofx::TYPE_DOUBLE)]),
+		Vec::new(),
+	));
+	let project = Project::new();
+	let mut core = NodeCore::empty();
+	core.add_input(Input::new("gain", ValueType::Float, NodeValue::Float(1.0)));
+	let node_id = project.lock().unwrap().graph.add_node(
+		core,
+		Box::new(PluginNode::new(
+			PluginInstanceHandle(id),
+			"test".into(),
+			"test.sync.poisoned".into(),
+			"test".into(),
+			"test".into(),
+		)),
+	);
+	let instance = instance_from_id(id).unwrap();
+	let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _guard = instance.value.render_lock.lock().unwrap();
+		panic!("poison instance lock");
+	}));
+	assert!(sync_ofx_node_instance_changes(project.clone(), node_id).is_err());
+	drop(instance);
+	drop(project);
+	unregister_instance(id);
+}
+
+#[test]
+fn push_button_rejects_render_locked_instance_without_dispatch() {
+	let _g = PUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	*PUSH_ENTRY_CALLS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+	let id = instance_with_push_button();
+	let instance = instance_from_id(id).unwrap();
+	let _render = instance.value.render_lock.lock().unwrap();
+	assert!(push_button_clicked(id, "button").is_err());
+	assert!(PUSH_ENTRY_CALLS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_empty());
+	drop(_render);
+	drop(instance);
+	unregister_instance(id);
 }
 
 #[test]
@@ -153,7 +321,7 @@ fn instance_registry_roundtrip() {
 fn shared_instance_unknown_identifier_yields_none() {
 	// Identifier absent from the cache → None (the montage path uses this to warn
 	// "no evaluator" and pass through).
-	assert!(shared_plugin_instance("com.example.definitely-missing").is_none());
+	assert!(shared_plugin_instance("com.example.definitely-missing", 0).is_none());
 }
 
 /// The simplest real plugin (AddOFX: adds a constant to every pixel) renders
@@ -182,7 +350,7 @@ fn render_real_plugin_smoke(identifier: &str) {
 		return;
 	}
 	install_render_executor();
-	let instance = shared_plugin_instance(identifier)
+	let instance = shared_plugin_instance(identifier, 0)
 		.expect("the shared instance factory resolves the plugin");
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 		let inst = instance_from_id(instance).expect("registered");
@@ -306,11 +474,11 @@ fn push_button_clicked_routes_instance_changed() {
 	let _g = PUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	*PUSH_ENTRY_CALLS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
 	let id = instance_with_push_button();
-	assert!(push_button_clicked(id, "button"));
+	assert!(push_button_clicked(id, "button").is_ok());
 	// Type mismatch / parameter not found / instance not found: entry not triggered.
-	assert!(!push_button_clicked(id, "gain"));
-	assert!(!push_button_clicked(id, "nope"));
-	assert!(!push_button_clicked(u64::MAX, "button"));
+	assert!(push_button_clicked(id, "gain").is_err());
+	assert!(push_button_clicked(id, "nope").is_err());
+	assert!(push_button_clicked(u64::MAX, "button").is_err());
 	// Only the "button" press reached the plugin entry, and the reason is UserEdited.
 	let calls = PUSH_ENTRY_CALLS
 		.lock()
@@ -1058,8 +1226,14 @@ fn build_core_color_and_combo_property_tables() {
 		prop_values(tint, "color_semantic"),
 		vec![NodeValue::Text("color".into())]
 	);
-	assert_eq!(prop_values(tint, "min"), vec![NodeValue::Float(0.0)]);
-	assert_eq!(prop_values(tint, "max"), vec![NodeValue::Float(1.0)]);
+	assert_eq!(
+		prop_values(tint, "min"),
+		vec![NodeValue::Color([0.0, 0.0, 0.0, 1.0])]
+	);
+	assert_eq!(
+		prop_values(tint, "max"),
+		vec![NodeValue::Color([1.0, 1.0, 1.0, 1.0])]
+	);
 	assert_eq!(
 		prop_values(tint, "tooltip"),
 		vec![NodeValue::Text("Pick me".into())]
@@ -1283,9 +1457,9 @@ fn push_button_recording_entry_edge_branches() {
 	);
 }
 
-/// An instanceChanged failure in push_button_clicked only logs and still returns true.
+/// An instanceChanged failure is propagated without rolling back the button value.
 #[test]
-fn push_button_clicked_instance_changed_failure_returns_true() {
+fn push_button_clicked_instance_changed_failure_is_an_error() {
 	unsafe extern "C" fn fail_changed(
 		action: *const c_char,
 		_: *const c_void,
@@ -1307,7 +1481,7 @@ fn push_button_clicked_instance_changed_failure_returns_true() {
 		vec![],
 	);
 	let id = register_fake(inst);
-	assert!(push_button_clicked(id, "button"));
+	assert!(push_button_clicked(id, "button").is_err());
 	unregister_instance(id);
 }
 
@@ -1502,12 +1676,15 @@ fn shared_plugin_instance_caches_and_misses() {
 		eprintln!("SKIP: test plugin not built");
 		return;
 	}
-	let first =
-		shared_plugin_instance("org.quercus.test-plugin").expect("first access creates instance");
+	let first = shared_plugin_instance("org.quercus.test-plugin", 1)
+		.expect("first access creates instance");
 	let second =
-		shared_plugin_instance("org.quercus.test-plugin").expect("second access hits cache");
+		shared_plugin_instance("org.quercus.test-plugin", 1).expect("second access hits cache");
 	assert_eq!(first, second);
-	assert!(shared_plugin_instance("com.example.no-such-plugin").is_none());
+	let third = shared_plugin_instance("org.quercus.test-plugin", 2)
+		.expect("a distinct instance key creates a distinct instance");
+	assert_ne!(first, third);
+	assert!(shared_plugin_instance("com.example.no-such-plugin", 0).is_none());
 }
 
 /// Runs the full render_real_plugin_smoke path with the test plugin produced by

@@ -19,8 +19,9 @@
 //! Corresponds to C++ `OlivePluginInstance`. Semantics follow:
 //! HS: ofxhImageEffect.cpp `Instance` (action call sequencing and argument-set assembly).
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::clip::ClipInstance;
 use crate::handle::RefBox;
@@ -86,7 +87,6 @@ impl Drop for PrivateDataSync {
 pub struct LifecycleState {
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
-	change_notification_active: bool,
 	instance_edit_depth: u32,
 }
 
@@ -133,20 +133,57 @@ impl Drop for InstanceActionGuard<'_> {
 	}
 }
 
-/// Suppresses nested InstanceChanged notifications while a plug-in handles an
-/// outer notification. Parameter values and node write-backs still run; only
-/// the recursive action dispatch is skipped.
-struct ChangeNotificationGuard<'a>(&'a Instance);
+#[derive(Clone)]
+struct PendingChange {
+	param_name: String,
+	reason: crate::param::ChangeReason,
+	time: f64,
+	scale: RenderScale,
+}
 
-impl Drop for ChangeNotificationGuard<'_> {
+struct ChangeState {
+	dispatching: bool,
+	dispatched: usize,
+	pending: VecDeque<PendingChange>,
+	last_times: HashMap<String, u64>,
+}
+
+struct ChangeDrainGuard {
+	key: usize,
+	active: bool,
+}
+
+impl Drop for ChangeDrainGuard {
 	fn drop(&mut self) {
-		self.0
-			.lifecycle
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.change_notification_active = false;
+		if !self.active {
+			return;
+		}
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.entry(self.key).or_insert_with(ChangeState::new);
+		state.dispatching = false;
+		state.dispatched = 0;
+		state.pending.clear();
 	}
 }
+
+impl ChangeState {
+	fn new() -> Self {
+		Self {
+			dispatching: false,
+			dispatched: 0,
+			pending: VecDeque::new(),
+			last_times: HashMap::new(),
+		}
+	}
+}
+
+static CHANGES: OnceLock<Mutex<HashMap<usize, ChangeState>>> = OnceLock::new();
+
+fn changes() -> &'static Mutex<HashMap<usize, ChangeState>> {
+	CHANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MAX_CHANGE_DISPATCHES: usize = 64;
 
 /// A time range (OFX canonical double seconds).
 #[repr(C)]
@@ -263,6 +300,10 @@ impl Drop for Instance {
 		}
 		param::unregister_params_of(&self.props as *const _ as usize);
 		message::persistent_slot().clear(&self.props as *const _ as usize);
+		changes()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&(&self.props as *const _ as usize));
 	}
 }
 
@@ -1927,37 +1968,7 @@ impl Instance {
 		}
 	}
 
-	fn begin_change_notification(&self) -> Option<ChangeNotificationGuard<'_>> {
-		let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-		if state.change_notification_active {
-			return None;
-		}
-		state.change_notification_active = true;
-		Some(ChangeNotificationGuard(self))
-	}
-
-	/// Host-side dispatch of `kOfxActionInstanceChanged` (the inArgs contract
-	/// of ofxCore.h:405-435).
-	///
-	/// Every call is wrapped in Begin/EndInstanceChanged. An already open
-	/// [`Self::instance_changed_scope`] turns consecutive calls into one batch,
-	/// and a plug-in changing parameters from inside InstanceChanged does not
-	/// recursively dispatch another notification.
-	///
-	/// `param_name` is the name of the changed parameter; `reason` determines
-	/// `kOfxPropChangeReason` (UserEdited / PluginEdited / Time); `time` is
-	/// the effect time at which the change happened (seconds); `scale` is the
-	/// current render scale (x/y). The in args additionally carry
-	/// `kOfxPropType=kOfxTypeParameter`. After the host presses a push
-	/// button it calls this with UserEdited (a push button has no value, so
-	/// the plugin's reaction lives entirely in instanceChanged; real plugins
-	/// such as CImg rely on this action to refresh their internal state).
-	///
-	/// # Errors
-	///
-	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
-	/// status other than OK/ReplyDefault, or [`crate::error::Error::State`]
-	/// when the instance is already destroyed or its plug-in is unloaded.
+	/// Queue an instanceChanged action and drain nested edits without recursion.
 	pub fn instance_changed(
 		&self,
 		param_name: &str,
@@ -1968,11 +1979,105 @@ impl Instance {
 		if self.syncing_private_data() {
 			return Ok(());
 		}
-		let Some(_notification) = self.begin_change_notification() else {
-			return Ok(());
+		let key = &self.props as *const _ as usize;
+		let event = PendingChange {
+			param_name: param_name.to_string(),
+			reason,
+			time,
+			scale,
 		};
-		let _scope = self.instance_changed_scope(reason)?;
-		self.dispatch_instance_changed(param_name, reason, time, scale)
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.dispatching {
+				if state.dispatched >= MAX_CHANGE_DISPATCHES {
+					return Err(crate::error::Error::Failed(
+						"instanceChanged reentrancy limit reached".into(),
+					));
+				}
+				if let Some(pending) = state.pending.iter_mut().find(|pending| {
+					pending.param_name == event.param_name && pending.reason == event.reason
+				}) {
+					*pending = event;
+				} else {
+					state.pending.push_back(event);
+				}
+				return Ok(());
+			}
+			state.dispatching = true;
+			state.dispatched = 0;
+			state.pending.push_back(event);
+		}
+
+		self.drain_changes(key)
+	}
+
+	fn drain_changes(&self, key: usize) -> crate::error::Result<()> {
+		let mut drain_guard = ChangeDrainGuard { key, active: true };
+		loop {
+			let event = {
+				let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+				let state = guard.entry(key).or_insert_with(ChangeState::new);
+				match state.pending.pop_front() {
+					Some(event) => event,
+					None => {
+						state.dispatching = false;
+						state.dispatched = 0;
+						drain_guard.active = false;
+						return Ok(());
+					}
+				}
+			};
+			let scope = self.instance_changed_scope(event.reason)?;
+			self.dispatch_instance_changed(
+				&event.param_name,
+				event.reason,
+				event.time,
+				event.scale,
+			)?;
+			scope.finish()?;
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			state.dispatched += 1;
+			if state.dispatched >= MAX_CHANGE_DISPATCHES && !state.pending.is_empty() {
+				return Err(crate::error::Error::Failed(
+					"instanceChanged reentrancy limit reached".into(),
+				));
+			}
+		}
+	}
+
+	/// Notify a time change once for each distinct parameter and node time.
+	pub fn time_changed(
+		&self,
+		param_name: &str,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
+		let key = &self.props as *const _ as usize;
+		let time_bits = time.to_bits();
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_times.get(param_name) == Some(&time_bits) {
+				return Ok(());
+			}
+			state.last_times.insert(param_name.to_string(), time_bits);
+		}
+		if let Err(error) = self.instance_changed(
+			param_name,
+			crate::param::ChangeReason::TimeChanged,
+			time,
+			scale,
+		) {
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_times.get(param_name) == Some(&time_bits) {
+				state.last_times.remove(param_name);
+			}
+			return Err(error);
+		}
+		Ok(())
 	}
 
 	fn dispatch_instance_changed(
@@ -1988,14 +2093,12 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
+		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
 		in_args.set_one(
 			crate::param::PROP_TYPE,
 			Value::String(CString::new(crate::param::TYPE_PARAMETER).unwrap()),
 		);
-		in_args.set_one(
-			crate::param::PROP_NAME,
-			Value::String(CString::new(param_name).unwrap()),
-		);
+		in_args.set_one(crate::param::PROP_NAME, Value::String(param_name));
 		in_args.set_one(
 			PROP_CHANGE_REASON,
 			Value::String(CString::new(change_reason_name(reason)).unwrap()),

@@ -365,7 +365,8 @@ pub fn render_frame(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
-	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _lock =
+		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
 	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())?;
 	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
@@ -380,7 +381,7 @@ pub(crate) fn frames_needed_for_job(
 	metadata: &quercus_render::eval::ClipMetadata,
 	inputs: &[(String, Texture)],
 ) -> crate::error::Result<Vec<(String, Vec<(f64, f64)>)>> {
-	let _clock = crate::suites::FrameClock::enter(metadata.frame_rate)?;
+	let _clock = crate::suites::FrameClock::enter(metadata.effective_frame_rate())?;
 	for clip in &inst.clips {
 		let input = inputs
 			.iter()
@@ -397,7 +398,7 @@ pub(crate) fn frames_needed_for_job(
 	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
 	apply_param_overrides(inst, values);
 	Ok(inst
-		.get_frames_needed(time, metadata.frame_rate)?
+		.get_frames_needed(time, metadata.effective_frame_rate())?
 		.into_iter()
 		.map(|(clip, ranges)| {
 			(
@@ -532,7 +533,7 @@ pub(crate) fn render_frame_locked(
 				.filter(|(name, _, texture)| name == &clip.name && usable(texture))
 				.map(|(_, time, texture)| (*time, texture.clone())),
 		);
-		clip.set_input_frames(frames, job.metadata.frame_rate, job.time);
+		clip.set_input_frames(frames, job.metadata.effective_frame_rate(), job.time);
 	}
 	let _input_frames = InputFramesGuard { clips: &inst.clips };
 
@@ -542,10 +543,31 @@ pub(crate) fn render_frame_locked(
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 	apply_param_overrides(inst, &job.values);
 
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in &job.animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
+		}
+	}
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
+		{
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
+	}
+
 	// Fetching an image outside the ranges requested here is an explicit error;
 	// missing frames in a requested range are a job construction error, never a
 	// silent substitution of the current frame.
-	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.metadata.frame_rate)? {
+	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.metadata.effective_frame_rate())? {
 		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
 			continue;
 		};
@@ -559,7 +581,7 @@ pub(crate) fn render_frame_locked(
 			quercus_render::eval::temporal_samples(ranges.into_iter().map(|r| (r.min, r.max)))
 				.map_err(|e| Error::Failed(e.to_string()))?
 		{
-			let time = frame / job.metadata.frame_rate;
+			let time = frame / job.metadata.effective_frame_rate();
 			if !clip.has_input_time(time) {
 				return Err(Error::Failed(format!(
 					"missing input frame {frame} for clip {clip_name} (time {time})"
@@ -1476,14 +1498,14 @@ fn apply_param_overrides(inst: &Instance, values: &[(String, crate::node::Value)
 			if let crate::param::ParamValue::Double(d, 1) = &mut pv {
 				if d[0].is_nan() || d[0].is_infinite() {
 					eprintln!("[PLUGIN] NaN/Inf in double param {key} replacing with default");
-					d[0] = prop_double(&p.def.props, crate::param::P_DEFAULT, 0);
+					d[0] = prop_double(&p.props, crate::param::P_DEFAULT, 0);
 				}
-				if let Some(Value::Double(min)) = p.def.props.get(crate::param::P_MIN, 0) {
+				if let Some(Value::Double(min)) = p.props.get(crate::param::P_MIN, 0) {
 					if d[0] < min {
 						d[0] = min;
 					}
 				}
-				if let Some(Value::Double(max)) = p.def.props.get(crate::param::P_MAX, 0) {
+				if let Some(Value::Double(max)) = p.props.get(crate::param::P_MAX, 0) {
 					if d[0] > max {
 						d[0] = max;
 					}

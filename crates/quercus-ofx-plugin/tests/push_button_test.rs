@@ -64,13 +64,13 @@ fn push_button_press_routes_instance_changed() {
 		assert_eq!(p.def.ofx_type, param::TYPE_PUSHBUTTON);
 
 		// First press: set + routed to the plugin.
-		assert!(node_factory::push_button_clicked(id, "button"));
+		assert!(node_factory::push_button_clicked(id, "button").is_ok());
 		// Unknown / non-button params are rejected without touching the entry.
-		assert!(!node_factory::push_button_clicked(id, "gain"));
-		assert!(!node_factory::push_button_clicked(id, "nope"));
-		assert!(!node_factory::push_button_clicked(u64::MAX, "button"));
+		assert!(node_factory::push_button_clicked(id, "gain").is_err());
+		assert!(node_factory::push_button_clicked(id, "nope").is_err());
+		assert!(node_factory::push_button_clicked(u64::MAX, "button").is_err());
 		// Second press on the real button: routed again.
-		assert!(node_factory::push_button_clicked(id, "button"));
+		assert!(node_factory::push_button_clicked(id, "button").is_ok());
 
 		// Exactly the two real presses reached the plugin's instanceChanged.
 		let log = fs::read_to_string(&marker).expect("marker file should exist");

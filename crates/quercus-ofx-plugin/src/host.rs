@@ -2011,10 +2011,9 @@ impl Host {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.push(Arc::downgrade(&arc));
-		let inst_props = &arc.value.props as *const PropertySet as usize;
 		for p in &arc.value.params.params {
 			let p_addr = &p.props as *const PropertySet as usize;
-			crate::suites::param::register_param_owner(p_addr, inst_props);
+			crate::suites::param::register_param_owner(p_addr, &arc);
 		}
 
 		Ok(arc)

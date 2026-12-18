@@ -524,13 +524,18 @@ pub unsafe extern "C" fn quercus_editor_adopt_storage_project_handle(
 	if project.is_null() {
 		return ptr::null_mut();
 	}
-	let project = match unsafe { nodeutil::project_arc(&project) } {
+	let project_handle = project;
+	let project = match unsafe { nodeutil::project_arc(&project_handle) } {
 		Ok(project) => project,
 		Err(_) => {
-			nodeutil::release_project(project);
+			nodeutil::release_project(project_handle);
 			return ptr::null_mut();
 		}
 	};
+	nodeutil::release_project(project_handle);
+	if quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(project.clone()).is_err() {
+		return ptr::null_mut();
+	}
 	session_from_project_handle(ProjectHandle::from_arc(project))
 }
 
@@ -1183,6 +1188,18 @@ pub unsafe extern "C" fn quercus_editor_set_clip_audio_effect_param(
 mod tests {
 	use super::*;
 	use crate::coretypes::QuercusTimeRange;
+
+	#[test]
+	fn adopt_storage_project_handle_releases_source_handle() {
+		let project = Project::new();
+		let witness = project.clone();
+		let handle = nodeutil::make_project_owned(project);
+		let session = unsafe { quercus_editor_adopt_storage_project_handle(handle) };
+		assert!(!session.is_null());
+		assert_eq!(Arc::strong_count(&witness), 2);
+		unsafe { quercus_editor_release(session) };
+		assert_eq!(Arc::strong_count(&witness), 1);
+	}
 
 	#[test]
 	fn session_owns_current_sequence_and_auxiliary_queries() {

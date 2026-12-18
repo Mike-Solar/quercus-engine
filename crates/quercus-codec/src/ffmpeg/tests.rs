@@ -2019,7 +2019,11 @@ fn retrieve_audio_resampled_chunks_stay_contiguous_and_keep_carry_remainder() {
 		);
 		full.extend_from_slice(&chunk);
 	}
-	assert_eq!(d.audio_seek_count(), 1, "10 contiguous chunks must not re-seek");
+	assert_eq!(
+		d.audio_seek_count(),
+		1,
+		"10 contiguous chunks must not re-seek"
+	);
 	assert_eq!(full.len(), 44_100 * 2);
 	let start = (0.05 * 44_100.0) as usize;
 	let end = (0.95 * 44_100.0) as usize;
