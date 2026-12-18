@@ -70,7 +70,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
 use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
@@ -320,10 +320,11 @@ pub fn clear_font_families_cache() {
 }
 
 /// The cached `(display name, family name)` list; `None` means rescan.
-static FONT_OPTIONS: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+type FontOptions = Arc<[(String, String)]>;
+static FONT_OPTIONS: Mutex<Option<FontOptions>> = Mutex::new(None);
 
 /// Locks the option cache, recovering from a poisoned lock like [`lock_system`].
-fn lock_families() -> MutexGuard<'static, Option<Vec<(String, String)>>> {
+fn lock_families() -> MutexGuard<'static, Option<FontOptions>> {
 	FONT_OPTIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -355,6 +356,11 @@ fn font_display_name(
 /// Font choices as `(display name, family name)` pairs. Display labels may
 /// include the face style; the family remains the shaping/serialization value.
 pub fn font_options() -> Vec<(String, String)> {
+	font_options_snapshot().to_vec()
+}
+
+/// Share the current list across indexed lookups without copying every string.
+pub fn font_options_snapshot() -> Arc<[(String, String)]> {
 	let mut cache = lock_families();
 	if let Some(options) = cache.as_ref() {
 		return options.clone();
@@ -374,6 +380,7 @@ pub fn font_options() -> Vec<(String, String)> {
 	};
 	options.sort();
 	options.dedup();
+	let options: FontOptions = options.into();
 	*cache = Some(options.clone());
 	options
 }

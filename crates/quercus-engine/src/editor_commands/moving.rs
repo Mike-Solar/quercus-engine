@@ -49,8 +49,9 @@ pub fn move_clip_with_links(
 	// off any track (e.g. ripple-removed) is left in place instead of
 	// failing the whole move.
 	let mut linked_ins: Vec<(NodeId, i64, NodeId)> = Vec::new();
+	let mut seen = std::collections::HashSet::new();
 	for &other in linked {
-		if other == clip {
+		if other == clip || !seen.insert(other) {
 			continue;
 		}
 		let (other_in_ts, track) = {

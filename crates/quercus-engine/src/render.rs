@@ -246,8 +246,8 @@ pub unsafe extern "C" fn quercus_render_textengine_font_family_at(
 	}
 }
 
-fn font_options() -> Vec<(String, String)> {
-	quercus_render::textengine::font_options()
+fn font_options() -> std::sync::Arc<[(String, String)]> {
+	quercus_render::textengine::font_options_snapshot()
 }
 
 /// Number of `(display name, family)` options exposed by the text backend.

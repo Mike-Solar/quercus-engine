@@ -605,6 +605,8 @@ impl NodeBehavior for TextGeneratorV3 {
 			// Present the shape raster on the sequence-sized output frame;
 			// otherwise the track compositor rejects its mismatched geometry.
 			let presentation = Self::presentation_job(core, inputs, time, job);
+			// The table retains its own reference, including in the merge path.
+			let _owner = NodeValue::Texture(presentation);
 			nodes::generatorwithmerge::GeneratorWithMerge::push_mergable_job(
 				inputs,
 				presentation,

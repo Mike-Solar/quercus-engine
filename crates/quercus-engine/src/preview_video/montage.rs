@@ -9,7 +9,7 @@ use quercus_node::footage::FootageBehavior;
 use quercus_node::id::NodeId;
 use quercus_node::input;
 use quercus_node::node;
-use quercus_node::nodes::multicamnode::{CURRENT_INPUT, SEQUENCE_INPUT, SEQUENCE_TYPE_INPUT};
+use quercus_node::nodes::multicamnode::{active_sequence_clip, multicam_source};
 use quercus_node::project::Project;
 use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
@@ -117,54 +117,21 @@ fn covering_adjustment(
 	None
 }
 
-/// Resolve the active multicam angle's media for `clip` at `time`.
-///
-/// `project` supplies the graph; `clip` is the timeline clip; `host_in` is the
-/// host clip's timeline in point, used to offset into the angle's media; `time`
-/// is the current timeline position. Returns `(filename, stream_index,
-/// media_in)` for the angle block covering `time`, or `None` when `clip` is not
-/// fed by a multicam node, the current angle has no media at `time`, or the
-/// referenced sequence/track/block is missing.
+/// Resolve the active angle at `time`, offsetting its media relative to
+/// the host clip's timeline in point. Missing media leaves a transparent gap.
 fn multicam_media(
 	project: &Project,
-	clip: NodeId,
+	multicam: NodeId,
 	host_in: Rational,
 	time: Rational,
 ) -> Option<(String, i32, Rational)> {
-	let multicam = project
-		.graph
-		.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
-	let entry = project.graph.get(multicam)?;
-	if entry.behavior.type_id() != "org.olivevideoeditor.Olive.multicam" {
-		return None;
-	}
-	let source = entry.core.standard_value(CURRENT_INPUT, -1).to_double() as i32;
-	if source < 0 {
-		return None;
-	}
-	let sequence = project
-		.graph
-		.connected_output(multicam, SEQUENCE_INPUT, -1)?;
-	let kind = entry
-		.core
-		.standard_value(SEQUENCE_TYPE_INPUT, -1)
-		.to_double() as i32;
-	let kind = TrackType::from_c(kind).unwrap_or(TrackType::Video);
-	let list = ops::track_list_of(&project.graph, sequence, kind)?;
-	let list = ops::track_list_behavior(&project.graph, list)?;
-	let track = *list.tracks.get(source as usize)?;
-	let track = ops::track_behavior(&project.graph, track)?;
-	track.blocks.iter().find_map(|&block| {
-		let clip = ops::clip_behavior(&project.graph, block)?;
-		if time < clip.core.in_() || time >= clip.core.out() {
-			return None;
-		}
-		let footage_id = ops::find_input_footage(&project.graph, block)?;
-		let footage = ops::footage_behavior(&project.graph, footage_id)?;
-		let (filename, stream_index) = preview_media(footage)?;
-		let media_in = clip.core.media_in + (host_in - clip.core.in_());
-		Some((filename, stream_index, media_in))
-	})
+	let block = active_sequence_clip(&project.graph, multicam, time)?;
+	let clip = ops::clip_behavior(&project.graph, block)?;
+	let footage_id = ops::find_input_footage(&project.graph, block)?;
+	let footage = ops::footage_behavior(&project.graph, footage_id)?;
+	let (filename, stream_index) = preview_media(footage)?;
+	let media_in = clip.core.media_in + (host_in - clip.core.in_());
+	Some((filename, stream_index, media_in))
 }
 
 /// Build the bottom-to-top video montage and adjustment spans for `time`.
@@ -229,24 +196,18 @@ pub(crate) fn video_montage_with_adjustments(
 				};
 				let in_time = clip.core.in_();
 				let out_time = clip.core.out();
-				if time < in_time || time >= out_time {
+				if !clip.core.enabled || time < in_time || time >= out_time {
 					continue;
 				}
-				let is_multicam = project
-					.graph
-					.connected_output(*block_id, clip_input::TEXTURE_INPUT, -1)
-					.and_then(|source| project.graph.get(source))
-					.is_some_and(|entry| {
-						entry.behavior.type_id() == "org.olivevideoeditor.Olive.multicam"
-					});
 				let (filename, stream_index, media_in) =
-					match multicam_media(project, *block_id, in_time, time) {
-						Some(media) => media,
-						// A multicam clip whose current angle has no media at
-						// this time must stay transparent: falling back to any
-						// footage reachable through the graph would show the
-						// wrong angle.
-						None if is_multicam => continue,
+					match multicam_source(&project.graph, *block_id) {
+						Some(multicam) => {
+							let Some(media) = multicam_media(project, multicam, in_time, time)
+							else {
+								continue;
+							};
+							media
+						}
 						None => {
 							let Some(footage_id) =
 								ops::find_input_footage(&project.graph, *block_id)
@@ -329,7 +290,7 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				else {
 					continue;
 				};
-				if time < clip.core.in_() || time >= clip.core.out() {
+				if !clip.core.enabled || time < clip.core.in_() || time >= clip.core.out() {
 					continue;
 				}
 				let has_texture_source = project
@@ -337,6 +298,7 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 					.connected_output(*block_id, clip_input::TEXTURE_INPUT, -1)
 					.is_some();
 				if has_texture_source
+					&& multicam_source(&project.graph, *block_id).is_none()
 					&& ops::find_input_footage(&project.graph, *block_id).is_none()
 				{
 					return true;
