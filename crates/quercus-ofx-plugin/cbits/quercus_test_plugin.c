@@ -1689,6 +1689,18 @@ static OfxStatus actionRenderMask(OfxImageEffectHandle inst, OfxPropertySetHandl
     st = getClipPixels(srcClip, time, &srcImg, &src, &srcRow, srcB);
     if (st == kOfxStatOK && maskConnected) {
         st = getClipPixels(maskClip, time, &maskImg, &mask, &maskRow, maskB);
+        const char *marker = marker_env("QUERCUS_TEST_PLUGIN_MASK_MARKER");
+        if (st == kOfxStatOK && marker) {
+            char *depth = NULL, *components = NULL;
+            g_propSuite->propGetString(maskImg, kOfxImageEffectPropPixelDepth, 0, &depth);
+            g_propSuite->propGetString(maskImg, kOfxImageEffectPropComponents, 0, &components);
+            FILE *log = fopen(marker, "a");
+            if (log) {
+                fprintf(log, "%d %d %s %s\n", maskB[2] - maskB[0], maskB[3] - maskB[1],
+                        depth ? depth : "?", components ? components : "?");
+                fclose(log);
+            }
+        }
     }
     if (st == kOfxStatOK && out && src) {
         int w = outB[2] - outB[0];

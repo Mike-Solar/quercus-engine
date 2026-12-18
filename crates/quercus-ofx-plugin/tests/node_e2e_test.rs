@@ -1419,3 +1419,93 @@ fn param_overrides_reach_instance() {
 		Host::global().shutdown();
 	});
 }
+
+#[test]
+fn optional_mask_tracks_graph_reconnections_and_reports_live_geometry() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		let (core, behavior) = Factory::global()
+			.create_any("org.quercus.test-plugin.mask")
+			.unwrap();
+		let mut graph = Graph::new();
+		let size = (5, 3);
+		let source = [0.25, 0.5, 0.75, 0.875];
+		let src = graph.add_node(
+			NodeCore::new(),
+			Box::new(ConstSource { rgba: source, size }),
+		);
+		let plug = graph.add_node(core, behavior);
+		graph.connect(src, plug, "Source", -1).unwrap();
+		let instance = |g: &Graph| {
+			g.get(plug)
+				.unwrap()
+				.behavior
+				.as_any()
+				.unwrap()
+				.downcast_ref::<quercus_node::nodes::plugin::PluginNode>()
+				.unwrap()
+				.instance_handle()
+				.0
+		};
+		let id = instance(&graph);
+		assert_ne!(id, 0);
+		let marker = std::env::temp_dir().join(format!("quercus-mask-{}.log", std::process::id()));
+		let _ = std::fs::remove_file(&marker);
+		const KEY: &str = "QUERCUS_TEST_PLUGIN_MASK_MARKER";
+		std::env::set_var(KEY, &marker);
+		let mut traverser = Traverser::new();
+		let mut hooks = eval::RenderEvalHooks::new();
+		let mut connected = 0;
+		for red in [None, Some(0.), None, Some(1.), Some(0.5), Some(0.5), None] {
+			graph.disconnect_input(plug, "Mask", -1);
+			if let Some(r) = red {
+				let mask = graph.add_node(
+					NodeCore::new(),
+					Box::new(ConstSource {
+						rgba: [r, 0.25, 0.75, 1.],
+						size,
+					}),
+				);
+				graph.connect(mask, plug, "Mask", -1).unwrap();
+				connected += 1;
+			}
+			let table = traverser
+				.evaluate(
+					&graph,
+					&EvalRequest::new(plug, Rational::new(0, 1)),
+					&mut hooks,
+				)
+				.unwrap();
+			let tex = rendered_texture(&table);
+			assert_eq!(tex.size(), size);
+			assert_eq!(instance(&graph), id);
+			let factor = red.unwrap_or(1.);
+			let expected = [
+				source[0] * factor,
+				source[1] * factor,
+				source[2] * factor,
+				source[3],
+			];
+			assert_eq!(first_pixel(&tex), expected);
+			let Texture::Cpu(frame) = tex else {
+				panic!("expected CPU render")
+			};
+			for pixel in frame.data.chunks_exact(16) {
+				for (value, channel) in pixel.chunks_exact(4).zip(expected) {
+					assert_eq!(f32::from_le_bytes(value.try_into().unwrap()), channel);
+				}
+			}
+			let log = std::fs::read_to_string(&marker).unwrap_or_default();
+			assert_eq!(
+				log.lines().collect::<Vec<_>>(),
+				vec!["5 3 OfxBitDepthFloat OfxImageComponentRGBA"; connected]
+			);
+		}
+		std::env::remove_var(KEY);
+		let _ = std::fs::remove_file(marker);
+		drop(graph);
+		Host::global().shutdown();
+	});
+}
