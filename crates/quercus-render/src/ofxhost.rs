@@ -179,6 +179,11 @@ impl HostJobFrames {
 			.iter()
 			.map(|(_, f)| f.data.len())
 			.chain(self.src.iter().map(|f| f.data.len()))
+			.chain(self.project.render_size.map(|(w, h)| {
+				(w.max(0) as usize)
+					.saturating_mul(h.max(0) as usize)
+					.saturating_mul(16)
+			}))
 			.max()
 			.unwrap_or(0)
 	}

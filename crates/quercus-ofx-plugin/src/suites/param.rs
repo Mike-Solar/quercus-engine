@@ -456,6 +456,7 @@ fn resolve_track(p: &ParamInstance) -> Option<quercus_node::keyframe::KeyframeTr
 
 /// Evaluates a parameter at `time` (seconds).
 fn eval_param_at_time(r: &ParamRef, time: f64) -> Result<ParamValue, c_int> {
+	let time = crate::suites::seconds(time);
 	let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
 	match r {
 		ParamRef::Def(d) => Ok(d.default.clone()),
@@ -689,6 +690,7 @@ pub unsafe extern "C" fn ofx_param_set_at_time_impl(
 	kind: c_int,
 	input: *const c_void,
 ) -> c_int {
+	let time = crate::suites::seconds(time);
 	caught(|| {
 		if input.is_null() || !time.is_finite() {
 			return Err(status::ERR_VALUE);
@@ -1086,7 +1088,7 @@ unsafe extern "C" fn param_get_key_time(
 			.keys()
 			.get(index as usize)
 			.ok_or(status::ERR_BAD_INDEX)?;
-		unsafe { *time = key.time.to_f64() };
+		unsafe { *time = crate::suites::frame_time(key.time.to_f64()) };
 		Ok(())
 	})
 }
@@ -1101,6 +1103,7 @@ unsafe extern "C" fn param_get_key_index(
 	direction: c_int,
 	index: *mut c_int,
 ) -> c_int {
+	let time = crate::suites::seconds(time);
 	caught(|| {
 		let r = resolve_value_param(param)?;
 		if index.is_null() || !time.is_finite() {
@@ -1135,6 +1138,7 @@ unsafe extern "C" fn param_get_key_index(
 
 /// `paramDeleteKey`: deletes the keyframe at the given time.
 unsafe extern "C" fn param_delete_key(param: *mut c_void, time: c_double) -> c_int {
+	let time = crate::suites::seconds(time);
 	caught(|| {
 		let p = match resolve_value_param(param)? {
 			ParamRef::Instance(p) => p,
@@ -1230,7 +1234,9 @@ unsafe extern "C" fn param_copy(
 		let range = if frame_range.is_null() {
 			None
 		} else {
-			let r = unsafe { *frame_range };
+			let mut r = unsafe { *frame_range };
+			r.min = crate::suites::seconds(r.min);
+			r.max = crate::suites::seconds(r.max);
 			if !r.min.is_finite() || !r.max.is_finite() || r.min > r.max {
 				return Err(status::ERR_VALUE);
 			}
@@ -1266,7 +1272,8 @@ unsafe extern "C" fn param_copy(
 				let shifted = if dst_offset == 0.0 {
 					key.time
 				} else {
-					crate::node::ofx_time_to_rational(t + dst_offset).ok_or(status::ERR_VALUE)?
+					crate::node::ofx_time_to_rational(t + crate::suites::seconds(dst_offset))
+						.ok_or(status::ERR_VALUE)?
 				};
 				let mut cloned = key.clone();
 				cloned.time = shifted;

@@ -1885,6 +1885,7 @@ impl Host {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			creation_project: current_project_metadata(),
 			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
@@ -1900,6 +1901,7 @@ impl Host {
 		});
 
 		// createInstance action (HS: ofxhImageEffect.cpp:675-688).
+		let _clock = crate::suites::FrameClock::enter(arc.value.creation_project.frame_rate)?;
 		let inst_handle = crate::suites::tag::make(
 			&arc.value.props as *const PropertySet,
 			crate::suites::tag::INSTANCE,
@@ -2131,30 +2133,14 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 		PROP_PLUGIN_HANDLE,
 		Value::Pointer(instance.plugin.ofx_plugin),
 	);
-	props.define(
-		PROP_PROJECT_SIZE,
-		vec![Value::Double(1920.0), Value::Double(1080.0)],
-	);
-	props.define(
-		PROP_PROJECT_OFFSET,
-		vec![Value::Double(0.0), Value::Double(0.0)],
-	);
-	props.define(
-		PROP_PROJECT_EXTENT,
-		vec![Value::Double(1920.0), Value::Double(1080.0)],
-	);
-	props.set_one(PROP_PROJECT_PAR, Value::Double(1.0));
-	props.set_one(PROP_EFFECT_DURATION, Value::Double(1.0));
 	props.set_one(PROP_SEQUENTIAL, Value::Int(0));
-	props.set_one(PROP_FRAME_RATE, Value::Double(24.0));
-	props.set_one("OfxPropIsInteractive", Value::Int(0));
 	props.set_one(PROP_SUPPORTS_TILES, Value::Int(1));
 	// ofxColour instance-time negotiation result (M11 §4; ofxColour.h: the host
 	// must set style/config/OCIOConfig on the instance).
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));
 	props.set_one(PROP_COLOUR_CONFIG, Value::String(cs(NATIVE_CONFIG_ID)));
 	props.set_one(PROP_OCIO_CONFIG, Value::String(cs(OCIO_CONFIG_URI)));
-	instance.set_project_metadata(current_project_metadata());
+	instance.set_project_metadata(instance.creation_project);
 }
 
 static PROJECT_METADATA: OnceLock<Mutex<quercus_render::eval::ProjectMetadata>> = OnceLock::new();
@@ -2172,8 +2158,29 @@ pub fn set_project_metadata(metadata: quercus_render::eval::ProjectMetadata) {
 		.unwrap_or_else(|e| e.into_inner()) = metadata.sanitized();
 }
 
+thread_local! {
+ static CREATION_PROJECT:std::cell::Cell<Option<quercus_render::eval::ProjectMetadata>>=const{std::cell::Cell::new(None)};
+}
+/// Scope lazy instance creation to a worker job without replacing inspector defaults.
+pub fn with_project_metadata<T>(
+	project: quercus_render::eval::ProjectMetadata,
+	create: impl FnOnce() -> T,
+) -> T {
+	struct Restore(Option<quercus_render::eval::ProjectMetadata>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			CREATION_PROJECT.set(self.0);
+		}
+	}
+	let _restore = Restore(CREATION_PROJECT.replace(Some(project.sanitized())));
+	create()
+}
+
 /// Returns the metadata used for the next non-render instance creation.
 pub fn current_project_metadata() -> quercus_render::eval::ProjectMetadata {
+	if let Some(project) = CREATION_PROJECT.get() {
+		return project;
+	}
 	*project_metadata_slot()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())

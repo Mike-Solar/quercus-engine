@@ -112,6 +112,7 @@ unsafe extern "C" fn multi_thread(
 		// integer-passing semantics).
 		let arg = thread_arg as usize;
 		let render_ctx = crate::suites::render_ctx();
+		let rate = super::frame_time(1.);
 		let current_output = crate::suites::current_output();
 		#[cfg(test)]
 		let cuda_test_factory = crate::host::test_factory();
@@ -123,6 +124,7 @@ unsafe extern "C" fn multi_thread(
 				#[cfg(test)]
 				let cuda_test_factory = cuda_test_factory;
 				scope.spawn(move || {
+					let _clock = super::FrameClock::enter(rate).expect("valid parent clock");
 					THREAD_INDEX.with(|t| t.set(Some(i)));
 					#[cfg(test)]
 					let _cuda_test_factory = match cuda_test_factory {
@@ -401,13 +403,17 @@ mod tests {
 
 	/// Each plugin thread accumulates (index, count) into the userdata.
 	unsafe extern "C" fn worker(index: c_uint, count: c_uint, arg: *mut c_void) {
-		let state = unsafe { &mut *(arg as *mut (AtomicUsize, AtomicUsize)) };
+		let state = unsafe { &*(arg as *const (AtomicUsize, AtomicUsize)) };
+		if crate::suites::seconds(30.) != 1. {
+			return;
+		}
 		state.0.fetch_add(index as usize, Ordering::Relaxed);
 		state.1.fetch_add(count as usize, Ordering::Relaxed);
 	}
 
 	#[test]
 	fn multi_thread_spawns_and_joins() {
+		let _clock = crate::suites::FrameClock::enter(30.).unwrap();
 		let s = suite_v1();
 		let state = (AtomicUsize::new(0), AtomicUsize::new(0));
 		unsafe {

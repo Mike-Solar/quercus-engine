@@ -46,6 +46,7 @@ fn marker_path(tag: &str) -> PathBuf {
 
 fn metadata_a() -> ProjectMetadata {
 	ProjectMetadata {
+		render_size: None,
 		width: 1920.0,
 		height: 1080.0,
 		offset_x: 5.0,
@@ -61,6 +62,7 @@ fn metadata_a() -> ProjectMetadata {
 
 fn metadata_b() -> ProjectMetadata {
 	ProjectMetadata {
+		render_size: None,
 		width: 3840.0,
 		height: 2160.0,
 		offset_x: 10.0,
@@ -132,13 +134,13 @@ fn creation_and_render_use_two_real_project_formats() {
 				"hd",
 				metadata_a(),
 				[0.5, 0.5, 0.96, 2.0 / 3.0],
-				[0.5, 0.0, 0.5, 0.3],
+				[12., 0.0, 0.5, 0.3],
 			),
 			(
 				"uhd",
 				metadata_b(),
 				[1.0, 1.0, 1.0, 1.0],
-				[0.5, 1.0, 1.0, 1.0],
+				[25., 1.0, 1.0, 1.0],
 			),
 		] {
 			host::set_project_metadata(metadata);
@@ -170,16 +172,15 @@ fn creation_and_render_use_two_real_project_formats() {
 				.lines()
 				.find(|line| line.starts_with("preferences "))
 				.expect("clip preferences metadata");
-			assert!(preferences.contains("duration=4"));
-			let render = log
+			let expected = format!(
+				"duration={}",
+				metadata.effect_duration * metadata.frame_rate
+			);
+			assert!(preferences.contains(&expected));
+			assert!(log
 				.lines()
-				.find(|line| line.starts_with("render "))
-				.expect("render metadata");
-			assert!(render.contains("duration=4"));
-			let domain = log.find("timeDomain").expect("GetTimeDomain was called");
-			let prefs = log.find("preferences").unwrap();
-			let rendered = log.find("render").unwrap();
-			assert!(domain < prefs && prefs < rendered, "action order: {log}");
+				.any(|line| line.starts_with("render ") && line.contains(&expected)));
+			assert!(!log.contains("timeDomain"));
 			let _ = tag;
 			let _ = fs::remove_file(&marker);
 		}
@@ -205,7 +206,7 @@ fn transition_context_uses_project_duration_when_time_domain_defaults() {
 		let (_, second) = first_two_pixels(&output);
 		assert_close(second, [25.0, 1.0, 1.0, 1.0]);
 		let log = fs::read_to_string(&marker).expect("transition marker");
-		assert!(log.contains("timeDomain"));
+		assert!(!log.contains("timeDomain"));
 		assert!(log.contains("render size=3840,2160"));
 		assert!(log.contains("duration=200"));
 		drop(instance);
@@ -376,19 +377,98 @@ fn graph_render_uses_sequence_metadata_interactive_and_clip_duration() {
 		)
 		.expect("graph metadata render");
 		let (first, second) = first_two_pixels(&output);
-		assert_close(first, [1.0, 1.0, 1.0, 1.0]);
+		assert_close(first, [1.5, 1.0, 1.0, 1.0]);
 		assert_close(second, [12.5, 1.0, 1.0, 1.0]);
 		let log = fs::read_to_string(&marker).expect("graph metadata marker");
 		let render = log
 			.lines()
 			.find(|line| line.starts_with("render "))
 			.expect("graph render metadata");
-		assert!(render.contains("size=3840,2160"));
+		assert!(render.contains("size=5760,2160"));
 		assert!(render.contains("offset=10,20"));
-		assert!(render.contains("extent=3840,2160"));
+		assert!(render.contains("extent=5760,2160"));
 		assert!(render.contains("par=1.5 fps=25 duration=100 interactive=1"));
 
 		node_factory::unregister_instance(instance_id);
+		Host::global().shutdown();
+		unsafe { env::remove_var(MARKER_ENV) };
+	});
+}
+
+#[test]
+fn graph_generator_without_input_uses_native_project_and_proxy_target() {
+	common::with_host(|| {
+		if !scan() {
+			return;
+		}
+		let instance = Host::global()
+			.create_instance(GENERATOR, Some("OfxImageEffectContextGenerator"))
+			.unwrap();
+		let id = node_factory::register_instance(instance);
+		let project = quercus_node::project::Project::new();
+		let graph = &mut project.lock().unwrap().graph;
+		let root = graph.add_node(
+			NodeCore::new(),
+			Box::new(PluginNode::new(
+				PluginInstanceHandle(id),
+				"Metadata".into(),
+				GENERATOR.into(),
+				String::new(),
+				"Generator".into(),
+			)),
+		);
+		let mut hooks = eval::RenderEvalHooks::new();
+		hooks.project = metadata_b();
+		hooks.project.render_size = Some((2, 2));
+		let table = quercus_node::traverser::Traverser::new()
+			.evaluate(
+				graph,
+				&quercus_node::traverser::EvalRequest::new(root, Rational::new(3, 25)),
+				&mut hooks,
+			)
+			.unwrap();
+		let NodeValue::Texture(handle) = table.get(ValueType::Texture).unwrap() else {
+			panic!("generator missing output")
+		};
+		let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }.unwrap();
+		assert_eq!(texture.size(), (2, 2));
+		let (first, second) = first_two_pixels(texture);
+		assert_close(first, [1., 1., 1., 1.]);
+		assert_close(second, [25., 1., 1., 1.]);
+		node_factory::unregister_instance(id);
+		Host::global().shutdown();
+	});
+}
+
+#[test]
+fn general_domain_override_and_default_do_not_leak_between_renders() {
+	common::with_host(|| {
+		if !scan() {
+			return;
+		}
+		let marker = marker_path("general");
+		let _ = fs::remove_file(&marker);
+		unsafe { env::set_var(MARKER_ENV, &marker) };
+		let instance = Host::global()
+			.create_instance(
+				"org.quercus.test-plugin.metadata.general",
+				Some("OfxImageEffectContextGeneral"),
+			)
+			.unwrap();
+		for (project, min, max) in [(metadata_b(), 2., 6.), (metadata_a(), 0., 96.)] {
+			let output = render_metadata(&instance, project);
+			let (_, second) = first_two_pixels(&output);
+			assert_eq!(second[0], ((max - min) / 8.) as f32);
+			for (index, value) in [min, max].into_iter().enumerate() {
+				assert!(
+					matches!(instance.value.props.get("OfxImageEffectPropFrameRange",index),Some(quercus_ofx_plugin::property::Value::Double(d)) if d==value)
+				);
+			}
+		}
+		let log = fs::read_to_string(&marker).unwrap();
+		assert_eq!(log.matches("timeDomain").count(), 2);
+		assert!(log.find("timeDomain").unwrap() < log.find("preferences").unwrap());
+		drop(instance);
 		Host::global().shutdown();
 		unsafe { env::remove_var(MARKER_ENV) };
 	});

@@ -130,6 +130,7 @@ pub unsafe extern "C" fn quercus_ofx_instance_render_frame(
 	};
 
 	let job = RenderJob {
+		project: inst.value.creation_project,
 		time,
 		dst: dst_tex,
 		src: src_tex,

@@ -145,6 +145,8 @@ pub struct Instance {
 	/// Time domain of beginSequenceRender (used by the timeline
 	/// getTimeBounds; cleared by endSequenceRender).
 	pub sequence_range: std::sync::Mutex<Option<OfxRangeD>>,
+	/// Inspector and direct-render defaults captured before createInstance.
+	pub creation_project: quercus_render::eval::ProjectMetadata,
 	/// CUDA stream and ownership state for the current render sequence.
 	pub cuda_sequence: std::sync::Mutex<Option<CudaSequence>>,
 	/// Progress callback registered by the facade
@@ -219,6 +221,13 @@ impl Instance {
 			crate::host::PROP_FRAME_RATE,
 			Value::Double(metadata.frame_rate),
 		);
+		self.props.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![
+				Value::Double(0.),
+				Value::Double(metadata.effect_duration * metadata.frame_rate),
+			],
+		);
 		self.set_interactive(metadata.interactive);
 	}
 
@@ -239,6 +248,13 @@ impl Instance {
 			Some(Value::Double(value)) if value.is_finite() && value > 0.0 => value,
 			_ => 1.0,
 		};
+		// OFX 1.5 limits this action to the General context.
+		if self.context != "OfxImageEffectContextGeneral" {
+			return Ok(OfxRangeD {
+				min: 0.,
+				max: default_duration,
+			});
+		}
 		let out = PropertySet::new();
 		out.define(
 			crate::host::PROP_FRAME_RANGE,
@@ -270,7 +286,10 @@ impl Instance {
 				out.get(crate::host::PROP_FRAME_RANGE, 1),
 			) {
 				(Some(Value::Double(min)), Some(Value::Double(max)))
-					if min.is_finite() && max.is_finite() && min <= max =>
+					if min.is_finite()
+						&& max.is_finite()
+						&& min <= max
+						&& (max - min).is_finite() =>
 				{
 					OfxRangeD { min, max }
 				}
@@ -286,9 +305,25 @@ impl Instance {
 		);
 		self.props.set_one(
 			crate::host::PROP_EFFECT_DURATION,
-			Value::Double((range.max - range.min).max(f64::EPSILON)),
+			Value::Double(range.max - range.min),
 		);
 		Ok(range)
+	}
+
+	fn render_domain(&self) -> OfxRangeD {
+		if let (Some(Value::Double(min)), Some(Value::Double(max))) = (
+			self.props.get(crate::host::PROP_FRAME_RANGE, 0),
+			self.props.get(crate::host::PROP_FRAME_RANGE, 1),
+		) {
+			return OfxRangeD {
+				min: crate::suites::seconds(min),
+				max: crate::suites::seconds(max),
+			};
+		}
+		self.sequence_range
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.unwrap_or(OfxRangeD { min: 0., max: 0. })
 	}
 
 	pub(crate) fn sequence_mode(&self) -> Option<RenderMode> {
@@ -447,7 +482,15 @@ impl Instance {
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
-		out.set_one(PROP_FRAME_RATE, Value::Double(1.0));
+		let rate = match self.props.get(PROP_FRAME_RATE, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 24.,
+		};
+		let par = match self.props.get(crate::host::PROP_PROJECT_PAR, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 1.,
+		};
+		out.set_one(PROP_FRAME_RATE, Value::Double(rate));
 		out.set_one(
 			PROP_PREMULT,
 			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
@@ -468,7 +511,7 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
-				Value::Double(1.0),
+				Value::Double(par),
 			);
 		}
 
@@ -558,7 +601,8 @@ impl Instance {
 				Value::Double(d) => Some(d),
 				_ => None,
 			})
-			.unwrap_or(24.0);
+			.filter(|v| v.is_finite() && *v > 0.)
+			.unwrap_or(rate);
 		let field = out
 			.get(PROP_FIELD_ORDER, 0)
 			.map(|v| match v {
@@ -586,8 +630,9 @@ impl Instance {
 		use crate::host::{ACTION_GET_ROD, PROP_RENDER_SCALE, PROP_ROD, PROP_TIME};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -651,7 +696,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -738,7 +783,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(1.0), Value::Double(1.0)],
@@ -755,7 +800,7 @@ impl Instance {
 		// Out args predefined: Name (String) + Time (Double).
 		let out = PropertySet::new();
 		out.set_one(PROP_NAME, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_TIME, Value::Double(time));
+		out.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
@@ -786,7 +831,7 @@ impl Instance {
 				let t = out
 					.get(PROP_TIME, 0)
 					.and_then(|v| match v {
-						Value::Double(d) => Some(d),
+						Value::Double(d) => Some(crate::suites::seconds(d)),
 						_ => None,
 					})
 					.unwrap_or(time);
@@ -826,7 +871,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -1039,11 +1084,7 @@ impl Instance {
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let render_id = crate::suites::next_render_id();
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: render_id,
 			time,
@@ -1169,11 +1210,7 @@ impl Instance {
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
 
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: crate::suites::next_render_id(),
 			time,
@@ -1518,7 +1555,10 @@ impl Instance {
 		let in_args = PropertySet::new();
 		in_args.define(
 			PROP_FRAME_RANGE,
-			vec![Value::Double(range.min), Value::Double(range.max)],
+			vec![
+				Value::Double(crate::suites::frame_time(range.min)),
+				Value::Double(crate::suites::frame_time(range.max)),
+			],
 		);
 		in_args.set_one(PROP_FRAME_STEP, Value::Double(1.0));
 		in_args.define(
@@ -1663,6 +1703,7 @@ impl Instance {
 		};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
 		in_args.set_one(
 			crate::param::PROP_TYPE,
@@ -1681,7 +1722,7 @@ impl Instance {
 			PROP_CHANGE_REASON,
 			Value::String(CString::new(reason_str).unwrap()),
 		);
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],

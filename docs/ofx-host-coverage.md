@@ -76,7 +76,7 @@ Legend:
 | `kOfxImageEffectActionBeginSequenceRender` | Full | |
 | `kOfxImageEffectActionEndSequenceRender` | Full | |
 | `kOfxImageEffectActionGetFramesNeeded` | Missing | Not implemented; temporal access cannot work correctly |
-| `kOfxImageEffectActionGetTimeDomain` | Full | Sent before clip preferences/render; valid ranges replace the default duration |
+| `kOfxImageEffectActionGetTimeDomain` | Partial | General context only, before clip preferences. Valid ranges replace the default duration. |
 | `kOfxImageEffectActionGetOutputColourspace` | Full | ofxColour path |
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
 | `kOfxActionOpenGLContextDetached` | Full | Called around GL renders (`src/instance.rs:860`) |
@@ -86,12 +86,14 @@ Contexts: the loader keeps only Filter, Generator, Transition and General (`src/
 Project/composition metadata is populated at three points:
 
 - **Creation**: inspector/other non-render instances use the snapshot supplied by `quercus_ofx_set_project_metadata` (or `quercus_ofx_set_project_extent` for width/height only).
-- **Every render**: `JobSpec::Plugin` and `OfxJobMsg` carry an independent snapshot, so a shared isolated worker cannot reuse another project's values. The instance is updated before `GetTimeDomain`, input collection and `GetClipPreferences`.
+- **Every render**: `JobSpec::Plugin` and `OfxJobMsg` carry an independent snapshot, so a shared isolated worker cannot reuse another project's values. The instance is updated before input collection, General-context `GetTimeDomain` and `GetClipPreferences`.
 - **Graph evaluation**: sequence width/height, offset, extent, PAR and frame rate come from `SequenceBehavior::video_params`; interactive/background status comes from the render entry point. Clip, transition and adjustment durations come from the current block range, with sequence duration as fallback.
+
+Sequence width in raster pixels is multiplied by PAR for OFX canonical size and extent. A 3840×2160 raster at PAR 1.5 reports 5760×2160 even for a proxy render. Explicit API coordinates are already canonical. The output raster for a source-free generator comes from the render target. Montage effects retain native geometry and their block duration across worker dispatch.
 
 Geometry, PAR, frame rate and duration must be finite and positive; invalid values use the documented defaults (1920×1080, PAR 1.0, 24 fps, one second). Offsets may be any finite value. `quercus_node::value::VideoParams` persists optional PAR and offset attributes without changing the legacy XML shape when they are 1:1 and zero.
 
-`GetTimeDomain` uses `[0, EffectDuration]` as its default. A valid plugin-provided `OfxImageEffectPropFrameRange` replaces the instance range and duration. Project/block durations cross the render API in seconds and are converted to the frame units required by OFX using the project frame rate. Tests cover 1920×1080@24, 3840×2160@25 with PAR 1.5, project and per-block transition durations, graph rendering and interactive status (`tests/project_metadata_test.rs`).
+Only the General context receives `GetTimeDomain`, as required by the bundled OpenFX header. The host controls duration for Generator, Filter and Transition. On `ReplyDefault` or an invalid range the General action uses the instance fallback `[0, EffectDuration]` requested in #34. The full OFX default based on mandatory input ranges or an infinite domain is still pending. A valid plugin-provided `OfxImageEffectPropFrameRange` replaces the instance range and duration. Project/block durations cross the render API in seconds and are converted to the frame units required by OFX using the project frame rate. Tests cover 1920×1080@24, 3840×2160@25 with PAR 1.5, project and per-block transition durations, graph rendering and interactive status (`tests/project_metadata_test.rs`).
 
 ### 3.3 Interact actions
 

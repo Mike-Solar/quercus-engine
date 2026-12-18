@@ -520,6 +520,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: OPACITY_EFFECT_TYPE_ID.to_string(),
 		enabled,
 		effect_input_id: Some("tex_in".to_string()),
@@ -791,6 +792,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Ok(Texture::Cpu(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: "com.example.darken".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -814,6 +816,7 @@ fn montage_unknown_effect_passes_through() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	set_plugin_instance_factory(None);
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: "com.example.missing".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -2868,6 +2871,7 @@ fn adjustment_span(
 
 fn unknown_effect(type_id: &str) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		project: Default::default(),
 		type_id: type_id.to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),

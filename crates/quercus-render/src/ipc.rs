@@ -465,6 +465,9 @@ impl WireEffectAnimation {
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WireMontageEffect {
+	/// Native sequence geometry and effect duration.
+	#[serde(default)]
+	pub project: crate::eval::ProjectMetadata,
 	/// Built-in node type id or OFX plugin identifier.
 	pub type_id: String,
 	/// Enabled flag (disabled effects are bypassed).
@@ -663,6 +666,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 /// parameters without a wire representation are dropped).
 pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEffect {
 	WireMontageEffect {
+		project: effect.project,
 		type_id: effect.type_id.clone(),
 		enabled: effect.enabled,
 		effect_input_id: effect.effect_input_id.clone().unwrap_or_default(),
@@ -688,6 +692,7 @@ pub fn wire_effect_from(effect: &crate::ticket::MontageEffect) -> WireMontageEff
 /// when a worker deserializes a batch ticket.
 pub fn montage_effect_from(wire: &WireMontageEffect) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		project: wire.project,
 		type_id: wire.type_id.clone(),
 		enabled: wire.enabled,
 		effect_input_id: if wire.effect_input_id.is_empty() {
@@ -751,6 +756,8 @@ pub fn adjustment_from_wire(wire: &WireAdjustmentSpan) -> crate::ticket::Adjustm
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct BatchTicketSpec {
+	/// Seek/playback tickets render interactively.
+	pub interactive: bool,
 	/// Ticket id (correlates with frame_ready / frame_failed).
 	pub ticket: i64,
 	/// Destination slot index in the worker->main output pool.

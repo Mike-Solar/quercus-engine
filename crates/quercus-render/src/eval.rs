@@ -122,6 +122,8 @@ pub fn grading_stub_for(type_id: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ProjectMetadata {
+	/// Render target pixels for source-free generators, independent of canonical project size.
+	pub render_size: Option<(i32, i32)>,
 	/// Project width in canonical pixels.
 	pub width: f64,
 	/// Project height in canonical pixels.
@@ -145,6 +147,47 @@ pub struct ProjectMetadata {
 }
 
 impl ProjectMetadata {
+	fn for_sequence(
+		sequence: &quercus_node::sequence::SequenceBehavior,
+		interactive: bool,
+	) -> Self {
+		let mut metadata = ProjectMetadata::default();
+		if let Some(params) = sequence.video_params.first() {
+			metadata.width = params.width as f64;
+			metadata.height = params.height as f64;
+			metadata.offset_x = params.offset_x;
+			metadata.offset_y = params.offset_y;
+			metadata.extent_width = metadata.width;
+			metadata.extent_height = metadata.height;
+			metadata.pixel_aspect_ratio = if params.pixel_aspect_ratio.denominator() != 0 {
+				params.pixel_aspect_ratio.numerator() as f64
+					/ params.pixel_aspect_ratio.denominator() as f64
+			} else {
+				1.0
+			};
+			metadata.frame_rate = params.frame_rate.to_f64();
+			// OFX canonical x coordinates scale raster width by the pixel aspect ratio.
+			if metadata.pixel_aspect_ratio.is_finite() && metadata.pixel_aspect_ratio > 0. {
+				metadata.width *= metadata.pixel_aspect_ratio;
+				metadata.extent_width = metadata.width;
+			}
+		}
+		metadata.effect_duration = sequence.last_length.to_f64();
+		metadata.interactive = interactive;
+		metadata.sanitized()
+	}
+	/// Capture native project values before a montage loses its graph.
+	pub fn for_block(
+		graph: &quercus_node::graph::Graph,
+		block: quercus_node::id::NodeId,
+		sequence: &quercus_node::sequence::SequenceBehavior,
+		interactive: bool,
+	) -> Self {
+		let mut metadata = Self::for_sequence(sequence, interactive);
+		metadata.effect_duration = block_effect_duration(graph, block, metadata.effect_duration);
+		metadata
+	}
+
 	/// Returns a valid OFX snapshot, replacing non-finite or non-positive
 	/// geometry/rates with the documented defaults. Offsets are allowed to be
 	/// negative but must be finite.
@@ -185,6 +228,7 @@ impl ProjectMetadata {
 impl Default for ProjectMetadata {
 	fn default() -> Self {
 		Self {
+			render_size: None,
 			width: 1920.0,
 			height: 1080.0,
 			offset_x: 0.0,
@@ -1759,8 +1803,11 @@ fn evaluate_block_frame(
 	time: Rational,
 ) -> Result<Option<Texture>> {
 	let request = quercus_node::traverser::EvalRequest::new(block, time);
-	let table = traverser
-		.evaluate(graph, &request, hooks)
+	let duration = hooks.project.effect_duration;
+	hooks.project.effect_duration = block_effect_duration(graph, block, duration);
+	let result = traverser.evaluate(graph, &request, hooks);
+	hooks.project.effect_duration = duration;
+	let table = result
 		.map_err(|e| Error::Failed(format!("graph evaluation of block {block:?} failed: {e:?}")))?;
 	let Some(NodeValue::Texture(handle)) = table.get(quercus_node::value::ValueType::Texture)
 	else {
@@ -2179,24 +2226,8 @@ pub fn render_graph_frame_with_interactive(
 			.video_params
 			.first()
 			.map(|p| (p.width.max(1), p.height.max(1)));
-		let mut metadata = ProjectMetadata::default();
-		if let Some(params) = sequence.video_params.first() {
-			metadata.width = params.width as f64;
-			metadata.height = params.height as f64;
-			metadata.offset_x = params.offset_x;
-			metadata.offset_y = params.offset_y;
-			metadata.extent_width = metadata.width;
-			metadata.extent_height = metadata.height;
-			metadata.pixel_aspect_ratio = if params.pixel_aspect_ratio.denominator() != 0 {
-				params.pixel_aspect_ratio.numerator() as f64
-					/ params.pixel_aspect_ratio.denominator() as f64
-			} else {
-				1.0
-			};
-			metadata.frame_rate = params.frame_rate.to_f64();
-		}
-		metadata.effect_duration = sequence.last_length.to_f64();
-		metadata.interactive = interactive;
+		let mut metadata = ProjectMetadata::for_sequence(sequence, interactive);
+		metadata.render_size = Some(size);
 		(steps, sequence_size, metadata.sanitized())
 	};
 
@@ -2221,7 +2252,7 @@ pub fn render_graph_frame_with_interactive(
 					hooks.project.effect_duration = block_effect_duration(
 						&project_guard.graph,
 						clip,
-						hooks.project.effect_duration,
+						project_metadata.effect_duration,
 					);
 					let clip_sw = perf.then(std::time::Instant::now);
 					let request = quercus_node::traverser::EvalRequest::new(clip, time);
@@ -2271,7 +2302,7 @@ pub fn render_graph_frame_with_interactive(
 				hooks.project.effect_duration = block_effect_duration(
 					&project_guard.graph,
 					block,
-					hooks.project.effect_duration,
+					project_metadata.effect_duration,
 				);
 				let transition_sw = perf.then(std::time::Instant::now);
 				let blended = blend_transition(
@@ -2305,7 +2336,7 @@ pub fn render_graph_frame_with_interactive(
 				hooks.project.effect_duration = block_effect_duration(
 					&project_guard.graph,
 					block,
-					hooks.project.effect_duration,
+					project_metadata.effect_duration,
 				);
 				let sweep_sw = perf.then(std::time::Instant::now);
 				let swept = flush_adjustment_layer(
@@ -3292,7 +3323,7 @@ fn apply_montage_effect(
 		inputs: Vec::new(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
-		project: ProjectMetadata::default(),
+		project: effect.project,
 	};
 	let size = src.size();
 	match RenderEvalHooks::new().process_plugin_job(src, &spec) {

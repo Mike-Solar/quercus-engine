@@ -415,8 +415,10 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	};
 	// A worker may lazily create the instance in this factory. Publish the
 	// job snapshot first so createInstance sees the same metadata as render.
-	quercus_ofx_plugin::host::set_project_metadata(job.project);
-	let Some(instance) = factory(&job.type_id) else {
+
+	let Some(instance) =
+		quercus_ofx_plugin::host::with_project_metadata(job.project, || factory(&job.type_id))
+	else {
 		return fail(format!(
 			"unknown or unavailable OFX plugin: {}",
 			job.type_id

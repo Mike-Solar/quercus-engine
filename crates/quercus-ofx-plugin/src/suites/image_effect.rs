@@ -460,7 +460,7 @@ unsafe extern "C" fn clip_get_image(
 			.map(|ctx| ctx.scale)
 			.unwrap_or(RenderScale { x: 1.0, y: 1.0 });
 		let image = c
-			.fetch_image(time, scale, region)
+			.fetch_image(crate::suites::seconds(time), scale, region)
 			.map_err(|_| status::FAILED)?;
 		if env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			let p = image.data.as_slice();
@@ -843,6 +843,7 @@ mod tests {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			creation_project: Default::default(),
 			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),

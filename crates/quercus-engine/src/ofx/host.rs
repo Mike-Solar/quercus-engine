@@ -500,12 +500,6 @@ pub extern "C" fn quercus_ofx_set_project_extent(width: f64, height: f64) {
 	let width = width.max(1.0);
 	let height = height.max(1.0);
 	node_factory::set_project_extent(width, height);
-	let mut metadata = quercus_ofx_plugin::host::current_project_metadata();
-	metadata.width = width;
-	metadata.height = height;
-	metadata.extent_width = width;
-	metadata.extent_height = height;
-	quercus_ofx_plugin::host::set_project_metadata(metadata);
 }
 
 /// Sets the project/composition metadata used when creating OFX instances
@@ -525,6 +519,7 @@ pub extern "C" fn quercus_ofx_set_project_metadata(
 	interactive: bool,
 ) {
 	quercus_ofx_plugin::host::set_project_metadata(quercus_render::eval::ProjectMetadata {
+		render_size: None,
 		width,
 		height,
 		offset_x,

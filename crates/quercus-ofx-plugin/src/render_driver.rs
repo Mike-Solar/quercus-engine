@@ -192,6 +192,8 @@ pub fn begin_sequence(
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
+	inst.set_project_metadata(inst.creation_project);
 	begin_sequence_locked(inst, range, gl)
 }
 
@@ -319,6 +321,7 @@ pub fn end_sequence(
 	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
 	end_sequence_locked(inst, range)
 }
 
@@ -351,6 +354,7 @@ pub fn render_frame(
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
 	render_frame_locked(inst, job)
 }
 
@@ -449,20 +453,17 @@ pub(crate) fn render_frame_locked(
 	// Apply this job's metadata before any plugin action or input fetch. The
 	// same instance may be reused by another project on a shared worker.
 	inst.set_project_metadata(job.project);
-	inst.set_interactive(job.interactive);
-	let _time_domain = inst.get_time_domain()?;
+	inst.set_interactive(job.project.interactive || job.interactive);
+	apply_param_overrides(inst, &job.values);
 
 	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
 	for clip in &inst.clips {
 		if clip.name == "Output" {
 			continue;
 		}
-		if let Some(tex) = pick_input(&clip.name, job) {
-			if usable(&tex) {
-				clip.set_input_texture(Some(tex), job.time);
-			}
-		}
+		clip.set_input_texture(pick_input(&clip.name, job).filter(usable), job.time);
 	}
+	inst.get_time_domain()?;
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
@@ -536,8 +537,7 @@ pub(crate) fn render_frame_locked(
 		return Ok((dst, zip_rois(inst, &rois)));
 	}
 
-	// 10. Parameter overrides (pluginrenderer.cpp:1729-1731 + 132-290).
-	apply_param_overrides(inst, &job.values);
+	// Parameter overrides were applied before GetTimeDomain.
 
 	// 11. render action.
 	let mut cuda_error = None;

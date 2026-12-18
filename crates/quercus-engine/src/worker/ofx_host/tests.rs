@@ -544,6 +544,7 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 	// The custom executor asserts the resolved spec and returns a
 	// 1x1 frame; the host publishes it into the output pool.
 	let project = quercus_render::eval::ProjectMetadata {
+		render_size: None,
 		width: 3840.0,
 		height: 2160.0,
 		frame_rate: 25.0,

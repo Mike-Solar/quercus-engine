@@ -1384,7 +1384,7 @@ static void metadata_record(const char *stage, const void *handle)
 static OfxStatus actionDescribeMetadata(const void *handle, int transition)
 {
     const char *comps[] = { kOfxImageComponentRGBA };
-    const char *context = transition ? kOfxImageEffectContextTransition : kOfxImageEffectContextGenerator;
+    const char *context = transition == 2 ? kOfxImageEffectContextGeneral : (transition ? kOfxImageEffectContextTransition : kOfxImageEffectContextGenerator);
     propSetString(handle, kOfxPropLabel, 0, transition ? "Metadata Transition" : "Metadata Generator");
     propSetStringN(handle, kOfxImageEffectPropSupportedContexts, 1, &context);
     OfxPropertySetHandle source = NULL;
@@ -1413,10 +1413,11 @@ static OfxStatus actionMetadataTimeDomain(const void *handle, OfxPropertySetHand
             fclose(f);
         }
     }
-    /* The transition fixture deliberately leaves the host default in place so
-     * tests can distinguish the real project/clip duration from a domain that
-     * was overridden by the effect. The generator returns an explicit domain. */
-    if (transition)
+    if (transition != 2)
+        return kOfxStatFailed;
+    int interactive = 0;
+    propGetInt(handle, kOfxPropIsInteractive, 0, &interactive);
+    if (!interactive)
         return kOfxStatReplyDefault;
     const double range[2] = { 2.0, 6.0 };
     propSetDoubleN(outArgs, kOfxImageEffectPropFrameRange, 2, range);
@@ -1483,6 +1484,10 @@ static OfxStatus mainEntryMetadata(const char *action, const void *handle,
                                    OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs,
                                    int transition)
 {
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        metadata_record("begin", handle);
+        return kOfxStatOK;
+    }
     (void)inArgs;
     if (strcmp(action, kOfxActionDescribe) == 0 ||
         strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
@@ -1497,10 +1502,14 @@ static OfxStatus mainEntryMetadata(const char *action, const void *handle,
     }
     if (strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0) {
         metadata_record("preferences", handle);
-        return actionGetClipPreferences(outArgs);
+        return kOfxStatReplyDefault;
     }
     if (strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
-        return actionGetRoD(outArgs);
+        double rod[4] = {0, 0, 0, 0};
+        propGetDouble(inArgs, kOfxPropTime, 0, &rod[2]);
+        propGetDouble(handle, kOfxImageEffectInstancePropEffectDuration, 0, &rod[3]);
+        propSetDoubleN(outArgs, kOfxImageEffectPropRegionOfDefinition, 4, rod);
+        return kOfxStatOK;
     }
     if (strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) {
         return actionGetRoI((OfxImageEffectHandle)handle, inArgs, outArgs);
@@ -1611,6 +1620,17 @@ static const OfxPlugin test_plugin_cuda = {
     /* mainEntry */ mainEntryCuda,
 };
 
+static OfxStatus mainEntryMetadataGeneral(const char *action, const void *handle,
+                                          OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    return mainEntryMetadata(action, handle, inArgs, outArgs, 2);
+}
+
+static const OfxPlugin test_plugin_metadata_general = {
+    kOfxImageEffectPluginApi, 1, "org.quercus.test-plugin.metadata.general",
+    1, 0, setHost, mainEntryMetadataGeneral,
+};
+
 static const OfxPlugin test_plugin_metadata_generator = {
     /* pluginApi */ kOfxImageEffectPluginApi,
     /* apiVersion */ kOfxImageEffectPluginApiVersion,
@@ -1635,7 +1655,7 @@ OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 9 : 0;
+    return g_binary_host_seen ? 10 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -1658,5 +1678,7 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_metadata_generator;
     if (nth == 8)
         return (OfxPlugin *)&test_plugin_metadata_transition;
+    if (nth == 9)
+        return (OfxPlugin *)&test_plugin_metadata_general;
     return NULL;
 }

@@ -94,6 +94,7 @@ fn ofx_job_wire_roundtrip() {
 		animations: Vec::new(),
 		src_slot: Some(3),
 		project: crate::eval::ProjectMetadata {
+			render_size: Some((2, 2)),
 			width: 3840.0,
 			height: 2160.0,
 			offset_x: 10.0,
@@ -244,6 +245,7 @@ fn render_batch_wire_roundtrip() {
 		batch_id: 7,
 		tickets: vec![
 			BatchTicketSpec {
+				interactive: true,
 				ticket: 41,
 				slot: 0,
 				time_num: 3,
@@ -260,6 +262,7 @@ fn render_batch_wire_roundtrip() {
 				project_key: String::new(),
 			},
 			BatchTicketSpec {
+				interactive: false,
 				ticket: 42,
 				slot: 1,
 				time_num: 4,
@@ -294,6 +297,7 @@ fn render_batch_wire_roundtrip() {
 						}],
 					}],
 					effects: vec![WireMontageEffect {
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),
@@ -310,6 +314,7 @@ fn render_batch_wire_roundtrip() {
 					out_den: 24,
 					track_index: 1,
 					effects: vec![WireMontageEffect {
+						project: Default::default(),
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
 						enabled: true,
 						effect_input_id: "tex_in".into(),

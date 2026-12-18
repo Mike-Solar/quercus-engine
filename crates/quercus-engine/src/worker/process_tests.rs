@@ -379,3 +379,104 @@ fn backend_cpu_is_headless_but_fully_operational() {
 		"protocol version 1, got: {first:?}"
 	);
 }
+
+#[test]
+fn host_renders_source_free_generator_across_project_changes() {
+	let Some(bin) = worker_binary() else {
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("metadata").unwrap();
+	let client = host(bin, &dir, Vec::new(), 3);
+	for (width, height, rate, par) in [(3840., 2160., 25., 1.5), (1920., 1080., 24., 1.)] {
+		let project = quercus_render::eval::ProjectMetadata {
+			width,
+			height,
+			extent_width: width,
+			extent_height: height,
+			frame_rate: rate,
+			pixel_aspect_ratio: par,
+			render_size: Some((2, 2)),
+			..Default::default()
+		};
+		let spec = JobSpec::Plugin {
+			instance: 0,
+			type_id: "org.quercus.test-plugin.metadata.generator".into(),
+			time: 3. / rate,
+			effect_input_id: None,
+			inputs: vec![],
+			values: vec![],
+			animations: vec![],
+			project,
+		};
+		let out = client.submit(&spec, &Texture::dummy()).unwrap();
+		assert_eq!((out.width, out.height), (2, 2));
+		assert_eq!(
+			first_pixel(&out),
+			[
+				(width / 3840.) as f32,
+				(height / 2160.) as f32,
+				(rate / 25.) as f32,
+				(par / 1.5) as f32
+			]
+		);
+	}
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn direct_ofx_calls_use_the_creation_project_after_a_switch() {
+	use crate::ofx::render::*;
+	use quercus_ofx_plugin::{
+		host::{Host, with_project_metadata},
+		node_factory,
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(dir) = bundle_parent("direct-metadata") else {
+		return;
+	};
+	let host = Host::global();
+	host.cache.scan_path(&dir).unwrap();
+	let project = quercus_render::eval::ProjectMetadata {
+		width: 3840.,
+		height: 2160.,
+		extent_width: 3840.,
+		extent_height: 2160.,
+		frame_rate: 25.,
+		effect_duration: 8.,
+		pixel_aspect_ratio: 1.5,
+		..Default::default()
+	};
+	let inst = with_project_metadata(project, || {
+		host.create_instance(
+			"org.quercus.test-plugin.metadata.generator",
+			Some("OfxImageEffectContextGenerator"),
+		)
+		.unwrap()
+	});
+	let id = node_factory::register_instance(inst);
+	with_project_metadata(Default::default(), || {
+		assert!(quercus_ofx_instance_begin_sequence(id, 0., 2.));
+		let mut rod = QuercusOfxRectD::default();
+		assert!(unsafe { quercus_ofx_instance_get_rod(id, 2., &mut rod) });
+		assert_eq!((rod.x2, rod.y2), (50., 200.));
+		let mut pixels = [0f32; 8];
+		assert!(unsafe {
+			quercus_ofx_instance_render_frame(
+				id,
+				1.,
+				std::ptr::null(),
+				0,
+				0,
+				pixels.as_mut_ptr(),
+				2,
+				1,
+			)
+		});
+		assert_eq!(pixels[..5], [1., 1., 1., 1., 25.]);
+		assert!(quercus_ofx_instance_end_sequence(id, 0., 2.));
+	});
+	node_factory::unregister_instance(id);
+	let _ = fs::remove_dir_all(dir);
+}
