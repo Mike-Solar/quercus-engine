@@ -4,8 +4,8 @@ This document records how much of the OpenFX 1.5.1 image-effect protocol the Que
 
 | Item | Value |
 | --- | --- |
-| Audit date | 2026-12-15 |
-| Engine revision | `6934758+` (workspace `0.7.2`) |
+| Audit date | 2026-12-18 |
+| Engine revision | `82d0369+` (workspace `0.7.2`) |
 | Implementation | `crates/quercus-ofx-plugin` (host side, `src/host.rs`, `src/instance.rs`, `src/clip.rs`, `src/render_driver.rs`, `src/suites/*`) |
 | Specification | *OpenFX, Release 1.5.1* (readthedocs PDF, 2026-11-11) |
 | Companion | [ofx-abi-audit.md](ofx-abi-audit.md) |
@@ -20,16 +20,16 @@ Legend:
 
 ## 1. Headline findings
 
-1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`), the `GetFramesNeeded` action is never sent, and `ClipInstance::frame_range` returns an error (`src/clip.rs:475-483`). Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
-2. **Project metadata is hard-coded.** Every instance reports a 1920×1080 project at 24 fps with a 1-second duration (`src/host.rs:1758-1772`). Nothing updates these values from the actual project. Plug-ins that derive time or geometry from the instance see the wrong project.
-3. **The clip instance property set is incomplete.** Seven properties that `ofxs` validates and reads on every clip are never written by the host (frame rate, frame range, unmapped values, continuous samples). `ofxs` getters such as `Clip::getFrameRate()` and `Clip::getFrameRange()` read without defaults, so they throw for these clips.
-4. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
-5. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
+1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`) and the `GetFramesNeeded` action is never sent. Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
+2. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
+3. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
+4. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
+
 ## 2. Capability advertisement vs. implementation
 
 | Host property | Declared | Actual behaviour | Risk |
 | --- | --- | --- | --- |
-| `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded`; clip frame range unavailable | **High** — wrong frames for temporal effects |
+| `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded` | **High** — wrong frames for temporal effects |
 | `kOfxImageEffectPropSupportsMultiResolution` | `1` (`src/host.rs:1688`) | Render scale is pinned to 1 in the production driver (`src/render_driver.rs:433/469/491/512`); input fetch ignores scale (`src/clip.rs:260`) | Medium — proxy/multi-res rendering not available |
 | `kOfxImageEffectPropSupportsTiles` | `1` (`src/host.rs:1689`) | `clipGetImage` with a region returns `kOfxStatFailed` for input clips (`src/clip.rs:261-265`); render window is always the full frame (`src/render_driver.rs:402-407`) | Medium — tiled fetches fail |
 | `kOfxImageEffectPropSupportsMultipleClipPARs` | `1` (`src/host.rs:1690`) | CPU images hard-code `OfxImagePropPixelAspectRatio = 1.0` (`src/image.rs:317`) even when the clip negotiated another PAR | Medium — wrong geometry for anamorphic clips |
@@ -53,7 +53,7 @@ Legend:
 | `kOfxActionDescribeInContext` | Full | |
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
-| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons |
+| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons, null `outArgs`, queued nested writes without recursive dispatch |
 | `kOfxActionBeginInstanceChanged` | Full | Outermost scope of a single change or a nested batch |
 | `kOfxActionEndInstanceChanged` | Full | Paired by RAII scope; original OFX errors are preserved |
 | `kOfxActionBeginInstanceEdit` | Full | First overlay interact editor; nested editors are counted per instance |
@@ -74,7 +74,7 @@ project save → SyncPrivateData (project instances only) → serialize
 EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per binary) → dlclose
 ```
 
-- Nested InstanceChanged scopes emit only the outermost bracket. A plug-in changing a parameter from inside InstanceChanged does not recursively dispatch another notification; the value and node/undo write-back still occur.
+- Nested InstanceChanged scopes emit only the outermost bracket. A nested plug-in edit writes the value and undo command immediately. Its notification runs after the current callback returns, with duplicate pending changes coalesced.
 - `paramEditBegin`/`paramEditEnd` remain the undo-transaction boundary and are distinct from the editor-open InstanceEdit bracket. One interactive param edit transaction produces one undo entry.
 - Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData skips null placeholder handles. A stale nonzero handle or a failed sync aborts serialization. Synchronous parameter writes during sync update the saved values without adding undo entries or sending nested InstanceChanged actions.
 - Cache clearing, budget pruning and explicit prune notify both the in-process host and the isolated OFX host through `plugin_purge_caches`. A normal isolated-host shutdown performs the same DestroyInstance/Unload sequence.
@@ -93,12 +93,24 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 | `kOfxImageEffectActionBeginSequenceRender` | Full | |
 | `kOfxImageEffectActionEndSequenceRender` | Full | |
 | `kOfxImageEffectActionGetFramesNeeded` | Missing | Not implemented; temporal access cannot work correctly |
-| `kOfxImageEffectActionGetTimeDomain` | Missing | Effect duration stays at the hard-coded 1 second |
+| `kOfxImageEffectActionGetTimeDomain` | Partial | General context only, before clip preferences. Valid ranges replace the default duration. |
 | `kOfxImageEffectActionGetOutputColourspace` | Full | ofxColour path |
 | `kOfxActionOpenGLContextAttached` | Full | Called around GL renders (`src/instance.rs:836`) |
 | `kOfxActionOpenGLContextDetached` | Full | Called around GL renders (`src/instance.rs:860`) |
 
 Contexts: the loader keeps only Filter, Generator, Transition and General (`src/host.rs:1193-1199`), matching the host's supported-context declaration (`src/host.rs:1669-1672`). **Paint and Retimer are not supported**; plug-ins that declare only those contexts are dropped at load.
+
+Project/composition metadata is populated at three points:
+
+- **Creation**: inspector/other non-render instances use the snapshot supplied by `quercus_ofx_set_project_metadata` (or `quercus_ofx_set_project_extent` for width/height only).
+- **Every render**: `JobSpec::Plugin` and `OfxJobMsg` carry an independent snapshot, so a shared isolated worker cannot reuse another project's values. The instance is updated before input collection, General-context `GetTimeDomain` and `GetClipPreferences`.
+- **Graph evaluation**: sequence width/height, offset, extent, PAR and frame rate come from `SequenceBehavior::video_params`; interactive/background status comes from the render entry point. Clip, transition and adjustment durations come from the current block range, with sequence duration as fallback.
+
+Sequence width in raster pixels is multiplied by PAR for OFX canonical size and extent. A 3840×2160 raster at PAR 1.5 reports 5760×2160 even for a proxy render. Explicit API coordinates are already canonical. The output raster for a source-free generator comes from the render target. Montage effects retain native geometry and their block duration across worker dispatch.
+
+Geometry, PAR, frame rate and duration must be finite and positive; invalid values use the documented defaults (1920×1080, PAR 1.0, 24 fps, one second). Offsets may be any finite value. `quercus_node::value::VideoParams` persists optional PAR and offset attributes without changing the legacy XML shape when they are 1:1 and zero.
+
+Only the General context receives `GetTimeDomain`, as required by the bundled OpenFX header. The host controls duration for Generator, Filter and Transition. On `ReplyDefault` or an invalid range the General action uses the instance fallback `[0, EffectDuration]` requested in #34. The full OFX default based on mandatory input ranges or an infinite domain is still pending. A valid plugin-provided `OfxImageEffectPropFrameRange` replaces the instance range and duration. Project/block durations cross the render API in seconds and are converted to the frame units required by OFX using the project frame rate. Tests cover 1920×1080@24, 3840×2160@25 with PAR 1.5, project and per-block transition durations, graph rendering and interactive status (`tests/project_metadata_test.rs`).
 
 ### 3.3 Interact actions
 
@@ -141,14 +153,24 @@ Host capability flags declare string, choice, boolean and custom animation as un
 | --- | --- | --- |
 | `paramGetValue` / `paramSetValue` / `...AtTime` | Full | Variadic C shim per parameter kind |
 | Keyframe queries (`paramGetNumKeys`, `paramGetKeyTime`, `paramGetKeyIndex`, `paramDeleteKey`, `paramDeleteAllKeys`) | Full | |
-| `paramGetDerivative` | Missing | Returns `kOfxStatErrMissingHostFeature` (`src/suites/param.rs:826`) |
-| `paramGetIntegral` | Missing | Same |
-| `paramCopy` | Full | |
+| `paramGetDerivative` | Full | Double/RGB/RGBA, component-wise Hold/Linear/Bezier; other types return `kOfxStatErrUnsupported` |
+| `paramGetIntegral` | Full | Double/RGB/RGBA, analytic Bezier integration, reverse intervals and constant pre/post-key regions |
+| `paramCopy` | Partial | Core value/track replacement is implemented; uncommon filtered and self-copy edge cases remain hardening work |
 | `paramEditBegin` / `paramEditEnd` | Full | Maps to the undo transaction brackets |
 | `OfxParametricParameterSuite` | Full | Control-point get/set/add/delete (`src/suites/parametric.rs`) |
 
 ### 4.3 Parameter UI
 
+- Dynamic Secret, Enabled, Label, Hint, Min/Max, DisplayMin/DisplayMax and Choice options
+  synchronize incrementally into `NodeCore::Input` without rebuilding the node; edits are
+  undoable and preserve values, tracks, connections and identity.
+- Loop, ping-pong, relative and independent pre/post-key extrapolation are serializable and
+  deterministic across value, derivative, integral, XML and worker snapshots; ease remains a
+  Bezier preset rather than a new interpolation type.
+- Graph-mode worker instances are isolated by `(type_id, instance_key)`; main-process and worker
+  renders agree for animated values across random seek and crash/retry in that path. The montage
+  path still uses `instance = 0` and does not forward animation tracks, so this guarantee does
+  not cover montage jobs.
 - **Overlay interacts** are implemented (`RefBox<Instance>::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
@@ -165,17 +187,17 @@ The clip instance property set is built by cloning the descriptor (`src/clip.rs:
 | `kOfxImageEffectPropSupportedComponents` | Yes | — |
 | `kOfxImageClipPropFieldExtraction` | Yes | — |
 | `kOfxImageEffectPropPixelDepth` / `Components` | Yes (after prefs) | — |
-| `kOfxImageClipPropUnmappedPixelDepth` / `UnmappedComponents` | **No** | `Clip::getUnmappedPixelDepth()` throws |
+| `kOfxImageClipPropUnmappedPixelDepth` / `UnmappedComponents` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropPreMultiplication` | Yes (after prefs) | — |
 | `kOfxImageClipPropFieldOrder` | Yes | — |
 | `kOfxImageEffectPropTemporalClipAccess` / `Optional` / `IsMask` / `SupportsTiles` / `Connected` | Yes | — |
-| `kOfxImageClipPropContinuousSamples` | **No** | `Clip::hasContinuousSamples()` throws |
+| `kOfxImageClipPropContinuousSamples` | Yes | Available before render and refreshed for each job |
 | `kOfxImagePropPixelAspectRatio` | Yes (after prefs) | CPU images still report 1.0 |
-| `kOfxImageEffectPropFrameRate` | **No** | `Clip::getFrameRate()` throws |
-| `kOfxImageEffectPropFrameRange` | **No** | `Clip::getFrameRange()` throws; `ClipInstance::frame_range()` returns an error (`src/clip.rs:475-483`) |
-| `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | **No** | Corresponding getters throw |
+| `kOfxImageEffectPropFrameRate` | Yes | Available before render and refreshed for each job |
+| `kOfxImageEffectPropFrameRange` | Yes | Available before render and refreshed for each job |
+| `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | Yes | Available before render and refreshed for each job |
 
-The missing entries only produce log lines during `ofxs` validation, but the corresponding getters (`getFrameRate`, `getFrameRange`, `getUnmappedFrameRate`, `getUnmappedFrameRange`, `getUnmappedPixelDepth`, `getUnmappedComponents`, `hasContinuousSamples`) read them without defaults, so a plug-in that calls one of them throws and typically reports a missing host feature.
+Each side of a transition uses its own media interval during evaluation. The output stays on the job frame grid because the host disables frame-rate overrides. Graph jobs carry the block interval in seconds and source metadata from unambiguous upstream media. The host converts half-open intervals to inclusive frame ranges. Unconnected clips expose safe defaults from creation. When neither an interval nor a media duration is known, the range covers the current sample only. Montage jobs carry the sequence time base. Render actions and time-based suite calls translate between engine seconds and OFX frames. Legacy jobs default to 24 fps.
 
 ### 5.2 Time and space
 
@@ -196,11 +218,7 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 ### 6.1 Project metadata
 
-`init_instance_props` writes fixed values (`src/host.rs:1758-1772`): project size and extent 1920×1080, offset 0,0, PAR 1.0, effect duration 1.0 s, frame rate 24, interactive 0. Neither the project nor the composition updates them. Consequences:
-
-- Generators size themselves from a 1920×1080 project even when rendering 4K.
-- Time-to-frame conversion inside plug-ins assumes 24 fps.
-- Transitions and duration-driven effects see a 1-second effect.
+`init_instance_props` uses the current project snapshot, falling back to 1920×1080, offset 0,0, PAR 1.0, 24 fps, one second and non-interactive status only when no project values are available. Each render job reapplies its own snapshot before any plug-in action. Graph evaluation derives geometry and frame rate from the sequence and effect duration from the active block (or the sequence as fallback). The public metadata setter covers instances created outside render jobs, including inspector instances.
 
 ### 6.2 Render request
 
@@ -209,14 +227,14 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 - render scale is always `1,1` (`src/render_driver.rs:433`);
 - the render window is always the full frame (`src/render_driver.rs:402-407`);
 - `kOfxImageEffectPropFieldToRender` is always `OfxFieldNone` (field rendering is not implemented);
-- interactive and draft status are always `0`;
+- interactive status comes from the render entry point and per-job project snapshot; draft status is always `0`;
 - the render output is allocated full-frame; sub-window rendering is not exercised.
 
 ### 6.3 Sequence and sequential rendering
 
 - `BeginSequenceRender`/`EndSequenceRender` are called with a frame range and step 1.
-- `BeginSequenceRender` declares `kOfxImageEffectPropSequentialRenderStatus = 1` (`src/instance.rs:1116`), but each per-frame `Render` declares `0` (`src/instance.rs:691`). A plug-in that checks the per-frame status sees an inconsistent picture.
-- A plug-in's own `kOfxImageEffectInstancePropSequentialRender` requirement is never read; the host may render frames in any order. Temporal plug-ins that require sequential rendering can produce wrong results.
+- The host reports sequential capability 2. An explicit begin/end bracket for an effect requiring order (1) reports status 1 throughout. The same instance must receive every frame from the start in unit steps at a fixed rate. A one-frame bracket is valid. End and restart before seeking or retrying a failed action. Cancellation before dispatch consumes no frame.
+- Optional and non-sequential effects report status 0 and may seek. Requirement changes take effect before dispatch. Independent graph and worker tickets cannot maintain ordered state across restarts and explicitly reject required effects.
 - Host-frame threading is not performed even though `kOfxImageEffectPluginPropHostFrameThreading` defaults to 1 (performance only).
 
 ### 6.4 Pixel formats and fields
@@ -269,26 +287,24 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P0 — wrong output for conforming plug-ins**
 
 1. Either implement random temporal access (`time`-keyed clip fetches, `GetFramesNeeded`, clip frame rate/range) or set `kOfxImageEffectPropTemporalClipAccess = 0` so temporal plug-ins decline to load instead of producing wrong frames.
-2. Populate instance metadata from the real project/composition before rendering (size, offset, extent, PAR, frame rate, duration), or explicitly document the supported fixed format and reject others.
-3. Write the missing clip instance properties (`FrameRate`, `FrameRange`, `UnmappedFrameRate`, `UnmappedFrameRange`, `UnmappedPixelDepth`, `UnmappedComponents`, `ContinuousSamples`) and derive them from the render job.
-4. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
+2. Clip instance metadata is implemented (see §5).
+3. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
 
 **P1 — missing capability that is currently advertised or commonly used**
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
-6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. Add `GetTimeDomain` and `GetFramesNeeded`.
+6. Explicit ordered sequences are supported (see §6.3).
+7. Add `GetFramesNeeded`.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
 9. Make CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**
 
 10. Byte/Short/Half pixel-depth support.
-11. `paramGetDerivative` / `paramGetIntegral`.
-12. `KeyRepeat`.
-13. `drawText`.
-14. Dialog and OpenCL program suites; Metal/OpenCL rendering.
-15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+11. `KeyRepeat`.
+12. `drawText`.
+13. Dialog and OpenCL program suites; Metal/OpenCL rendering.
+14. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
 
@@ -298,7 +314,7 @@ The functional gaps above are tracked in the upstream repository:
 | --- | --- |
 | Random temporal access / `GetFramesNeeded` | [#32](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/32) |
 | Clip instance metadata | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
-| Project metadata / `GetTimeDomain` | [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
+| Project metadata / `GetTimeDomain` | Implemented for [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
 | Tiles / multi-resolution / multiple-clip PAR / RoI | [#35](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/35) |
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |
 | Custom parameter interacts | [#37](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/37) |
@@ -310,7 +326,7 @@ The functional gaps above are tracked in the upstream repository:
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
-| Animation, derivative/integral, `paramCopy` | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
+| Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
 | Tracker and paint contexts | [#10](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/10) |
 | Optional mask lifecycle and tests | [#5](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/5), [#14](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/14), [#15](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/15) |
 | Third-party compatibility validation | [#11](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/11) |

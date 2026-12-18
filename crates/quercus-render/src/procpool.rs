@@ -2084,12 +2084,10 @@ impl ProcessDispatcher {
 				if let Some(audio) = &pt.audio {
 					audio_tickets.push(build_audio_ticket_spec(ticket, slot, audio));
 				} else {
-					video_tickets.push(build_ticket_spec(
-						ticket,
-						slot,
-						&pt.params,
-						inner.config.slot_format,
-					));
+					let mut spec =
+						build_ticket_spec(ticket, slot, &pt.params, inner.config.slot_format);
+					spec.interactive = req.priority != crate::scheduler::FramePriority::Background;
+					video_tickets.push(spec);
 				}
 			}
 			// A single claim may mix audio and video (different scheduler
@@ -2810,6 +2808,7 @@ fn build_ticket_spec(
 		// `project_key` uuid guard).
 		viewer_node: params.viewer,
 		project_key: params.project.clone(),
+		interactive: false,
 	}
 }
 

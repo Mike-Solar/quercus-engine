@@ -655,6 +655,7 @@ impl NodeBehavior for FootageBehavior {
 												.attribute("interlaced")
 												.map(|v| v == "1")
 												.unwrap_or(false),
+											..Default::default()
 										});
 										// Consume the (self-closing) element.
 										let _ = reader.read_element_text();
@@ -743,6 +744,7 @@ fn streams_from_description(
 				pixel_format: vp.format.code(),
 				channels: vp.channel_count,
 				interlaced: false,
+				..Default::default()
 			}),
 			audio: None,
 			duration: stream_duration_seconds(vp.duration, vp.time_base),

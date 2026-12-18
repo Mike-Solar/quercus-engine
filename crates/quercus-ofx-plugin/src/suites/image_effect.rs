@@ -460,7 +460,7 @@ unsafe extern "C" fn clip_get_image(
 			.map(|ctx| ctx.scale)
 			.unwrap_or(RenderScale { x: 1.0, y: 1.0 });
 		let image = c
-			.fetch_image(time, scale, region)
+			.fetch_image(crate::suites::seconds(time), scale, region)
 			.map_err(|_| status::FAILED)?;
 		if env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			let p = image.data.as_slice();
@@ -612,6 +612,11 @@ unsafe extern "C" fn abort(effect: *mut c_void) -> c_int {
 				let cancelled = inst.cancel.load(std::sync::atomic::Ordering::Relaxed)
 					|| crate::suites::progress::is_cancelled();
 				if cancelled {
+					// A caller can clear the facade flag before Render returns.
+					// Remember an observed abort across all threads of this action.
+					if crate::suites::render_ctx().is_some() {
+						inst.finish_ordered_frame(false);
+					}
 					1
 				} else {
 					0
@@ -843,6 +848,7 @@ mod tests {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			creation_project: Default::default(),
 			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),

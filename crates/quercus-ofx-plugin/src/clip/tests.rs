@@ -443,13 +443,9 @@ fn store_output_image_gpu_upload() {
 	));
 }
 
-/// frame_range: explicitly unsupported in phase 1 (the renderer bridge is
-/// pending).
 #[test]
-fn frame_range_is_unsupported() {
+fn frame_range_defaults_to_a_single_frame() {
 	let c = test_clip("Source");
-	assert!(matches!(
-		c.frame_range(),
-		Err(crate::error::Error::Failed(_))
-	));
+	let range = c.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (0.0, 0.0));
 }

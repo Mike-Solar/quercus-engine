@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `99d1686bc1d62fe3f23e0d475ab1dcb198879b2a3c54eb2e1c50c4d2b4b41f6e` |
-| Header lines | 1616 |
-| Functions | 761 |
+| Header SHA-256 | `9cbe30998f08ad9093cc6e21f533aa1838fb94c2602f735f766403cbc1ac71c7` |
+| Header lines | 1617 |
+| Functions | 762 |
 | Modules | 26 |
 | Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 95 |
+| [`ofx`](#module-ofx) | 96 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **761** |
+| **Total** | **762** |
 
 ## Enums (15)
 
@@ -3775,7 +3775,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (95 functions)
+## Module: `ofx` (96 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4148,6 +4148,10 @@ void quercus_ofx_set_progress_handler(ProgressFn cb, ProgressEndFn end_cb, void*
 ### `quercus_ofx_set_project_extent` — Pushes the project extent (canvas size in canonical pixels) that the OFX normalised-coordinate default conversion maps the `[0, 1]` range onto.
 ```c
 void quercus_ofx_set_project_extent(double width, double height);
+```
+### `quercus_ofx_set_project_metadata` — Pushes project/composition metadata for subsequently created OFX instances.
+```c
+void quercus_ofx_set_project_metadata(double width, double height, double offset_x, double offset_y, double extent_width, double extent_height, double pixel_aspect_ratio, double frame_rate, double effect_duration, bool interactive);
 ```
 ### `quercus_ofx_set_viewer_time` — Updates the active-viewer time snapshot the timeline suite falls back to when no render context is live.
 ```c
@@ -4645,6 +4649,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 694 | 761 |
-| Functions (neutral fallback) | 67 | 761 |
+| Functions (Rust SDK summary) | 695 | 762 |
+| Functions (neutral fallback) | 67 | 762 |
 | Types and callbacks (Rust SDK summary) | 68 | 91 |

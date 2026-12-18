@@ -87,10 +87,14 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Composition interval and original clip parameters.
+	pub metadata: quercus_render::eval::ClipMetadata,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
 	pub animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+	/// Project/composition metadata for this render.
+	pub project: quercus_render::eval::ProjectMetadata,
 	/// GL renderer (`None` → CPU path; `Some` → subject to the use_opengl decision).
 	pub renderer: Option<Renderer>,
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
@@ -109,8 +113,10 @@ impl Default for RenderJob {
 			src: None,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
+			project: quercus_render::eval::ProjectMetadata::default(),
 			renderer: None,
 			clear_destination: false,
 			interactive: false,
@@ -189,6 +195,8 @@ pub fn begin_sequence(
 	gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
+	inst.set_project_metadata(inst.creation_project);
 	begin_sequence_locked(inst, range, gl)
 }
 
@@ -316,6 +324,7 @@ pub fn end_sequence(
 	_gl: Option<Renderer>,
 ) -> crate::error::Result<()> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(inst.creation_project.frame_rate)?;
 	end_sequence_locked(inst, range)
 }
 
@@ -347,8 +356,29 @@ pub fn render_frame(
 	inst: &Instance,
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
-	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _lock =
+		crate::param::lock_instance_action(inst, true).map_err(|_| crate::error::Error::State)?;
+	let _clock = crate::suites::FrameClock::enter(job.project.sanitized().frame_rate)?;
+	inst.check_frame_order(job.time)?;
+	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
+}
+
+pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	let rate = job.project.sanitized().frame_rate;
+	// Refresh disconnected clips too: instances can be reused across jobs.
+	for clip in &inst.clips {
+		let input = pick_input(&clip.name, job).filter(usable);
+		let texture = if clip.name == "Output" {
+			Some(&job.dst)
+		} else {
+			input.as_ref()
+		};
+		clip.apply_metadata(&job.metadata, texture, job.time, rate);
+		if clip.name != "Output" {
+			clip.set_input_texture(input, job.time);
+		}
+	}
 }
 
 pub(crate) fn render_frame_locked(
@@ -438,21 +468,39 @@ pub(crate) fn render_frame_locked(
 		y2: h,
 	};
 
-	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
-	for clip in &inst.clips {
-		if clip.name == "Output" {
-			continue;
-		}
-		if let Some(tex) = pick_input(&clip.name, job) {
-			if usable(&tex) {
-				clip.set_input_texture(Some(tex), job.time);
-			}
+	// Install render-time keyframe snapshots before any plugin actions
+	// (getTimeDomain, getClipPreferences, getRoI, isIdentity, render) and
+	// restore on drop.
+	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+
+	// Apply this job's metadata before any plugin action or input fetch. The
+	// same instance may be reused by another project on a shared worker.
+	inst.set_project_metadata(job.project);
+	inst.set_interactive(job.project.interactive || job.interactive);
+	apply_param_overrides(inst, &job.values);
+
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in &job.animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
 		}
 	}
-
-	// Install render-time keyframe snapshots before any plugin actions
-	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
-	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
+		{
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
+	}
+	inst.check_frame_order(job.time)?;
+	inst.get_time_domain()?;
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
@@ -521,14 +569,15 @@ pub(crate) fn render_frame_locked(
 
 	// 9. isIdentity short-circuit (ofxRendering "Identity Effects"): plugin declares
 	// this frame equivalent to some input clip → pass through that clip's frame at the pass-through time.
-	if let Some((t, clip_name)) = inst.is_identity(job.time)? {
-		passthrough(inst, &clip_name, t, &mut dst)?;
-		return Ok((dst, zip_rois(inst, &rois)));
+	if !inst.ordered_sequence() && !inst.requires_order() {
+		if let Some((t, clip_name)) = inst.is_identity(job.time)? {
+			passthrough(inst, &clip_name, t, &mut dst)?;
+			return Ok((dst, zip_rois(inst, &rois)));
+		}
 	}
+	// Parameter overrides were applied before GetTimeDomain.
 
-	// 10. Parameter overrides (pluginrenderer.cpp:1729-1731 + 132-290).
-	apply_param_overrides(inst, &job.values);
-
+	inst.check_frame_order(job.time)?;
 	// 11. render action.
 	let mut cuda_error = None;
 	if cuda_requested {
@@ -583,6 +632,9 @@ pub(crate) fn render_frame_locked(
 					"CUDA preparation failed and no fallback is permitted: {cuda_err}"
 				)));
 			}
+		}
+		if inst.ordered_sequence() && cuda_error.is_some() {
+			return Err(cuda_error.unwrap());
 		}
 		if cuda_error.is_some() {
 			if let Err(transition_error) = transition_cuda_fallback(inst, gl_available_for_fallback)
@@ -639,6 +691,9 @@ pub(crate) fn render_frame_locked(
 					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
 					Ok(false) => {}
 					Err(err) => {
+						if inst.ordered_sequence() {
+							return Err(err);
+						}
 						eprintln!("[ofx] GPU zero-copy render failed, falling back: {err}");
 					}
 				}
@@ -660,6 +715,9 @@ pub(crate) fn render_frame_locked(
 			) {
 				Ok(image) => write_output_frame(&mut dst, &image)?,
 				Err(gl_err) => {
+					if inst.ordered_sequence() {
+						return Err(gl_err);
+					}
 					if !allow_cpu_render {
 						return Err(Error::Failed(format!(
 						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
@@ -1366,14 +1424,14 @@ fn apply_param_overrides(inst: &Instance, values: &[(String, crate::node::Value)
 			if let crate::param::ParamValue::Double(d, 1) = &mut pv {
 				if d[0].is_nan() || d[0].is_infinite() {
 					eprintln!("[PLUGIN] NaN/Inf in double param {key} replacing with default");
-					d[0] = prop_double(&p.def.props, crate::param::P_DEFAULT, 0);
+					d[0] = prop_double(&p.props, crate::param::P_DEFAULT, 0);
 				}
-				if let Some(Value::Double(min)) = p.def.props.get(crate::param::P_MIN, 0) {
+				if let Some(Value::Double(min)) = p.props.get(crate::param::P_MIN, 0) {
 					if d[0] < min {
 						d[0] = min;
 					}
 				}
-				if let Some(Value::Double(max)) = p.def.props.get(crate::param::P_MAX, 0) {
+				if let Some(Value::Double(max)) = p.props.get(crate::param::P_MAX, 0) {
 					if d[0] > max {
 						d[0] = max;
 					}

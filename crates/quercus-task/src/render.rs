@@ -373,7 +373,12 @@ impl RenderTask {
 	/// traverser's bypass pushes the effect input through unchanged).
 	/// Parameters are the non-hidden, non-connection data inputs at
 	/// their standard (non-keyframed) values.
-	fn clip_effects(graph: &graph::Graph, host: id::NodeId, time: Rational) -> Vec<MontageEffect> {
+	fn clip_effects(
+		graph: &graph::Graph,
+		sequence: &SequenceBehavior,
+		host: id::NodeId,
+		time: Rational,
+	) -> Vec<MontageEffect> {
 		// Walk the chain: from the host's effect input upstream until an
 		// unconnected input or a node without an effect input; a `seen`
 		// guard protects against malformed cycles.
@@ -443,6 +448,12 @@ impl RenderTask {
 					));
 				}
 				Some(MontageEffect {
+					metadata: quercus_render::eval::ClipMetadata::for_montage(
+						graph, fx, host, sequence,
+					),
+					project: quercus_render::eval::ProjectMetadata::for_block(
+						graph, host, sequence, false,
+					),
 					type_id: entry.behavior.type_id().to_string(),
 					enabled,
 					effect_input_id,
@@ -532,7 +543,7 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
-						effects: Self::clip_effects(&guard.graph, *block_id, time),
+						effects: Self::clip_effects(&guard.graph, seq, *block_id, time),
 						audio_effects: audio.effects,
 					});
 				}
@@ -1850,7 +1861,8 @@ mod keyframe_export_tests {
 			.unwrap();
 
 		let value_at = |time: Rational| {
-			let effects = RenderTask::clip_effects(&guard.graph, clip, time);
+			let effects =
+				RenderTask::clip_effects(&guard.graph, &SequenceBehavior::default(), clip, time);
 			let effect = effects.first().expect("effect");
 			effect
 				.params

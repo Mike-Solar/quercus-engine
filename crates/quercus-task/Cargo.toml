@@ -22,6 +22,7 @@ quercus-core = { version = "=0.7.2", path = "../quercus-core" }
 quercus-undo = { version = "=0.7.2", path = "../quercus-undo" }
 quercus-codec = { version = "=0.7.2", path = "../quercus-codec" }
 quercus-node = { version = "=0.7.2", path = "../quercus-node" }
+quercus-ofx-plugin = { version = "=0.7.2", path = "../quercus-ofx-plugin" }
 
 # Pure-Rust OpenTimelineIO JSON binding (serde model of the OTIO JSON format
 # covering exactly the object graph the C++ loadotio/saveotio tasks use).

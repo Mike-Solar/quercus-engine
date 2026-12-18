@@ -162,9 +162,12 @@ pub struct OfxHost {
 /// crashes).
 struct HostJobFrames {
 	type_id: String,
+	instance_key: u64,
 	time: f64,
 	effect_input_id: String,
 	inputs: Vec<(String, Frame)>,
+	metadata: crate::eval::ClipMetadata,
+	project: crate::eval::ProjectMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
 	src: Option<Frame>,
@@ -174,10 +177,20 @@ struct HostJobFrames {
 
 impl HostJobFrames {
 	fn max_bytes(&self) -> usize {
+		let output_size = if self.src.is_none() && self.inputs.is_empty() {
+			Some(self.project.generator_size())
+		} else {
+			self.project.render_size
+		};
 		self.inputs
 			.iter()
 			.map(|(_, f)| f.data.len())
 			.chain(self.src.iter().map(|f| f.data.len()))
+			.chain(output_size.map(|(w, h)| {
+				(w.max(0) as usize)
+					.saturating_mul(h.max(0) as usize)
+					.saturating_mul(16)
+			}))
 			.max()
 			.unwrap_or(0)
 	}
@@ -192,6 +205,9 @@ impl OfxHost {
 	/// A client for `config`; the host process starts lazily on the first
 	/// submit (or via [`OfxHost::start`]).
 	pub fn new(config: OfxHostConfig) -> Result<Arc<Self>> {
+		if !crate::ipc::FrameSlotPool::fits_mapping(config.slots.max(1), config.slot_bytes) {
+			return Err(Error::Invalid);
+		}
 		Ok(Arc::new(Self {
 			config,
 			inner: Mutex::new(HostInner {
@@ -356,11 +372,23 @@ impl OfxHost {
 		let needed_bytes = frames.max_bytes();
 		let needed_slots = frames.input_slots().max(1);
 		if needed_bytes > inner.slot_bytes || needed_slots > inner.slots {
+			let overflow = || SubmitError::Failed("OFX pool size overflow".to_string());
+			let slot_bytes = needed_bytes
+				.checked_next_power_of_two()
+				.ok_or_else(overflow)?
+				.max(self.config.slot_bytes);
+			let slots = needed_slots
+				.checked_next_power_of_two()
+				.ok_or_else(overflow)?
+				.max(self.config.slots);
+			if !crate::ipc::FrameSlotPool::fits_mapping(slots, slot_bytes) {
+				return Err(overflow());
+			}
 			if inner.child.is_some() {
 				Self::reap(&mut inner);
 			}
-			inner.slot_bytes = needed_bytes.next_power_of_two().max(self.config.slot_bytes);
-			inner.slots = needed_slots.next_power_of_two().max(self.config.slots);
+			inner.slot_bytes = slot_bytes;
+			inner.slots = slots;
 		}
 		if let Err(err) = Self::ensure_started(&mut inner, &self.config, &self.wait) {
 			return Err(SubmitError::Died(err.to_string()));
@@ -395,11 +423,14 @@ impl OfxHost {
 		let msg = OfxJobMsg {
 			job,
 			type_id: frames.type_id.clone(),
+			instance_key: frames.instance_key,
 			time: frames.time,
 			effect_input_id: frames.effect_input_id.clone(),
 			inputs,
+			metadata: frames.metadata.clone(),
 			values: frames.values.clone(),
 			animations: frames.animations.clone(),
+			project: frames.project,
 			src_slot,
 		};
 		if let Err(err) = write_message(stdin, &msg.to_json()).and_then(|_| stdin.flush()) {
@@ -427,12 +458,15 @@ impl OfxHost {
 	/// re-identify by pointer.
 	fn read_job_frames(spec: &JobSpec, src: &Texture) -> Result<HostJobFrames> {
 		let JobSpec::Plugin {
+			instance,
 			type_id,
 			time,
 			effect_input_id,
 			inputs,
+			metadata,
 			values,
 			animations,
+			project,
 			..
 		} = spec
 		else {
@@ -464,9 +498,12 @@ impl OfxHost {
 			.collect();
 		Ok(HostJobFrames {
 			type_id: type_id.clone(),
+			instance_key: *instance,
 			time: *time,
 			effect_input_id: effect_input_id.clone().unwrap_or_default(),
+			project: *project,
 			inputs: frames,
+			metadata: metadata.clone(),
 			src,
 			values,
 			animations,
@@ -818,6 +855,7 @@ fn spawn_reader(
 mod tests {
 	use super::*;
 	use crate::eval::generate_frame;
+	use crate::eval::ProjectMetadata;
 	use quercus_core::Rational;
 
 	fn plugin_spec(type_id: &str) -> JobSpec {
@@ -828,7 +866,9 @@ mod tests {
 			effect_input_id: None,
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		}
 	}
 
@@ -874,6 +914,41 @@ mod tests {
 	}
 
 	#[test]
+	fn reject_oversized_pool_before_starting_worker() {
+		let config = OfxHostConfig {
+			slots: 2,
+			slot_bytes: (isize::MAX as usize / 2) + 1,
+			..Default::default()
+		};
+		assert!(OfxHost::new(config).is_err());
+		assert!(!crate::ipc::FrameSlotPool::fits_mapping(2, usize::MAX));
+	}
+
+	#[test]
+	fn generator_pool_uses_project_pixels_without_a_render_size() {
+		let mut job = HostJobFrames {
+			metadata: Default::default(),
+			instance_key: 0,
+			type_id: String::new(),
+			time: 0.0,
+			effect_input_id: String::new(),
+			inputs: vec![],
+			src: None,
+			values: vec![],
+			animations: vec![],
+			project: crate::eval::ProjectMetadata {
+				width: 100.0,
+				height: 40.0,
+				pixel_aspect_ratio: 2.0,
+				..Default::default()
+			},
+		};
+		assert_eq!(job.max_bytes(), 50 * 40 * 16);
+		job.project.render_size = Some((10, 8));
+		assert_eq!(job.max_bytes(), 10 * 8 * 16);
+	}
+
+	#[test]
 	fn read_job_frames_keeps_the_source_mapping() {
 		let mut source = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
 		source.data[0] = 0x7F;
@@ -889,7 +964,9 @@ mod tests {
 				"gain".to_string(),
 				quercus_node::value::NodeValue::Float(0.5),
 			)],
+			metadata: Default::default(),
 			animations: Vec::new(),
+			project: ProjectMetadata::default(),
 		};
 		let frames = OfxHost::read_job_frames(&spec, &source).unwrap();
 		assert!(frames.src.is_some(), "a real source is sent separately");

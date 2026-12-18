@@ -374,6 +374,12 @@ fn common_from_node_video(v: value::VideoParams) -> CommonVideoParams {
 		v.frame_rate.numerator() as i32,
 		v.frame_rate.denominator() as i32,
 	);
+	p.set_pixel_aspect_ratio(
+		v.pixel_aspect_ratio.numerator() as i32,
+		v.pixel_aspect_ratio.denominator() as i32,
+	);
+	p.x = v.offset_x as f32;
+	p.y = v.offset_y as f32;
 	p
 }
 
@@ -388,6 +394,12 @@ fn node_video_from_common(v: &CommonVideoParams) -> value::VideoParams {
 		pixel_format: v.format.code(),
 		channels: v.channel_count,
 		interlaced: false,
+		pixel_aspect_ratio: Rational::new(
+			v.pixel_aspect_ratio.0 as i64,
+			v.pixel_aspect_ratio.1 as i64,
+		),
+		offset_x: v.x as f64,
+		offset_y: v.y as f64,
 	}
 }
 

@@ -132,6 +132,8 @@ pub struct PluginNode {
 type PluginDuplicator = dyn Fn(PluginInstanceHandle) -> Option<PluginInstanceHandle> + Send + Sync;
 
 static DUPLICATOR: OnceLock<Mutex<Option<Arc<PluginDuplicator>>>> = OnceLock::new();
+type PluginDestructor = dyn Fn(PluginInstanceHandle) + Send + Sync;
+static DESTRUCTOR: OnceLock<Mutex<Option<Arc<PluginDestructor>>>> = OnceLock::new();
 
 fn duplicator_slot() -> &'static Mutex<Option<Arc<PluginDuplicator>>> {
 	DUPLICATOR.get_or_init(|| Mutex::new(None))
@@ -142,6 +144,30 @@ fn duplicator_slot() -> &'static Mutex<Option<Arc<PluginDuplicator>>> {
 /// `None`.
 pub fn set_plugin_duplicator(dup: Option<Arc<PluginDuplicator>>) {
 	*duplicator_slot().lock().unwrap_or_else(|e| e.into_inner()) = dup;
+}
+
+/// Install the final-release hook for plugin instances.
+pub fn set_plugin_destructor(destroy: Option<Arc<PluginDestructor>>) {
+	*DESTRUCTOR
+		.get_or_init(|| Mutex::new(None))
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = destroy;
+}
+
+impl Drop for PluginNode {
+	fn drop(&mut self) {
+		if self.instance.is_null() {
+			return;
+		}
+		if let Some(destroy) = DESTRUCTOR
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.clone()
+		{
+			destroy(self.instance);
+		}
+	}
 }
 
 impl PluginNode {
@@ -216,7 +242,7 @@ impl NodeBehavior for PluginNode {
 	/// non-none input value tagged with its input id (the tag routes
 	/// the value to the matching OFX param); then resolves the input
 	/// texture — simple-source clip first, then `tex_in`, then the
-	/// first texture-typed input — and, when both texture and plugin
+	/// first texture-typed input — and, when a texture (optional for generators) and plugin
 	/// instance exist, pushes a [`PluginJobPayload`] boxed into a
 	/// texture-typed value (the C++ `table->push(k_texture,
 	/// tex->to_job(job), this)`; the render seam executes the job).
@@ -248,7 +274,7 @@ impl NodeBehavior for PluginNode {
 			})
 			.or_else(|| inputs.values().find(|v| matches!(v, NodeValue::Texture(_))));
 
-		if tex.is_some() && !self.instance.is_null() {
+		if (tex.is_some() || self.sub_category == "Generator") && !self.instance.is_null() {
 			let animations = core
 				.keyframes
 				.iter()

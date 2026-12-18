@@ -163,12 +163,14 @@ fn gl_plugin_renders_through_real_gl_path() {
 		let src = eval::generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap();
 		let renderer: Renderer = Arc::new(FakeGlRenderer);
 		let job = render_driver::RenderJob {
+			project: quercus_render::eval::ProjectMetadata::default(),
 			time: 0.0,
 			dst: Texture::wrap_frame(dst),
 			src: Some(Texture::wrap_frame(src)),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: Some(renderer),
 			clear_destination: false,
@@ -268,12 +270,14 @@ fn gl_plugin_renders_zero_copy() {
 		let dst = Texture::gpu(ctx.clone(), dst_token, w, h, PixelFormat::F32);
 		let renderer: Renderer = Arc::new(quercus_ofx_plugin::render::GlKindMarker);
 		let job = render_driver::RenderJob {
+			project: quercus_render::eval::ProjectMetadata::default(),
 			time: 0.0,
 			dst: dst.clone(),
 			src: Some(src),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: Some(renderer),
 			clear_destination: false,
@@ -383,12 +387,14 @@ fn gl_plugin_falls_back_to_cpu_without_gl_renderer() {
 		let dst = eval::generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap();
 		let src = eval::generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap();
 		let job = render_driver::RenderJob {
+			project: quercus_render::eval::ProjectMetadata::default(),
 			time: 0.0,
 			dst: Texture::wrap_frame(dst),
 			src: Some(Texture::wrap_frame(src)),
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: None,
 			clear_destination: false,

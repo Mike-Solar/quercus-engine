@@ -19,8 +19,9 @@
 //! Corresponds to C++ `OlivePluginInstance`. Semantics follow:
 //! HS: ofxhImageEffect.cpp `Instance` (action call sequencing and argument-set assembly).
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::clip::ClipInstance;
 use crate::handle::RefBox;
@@ -86,7 +87,6 @@ impl Drop for PrivateDataSync {
 pub struct LifecycleState {
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
-	change_notification_active: bool,
 	instance_edit_depth: u32,
 }
 
@@ -133,20 +133,57 @@ impl Drop for InstanceActionGuard<'_> {
 	}
 }
 
-/// Suppresses nested InstanceChanged notifications while a plug-in handles an
-/// outer notification. Parameter values and node write-backs still run; only
-/// the recursive action dispatch is skipped.
-struct ChangeNotificationGuard<'a>(&'a Instance);
+#[derive(Clone)]
+struct PendingChange {
+	param_name: String,
+	reason: crate::param::ChangeReason,
+	time: f64,
+	scale: RenderScale,
+}
 
-impl Drop for ChangeNotificationGuard<'_> {
+struct ChangeState {
+	dispatching: bool,
+	dispatched: usize,
+	pending: VecDeque<PendingChange>,
+	last_times: HashMap<String, u64>,
+}
+
+struct ChangeDrainGuard {
+	key: usize,
+	active: bool,
+}
+
+impl Drop for ChangeDrainGuard {
 	fn drop(&mut self) {
-		self.0
-			.lifecycle
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.change_notification_active = false;
+		if !self.active {
+			return;
+		}
+		let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.entry(self.key).or_insert_with(ChangeState::new);
+		state.dispatching = false;
+		state.dispatched = 0;
+		state.pending.clear();
 	}
 }
+
+impl ChangeState {
+	fn new() -> Self {
+		Self {
+			dispatching: false,
+			dispatched: 0,
+			pending: VecDeque::new(),
+			last_times: HashMap::new(),
+		}
+	}
+}
+
+static CHANGES: OnceLock<Mutex<HashMap<usize, ChangeState>>> = OnceLock::new();
+
+fn changes() -> &'static Mutex<HashMap<usize, ChangeState>> {
+	CHANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MAX_CHANGE_DISPATCHES: usize = 64;
 
 /// A time range (OFX canonical double seconds).
 #[repr(C)]
@@ -200,8 +237,17 @@ pub(crate) enum RenderMode {
 /// same stream and that cancellation or instance destruction cannot leave an
 /// unbalanced stream behind.
 pub struct CudaSequence {
+	// OFX frame coordinates. None denotes an unordered sequence.
+	order: Option<FrameOrder>,
 	mode: RenderMode,
 	stream: Option<Arc<crate::host::CudaStream>>,
+}
+
+struct FrameOrder {
+	next: f64,
+	last: f64,
+	rate: f64,
+	failed: bool,
 }
 
 /// A plugin instance. `Arc<RefBox<Instance>>` owns the lifetime (`RefBox` is
@@ -233,6 +279,8 @@ pub struct Instance {
 	/// Time domain of beginSequenceRender (used by the timeline
 	/// getTimeBounds; cleared by endSequenceRender).
 	pub sequence_range: std::sync::Mutex<Option<OfxRangeD>>,
+	/// Inspector and direct-render defaults captured before createInstance.
+	pub creation_project: quercus_render::eval::ProjectMetadata,
 	/// CUDA stream and ownership state for the current render sequence.
 	pub cuda_sequence: std::sync::Mutex<Option<CudaSequence>>,
 	/// Progress callback registered by the facade
@@ -263,6 +311,10 @@ impl Drop for Instance {
 		}
 		param::unregister_params_of(&self.props as *const _ as usize);
 		message::persistent_slot().clear(&self.props as *const _ as usize);
+		changes()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&(&self.props as *const _ as usize));
 	}
 }
 
@@ -297,6 +349,222 @@ impl RefBox<Instance> {
 }
 
 impl Instance {
+	/// Applies one project/composition metadata snapshot to the instance
+	/// properties. Called before createInstance when possible and before every
+	/// render-time negotiation so shared workers cannot leak another project's
+	/// values into the current job.
+	pub fn set_project_metadata(&self, metadata: quercus_render::eval::ProjectMetadata) {
+		let metadata = metadata.sanitized();
+		self.props.define(
+			crate::host::PROP_PROJECT_SIZE,
+			vec![
+				Value::Double(metadata.width),
+				Value::Double(metadata.height),
+			],
+		);
+		self.props.define(
+			crate::host::PROP_PROJECT_OFFSET,
+			vec![
+				Value::Double(metadata.offset_x),
+				Value::Double(metadata.offset_y),
+			],
+		);
+		self.props.define(
+			crate::host::PROP_PROJECT_EXTENT,
+			vec![
+				Value::Double(metadata.extent_width),
+				Value::Double(metadata.extent_height),
+			],
+		);
+		self.props.set_one(
+			crate::host::PROP_PROJECT_PAR,
+			Value::Double(metadata.pixel_aspect_ratio),
+		);
+		self.props.set_one(
+			crate::host::PROP_EFFECT_DURATION,
+			Value::Double(metadata.effect_duration * metadata.frame_rate),
+		);
+		self.props.set_one(
+			crate::host::PROP_FRAME_RATE,
+			Value::Double(metadata.frame_rate),
+		);
+		self.props.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![
+				Value::Double(0.),
+				Value::Double(metadata.effect_duration * metadata.frame_rate),
+			],
+		);
+		self.set_interactive(metadata.interactive);
+	}
+
+	/// Updates both the instance property and the render-action interactive
+	/// status from the current render kind.
+	pub fn set_interactive(&self, interactive: bool) {
+		self.props
+			.set_one("OfxPropIsInteractive", Value::Int(i32::from(interactive)));
+	}
+
+	/// Asks the effect for its time domain before clip negotiation/rendering.
+	///
+	/// `kOfxStatReplyDefault` or an invalid/missing range falls back to
+	/// `[0, EffectDuration]`. A valid returned range replaces the instance's
+	/// frame-range property and effect duration.
+	pub fn get_time_domain(&self) -> crate::error::Result<OfxRangeD> {
+		let default_duration = match self.props.get(crate::host::PROP_EFFECT_DURATION, 0) {
+			Some(Value::Double(value)) if value.is_finite() && value > 0.0 => value,
+			_ => 1.0,
+		};
+		// OFX 1.5 limits this action to the General context.
+		if self.context != "OfxImageEffectContextGeneral" {
+			return Ok(OfxRangeD {
+				min: 0.,
+				max: default_duration,
+			});
+		}
+		let out = PropertySet::new();
+		out.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![Value::Double(0.0), Value::Double(default_duration)],
+		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
+		let stat = unsafe {
+			self.plugin.call_action(
+				crate::host::ACTION_GET_TIME_DOMAIN,
+				inst_handle,
+				None,
+				Some(&out),
+			)
+		};
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
+			return Err(crate::error::Error::OfxAction {
+				action: crate::host::ACTION_GET_TIME_DOMAIN,
+				status: stat,
+			});
+		}
+		let range = if stat == status::REPLY_DEFAULT {
+			OfxRangeD {
+				min: 0.0,
+				max: default_duration,
+			}
+		} else {
+			match (
+				out.get(crate::host::PROP_FRAME_RANGE, 0),
+				out.get(crate::host::PROP_FRAME_RANGE, 1),
+			) {
+				(Some(Value::Double(min)), Some(Value::Double(max)))
+					if min.is_finite()
+						&& max.is_finite()
+						&& min <= max
+						&& (max - min).is_finite() =>
+				{
+					// Explicit General domains are already in OFX frames.
+					// ReplyDefault leaves the job's Output interval intact.
+					if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+						output.props.define(
+							crate::host::PROP_FRAME_RANGE,
+							vec![Value::Double(min), Value::Double(max)],
+						);
+					}
+					OfxRangeD { min, max }
+				}
+				_ => OfxRangeD {
+					min: 0.0,
+					max: default_duration,
+				},
+			}
+		};
+		self.props.define(
+			crate::host::PROP_FRAME_RANGE,
+			vec![Value::Double(range.min), Value::Double(range.max)],
+		);
+		self.props.set_one(
+			crate::host::PROP_EFFECT_DURATION,
+			Value::Double(range.max - range.min),
+		);
+		Ok(range)
+	}
+
+	fn render_domain(&self) -> OfxRangeD {
+		if let (Some(Value::Double(min)), Some(Value::Double(max))) = (
+			self.props.get(crate::host::PROP_FRAME_RANGE, 0),
+			self.props.get(crate::host::PROP_FRAME_RANGE, 1),
+		) {
+			return OfxRangeD {
+				min: crate::suites::seconds(min),
+				max: crate::suites::seconds(max),
+			};
+		}
+		self.sequence_range
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.unwrap_or(OfxRangeD { min: 0., max: 0. })
+	}
+
+	// Re-read after CreateInstance and InstanceChanged. Value 2 is a preference.
+	pub(crate) fn requires_order(&self) -> bool {
+		matches!(
+			self.props.get(crate::host::PROP_SEQUENTIAL, 0),
+			Some(Value::Int(1))
+		)
+	}
+
+	pub(crate) fn ordered_sequence(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.as_ref()
+			.is_some_and(|seq| seq.order.is_some())
+	}
+
+	pub(crate) fn check_frame_order(&self, time: f64) -> crate::error::Result<()> {
+		let active = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(order) = active.as_ref().and_then(|seq| seq.order.as_ref()) else {
+			return if self.requires_order() {
+				Err(crate::error::Error::Failed(
+					"effect requires an explicit sequential render bracket".into(),
+				))
+			} else {
+				Ok(())
+			};
+		};
+		let frame = crate::suites::frame_time(time);
+		if order.failed
+			|| !frame.is_finite()
+			|| order.rate != crate::suites::frame_time(1.)
+			|| (frame - order.next).abs() > 1e-7
+			|| frame > order.last + 1e-7
+		{
+			return Err(crate::error::Error::Failed(format!("expected sequential frame {}, received {frame}. End and restart the sequence to seek or retry a failed action", order.next)));
+		}
+		Ok(())
+	}
+
+	// Called once after dispatch under the instance render lock. A failed action
+	// may already have mutated plugin state, so retry requires a fresh bracket.
+	pub(crate) fn finish_ordered_frame(&self, success: bool) {
+		let mut active = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(order) = active.as_mut().and_then(|seq| seq.order.as_mut()) {
+			order.failed = !success;
+			if success {
+				order.next += 1.;
+			}
+		}
+	}
+
+	fn ordered_interrupted(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.as_ref()
+			.and_then(|seq| seq.order.as_ref())
+			.is_some_and(|order| {
+				order.failed
+					|| self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+					|| progress::is_cancelled()
+			})
+	}
+
 	pub(crate) fn sequence_mode(&self) -> Option<RenderMode> {
 		self.cuda_sequence
 			.lock()
@@ -458,13 +726,29 @@ impl Instance {
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
-		out.set_one(PROP_FRAME_RATE, Value::Double(1.0));
+		// SetableFrameRate is false. Keep the job grid even if the plugin
+		// attempts to override the rate in the preferences action.
+		let frame_rate = match self.props.get(PROP_FRAME_RATE, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 24.,
+		};
+		let par = match self.props.get(crate::host::PROP_PROJECT_PAR, 0) {
+			Some(Value::Double(d)) => d,
+			_ => 1.,
+		};
+		out.set_one(PROP_FRAME_RATE, Value::Double(frame_rate));
 		out.set_one(
 			PROP_PREMULT,
 			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
 		);
 		out.set_one(PROP_FIELD_ORDER, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_CONTINUOUS_SAMPLES, Value::Int(0));
+		let continuous = self
+			.clips
+			.iter()
+			.find(|clip| clip.name == "Output")
+			.map(|clip| Value::Int(clip.continuous_default))
+			.unwrap_or(Value::Int(0));
+		out.set_one(PROP_CONTINUOUS_SAMPLES, continuous);
 		out.set_one(PROP_FRAME_VARYING, Value::Int(0));
 
 		// 2. per-clip presets (HS:1717-1727; phase 1 is F32+RGBA end to end).
@@ -479,7 +763,7 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
-				Value::Double(1.0),
+				Value::Double(par),
 			);
 		}
 
@@ -563,13 +847,13 @@ impl Instance {
 			}
 		}
 
-		let frame_rate = out
-			.get(PROP_FRAME_RATE, 0)
-			.and_then(|v| match v {
-				Value::Double(d) => Some(d),
-				_ => None,
-			})
-			.unwrap_or(24.0);
+		let continuous = i32::from(matches!(
+			out.get(PROP_CONTINUOUS_SAMPLES, 0),
+			Some(Value::Int(1))
+		));
+		if let Some(output) = self.clips.iter().find(|clip| clip.name == "Output") {
+			output.set_output_preferences(frame_rate, continuous);
+		}
 		let field = out
 			.get(PROP_FIELD_ORDER, 0)
 			.map(|v| match v {
@@ -597,8 +881,9 @@ impl Instance {
 		use crate::host::{ACTION_GET_ROD, PROP_RENDER_SCALE, PROP_ROD, PROP_TIME};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -662,7 +947,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -749,7 +1034,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(1.0), Value::Double(1.0)],
@@ -766,7 +1051,7 @@ impl Instance {
 		// Out args predefined: Name (String) + Time (Double).
 		let out = PropertySet::new();
 		out.set_one(PROP_NAME, Value::String(CString::new("").unwrap()));
-		out.set_one(PROP_TIME, Value::Double(time));
+		out.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
@@ -797,7 +1082,7 @@ impl Instance {
 				let t = out
 					.get(PROP_TIME, 0)
 					.and_then(|v| match v {
-						Value::Double(d) => Some(d),
+						Value::Double(d) => Some(crate::suites::seconds(d)),
 						_ => None,
 					})
 					.unwrap_or(time);
@@ -822,6 +1107,7 @@ impl Instance {
 	/// too, so [`Instance::render`]/[`Instance::render_gl`] can hand the args
 	/// straight to the plugin.
 	fn render_in_args(
+		&self,
 		time: f64,
 		scale: RenderScale,
 		window: OfxRectD,
@@ -836,7 +1122,7 @@ impl Instance {
 		use crate::property::Value;
 
 		let in_args = PropertySet::new();
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
@@ -857,8 +1143,15 @@ impl Instance {
 			PROP_FIELD_TO_RENDER,
 			Value::String(CString::new("OfxFieldNone").unwrap()),
 		);
-		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
-		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(0));
+		in_args.set_one(
+			PROP_SEQUENTIAL_RENDER,
+			Value::Int(self.ordered_sequence().into()),
+		);
+		let interactive = match self.props.get("OfxPropIsInteractive", 0) {
+			Some(Value::Int(value)) if value != 0 => 1,
+			_ => 0,
+		};
+		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(interactive));
 		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(0));
 		in_args.set_one(PROP_NO_SPATIAL_AWARENESS, Value::Int(0));
 		// Natron support library strongly reads NatronOfxPropNativeOverlays
@@ -1030,7 +1323,13 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
-		let in_args = Self::render_in_args(time, scale, window, mode, cuda_stream);
+		if let Err(error) = self.check_frame_order(time) {
+			if let Some(context) = &_cuda_action {
+				context.synchronize(cuda_stream)?;
+			}
+			return Err(error);
+		}
+		let in_args = self.render_in_args(time, scale, window, mode, cuda_stream);
 
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
@@ -1045,11 +1344,7 @@ impl Instance {
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let render_id = crate::suites::next_render_id();
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: render_id,
 			time,
@@ -1087,8 +1382,15 @@ impl Instance {
 		// Clean up TLS (the render context must disappear once the action returns).
 		set_current_output(None);
 		set_render_ctx(None);
+		let interrupted = self.ordered_interrupted();
 		progress::set_current(None);
-
+		if interrupted {
+			self.finish_ordered_frame(false);
+			return Err(crate::error::Error::Failed(
+				"ordered render interrupted".into(),
+			));
+		}
+		self.finish_ordered_frame(stat == status::OK && sync_result.is_ok());
 		if stat != status::OK {
 			return Err(crate::error::Error::OfxAction {
 				action: ACTION_RENDER,
@@ -1169,17 +1471,14 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
-		let in_args = Self::render_in_args(time, scale, window, RenderMode::OpenGl, None);
+		self.check_frame_order(time)?;
+		let in_args = self.render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
 
-		let range = self
-			.sequence_range
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
+		let range = self.render_domain();
 		set_render_ctx(Some(RenderCtx {
 			id: crate::suites::next_render_id(),
 			time,
@@ -1252,8 +1551,15 @@ impl Instance {
 		gl_render::purge_leftovers();
 		set_gl_ctx(None);
 		set_render_ctx(None);
+		let interrupted = self.ordered_interrupted();
 		progress::set_current(None);
-
+		if interrupted {
+			self.finish_ordered_frame(false);
+			return Err(crate::error::Error::Failed(
+				"ordered render interrupted".into(),
+			));
+		}
+		self.finish_ordered_frame(stat == status::OK);
 		if stat != status::OK {
 			return Err(crate::error::Error::OfxAction {
 				action: ACTION_RENDER,
@@ -1471,7 +1777,22 @@ impl Instance {
 			None
 		};
 		let raw_stream = cuda_stream.as_ref().map(|stream| stream.raw());
+		let order = self.requires_order().then(|| FrameOrder {
+			next: crate::suites::frame_time(range.min),
+			last: crate::suites::frame_time(range.max),
+			rate: crate::suites::frame_time(1.),
+			failed: false,
+		});
+		if order.as_ref().is_some_and(|o| {
+			!o.next.is_finite() || !o.last.is_finite() || o.last < o.next || o.next + 1. == o.next
+		}) {
+			return Err(crate::error::Error::Invalid);
+		}
 		let in_args = Self::sequence_in_args(range, mode, raw_stream);
+		in_args.set_one(
+			crate::host::PROP_SEQUENTIAL_RENDER,
+			Value::Int(order.is_some().into()),
+		);
 		self.sequence_range
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1498,6 +1819,7 @@ impl Instance {
 			});
 		}
 		*self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner()) = Some(CudaSequence {
+			order,
 			mode,
 			stream: cuda_stream,
 		});
@@ -1509,8 +1831,7 @@ impl Instance {
 	/// `range` is the `[min, max]` frame range of the sequence render
 	/// (written to `kOfxImageEffectPropFrameRange`, Double×2); when
 	/// `mode` determines the OpenGL/CUDA enable flags and optional stream.
-	/// frameStep is fixed at 1.0, renderScale at 1/1 and sequentialRender at
-	/// 1 (the in args contract of HS: ofxhImageEffect.cpp:473-513).
+	/// frameStep is fixed at 1.0, renderScale at 1/1 and the bracket supplies the order flag.
 	fn sequence_in_args(
 		range: OfxRangeD,
 		mode: RenderMode,
@@ -1524,14 +1845,17 @@ impl Instance {
 		let in_args = PropertySet::new();
 		in_args.define(
 			PROP_FRAME_RANGE,
-			vec![Value::Double(range.min), Value::Double(range.max)],
+			vec![
+				Value::Double(crate::suites::frame_time(range.min)),
+				Value::Double(crate::suites::frame_time(range.max)),
+			],
 		);
 		in_args.set_one(PROP_FRAME_STEP, Value::Double(1.0));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(1.0), Value::Double(1.0)],
 		);
-		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(1));
+		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
 		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
 	}
@@ -1616,6 +1940,10 @@ impl Instance {
 			None
 		};
 		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
+		in_args.set_one(
+			crate::host::PROP_SEQUENTIAL_RENDER,
+			Value::Int(self.ordered_sequence().into()),
+		);
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
@@ -1838,37 +2166,7 @@ impl Instance {
 		}
 	}
 
-	fn begin_change_notification(&self) -> Option<ChangeNotificationGuard<'_>> {
-		let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-		if state.change_notification_active {
-			return None;
-		}
-		state.change_notification_active = true;
-		Some(ChangeNotificationGuard(self))
-	}
-
-	/// Host-side dispatch of `kOfxActionInstanceChanged` (the inArgs contract
-	/// of ofxCore.h:405-435).
-	///
-	/// Every call is wrapped in Begin/EndInstanceChanged. An already open
-	/// [`Self::instance_changed_scope`] turns consecutive calls into one batch,
-	/// and a plug-in changing parameters from inside InstanceChanged does not
-	/// recursively dispatch another notification.
-	///
-	/// `param_name` is the name of the changed parameter; `reason` determines
-	/// `kOfxPropChangeReason` (UserEdited / PluginEdited / Time); `time` is
-	/// the effect time at which the change happened (seconds); `scale` is the
-	/// current render scale (x/y). The in args additionally carry
-	/// `kOfxPropType=kOfxTypeParameter`. After the host presses a push
-	/// button it calls this with UserEdited (a push button has no value, so
-	/// the plugin's reaction lives entirely in instanceChanged; real plugins
-	/// such as CImg rely on this action to refresh their internal state).
-	///
-	/// # Errors
-	///
-	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
-	/// status other than OK/ReplyDefault, or [`crate::error::Error::State`]
-	/// when the instance is already destroyed or its plug-in is unloaded.
+	/// Queue an instanceChanged action and drain nested edits without recursion.
 	pub fn instance_changed(
 		&self,
 		param_name: &str,
@@ -1879,11 +2177,105 @@ impl Instance {
 		if self.syncing_private_data() {
 			return Ok(());
 		}
-		let Some(_notification) = self.begin_change_notification() else {
-			return Ok(());
+		let key = &self.props as *const _ as usize;
+		let event = PendingChange {
+			param_name: param_name.to_string(),
+			reason,
+			time,
+			scale,
 		};
-		let _scope = self.instance_changed_scope(reason)?;
-		self.dispatch_instance_changed(param_name, reason, time, scale)
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.dispatching {
+				if state.dispatched >= MAX_CHANGE_DISPATCHES {
+					return Err(crate::error::Error::Failed(
+						"instanceChanged reentrancy limit reached".into(),
+					));
+				}
+				if let Some(pending) = state.pending.iter_mut().find(|pending| {
+					pending.param_name == event.param_name && pending.reason == event.reason
+				}) {
+					*pending = event;
+				} else {
+					state.pending.push_back(event);
+				}
+				return Ok(());
+			}
+			state.dispatching = true;
+			state.dispatched = 0;
+			state.pending.push_back(event);
+		}
+
+		self.drain_changes(key)
+	}
+
+	fn drain_changes(&self, key: usize) -> crate::error::Result<()> {
+		let mut drain_guard = ChangeDrainGuard { key, active: true };
+		loop {
+			let event = {
+				let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+				let state = guard.entry(key).or_insert_with(ChangeState::new);
+				match state.pending.pop_front() {
+					Some(event) => event,
+					None => {
+						state.dispatching = false;
+						state.dispatched = 0;
+						drain_guard.active = false;
+						return Ok(());
+					}
+				}
+			};
+			let scope = self.instance_changed_scope(event.reason)?;
+			self.dispatch_instance_changed(
+				&event.param_name,
+				event.reason,
+				event.time,
+				event.scale,
+			)?;
+			scope.finish()?;
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			state.dispatched += 1;
+			if state.dispatched >= MAX_CHANGE_DISPATCHES && !state.pending.is_empty() {
+				return Err(crate::error::Error::Failed(
+					"instanceChanged reentrancy limit reached".into(),
+				));
+			}
+		}
+	}
+
+	/// Notify a time change once for each distinct parameter and node time.
+	pub fn time_changed(
+		&self,
+		param_name: &str,
+		time: f64,
+		scale: RenderScale,
+	) -> crate::error::Result<()> {
+		let key = &self.props as *const _ as usize;
+		let time_bits = time.to_bits();
+		{
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_times.get(param_name) == Some(&time_bits) {
+				return Ok(());
+			}
+			state.last_times.insert(param_name.to_string(), time_bits);
+		}
+		if let Err(error) = self.instance_changed(
+			param_name,
+			crate::param::ChangeReason::TimeChanged,
+			time,
+			scale,
+		) {
+			let mut guard = changes().lock().unwrap_or_else(|e| e.into_inner());
+			let state = guard.entry(key).or_insert_with(ChangeState::new);
+			if state.last_times.get(param_name) == Some(&time_bits) {
+				state.last_times.remove(param_name);
+			}
+			return Err(error);
+		}
+		Ok(())
 	}
 
 	fn dispatch_instance_changed(
@@ -1898,20 +2290,19 @@ impl Instance {
 		};
 		use crate::property::Value;
 
+		let _clock = crate::suites::FrameClock::inherit_or_enter(self.creation_project.frame_rate)?;
 		let in_args = PropertySet::new();
+		let param_name = CString::new(param_name).map_err(|_| crate::error::Error::Invalid)?;
 		in_args.set_one(
 			crate::param::PROP_TYPE,
 			Value::String(CString::new(crate::param::TYPE_PARAMETER).unwrap()),
 		);
-		in_args.set_one(
-			crate::param::PROP_NAME,
-			Value::String(CString::new(param_name).unwrap()),
-		);
+		in_args.set_one(crate::param::PROP_NAME, Value::String(param_name));
 		in_args.set_one(
 			PROP_CHANGE_REASON,
 			Value::String(CString::new(change_reason_name(reason)).unwrap()),
 		);
-		in_args.set_one(PROP_TIME, Value::Double(time));
+		in_args.set_one(PROP_TIME, Value::Double(crate::suites::frame_time(time)));
 		in_args.define(
 			PROP_RENDER_SCALE,
 			vec![Value::Double(scale.x), Value::Double(scale.y)],

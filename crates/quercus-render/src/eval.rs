@@ -89,7 +89,9 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// when the node is not OCIO-based or the processor cannot be generated
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
+mod clip_metadata;
 mod job_hooks;
+pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
 #[cfg(test)]
 pub(crate) use audio::{
@@ -113,6 +115,143 @@ pub fn grading_stub_for(type_id: &str) -> Option<String> {
 		.find(|(id, _)| *id == type_id)
 		.copied()?;
 	quercus_core::color::grading_primary_function_shader(style)
+}
+
+/// Project/composition metadata supplied to an OFX image-effect instance.
+///
+/// This lives in quercusrender so the same snapshot can cross the isolated
+/// worker protocol without making that crate depend on the OFX host crate.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProjectMetadata {
+	/// Render target pixels for source-free generators, independent of canonical project size.
+	pub render_size: Option<(i32, i32)>,
+	/// Project width in canonical pixels.
+	pub width: f64,
+	/// Project height in canonical pixels.
+	pub height: f64,
+	/// Project x offset in canonical pixels.
+	pub offset_x: f64,
+	/// Project y offset in canonical pixels.
+	pub offset_y: f64,
+	/// Project extent width in canonical pixels.
+	pub extent_width: f64,
+	/// Project extent height in canonical pixels.
+	pub extent_height: f64,
+	/// Pixel aspect ratio (x/y).
+	pub pixel_aspect_ratio: f64,
+	/// Frames per second.
+	pub frame_rate: f64,
+	/// Effect duration in seconds.
+	pub effect_duration: f64,
+	/// Whether this is an interactive render rather than a background render.
+	pub interactive: bool,
+}
+
+impl ProjectMetadata {
+	/// Output pixel dimensions shared by generators and the isolated host pool.
+	pub fn generator_size(self) -> (i32, i32) {
+		let project = self.sanitized();
+		project.render_size.unwrap_or((
+			(project.width / project.pixel_aspect_ratio).round() as i32,
+			project.height as i32,
+		))
+	}
+
+	fn for_sequence(
+		sequence: &quercus_node::sequence::SequenceBehavior,
+		interactive: bool,
+	) -> Self {
+		let mut metadata = ProjectMetadata::default();
+		if let Some(params) = sequence.video_params.first() {
+			metadata.width = params.width as f64;
+			metadata.height = params.height as f64;
+			metadata.offset_x = params.offset_x;
+			metadata.offset_y = params.offset_y;
+			metadata.extent_width = metadata.width;
+			metadata.extent_height = metadata.height;
+			metadata.pixel_aspect_ratio = if params.pixel_aspect_ratio.denominator() != 0 {
+				params.pixel_aspect_ratio.numerator() as f64
+					/ params.pixel_aspect_ratio.denominator() as f64
+			} else {
+				1.0
+			};
+			metadata.frame_rate = params.frame_rate.to_f64();
+			// OFX canonical x coordinates scale raster width by the pixel aspect ratio.
+			if metadata.pixel_aspect_ratio.is_finite() && metadata.pixel_aspect_ratio > 0. {
+				metadata.width *= metadata.pixel_aspect_ratio;
+				metadata.extent_width = metadata.width;
+			}
+		}
+		metadata.effect_duration = sequence.last_length.to_f64();
+		metadata.interactive = interactive;
+		metadata.sanitized()
+	}
+	/// Capture native project values before a montage loses its graph.
+	pub fn for_block(
+		graph: &quercus_node::graph::Graph,
+		block: quercus_node::id::NodeId,
+		sequence: &quercus_node::sequence::SequenceBehavior,
+		interactive: bool,
+	) -> Self {
+		let mut metadata = Self::for_sequence(sequence, interactive);
+		metadata.effect_duration = block_effect_duration(graph, block, metadata.effect_duration);
+		metadata
+	}
+
+	/// Returns a valid OFX snapshot, replacing non-finite or non-positive
+	/// geometry/rates with the documented defaults. Offsets are allowed to be
+	/// negative but must be finite.
+	pub fn sanitized(self) -> Self {
+		let mut out = self;
+		let defaults = Self::default();
+		if !out.width.is_finite() || out.width <= 0.0 {
+			out.width = defaults.width;
+		}
+		if !out.height.is_finite() || out.height <= 0.0 {
+			out.height = defaults.height;
+		}
+		if !out.offset_x.is_finite() {
+			out.offset_x = 0.0;
+		}
+		if !out.offset_y.is_finite() {
+			out.offset_y = 0.0;
+		}
+		if !out.extent_width.is_finite() || out.extent_width <= 0.0 {
+			out.extent_width = out.width;
+		}
+		if !out.extent_height.is_finite() || out.extent_height <= 0.0 {
+			out.extent_height = out.height;
+		}
+		if !out.pixel_aspect_ratio.is_finite() || out.pixel_aspect_ratio <= 0.0 {
+			out.pixel_aspect_ratio = defaults.pixel_aspect_ratio;
+		}
+		if !out.frame_rate.is_finite() || out.frame_rate <= 0.0 {
+			out.frame_rate = defaults.frame_rate;
+		}
+		if !out.effect_duration.is_finite() || out.effect_duration <= 0.0 {
+			out.effect_duration = defaults.effect_duration;
+		}
+		out
+	}
+}
+
+impl Default for ProjectMetadata {
+	fn default() -> Self {
+		Self {
+			render_size: None,
+			width: 1920.0,
+			height: 1080.0,
+			offset_x: 0.0,
+			offset_y: 0.0,
+			extent_width: 1920.0,
+			extent_height: 1080.0,
+			pixel_aspect_ratio: 1.0,
+			frame_rate: 24.0,
+			effect_duration: 1.0,
+			interactive: false,
+		}
+	}
 }
 
 /// Job specification: the closed set of C++ `*Job` payloads
@@ -162,16 +301,24 @@ pub enum JobSpec {
 		effect_input_id: Option<String>,
 		/// Clip input textures by clip name (multi-input plugins).
 		inputs: Vec<(String, Texture)>,
+		/// Clip timing and original media formats before OFX negotiation.
+		metadata: ClipMetadata,
 		/// Param overrides: input id -> node value (the tagged values
 		/// captured at evaluation time).
 		values: Vec<(String, NodeValue)>,
 		/// Non-empty keyframe tracks for animatable inputs (`element = -1`).
 		animations: Vec<(String, quercus_node::keyframe::KeyframeTrack)>,
+		/// Project/composition metadata for this render.
+		project: ProjectMetadata,
 	},
 }
 
 /// The hooks implementation handed to the quercusnode traverser.
 pub struct RenderEvalHooks {
+	/// Active block interval in seconds, with an exclusive out point.
+	pub clip_interval: Option<[f64; 2]>,
+	/// Project metadata attached to every plugin job resolved by this hook.
+	pub project: ProjectMetadata,
 	/// Cache usage toggle (C++ use_cache).
 	pub use_cache: bool,
 	/// Active ticket identity (for cancellation polling).
@@ -256,7 +403,7 @@ pub fn plugin_executor() -> Option<Arc<PluginExecutor>> {
 /// plugin identifiers, not instance ids (the montage is resolved from
 /// the timeline in the main process; the instance lives in whichever
 /// process renders the frame).
-pub type PluginInstanceFactory = dyn Fn(&str) -> Option<u64> + Send + Sync;
+pub type PluginInstanceFactory = dyn Fn(&str, u64) -> Option<u64> + Send + Sync;
 
 static PLUGIN_INSTANCE_FACTORY: std::sync::OnceLock<
 	std::sync::Mutex<Option<Arc<PluginInstanceFactory>>>,
@@ -382,18 +529,30 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 
 	fn resolve(
 		&mut self,
+		_node: quercus_node::id::NodeId,
+		_row: &NodeValueRow,
+		table: &mut NodeValueTable,
+	) {
+		let mut in_flight = HashSet::new();
+		for (_, value, _) in &mut table.rows {
+			self.resolve_value(value, 0, &mut in_flight);
+		}
+	}
+
+	fn resolve_in_graph(
+		&mut self,
+		graph: &quercus_node::graph::Graph,
 		node: quercus_node::id::NodeId,
 		_row: &NodeValueRow,
 		table: &mut NodeValueTable,
 	) {
-		let _ = node;
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
-			self.resolve_value(value, 0, &mut in_flight);
+			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node)));
 		}
 	}
 }
@@ -1611,6 +1770,43 @@ enum TrackRenderStep {
 	},
 }
 
+fn block_effect_duration(
+	graph: &quercus_node::graph::Graph,
+	id: quercus_node::id::NodeId,
+	fallback: f64,
+) -> f64 {
+	let Some(entry) = graph.get(id) else {
+		return fallback;
+	};
+	let range = if let Some(block) = entry
+		.behavior
+		.as_any()
+		.and_then(|a| a.downcast_ref::<quercus_node::block::ClipBlockBehavior>())
+	{
+		block.core.range
+	} else if let Some(block) = entry
+		.behavior
+		.as_any()
+		.and_then(|a| a.downcast_ref::<quercus_node::block::TransitionBlockBehavior>())
+	{
+		block.core.range
+	} else if let Some(block) = entry
+		.behavior
+		.as_any()
+		.and_then(|a| a.downcast_ref::<quercus_node::block::AdjustmentBlockBehavior>())
+	{
+		block.core.range
+	} else {
+		return fallback;
+	};
+	let duration = range.length().to_f64();
+	if duration.is_finite() && duration > 0.0 {
+		duration
+	} else {
+		fallback
+	}
+}
+
 /// Where `time` sits inside `in_..out`, in `0..=1` (the adjustment
 /// layer's `progress_in`). A degenerate span reports 0.
 fn layer_progress(in_: Rational, out: Rational, time: Rational) -> f64 {
@@ -1634,8 +1830,17 @@ fn evaluate_block_frame(
 	time: Rational,
 ) -> Result<Option<Texture>> {
 	let request = quercus_node::traverser::EvalRequest::new(block, time);
-	let table = traverser
-		.evaluate(graph, &request, hooks)
+	// A transition's sides evaluate in their own media time. Restore the
+	// enclosing interval before handling either success or failure.
+	let previous = hooks.clip_interval;
+	hooks.clip_interval =
+		clip_metadata::block_interval(graph, block, hooks.project.sanitized().frame_rate);
+	let duration = hooks.project.effect_duration;
+	hooks.project.effect_duration = block_effect_duration(graph, block, duration);
+	let result = traverser.evaluate(graph, &request, hooks);
+	hooks.project.effect_duration = duration;
+	hooks.clip_interval = previous;
+	let table = result
 		.map_err(|e| Error::Failed(format!("graph evaluation of block {block:?} failed: {e:?}")))?;
 	let Some(NodeValue::Texture(handle)) = table.get(quercus_node::value::ValueType::Texture)
 	else {
@@ -1873,6 +2078,19 @@ pub fn render_graph_frame(
 	size: (i32, i32),
 	format: PixelFormat,
 ) -> Result<Texture> {
+	render_graph_frame_with_interactive(project, viewer, time, size, format, false)
+}
+
+/// [`render_graph_frame`] variant that also marks OFX instances and render
+/// actions as interactive (viewer-driven) or background (export) work.
+pub fn render_graph_frame_with_interactive(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	time: Rational,
+	size: (i32, i32),
+	format: PixelFormat,
+	interactive: bool,
+) -> Result<Texture> {
 	if format != PixelFormat::F32 {
 		return Err(Error::Invalid);
 	}
@@ -1890,7 +2108,7 @@ pub fn render_graph_frame(
 	// frame last), then each track's blocks. The plan holds plain ids so
 	// the evaluation pass below can borrow the graph mutably for an
 	// adjustment sweep's temporary source node.
-	let (steps, sequence_size) = {
+	let (steps, sequence_size, project_metadata) = {
 		let graph = &project_guard.graph;
 		let entry = graph.get(viewer).ok_or(Error::NotFound)?;
 		let sequence = entry
@@ -2055,11 +2273,14 @@ pub fn render_graph_frame(
 			.video_params
 			.first()
 			.map(|p| (p.width.max(1), p.height.max(1)));
-		(steps, sequence_size)
+		let mut metadata = ProjectMetadata::for_sequence(sequence, interactive);
+		metadata.render_size = Some(size);
+		(steps, sequence_size, metadata.sanitized())
 	};
 
 	let mut traverser = quercus_node::traverser::Traverser::new();
 	let mut hooks = RenderEvalHooks::new();
+	hooks.project = project_metadata;
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and
@@ -2075,6 +2296,16 @@ pub fn render_graph_frame(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for clip in clips {
+					hooks.clip_interval = clip_metadata::block_interval(
+						&project_guard.graph,
+						clip,
+						project_metadata.frame_rate,
+					);
+					hooks.project.effect_duration = block_effect_duration(
+						&project_guard.graph,
+						clip,
+						project_metadata.effect_duration,
+					);
 					let clip_sw = perf.then(std::time::Instant::now);
 					let request = quercus_node::traverser::EvalRequest::new(clip, time);
 					let table = traverser
@@ -2120,6 +2351,16 @@ pub fn render_graph_frame(
 				progress,
 				shader,
 			} => {
+				hooks.clip_interval = clip_metadata::block_interval(
+					&project_guard.graph,
+					block,
+					project_metadata.frame_rate,
+				);
+				hooks.project.effect_duration = block_effect_duration(
+					&project_guard.graph,
+					block,
+					project_metadata.effect_duration,
+				);
 				let transition_sw = perf.then(std::time::Instant::now);
 				let blended = blend_transition(
 					&project_guard.graph,
@@ -2149,6 +2390,16 @@ pub fn render_graph_frame(
 				}
 			}
 			TrackRenderStep::Adjustment { block, progress } => {
+				hooks.clip_interval = clip_metadata::block_interval(
+					&project_guard.graph,
+					block,
+					project_metadata.frame_rate,
+				);
+				hooks.project.effect_duration = block_effect_duration(
+					&project_guard.graph,
+					block,
+					project_metadata.effect_duration,
+				);
 				let sweep_sw = perf.then(std::time::Instant::now);
 				let swept = flush_adjustment_layer(
 					&mut project_guard.graph,
@@ -3117,7 +3368,7 @@ fn apply_montage_effect(
 			);
 			return src;
 		};
-		let Some(instance) = factory(&effect.type_id) else {
+		let Some(instance) = factory(&effect.type_id, 0) else {
 			warn_unsupported_once(
 				&effect.type_id,
 				"no evaluator: unknown built-in effect or OFX plugin unavailable in this process",
@@ -3132,8 +3383,10 @@ fn apply_montage_effect(
 		time: time.to_f64(),
 		effect_input_id: effect.effect_input_id.clone(),
 		inputs: Vec::new(),
+		metadata: effect.metadata.clone(),
 		values: effect.params.clone(),
 		animations: Vec::new(),
+		project: effect.project,
 	};
 	let size = src.size();
 	match RenderEvalHooks::new().process_plugin_job(src, &spec) {

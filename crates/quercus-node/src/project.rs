@@ -96,7 +96,7 @@ pub const SETTING_OUTPUT_TRANSFER: &str = "outputtransfer";
 impl Project {
 	/// New empty project (no root folder until [`Project::initialize`]).
 	pub fn new() -> Arc<Mutex<Project>> {
-		Arc::new(Mutex::new(Project {
+		let project = Arc::new(Mutex::new(Project {
 			graph: Graph::new(),
 			root: NodeId::INVALID,
 			settings: std::collections::HashMap::new(),
@@ -105,7 +105,13 @@ impl Project {
 			uuid: generate_uuid(),
 			cache_location_setting: 0,
 			custom_cache_path: String::new(),
-		}))
+		}));
+		project
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.set_owner(Arc::downgrade(&project));
+		project
 	}
 
 	/// Create the root folder and default state (C++ `initialize()`).
@@ -126,8 +132,13 @@ impl Project {
 		Ok(())
 	}
 
-	/// Remove all nodes and reset to a blank project (C++ `clear()`).
-	pub fn clear(&mut self) -> crate::error::Result<()> {
+	/// Remove all nodes and reset to a blank project (C++ `clear()`). Removed
+	/// entries are appended to `removed` and must be dropped after releasing
+	/// any outer Project lock.
+	pub fn clear(
+		&mut self,
+		removed: &mut Vec<crate::graph::NodeEntry>,
+	) -> crate::error::Result<()> {
 		// Detach every node from its folder membership, then drop the
 		// arena (the `// CPP-PARITY: project.cpp:90` clear() loop).
 		let ids = self.graph.node_ids();
@@ -137,7 +148,7 @@ impl Project {
 				entry.core.links.clear();
 			}
 		}
-		self.graph = Graph::new();
+		removed.extend(self.graph.reset());
 		self.root = NodeId::INVALID;
 		Ok(())
 	}
@@ -248,12 +259,14 @@ impl Project {
 	}
 
 	/// Incremental sync of a deep copy after edits (C++
-	/// ProjectCopier::queue_update semantics): applies the recorded
-	/// change set to `copy`.
+	/// ProjectCopier::queue_update semantics): applies the recorded change set
+	/// to `copy`. Removed behaviors are appended to `removed`, including on an
+	/// error return, so callers can drop them after releasing the Project lock.
 	pub fn sync_copy(
 		&self,
 		copy: &mut Project,
 		changes: &[ChangeRecord],
+		removed: &mut Vec<Box<dyn crate::node::NodeBehavior>>,
 	) -> crate::error::Result<()> {
 		use crate::error::Error;
 		// Rebuild the id mapping from the copy (identities are stable
@@ -277,7 +290,9 @@ impl Project {
 				ChangeRecord::NodeRemoved(_id) => {
 					// Ids are stable, so the copy-side id equals the
 					// original; drop it from the copy.
-					copy.graph.remove_node(*_id);
+					if let Some(behavior) = copy.graph.remove_node(*_id) {
+						removed.push(behavior);
+					}
 				}
 				ChangeRecord::EdgeChanged {
 					from,

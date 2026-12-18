@@ -6,7 +6,7 @@
 
 pub mod prelude;
 pub use prelude::*;
-mod parameters;
+pub(crate) mod parameters;
 mod project;
 pub use parameters::*;
 pub use project::*;

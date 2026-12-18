@@ -18,6 +18,24 @@ fn generated_frame_rejects_bad_size() {
 }
 
 #[test]
+fn transition_block_duration_is_the_ofx_effect_duration() {
+	let mut graph = quercus_node::graph::Graph::new();
+	let (core, behavior) = quercus_node::block::transition_create();
+	let block = graph.add_node(core, behavior);
+	graph
+		.get_mut(block)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<quercus_node::block::TransitionBlockBehavior>()
+		.unwrap()
+		.core
+		.range = quercus_core::TimeRange::new(Rational::new(2, 1), Rational::new(6, 1));
+	assert_eq!(block_effect_duration(&graph, block, 1.0), 4.0);
+}
+
+#[test]
 fn produced_frame_honors_ticket_params() {
 	let params = crate::ticket::VideoTicketParams {
 		viewer: 1,
@@ -265,7 +283,9 @@ fn plugin_spec() -> JobSpec {
 		effect_input_id: Some("Source".into()),
 		inputs: Vec::new(),
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
+		project: ProjectMetadata::default(),
 	}
 }
 
@@ -538,6 +558,8 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		metadata: Default::default(),
+		project: Default::default(),
 		type_id: OPACITY_EFFECT_TYPE_ID.to_string(),
 		enabled,
 		effect_input_id: Some("tex_in".to_string()),
@@ -782,7 +804,7 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 #[test]
 fn montage_plugin_effect_dispatches_with_params() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
-	set_plugin_instance_factory(Some(Arc::new(|identifier: &str| {
+	set_plugin_instance_factory(Some(Arc::new(|identifier: &str, _instance_key: u64| {
 		(identifier == "com.example.darken").then_some(7)
 	})));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
@@ -809,6 +831,8 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Ok(Texture::Cpu(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		metadata: Default::default(),
+		project: Default::default(),
 		type_id: "com.example.darken".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -832,6 +856,8 @@ fn montage_unknown_effect_passes_through() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	set_plugin_instance_factory(None);
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
+		metadata: Default::default(),
+		project: Default::default(),
 		type_id: "com.example.missing".to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -3362,6 +3388,8 @@ fn adjustment_span(
 
 fn unknown_effect(type_id: &str) -> crate::ticket::MontageEffect {
 	crate::ticket::MontageEffect {
+		metadata: Default::default(),
+		project: Default::default(),
 		type_id: type_id.to_string(),
 		enabled: true,
 		effect_input_id: Some("Source".to_string()),
@@ -3384,7 +3412,7 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 	// path and passes the frame through (with the warn-once log).
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| None)));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| None)));
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(
 		0,
@@ -3572,7 +3600,7 @@ fn montage_effect_without_a_resolvable_evaluator_passes_through() {
 	let clip = clip_with_effects(vec![unknown_effect("com.example.no-evaluator")]);
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| None)));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| None)));
 	let out = apply_clip_effects(
 		solid_texture(0.8, 0.4, 0.2, 1.0),
 		&clip,
@@ -4430,7 +4458,7 @@ fn montage_reads_back_gpu_textures_from_clip_effects() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		let frame = filled_frame(req.src.size(), [0.5, 0.5, 0.5, 1.0]).to_frame()?;
 		Ok(Texture::gpu(
@@ -4462,7 +4490,7 @@ fn montage_rejects_planar_textures_from_clip_effects() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		Ok(planar_texture(req.src.size()))
 	})));
@@ -5182,7 +5210,7 @@ fn montage_reports_a_failed_gpu_readback() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		Ok(Texture::gpu(
 			Arc::new(UnusedCtx),
@@ -5248,4 +5276,79 @@ fn test_context_stubs_report_their_contracts() {
 	assert!(behavior
 		.duplicate(&quercus_node::node::NodeCore::new())
 		.is_some());
+}
+
+#[test]
+fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
+	use quercus_node::block::{clip_input::TEXTURE_INPUT, ClipBlockBehavior};
+	use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
+
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	crate::ofxhost::install_client(None);
+	let mut graph = quercus_node::graph::Graph::new();
+	let source = graph.add_node(
+		quercus_node::node::NodeCore::new(),
+		Box::new(FixedTextureBehavior {
+			value: Some(texture_value(filled_frame((2, 2), [1.0; 4]))),
+		}),
+	);
+	let (core, _) = quercus_node::block::clip_create();
+	let effect = graph.add_node(
+		core,
+		Box::new(PluginNode::new(
+			PluginInstanceHandle(7),
+			"Test".into(),
+			"org.test".into(),
+			String::new(),
+			String::new(),
+		)),
+	);
+	let clip = add_bare_clip(&mut graph, Rational::new(0, 1), Rational::new(5, 1));
+	graph
+		.get_mut(clip)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<ClipBlockBehavior>()
+		.unwrap()
+		.core
+		.media_in = Rational::new(10, 1);
+	graph.connect(source, effect, TEXTURE_INPUT, -1).unwrap();
+	graph.connect(effect, clip, TEXTURE_INPUT, -1).unwrap();
+	let seen = Arc::new(Mutex::new(None));
+	let capture = seen.clone();
+	set_plugin_executor(Some(Arc::new(move |req: &PluginJobRequest<'_>| {
+		if let JobSpec::Plugin {
+			time,
+			metadata,
+			project,
+			..
+		} = req.spec
+		{
+			*capture.lock().unwrap() = Some((*time, metadata.interval, *project));
+		}
+		Ok(req.src.clone())
+	})));
+	let mut hooks = RenderEvalHooks::new();
+	hooks.project.frame_rate = 25.0;
+	hooks.project.effect_duration = 2.0;
+	hooks.clip_interval = Some([4.0, 6.0]);
+	let mut traverser = quercus_node::traverser::Traverser::new();
+	let result = evaluate_block_frame(
+		&graph,
+		&mut traverser,
+		&mut hooks,
+		clip,
+		Rational::new(9, 2),
+	);
+	set_plugin_executor(None);
+	assert!(result.unwrap().is_some());
+	let (time, interval, project) = seen.lock().unwrap().expect("plugin ran");
+	let [start, end] = interval.expect("clip media interval");
+	assert_eq!((time, start), (14.5, 10.0));
+	assert!((end - 15.0).abs() < 1e-12);
+	assert_eq!((project.frame_rate, project.effect_duration), (25.0, 5.0));
+	assert_eq!(hooks.project.effect_duration, 2.0);
+	assert_eq!(hooks.clip_interval, Some([4.0, 6.0]));
 }

@@ -48,7 +48,12 @@ pub(crate) fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> 
 /// value. Returns one [`MontageEffect`] per effect in the clip's chain that has
 /// an effect input; texture/samples/matrix, hidden inputs and `enabled_in` are
 /// excluded from `params`, while `enabled` records the effect's own flag.
-fn clip_effects(project: &Project, clip: NodeId, time: Rational) -> Vec<MontageEffect> {
+fn clip_effects(
+	project: &Project,
+	sequence: &SequenceBehavior,
+	clip: NodeId,
+	time: Rational,
+) -> Vec<MontageEffect> {
 	effect::chain(&project.graph, clip)
 		.into_iter()
 		.filter(|&effect| effect::effect_input_of(&project.graph, effect).is_some())
@@ -73,6 +78,18 @@ fn clip_effects(project: &Project, clip: NodeId, time: Rational) -> Vec<MontageE
 				})
 				.collect();
 			Some(MontageEffect {
+				metadata: quercus_render::eval::ClipMetadata::for_montage(
+					&project.graph,
+					effect,
+					clip,
+					sequence,
+				),
+				project: quercus_render::eval::ProjectMetadata::for_block(
+					&project.graph,
+					clip,
+					sequence,
+					true,
+				),
 				type_id: entry.behavior.type_id().to_string(),
 				enabled: effect::is_enabled(&project.graph, effect),
 				effect_input_id: effect::effect_input_of(&project.graph, effect),
@@ -91,6 +108,7 @@ fn clip_effects(project: &Project, clip: NodeId, time: Rational) -> Vec<MontageE
 /// `time`), or `None` when no adjustment block covers it.
 fn covering_adjustment(
 	project: &Project,
+	sequence: &SequenceBehavior,
 	blocks: &[NodeId],
 	time: Rational,
 	below: usize,
@@ -110,7 +128,7 @@ fn covering_adjustment(
 				in_time: adjustment.core.in_(),
 				out_time: adjustment.core.out(),
 				track_index: below,
-				effects: clip_effects(project, block, time),
+				effects: clip_effects(project, sequence, block, time),
 			});
 		}
 	}
@@ -181,7 +199,9 @@ pub(crate) fn video_montage_with_adjustments(
 			if track.muted {
 				continue;
 			}
-			if let Some(span) = covering_adjustment(project, &track.blocks, time, clips.len()) {
+			if let Some(span) =
+				covering_adjustment(project, sequence, &track.blocks, time, clips.len())
+			{
 				adjustments.push(span);
 				continue;
 			}
@@ -235,7 +255,7 @@ pub(crate) fn video_montage_with_adjustments(
 					pan: audio.pan,
 					fade_in: audio.fade_in,
 					fade_out: audio.fade_out,
-					effects: clip_effects(project, *block_id, time),
+					effects: clip_effects(project, sequence, *block_id, time),
 					audio_effects: audio.effects,
 				});
 			}
@@ -386,7 +406,7 @@ pub(crate) fn single_track_video_montage(
 			pan: audio.pan,
 			fade_in: audio.fade_in,
 			fade_out: audio.fade_out,
-			effects: clip_effects(project, *block_id, time),
+			effects: clip_effects(project, sequence, *block_id, time),
 			audio_effects: audio.effects,
 		});
 	}

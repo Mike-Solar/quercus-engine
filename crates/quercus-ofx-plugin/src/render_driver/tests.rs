@@ -135,6 +135,14 @@ unsafe extern "C" fn test_entry(
 		.to_string_lossy()
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
+	if out_args.is_null() {
+		if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+			if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+				return st;
+			}
+		}
+		return crate::suites::status::OK;
+	}
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
 	if matches!(
 		inst_props.get("test.record_actions", 0),
@@ -154,6 +162,21 @@ unsafe extern "C" fn test_entry(
 				"unknown"
 			} else {
 				let args = unsafe { &*(in_args as *const PropertySet) };
+				if let Some(Value::Int(flag)) = args.get(crate::host::PROP_SEQUENTIAL_RENDER, 0) {
+					let mut history = match inst_props.get("test.order", 0) {
+						Some(Value::String(v)) => v.to_string_lossy().into_owned(),
+						_ => String::new(),
+					};
+					let frame = match args.get(crate::host::PROP_TIME, 0) {
+						Some(Value::Double(t)) => t.to_string(),
+						_ => String::new(),
+					};
+					history.push_str(&format!("{label}{frame}={flag} "));
+					inst_props.set_one(
+						"test.order",
+						Value::String(std::ffi::CString::new(history).unwrap()),
+					);
+				}
 				if matches!(
 					args.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0),
 					Some(Value::Int(1))
@@ -180,6 +203,10 @@ unsafe extern "C" fn test_entry(
 		}
 	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
+		if let Some(rate) = inst_props.get("test.rate", 0) {
+			out_args.set_one(crate::host::PROP_FRAME_RATE, rate);
+			out_args.set_one(crate::host::PROP_CONTINUOUS_SAMPLES, Value::Int(1));
+		}
 		if let Some(Value::String(comps)) = inst_props.get("test.components", 0) {
 			out_args.set_one(
 				&crate::host::clip_pref_prop(crate::host::CLIP_PREF_COMPONENTS, "Output"),
@@ -201,8 +228,38 @@ unsafe extern "C" fn test_entry(
 				}
 			}
 		}
+	} else if action_name == crate::host::ACTION_INSTANCE_CHANGED {
+		if let Some(Value::Int(st)) = inst_props.get("test.time_changed_status", 0) {
+			return st;
+		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		if let Some(time) = in_args.get(crate::host::PROP_TIME, 0) {
+			inst_props.set_one("test.time", time);
+		}
+		if matches!(
+			inst_props.get("test.cancel_on_render", 0),
+			Some(Value::Int(1))
+		) {
+			unsafe {
+				(crate::suites::progress::suite_v1().update)(std::ptr::null_mut(), 0.5);
+			}
+		}
+		if matches!(
+			inst_props.get("test.transient_abort", 0),
+			Some(Value::Int(1))
+		) {
+			// SAFETY: the render action receives our tagged live Instance.
+			let inst =
+				unsafe { &*(crate::suites::tag::strip(handle.cast_mut()) as *const Instance) };
+			inst.cancel
+				.store(true, std::sync::atomic::Ordering::Relaxed);
+			unsafe {
+				(crate::suites::image_effect::suite_v1().abort)(handle.cast_mut());
+			}
+			inst.cancel
+				.store(false, std::sync::atomic::Ordering::Relaxed);
+		}
 		let render_calls = match inst_props.get("test.render_calls", 0) {
 			Some(Value::Int(value)) => value + 1,
 			_ => 1,
@@ -309,9 +366,10 @@ fn make_instance(
 			})
 			.collect(),
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
-		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
-		destroyed: std::sync::atomic::AtomicBool::new(true),
+		// Lifecycle callbacks require a live instance, including TimeChanged.
+		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		creation_project: Default::default(),
 		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
@@ -328,8 +386,10 @@ fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
 		dst,
 		src,
 		effect_input_id: Some("Source".into()),
+		project: quercus_render::eval::ProjectMetadata::default(),
 		inputs: Vec::new(),
 		values: Vec::new(),
+		metadata: Default::default(),
 		animations: Vec::new(),
 		renderer: None,
 		clear_destination: false,
@@ -1064,7 +1124,7 @@ fn render_frame_serializes_work_on_the_same_instance() {
 	);
 	let mut observed = state.observed.clone();
 	observed.sort_by(f64::total_cmp);
-	assert_eq!(observed, [1.0, 2.0]);
+	assert_eq!(observed, [24.0, 48.0]);
 }
 
 /// render_frame CPU full chain: input collection, negotiation, RoD/RoI,
@@ -1222,6 +1282,38 @@ fn render_frame_propagates_render_failure() {
 		let err = render_frame(&inst, &j).unwrap_err();
 		assert_eq!(err.ofx_status(), Some(status));
 	}
+}
+
+/// A TimeChanged action failure is a render error, not a successful frame.
+#[test]
+fn render_frame_propagates_time_changed_failure() {
+	let param = ParamInstance::from_def(ParamDef::new("gain", crate::param::TYPE_DOUBLE));
+	let inst = make_instance(
+		vec![],
+		vec![(
+			"test.time_changed_status",
+			Value::Int(crate::suites::status::FAILED),
+		)],
+		&["Source", "Output"],
+		vec![Box::new(param)],
+	);
+	let mut track = quercus_node::keyframe::KeyframeTrack::default();
+	track.set_key(quercus_node::keyframe::Keyframe {
+		time: quercus_core::Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: quercus_node::keyframe::Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	j.animations.push(("gain".into(), track));
+	assert!(matches!(
+		render_frame(&inst, &j),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
 }
 
 /// render_frame: isIdentity hit → passthrough the referenced input clip's
@@ -1568,5 +1660,194 @@ impl quercus_core::backend::GpuContextLike for FakeUpload {
 		_processor: Option<&quercus_core::color::ColorProcessor>,
 	) -> quercus_render::error::Result<()> {
 		Ok(())
+	}
+}
+
+#[test]
+fn clip_metadata_tracks_job_preferences_and_disconnects() {
+	use crate::host::{PROP_CLIP_CONNECTED, PROP_CONTINUOUS_SAMPLES, PROP_FRAME_RATE};
+	let inst = make_instance(vec![], vec![], &["Source", "Mask", "Output"], vec![]);
+	let mut render = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render.time = 1.25;
+	render.project.frame_rate = 30.0;
+	render.metadata.interval = Some([1.0, 3.0]);
+	render.metadata.sources.insert(
+		"Source".into(),
+		quercus_render::eval::SourceMetadata {
+			frame_rate: 25.0,
+			duration_seconds: 5.0,
+			pixel_format: 0,
+			channels: 3,
+		},
+	);
+	render.inputs.push(("Mask".into(), f32_texture(2, 2, 0.25)));
+	render_frame(&inst, &render).unwrap();
+	let (source, mask, output) = (&inst.clips[0], &inst.clips[1], &inst.clips[2]);
+	let range = source.frame_range().unwrap();
+	assert_eq!((range.min, range.max), (30.0, 89.0));
+	assert!(matches!(
+		source.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(30.0))
+	));
+	assert!(matches!(
+		source.props.get("OfxImageEffectPropUnmappedFrameRate", 0),
+		Some(Value::Double(25.0))
+	));
+	assert!(matches!(
+		source.props.get("OfxImageEffectPropUnmappedFrameRange", 1),
+		Some(Value::Double(124.0))
+	));
+	assert!(
+		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthByte"))
+	);
+	assert!(
+		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGB"))
+	);
+	assert!(matches!(
+		mask.props.get(PROP_CLIP_CONNECTED, 0),
+		Some(Value::Int(1))
+	));
+	render.inputs.clear();
+	render.time = 1.5;
+	inst.props.set_one("test.rate", Value::Double(60.0));
+	render_frame(&inst, &render).unwrap();
+	assert!(matches!(
+		mask.props.get(PROP_CLIP_CONNECTED, 0),
+		Some(Value::Int(0))
+	));
+	assert!(mask.input_texture_value().is_none());
+	assert!(matches!(
+		output.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(30.0))
+	));
+	assert!(matches!(
+		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
+		Some(Value::Int(1))
+	));
+	assert_eq!(output.frame_range().unwrap().max, 89.0);
+	assert!(matches!(
+		inst.props.get("test.time", 0),
+		Some(Value::Double(45.0))
+	));
+	render.metadata.interval = Some([0., 0.05]);
+	render.time = 0.;
+	render_frame(&inst, &render).unwrap();
+	assert_eq!(output.frame_range().unwrap().max, 1.0);
+	render.project.frame_rate = f64::NAN;
+	render.time = 1.0;
+	render_frame(&inst, &render).unwrap();
+	assert!(matches!(
+		inst.props.get("test.time", 0),
+		Some(Value::Double(24.0))
+	));
+	assert!(matches!(
+		output.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(24.0))
+	));
+	inst.props.remove("test.rate");
+	render.metadata.interval = Some([0., 0.]);
+	render_frame(&inst, &render).unwrap();
+	assert_eq!(output.frame_range().unwrap().max, 0.0);
+	assert!(matches!(
+		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
+		Some(Value::Int(0))
+	));
+}
+
+#[test]
+fn sequential_effect_rejects_seeks_and_resets_order_on_end() {
+	use crate::host::PROP_SEQUENTIAL;
+	let inst = make_instance(
+		vec![],
+		vec![
+			(PROP_SEQUENTIAL, Value::Int(1)),
+			("test.record_actions", Value::Int(1)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 1.)));
+	let range = OfxRangeD {
+		min: 0.,
+		max: 2. / 24.,
+	};
+	assert!(render_frame(&inst, &j).is_err());
+	begin_sequence(&inst, range, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 2. / 24.;
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 1. / 24.;
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	assert!(render_frame(&inst, &j).is_err());
+	inst.cancel
+		.store(false, std::sync::atomic::Ordering::Relaxed);
+	render_frame(&inst, &j).unwrap();
+	j.time = 0.;
+	assert!(render_frame(&inst, &j).is_err());
+	j.time = 2. / 24.;
+	render_frame(&inst, &j).unwrap();
+	end_sequence(&inst, range, None).unwrap();
+	let single = OfxRangeD {
+		min: j.time,
+		max: j.time,
+	};
+	begin_sequence(&inst, single, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	end_sequence(&inst, single, None).unwrap();
+
+	inst.props.set_one(PROP_SEQUENTIAL, Value::Int(2));
+	begin_sequence(&inst, range, None).unwrap();
+	render_frame(&inst, &j).unwrap();
+	j.time = 0.;
+	render_frame(&inst, &j).unwrap();
+	inst.props.set_one(PROP_SEQUENTIAL, Value::Int(1));
+	assert!(render_frame(&inst, &j).is_err());
+	end_sequence(&inst, range, None).unwrap();
+	assert!(
+		matches!(inst.props.get("test.order",0), Some(Value::String(v)) if v.to_str().unwrap()==concat!(
+		"begin=1 render0=1 render1=1 render2=1 end=1 ",
+		"begin=1 render2=1 end=1 ",
+		"begin=0 render2=0 render0=0 end=0 "))
+	);
+}
+
+#[test]
+fn interrupted_ordered_frame_requires_new_sequence() {
+	unsafe extern "C" fn cancel(_: f64, _: *mut std::ffi::c_void) -> i32 {
+		1
+	}
+	for (key, value) in [
+		("test.transient_abort", 1),
+		("test.cancel_on_render", 1),
+		("test.render_status", crate::suites::status::FAILED),
+	] {
+		let inst = make_instance(
+			vec![],
+			vec![
+				(crate::host::PROP_SEQUENTIAL, Value::Int(1)),
+				(key, Value::Int(value)),
+			],
+			&["Source", "Output"],
+			vec![],
+		);
+		*inst.progress_cb.lock().unwrap() = Some((cancel, 0));
+		let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 1.)));
+		let range = OfxRangeD {
+			min: 0.,
+			max: 1. / 24.,
+		};
+		begin_sequence(&inst, range, None).unwrap();
+		assert!(render_frame(&inst, &j).is_err());
+		inst.props.set_one(key, Value::Int(0));
+		assert!(render_frame(&inst, &j).is_err());
+		j.time = range.max;
+		assert!(render_frame(&inst, &j).is_err());
+		end_sequence(&inst, range, None).unwrap();
+		j.time = 0.;
+		begin_sequence(&inst, range, None).unwrap();
+		render_frame(&inst, &j).unwrap();
+		end_sequence(&inst, range, None).unwrap();
 	}
 }
