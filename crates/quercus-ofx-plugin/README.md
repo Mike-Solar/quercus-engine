@@ -221,11 +221,13 @@ process (UI event host), coexisting with render instances in worker
 processes (OFX allows multiple instances of the same plugin).
 
 - **`suites/interact.rs`**:
-  - `Instance::new_interact` (task contract): take the plugin-declared
+  - `RefBox<Instance>::new_interact` (task contract): take the plugin-declared
     overlay interact entry (kOfxImageEffectPluginPropOverlayInteractV2
     preferred, V1 next) → create `Interact` (property table + tagged INTERACT
-    handle). If no overlay entry is declared, there is no interact and the
-    function returns None.
+    handle). Call this on the owning `Arc<RefBox<Instance>>`. It returns
+    `None` if the overlay is unavailable or another overlay is still live.
+    The interact holds a weak reference to the effect and upgrades it for
+    callbacks. Only a successful create receives a destroy notification.
   - Lifecycle: `describe` (kOfxActionDescribe == kOfxActionDescribeInteract)
     → `create_instance` (kOfxActionCreateInstance) → events → `destroy`
     (kOfxActionDestroyInstance); **same lifecycle as the effect instance** —
@@ -277,7 +279,7 @@ processes (OFX allows multiple instances of the same plugin).
   Draw suite setColour(0.9,0.1,0.2,1) + draw(Rectangle) → read back and
   assert rectangle color and background).
 
-app wiring (WG3b) public API: `Instance::new_interact` / `Instance::interact` /
+app wiring (WG3b) public API: `RefBox<Instance>::new_interact` / `Instance::interact` /
 `Instance::describe_interact`, `Interact::{describe, create_instance, draw,
 pen_motion, pen_down, pen_up, key_down, key_up, idle, gain_focus, lose_focus,
 destroy, props, swap_requested, redraw_requested}`, `host::KEY_*` key codes,

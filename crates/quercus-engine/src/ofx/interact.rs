@@ -53,7 +53,7 @@ pub extern "C" fn quercus_ofx_interact_create(instance: u64) -> u64 {
 	let Some(inst) = node_factory::instance_from_id(instance) else {
 		return 0;
 	};
-	let Some(interact) = inst.value.new_interact() else {
+	let Some(interact) = inst.new_interact() else {
 		return 0;
 	};
 	// Complete the instance sequence (ofxInteract.h: NewInteract →

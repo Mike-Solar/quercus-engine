@@ -3951,6 +3951,13 @@ mod persist_tests {
 		let project = quercus_project_new();
 		assert!(!project.is_null());
 		let project_ref = unsafe { &*project }.inner.clone();
+		// A missing plug-in must not block serialization of the live instance.
+		let (core, placeholder) = quercus_node::nodes::plugin::create();
+		project_ref
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(core, placeholder);
 		let node_id = {
 			use quercus_node::input::Input;
 			use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
@@ -3993,6 +4000,7 @@ mod persist_tests {
 		let identity = quercus_ofx_plugin::node::register_node(project_ref.clone(), node_id);
 		instance.value.bind_node(identity as usize);
 
+		let undo_before = (quercus_undo_count(), quercus_undo_index());
 		let sync_count = || {
 			std::fs::read_to_string(&marker)
 				.unwrap_or_default()
@@ -4043,6 +4051,13 @@ mod persist_tests {
 			QUERCUSSTORAGE_OK
 		);
 		assert_eq!(sync_count(), 5, "storage save must sync exactly once");
+		assert_eq!((quercus_undo_count(), quercus_undo_index()), undo_before);
+		assert!(
+			!std::fs::read_to_string(&marker)
+				.unwrap()
+				.lines()
+				.any(|event| event == "changed")
+		);
 		assert!(
 			std::fs::read_to_string(&storage_path)
 				.unwrap()

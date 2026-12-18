@@ -1275,6 +1275,16 @@ fn lifecycle_scopes_nest_and_close_in_order() {
 	assert_eq!(inst.lifecycle.lock().unwrap().instance_edit_depth, 0);
 }
 
+fn overlay_owner(
+	entry: crate::host::EntryPoint,
+	clips: Vec<ClipInstance>,
+) -> Arc<RefBox<Instance>> {
+	Arc::new(RefBox {
+		refs: std::sync::atomic::AtomicU32::new(1),
+		value: Arc::into_inner(make_instance(entry, clips)).unwrap(),
+	})
+}
+
 #[test]
 fn interact_create_and_destroy_bracket_instance_edit() {
 	let _guard = LIFECYCLE_TEST_LOCK
@@ -1284,19 +1294,65 @@ fn interact_create_and_destroy_bracket_instance_edit() {
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.clear();
-	let inst = make_instance(entry_record_lifecycle, vec![]);
-	inst.plugin.descriptor.props.set_one(
+	let inst = overlay_owner(entry_record_lifecycle, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
 		crate::host::PROP_OVERLAY_INTERACT_V2,
 		PropValue::Pointer(entry_record_lifecycle as *const () as *mut c_void),
 	);
 	let interact = inst.new_interact().expect("overlay interact");
 	assert_eq!(interact.create_instance(), status::OK);
 	assert_eq!(lifecycle_events(), vec!["OfxActionBeginInstanceEdit"]);
+	assert!(
+		inst.new_interact().is_none(),
+		"cannot replace a live overlay"
+	);
 	interact.destroy();
+	assert!(inst.value.interact().is_none());
+	let next = inst.new_interact().unwrap();
+	interact.destroy();
+	assert!(Arc::ptr_eq(&next, &inst.value.interact().unwrap()));
+	assert_eq!(interact.create_instance(), status::ERR_BAD_HANDLE);
 	assert_eq!(
 		lifecycle_events(),
 		vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
 	);
+}
+
+#[test]
+fn interact_teardown_balances_edit_on_owner_drop_and_concurrent_destroy() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	for concurrent in [false, true] {
+		LIFECYCLE_EVENTS.lock().unwrap().clear();
+		let inst = overlay_owner(entry_record_lifecycle, vec![]);
+		inst.value.plugin.descriptor.props.set_one(
+			crate::host::PROP_OVERLAY_INTERACT_V2,
+			PropValue::Pointer(entry_record_lifecycle as *const () as *mut c_void),
+		);
+		let interact = inst.new_interact().unwrap();
+		assert_eq!(interact.create_instance(), status::OK);
+		if concurrent {
+			let barrier = std::sync::Barrier::new(2);
+			std::thread::scope(|scope| {
+				scope.spawn(|| {
+					barrier.wait();
+					interact.destroy();
+				});
+				barrier.wait();
+				drop(inst);
+			});
+		} else {
+			drop(inst);
+		}
+		interact.destroy();
+		assert_eq!(interact.create_instance(), status::ERR_BAD_HANDLE);
+		assert_eq!(interact.idle(), status::ERR_BAD_HANDLE);
+		assert_eq!(
+			lifecycle_events(),
+			vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
+		);
+	}
 }
 
 #[test]
@@ -1471,38 +1527,38 @@ unsafe extern "C" fn overlay_default(
 #[test]
 fn new_interact_and_describe_paths() {
 	// Not created → interact None / describe BadHandle.
-	let inst = make_instance(entry_ok, vec![]);
-	assert!(inst.interact().is_none());
-	assert_eq!(inst.describe_interact(), status::ERR_BAD_HANDLE);
+	let inst = overlay_owner(entry_ok, vec![]);
+	assert!(inst.value.interact().is_none());
+	assert_eq!(inst.value.describe_interact(), status::ERR_BAD_HANDLE);
 
 	// ReplyDefault with no overlay declared → no interact.
-	let inst = make_instance(entry_default, vec![]);
+	let inst = overlay_owner(entry_default, vec![]);
 	assert!(inst.new_interact().is_none());
 
 	// The main entry alone does not declare an interact.
-	let inst = make_instance(entry_ok, vec![]);
+	let inst = overlay_owner(entry_ok, vec![]);
 	assert!(inst.new_interact().is_none());
 
 	// A declared overlay entry uses the official describe/create sequence.
-	let inst = make_instance(entry_ok, vec![]);
-	inst.plugin.descriptor.props.set_one(
+	let inst = overlay_owner(entry_ok, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
 		crate::host::PROP_OVERLAY_INTERACT_V2,
 		PropValue::Pointer(entry_ok as *const () as *mut c_void),
 	);
 	let interact = inst.new_interact().expect("new_interact");
-	assert_eq!(inst.describe_interact(), status::OK);
-	assert!(inst.interact().is_some());
+	assert_eq!(inst.value.describe_interact(), status::OK);
+	assert!(inst.value.interact().is_some());
 	assert_eq!(Arc::strong_count(&interact), 2);
 
 	// Overlay entry declared + ReplyDefault → still creates (official
 	// describe/create sequence).
-	let inst = make_instance(overlay_default, vec![]);
-	inst.plugin.descriptor.props.set_one(
+	let inst = overlay_owner(overlay_default, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
 		crate::host::PROP_OVERLAY_INTERACT_V2,
 		PropValue::Pointer(overlay_default as *const () as *mut c_void),
 	);
 	assert!(inst.new_interact().is_some());
-	assert_eq!(inst.describe_interact(), status::REPLY_DEFAULT);
+	assert_eq!(inst.value.describe_interact(), status::REPLY_DEFAULT);
 }
 
 // ---- read_rect --------------------------------------------------------

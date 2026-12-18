@@ -76,7 +76,7 @@ EndInstanceEdit → DestroyInstanceInteract → DestroyInstance → Unload (per 
 
 - Nested InstanceChanged scopes emit only the outermost bracket. A plug-in changing a parameter from inside InstanceChanged does not recursively dispatch another notification; the value and node/undo write-back still occur.
 - `paramEditBegin`/`paramEditEnd` remain the undo-transaction boundary and are distinct from the editor-open InstanceEdit bracket. One interactive param edit transaction produces one undo entry.
-- Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData failures abort serialization rather than saving stale parameters.
+- Unload errors are logged and ignored because destruction cannot be rolled back. PurgeCaches continues after individual failures and returns the first error. SyncPrivateData skips null placeholder handles. A stale nonzero handle or a failed sync aborts serialization. Synchronous parameter writes during sync update the saved values without adding undo entries or sending nested InstanceChanged actions.
 - Cache clearing, budget pruning and explicit prune notify both the in-process host and the isolated OFX host through `plugin_purge_caches`. A normal isolated-host shutdown performs the same DestroyInstance/Unload sequence.
 - InstanceEdit currently covers overlay interacts. Custom parameter interacts remain unsupported (#37); tracker/paint workspaces and their additional UI requirements are covered by #10.
 - `tests/lifecycle_test.rs` and the engine persistence/worker tests use the real C fixture to verify Load/Purge/Sync/Unload ordering. Rust fixtures additionally cover multiple effects per binary, post-Load Describe failure, nested edits, recursion suppression, undo grouping, post-Unload guards and isolated-host control messages.
@@ -149,7 +149,7 @@ Host capability flags declare string, choice, boolean and custom animation as un
 
 ### 4.3 Parameter UI
 
-- **Overlay interacts** are implemented (`Instance::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
+- **Overlay interacts** are implemented (`RefBox<Instance>::new_interact`), including Begin/EndInstanceEdit on create/destroy and cleanup during effect destruction.
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
 

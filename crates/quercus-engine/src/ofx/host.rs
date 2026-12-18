@@ -45,8 +45,9 @@ pub(crate) fn sync_project_ofx_private_data(project: &Arc<Mutex<Project>>) -> Re
 			.filter_map(|id| {
 				let behavior = guard.graph.get(id)?.behavior.as_any()?;
 				let plugin = behavior.downcast_ref::<PluginNode>()?;
-				let handle = plugin.instance_handle().0;
-				seen.insert(handle).then_some(handle)
+				// Placeholder nodes have no live plug-in or private state.
+				let handle = plugin.instance_handle();
+				(!handle.is_null() && seen.insert(handle.0)).then_some(handle.0)
 			})
 			.collect::<Vec<_>>()
 	};
@@ -778,6 +779,33 @@ pub extern "C" fn quercus_ofx_instance_clear_persistent_messages(id: u64) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn private_data_sync_skips_placeholders_but_rejects_stale_instances() {
+		use quercus_node::nodes::plugin::{self, PluginInstanceHandle};
+
+		let project = Project::new();
+		let (core, placeholder) = plugin::create();
+		project.lock().unwrap().graph.add_node(core, placeholder);
+		sync_project_ofx_private_data(&project).unwrap();
+
+		let stale = PluginNode::new(
+			PluginInstanceHandle(u64::MAX),
+			"Stale".into(),
+			"test.stale".into(),
+			String::new(),
+			"Filter".into(),
+		);
+		project
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(quercus_node::node::NodeCore::empty(), Box::new(stale));
+		assert_eq!(
+			sync_project_ofx_private_data(&project).unwrap_err(),
+			format!("OFX instance {} is no longer registered", u64::MAX)
+		);
+	}
 
 	#[test]
 	fn plugin_enumeration_rejects_bad_index() {

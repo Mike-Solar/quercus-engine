@@ -999,6 +999,7 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return actionRender((OfxImageEffectHandle)handle, inArgs);
     }
     if (strcmp(action, kOfxActionInstanceChanged) == 0) {
+        lifecycle_record("changed");
         /* Host pressed the push button: kOfxPropName == "button",
          * kOfxPropChangeReason == kOfxChangeUserEdited. Count the button only
          * (other parameter changes stay silent). */

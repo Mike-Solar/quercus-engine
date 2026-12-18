@@ -23,6 +23,7 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::clip::ClipInstance;
+use crate::handle::RefBox;
 use crate::host::{Plugin, PROP_CUDA_RENDER_ENABLED, PROP_CUDA_STREAM, PROP_GL_ENABLED};
 use crate::param::ParamSetInstance;
 use crate::property::{PropertySet, Value};
@@ -57,6 +58,22 @@ impl EditTransaction {
 			param_count: 0,
 			first_label: String::new(),
 		}
+	}
+}
+
+thread_local! {
+	// Only synchronous writes from this instance's save callback are private
+	// state. Edits on another thread or another effect still enter undo history.
+	static SYNC_STACK: std::cell::RefCell<Vec<*const Instance>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PrivateDataSync;
+
+impl Drop for PrivateDataSync {
+	fn drop(&mut self) {
+		SYNC_STACK.with_borrow_mut(|stack| {
+			stack.pop();
+		});
 	}
 }
 
@@ -249,6 +266,36 @@ impl Drop for Instance {
 	}
 }
 
+impl RefBox<Instance> {
+	/// Reserve the instance's single overlay until it is destroyed. A second
+	/// request must never orphan the first interact in the C handle registry.
+	pub fn new_interact(self: &Arc<Self>) -> Option<Arc<interact::Interact>> {
+		let instance = &self.value;
+		let entry = crate::host::overlay_interact_entry(&instance.plugin.descriptor.props)?;
+		let _render = instance
+			.render_lock
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let mut slot = instance.interact.lock().unwrap_or_else(|e| e.into_inner());
+		if slot.is_some()
+			|| instance
+				.destroyed
+				.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return None;
+		}
+		let handle = tag::make(&instance.props as *const PropertySet, tag::INSTANCE);
+		let overlay = interact::Interact::new(
+			instance.plugin.clone(),
+			entry,
+			handle,
+			Some(Arc::downgrade(self)),
+		);
+		*slot = Some(overlay.clone());
+		Some(overlay)
+	}
+}
+
 impl Instance {
 	pub(crate) fn sequence_mode(&self) -> Option<RenderMode> {
 		self.cuda_sequence
@@ -360,6 +407,11 @@ impl Instance {
 		mut cmd: quercus_undo::undocommand::UndoCommand,
 		label: &str,
 	) {
+		if self.syncing_private_data() {
+			// Persist the new value without recording a user edit or clearing redo.
+			cmd.redo_now();
+			return;
+		}
 		let mut e = self.edit.lock().unwrap_or_else(|e| e.into_inner());
 		if e.depth > 0 {
 			if e.multi.is_none() {
@@ -1629,7 +1681,16 @@ impl Instance {
 	/// Project traversal and the actual serialization trigger are implemented by
 	/// the save-path integration; this method is the single action entry point.
 	pub fn sync_private_data(&self) -> crate::error::Result<()> {
+		if self.syncing_private_data() {
+			return Err(crate::error::Error::State);
+		}
+		SYNC_STACK.with_borrow_mut(|stack| stack.push(self));
+		let _sync = PrivateDataSync;
 		self.dispatch_lifecycle_action(crate::host::ACTION_SYNC_PRIVATE_DATA, None)
+	}
+
+	fn syncing_private_data(&self) -> bool {
+		SYNC_STACK.with_borrow(|stack| stack.contains(&(self as *const Self)))
 	}
 
 	/// Opens a potentially nested InstanceChanged scope.
@@ -1815,6 +1876,9 @@ impl Instance {
 		time: f64,
 		scale: RenderScale,
 	) -> crate::error::Result<()> {
+		if self.syncing_private_data() {
+			return Ok(());
+		}
 		let Some(_notification) = self.begin_change_notification() else {
 			return Ok(());
 		};
@@ -1856,38 +1920,10 @@ impl Instance {
 		self.dispatch_lifecycle_action(ACTION_INSTANCE_CHANGED, Some(&in_args))
 	}
 
-	/// Creates the associated interact (the UI-event host in the main
-	/// process; `new_interact(instance)` from the task contract). It coexists
-	/// with the render instance in the worker process — OFX allows multiple
-	/// instances of the same plugin, and the interact is an independent
-	/// object (independent handle), distinguished from the effect instance by
-	/// [`interact::Interact::handle`].
-	///
-	/// Flow: the plugin-declared overlay interact entry (V2 preferred, then
-	/// V1; ofxImageEffect.h:825/812) becomes the interact's entry and the host
-	/// creates the [`Interact`] property set and tagged handle. A plugin without
-	/// an overlay entry has no interact and returns `None`.
-	///
-	/// After creation the caller continues with [`Interact::describe`] →
-	/// [`Interact::create_instance`] to finish instantiation; destruction
-	/// follows the instance automatically ([`Instance::notify_destroy`]).
-	pub fn new_interact(&self) -> Option<std::sync::Arc<interact::Interact>> {
-		use crate::host::overlay_interact_entry;
-		use interact::Interact;
-
-		let entry = overlay_interact_entry(&self.plugin.descriptor.props)?;
-
-		let effect_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
-		let interact = Interact::new(self.plugin.clone(), entry, effect_handle);
-
-		*self.interact.lock().unwrap_or_else(|e| e.into_inner()) = Some(interact.clone());
-		Some(interact)
-	}
-
 	/// Returns the already-created interact (the UI-event host in the main
 	/// process).
 	///
-	/// Registered by [`Instance::new_interact`] after a successful creation;
+	/// Registered by [`RefBox::new_interact`] after a successful creation;
 	/// returns `None` when it has not been created yet, creation failed, or
 	/// it has already been taken by [`Instance::notify_destroy`]. The
 	/// returned `Arc` clone can be held safely by the caller.
@@ -1930,13 +1966,14 @@ impl Instance {
 		// the instance (ofxInteract.h requires as \pre for
 		// kOfxActionDestroyInstanceInteract that the instance members are not
 		// yet destroyed).
-		if let Some(i) = self
+		let interact = self
 			.interact
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
-			.take()
-		{
-			i.destroy();
+			.take();
+		if let Some(i) = interact {
+			// Weak::upgrade fails during Drop. The instance is still live here.
+			i.destroy_locked(Some(self));
 		}
 		// Interact::destroy closes its InstanceEdit scope while ordinary
 		// lifecycle actions are still permitted. Block later re-entry before
