@@ -19,7 +19,7 @@
 //! Interact is the host-side object for a plugin-defined UI (the main-process
 //! UI event host): it coexists with the render instances in the worker process
 //! (OFX allows several instances of the same plugin) and is created through
-//! [`crate::instance::Instance::new_interact`], bound to an effect instance.
+//! [`crate::handle::RefBox::new_interact`], bound to an effect instance.
 //!
 //! ## Lifecycle
 //!
@@ -55,11 +55,13 @@
 //!   viewport/pixelScale/time/backgroundImage/backgroundColour/drawContext.
 
 use crate::gl_bridge;
+use crate::handle::RefBox;
+use crate::instance::Instance;
 use std::ffi::{c_int, c_void, CString};
 use std::panic;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::host::{EntryPoint, Plugin};
 use crate::property::{PropertySet, Value};
@@ -96,6 +98,10 @@ pub struct Interact {
 	/// Whether destroy has been signaled (idempotence gate; also triggered by
 	/// Instance destruction).
 	pub destroyed: AtomicBool,
+	/// Whether this interact opened an InstanceEdit scope on its effect instance.
+	pub edit_active: AtomicBool,
+	owner: Option<Weak<RefBox<Instance>>>,
+	created: AtomicBool,
 }
 
 // SAFETY: effect_handle is an opaque token (like [`crate::property::Value::Pointer`],
@@ -107,12 +113,13 @@ unsafe impl Sync for Interact {}
 
 impl Interact {
 	/// Constructs an interact (host-internal; called by
-	/// [`crate::instance::Instance::new_interact`]).
+	/// [`crate::handle::RefBox::new_interact`]).
 	/// `effect_handle` is a tagged INSTANCE handle (an opaque token).
 	pub(crate) fn new(
 		plugin: Arc<Plugin>,
 		entry: EntryPoint,
 		effect_handle: *mut c_void,
+		owner: Option<Weak<RefBox<Instance>>>,
 	) -> Arc<Interact> {
 		let i = Arc::new(Interact {
 			props: PropertySet::new(),
@@ -122,6 +129,9 @@ impl Interact {
 			swap_requested: AtomicBool::new(false),
 			redraw_requested: AtomicBool::new(false),
 			destroyed: AtomicBool::new(false),
+			edit_active: AtomicBool::new(false),
+			owner,
+			created: AtomicBool::new(false),
 		});
 		init_interact_props(&i.props);
 		i
@@ -138,6 +148,14 @@ impl Interact {
 	/// The handle matches the action (the Interact lifetime is controlled by the
 	/// host; it is not called again after destroy).
 	pub(crate) fn call(&self, action: &str, in_args: &PropertySet, out_args: &PropertySet) -> i32 {
+		let owner = self.owner.as_ref().and_then(Weak::upgrade);
+		if (self.owner.is_some() && owner.is_none()) || self.destroyed.load(Ordering::Acquire) {
+			return status::ERR_BAD_HANDLE;
+		}
+		self.dispatch(action, in_args, out_args)
+	}
+
+	fn dispatch(&self, action: &str, in_args: &PropertySet, out_args: &PropertySet) -> i32 {
 		unsafe {
 			self.plugin
 				.call_entry(self.entry, action, self.handle(), in_args, out_args)
@@ -165,8 +183,24 @@ impl Interact {
 	/// kOfxActionCreateInstanceInteract, ofxInteract.h:198).
 	/// A prerequisite for draw/pen/key (the \pre of the actions in ofxInteract.h).
 	pub fn create_instance(&self) -> i32 {
+		let owner = self.owner.as_ref().and_then(Weak::upgrade);
+		let instance = owner.as_ref().map(|owner| &owner.value);
+		let _render = instance.map(|i| i.render_lock.lock().unwrap_or_else(|e| e.into_inner()));
+		if self.created.load(Ordering::Acquire) {
+			return status::ERR_BAD_HANDLE;
+		}
 		let empty = PropertySet::new();
-		self.call(crate::host::ACTION_CREATE_INSTANCE, &empty, &empty)
+		let stat = self.call(crate::host::ACTION_CREATE_INSTANCE, &empty, &empty);
+		if stat == status::OK || stat == status::REPLY_DEFAULT {
+			self.created.store(true, Ordering::Release);
+			if let Some(instance) = instance {
+				if let Err(error) = instance.begin_instance_edit() {
+					return error.ofx_status().unwrap_or(status::FAILED);
+				}
+				self.edit_active.store(true, Ordering::Release);
+			}
+		}
+		stat
 	}
 
 	/// The draw action (ofxInteract.h:265). Before calling, the host keeps the
@@ -458,11 +492,44 @@ impl Interact {
 	/// returned status is ignored (destruction cannot be rolled back; ofxInteract.h
 	/// "what is returned is moot").
 	pub fn destroy(&self) {
-		if self.destroyed.swap(true, Ordering::Relaxed) {
+		let Some(weak) = &self.owner else {
+			return self.destroy_locked(None);
+		};
+		let Some(owner) = weak.upgrade() else {
+			// Instance::drop owns teardown once the last strong reference is gone.
+			return;
+		};
+		let instance = &owner.value;
+		let _render = instance
+			.render_lock
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		self.destroy_locked(Some(instance));
+		let mut slot = instance.interact.lock().unwrap_or_else(|e| e.into_inner());
+		if slot
+			.as_deref()
+			.is_some_and(|current| ptr::eq(current, self))
+		{
+			*slot = None;
+		}
+	}
+
+	/// The caller holds the owner's render lock through both callbacks.
+	pub(crate) fn destroy_locked(&self, instance: Option<&Instance>) {
+		if self.destroyed.swap(true, Ordering::AcqRel) {
 			return;
 		}
-		let empty = PropertySet::new();
-		self.call(crate::host::ACTION_DESTROY_INSTANCE, &empty, &empty);
+		if self.edit_active.swap(false, Ordering::AcqRel) {
+			if let Some(instance) = instance {
+				if let Err(error) = instance.end_instance_edit() {
+					eprintln!("EndInstanceEdit during interact destroy failed: {error}");
+				}
+			}
+		}
+		if self.created.swap(false, Ordering::AcqRel) {
+			let empty = PropertySet::new();
+			self.dispatch(crate::host::ACTION_DESTROY_INSTANCE, &empty, &empty);
+		}
 	}
 }
 

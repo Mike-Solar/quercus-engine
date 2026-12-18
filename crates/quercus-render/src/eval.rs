@@ -2110,6 +2110,9 @@ pub fn render_graph_frame_with_interactive(
 				else {
 					continue;
 				};
+				if track.muted {
+					continue;
+				}
 				// An enabled adjustment block covering `time` takes over
 				// the track: its sweep replaces that track's clip stack.
 				let mut step = None;
@@ -2214,7 +2217,18 @@ pub fn render_graph_frame_with_interactive(
 							continue;
 						};
 						if clip.core.enabled && time >= clip.core.in_() && time < clip.core.out() {
-							clips.push(*block_id);
+							// Text on another track can force the entire sequence into
+							// graph mode. The traverser ignores a multicam's sequence input.
+							use quercus_node::nodes::multicamnode::{
+								active_sequence_clip, multicam_source, SEQUENCE_INPUT,
+							};
+							if let Some(source) = multicam_source(graph, *block_id).filter(|id| {
+								graph.connected_output(*id, SEQUENCE_INPUT, -1).is_some()
+							}) {
+								clips.extend(active_sequence_clip(graph, source, time));
+							} else {
+								clips.push(*block_id);
+							}
 						}
 					}
 					step = Some(TrackRenderStep::Clips(clips));

@@ -128,6 +128,7 @@ fn make_instance() -> (std::sync::Arc<Instance>, *mut c_void) {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(quercus_ofx_plugin::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(quercus_ofx_plugin::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});
@@ -318,6 +319,7 @@ fn image_effect_clip_image_pairing() {
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(quercus_ofx_plugin::instance::EditTransaction::new()),
+		lifecycle: std::sync::Mutex::new(quercus_ofx_plugin::instance::LifecycleState::new()),
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	});

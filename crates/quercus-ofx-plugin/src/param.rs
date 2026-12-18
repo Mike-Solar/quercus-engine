@@ -858,7 +858,7 @@ impl ParamSetInstance {
 	}
 }
 
-/// The write-back entry point for the plugin → node direction (triggered by the instanceChanged action).
+/// Dispatches InstanceChanged and performs the plugin → node write-back.
 /// Locates the bound node through [`crate::node`] (the identity registry), then wraps the change
 /// as an undoable modification via `quercus_undo::undocommand::UndoCommand`. With no bound
 /// node or no identity match it is a no-op (after the single-lib unification the identity registry is rebuilt as
@@ -867,7 +867,8 @@ impl ParamSetInstance {
 ///
 /// Semantics follow C++ `paraminstance.h`'s `set()` path (`detail::node_set`/
 /// `node_set_at`):
-/// - Only [`ChangeReason::PluginEdited`] (plugin self-edit) is written back. UserEdited/
+/// Every reason emits the OFX action bracket, including on unbound instances.
+/// Only [`ChangeReason::PluginEdited`] (plugin self-edit) is written back. UserEdited/
 ///   TimeChanged are host-side changes whose values were already synced by [`ParamInstance::set_from_node`],
 ///   so they are not written back again;
 /// - The string family goes through [`crate::node::set_input_string_undoable`]
@@ -882,24 +883,28 @@ pub(crate) fn notify_instance_changed(
 	instance: &crate::instance::Instance,
 	param_name: &str,
 	reason: ChangeReason,
-) {
+) -> crate::error::Result<()> {
 	use crate::node;
 	use std::sync::atomic::Ordering;
 
+	let (time, scale) = crate::suites::render_ctx()
+		.map(|ctx| (ctx.time, ctx.scale))
+		.unwrap_or((0.0, crate::instance::RenderScale { x: 1.0, y: 1.0 }));
+	let action_result = instance.instance_changed(param_name, reason, time, scale);
 	if !matches!(reason, ChangeReason::PluginEdited) {
-		return;
+		return action_result;
 	}
 	// Unbound node → no-op (C++: with !node_.ctx, set only writes the local value).
 	let node_id = instance.node_identity.load(Ordering::Relaxed);
 	if node_id == 0 {
-		return;
+		return action_result;
 	}
 	// Identity not found (unregistered / project released) → no-op.
 	let Some(node_ref) = node::node_from_identity(node_id) else {
-		return;
+		return action_result;
 	};
 	let Some(param) = instance.params.find(param_name) else {
-		return;
+		return action_result;
 	};
 	let value = param.get();
 	let label = format!("Change {param_name}");
@@ -912,7 +917,7 @@ pub(crate) fn notify_instance_changed(
 		None => match &value {
 			ParamValue::String(s) | ParamValue::StrChoice(s) => {
 				let Ok(s) = s.to_str() else {
-					return;
+					return action_result;
 				};
 				if let Ok(cmd) = node::set_input_string_undoable(&node_ref, param_name, s) {
 					instance.submit_undo_command(cmd, &label);
@@ -930,6 +935,7 @@ pub(crate) fn notify_instance_changed(
 			_ => {} // Value-less / Bytes: no node counterpart
 		},
 	}
+	action_result
 }
 
 /// The instanceChanged reason (OFX kOfxChange*).

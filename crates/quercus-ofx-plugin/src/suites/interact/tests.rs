@@ -96,7 +96,7 @@ fn interact_suite_requests_are_recorded() {
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	};
-	let interact = Interact::new(Arc::new(plugin), dummy_entry, std::ptr::null_mut());
+	let interact = Interact::new(Arc::new(plugin), dummy_entry, std::ptr::null_mut(), None);
 	let handle = interact.handle();
 
 	unsafe {
@@ -176,7 +176,12 @@ fn interact_call_dispatches_to_entry() {
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	};
-	let interact = Interact::new(Arc::new(plugin), recording_entry, std::ptr::null_mut());
+	let interact = Interact::new(
+		Arc::new(plugin),
+		recording_entry,
+		std::ptr::null_mut(),
+		None,
+	);
 
 	assert_eq!(interact.describe(), status::OK);
 	assert_eq!(interact.create_instance(), status::OK);
@@ -250,7 +255,7 @@ fn pen_in_args_canonical_conversion() {
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	};
-	let interact = Interact::new(Arc::new(plugin), capture_entry, std::ptr::null_mut());
+	let interact = Interact::new(Arc::new(plugin), capture_entry, std::ptr::null_mut(), None);
 	// Set pixelScale=2 → canonical = viewport/2.
 	interact.props.define(
 		crate::host::PROP_INTERACT_PIXEL_SCALE,
@@ -302,7 +307,7 @@ fn key_in_args_carry_sym_and_string() {
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	};
-	let interact = Interact::new(Arc::new(plugin), capture_entry, std::ptr::null_mut());
+	let interact = Interact::new(Arc::new(plugin), capture_entry, std::ptr::null_mut(), None);
 	assert_eq!(
 		interact.key_down(crate::host::KEY_RETURN, "", 1.0),
 		status::OK
@@ -343,7 +348,17 @@ fn destroy_is_idempotent() {
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	};
-	let interact = Interact::new(Arc::new(plugin), counting_entry, std::ptr::null_mut());
+	let interact = Interact::new(Arc::new(plugin), counting_entry, std::ptr::null_mut(), None);
+	interact.destroy();
+	assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+	assert_eq!(interact.create_instance(), status::ERR_BAD_HANDLE);
+	let interact = Interact::new(
+		interact.plugin.clone(),
+		counting_entry,
+		std::ptr::null_mut(),
+		None,
+	);
+	assert_eq!(interact.create_instance(), status::OK);
 	interact.destroy();
 	interact.destroy();
 	assert_eq!(COUNT.load(std::sync::atomic::Ordering::Relaxed), 1);

@@ -89,6 +89,17 @@ unsafe extern "C" {
 	fn quercus_render_textengine_add_font_dir(path: *const u8, path_len: usize) -> bool;
 	fn quercus_render_textengine_font_family_count() -> i32;
 	fn quercus_render_textengine_font_family_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
+	fn quercus_render_textengine_font_option_count() -> i32;
+	fn quercus_render_textengine_font_option_display_at(
+		index: i32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_render_textengine_font_option_family_at(
+		index: i32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
 	fn quercus_render_swizzle_bgra8_to_rgba8(
 		src: *const u8,
 		dst: *mut u8,
@@ -479,6 +490,22 @@ pub fn font_families() -> Vec<String> {
 		.collect()
 }
 
+/// Font choices as `(full display name, shaping family)` pairs.
+pub fn font_options() -> Vec<(String, String)> {
+	let count = unsafe { quercus_render_textengine_font_option_count() }.max(0);
+	(0..count)
+		.filter_map(|index| {
+			let display = string_out(|buf, len| unsafe {
+				quercus_render_textengine_font_option_display_at(index, buf, len)
+			})?;
+			let family = string_out(|buf, len| unsafe {
+				quercus_render_textengine_font_option_family_at(index, buf, len)
+			})?;
+			Some((display, family))
+		})
+		.collect()
+}
+
 /// Swizzles BGRA8 pixels to RGBA8 (B/G/R/A -> R/G/B/A; alpha passes through).
 ///
 /// `src` and `dst` must have equal lengths, a multiple of 4, and must not
@@ -552,6 +579,13 @@ mod tests {
 			families,
 			font_families(),
 			"the engine caches the enumeration"
+		);
+		let options = font_options();
+		assert!(!options.is_empty());
+		assert!(
+			options
+				.iter()
+				.all(|(display, family)| { !display.is_empty() && !family.is_empty() })
 		);
 	}
 }

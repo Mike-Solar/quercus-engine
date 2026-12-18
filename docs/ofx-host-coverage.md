@@ -267,10 +267,9 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 5. Implement custom parameter interacts (or set `kOfxParamHostPropSupportsCustomInteract = 0`).
 6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
-7. Send the lifecycle actions: `Unload` at shutdown, `PurgeCaches` on cache eviction, `SyncPrivateData` before save, `Begin/EndInstanceChanged` around batches, `Begin/EndInstanceEdit` around interactive edits.
-8. Add `GetFramesNeeded`.
-9. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
-10. Make CPU images carry the negotiated PAR.
+7. Add `GetFramesNeeded`.
+8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
+9. Make CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**
 

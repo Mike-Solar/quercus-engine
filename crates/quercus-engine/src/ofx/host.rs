@@ -4,8 +4,11 @@
 //! the C ABI.
 
 use crate::ofx;
+use quercus_node::nodes::plugin::PluginNode;
+use quercus_node::project::Project;
 use quercus_ofx_plugin::property;
 use quercus_render::procpool;
+use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::path;
 use std::ptr;
@@ -26,6 +29,49 @@ use quercus_ofx_plugin::suites::timeline::{self, ViewerTimeInfo};
 /// parameter definitions; `quercus_ofx_plugin::host::PROP_LABEL` is
 /// crate-private).
 const PROP_LABEL: &str = "OfxPropLabel";
+
+/// Synchronizes private OFX state for exactly the instances in `project`.
+/// Plug-in callbacks run outside the project lock because SyncPrivateData
+/// commonly writes parameters, which can re-enter node/undo bridges. Repeated
+/// handles are synchronized only once per operation.
+pub(crate) fn sync_project_ofx_private_data(project: &Arc<Mutex<Project>>) -> Result<(), String> {
+	let mut seen = HashSet::new();
+	let handles = {
+		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		guard
+			.graph
+			.node_ids()
+			.into_iter()
+			.filter_map(|id| {
+				let behavior = guard.graph.get(id)?.behavior.as_any()?;
+				let plugin = behavior.downcast_ref::<PluginNode>()?;
+				// Placeholder nodes have no live plug-in or private state.
+				let handle = plugin.instance_handle();
+				(!handle.is_null() && seen.insert(handle.0)).then_some(handle.0)
+			})
+			.collect::<Vec<_>>()
+	};
+	for handle in handles {
+		let instance = node_factory::instance_from_id(handle)
+			.ok_or_else(|| format!("OFX instance {handle} is no longer registered"))?;
+		instance.value.sync_private_data().map_err(|error| {
+			format!(
+				"SyncPrivateData for {} failed: {error}",
+				instance.value.plugin.identifier
+			)
+		})?;
+	}
+	Ok(())
+}
+
+/// Synchronizes private OFX state and then serializes the graph.
+pub(crate) fn serialize_project_with_ofx_sync(
+	project: &Arc<Mutex<Project>>,
+) -> Result<String, String> {
+	sync_project_ofx_private_data(project)?;
+	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+	quercus_node::serializer::save(&guard).map_err(|error| format!("failed to serialize: {error}"))
+}
 
 // ---------------------------------------------------------------------------
 // Discovery / enumeration
@@ -766,6 +812,33 @@ pub extern "C" fn quercus_ofx_instance_clear_persistent_messages(id: u64) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn private_data_sync_skips_placeholders_but_rejects_stale_instances() {
+		use quercus_node::nodes::plugin::{self, PluginInstanceHandle};
+
+		let project = Project::new();
+		let (core, placeholder) = plugin::create();
+		project.lock().unwrap().graph.add_node(core, placeholder);
+		sync_project_ofx_private_data(&project).unwrap();
+
+		let stale = PluginNode::new(
+			PluginInstanceHandle(u64::MAX),
+			"Stale".into(),
+			"test.stale".into(),
+			String::new(),
+			"Filter".into(),
+		);
+		project
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(quercus_node::node::NodeCore::empty(), Box::new(stale));
+		assert_eq!(
+			sync_project_ofx_private_data(&project).unwrap_err(),
+			format!("OFX instance {} is no longer registered", u64::MAX)
+		);
+	}
 
 	#[test]
 	fn plugin_enumeration_rejects_bad_index() {
