@@ -102,6 +102,8 @@ pub struct Interact {
 	pub edit_active: AtomicBool,
 	owner: Option<Weak<RefBox<Instance>>>,
 	created: AtomicBool,
+	parameter: Option<String>,
+	drag: AtomicBool,
 }
 
 // SAFETY: effect_handle is an opaque token (like [`crate::property::Value::Pointer`],
@@ -110,6 +112,9 @@ pub struct Interact {
 // are thread-safe. Interact is reachable across threads via Instance.interact → Send/Sync.
 unsafe impl Send for Interact {}
 unsafe impl Sync for Interact {}
+
+mod parameter;
+pub(crate) use parameter::event_time;
 
 impl Interact {
 	/// Constructs an interact (host-internal; called by
@@ -132,6 +137,8 @@ impl Interact {
 			edit_active: AtomicBool::new(false),
 			owner,
 			created: AtomicBool::new(false),
+			parameter: None,
+			drag: AtomicBool::new(false),
 		});
 		init_interact_props(&i.props);
 		i
@@ -151,6 +158,12 @@ impl Interact {
 		let owner = self.owner.as_ref().and_then(Weak::upgrade);
 		if (self.owner.is_some() && owner.is_none()) || self.destroyed.load(Ordering::Acquire) {
 			return status::ERR_BAD_HANDLE;
+		}
+		if self.parameter.is_some() && action != crate::host::ACTION_CREATE_INSTANCE {
+			let Some(owner) = owner else {
+				return status::ERR_BAD_HANDLE;
+			};
+			return self.parameter_action(&owner.value, action, in_args, out_args);
 		}
 		self.dispatch(action, in_args, out_args)
 	}
@@ -203,6 +216,19 @@ impl Interact {
 		stat
 	}
 
+	fn sync_draw_properties(&self, args: &PropertySet) {
+		use crate::host::*;
+		for key in [PROP_INTERACT_PIXEL_SCALE, PROP_INTERACT_VIEWPORT_SIZE] {
+			if let Some((x, y)) = read_double2(args, key) {
+				self.props
+					.define(key, vec![Value::Double(x), Value::Double(y)]);
+			}
+		}
+		if let Some(image) = args.get(PROP_INTERACT_BACKGROUND_IMAGE, 0) {
+			self.props.set_one(PROP_INTERACT_BACKGROUND_IMAGE, image);
+		}
+	}
+
 	/// The draw action (ofxInteract.h:265). Before calling, the host keeps the
 	/// GL context current for the whole action via
 	/// [`crate::gl_bridge::acquire`]; inArgs carries
@@ -225,6 +251,9 @@ impl Interact {
 		time: f64,
 		background_image: Option<*mut c_void>,
 	) -> i32 {
+		let Some(viewport_size) = self.viewport(viewport_size) else {
+			return status::ERR_VALUE;
+		};
 		// 1. GL current for the whole draw action (the plugin issues native GL commands or goes
 		//    through the Draw suite; on failure it cannot draw → the plugin is not reached).
 		let _guard = match gl_bridge::acquire() {
@@ -269,23 +298,10 @@ impl Interact {
 			self.effect_instance_prop(),
 		);
 
-		// 3. interact instance property sync (kOfxInteractPropPixelScale etc. are read-only
-		//    "current state" on the instance property set, ofxInteract.h:58).
-		self.props.define(
-			crate::host::PROP_INTERACT_PIXEL_SCALE,
-			vec![Value::Double(pixel_scale.0), Value::Double(pixel_scale.1)],
-		);
-		self.props.define(
-			crate::host::PROP_INTERACT_VIEWPORT_SIZE,
-			vec![
-				Value::Double(viewport_size.0),
-				Value::Double(viewport_size.1),
-			],
-		);
-		self.props.set_one(
-			crate::host::PROP_INTERACT_BACKGROUND_IMAGE,
-			Value::Pointer(background_image.unwrap_or(ptr::null_mut())),
-		);
+		// Parameter controls publish draw properties only under their action lock.
+		if self.parameter.is_none() {
+			self.sync_draw_properties(&in_args);
+		}
 
 		let out = PropertySet::new();
 		let st = self.call(crate::host::ACTION_INTERACT_DRAW, &in_args, &out);
@@ -505,6 +521,10 @@ impl Interact {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner());
 		self.destroy_locked(Some(instance));
+		if self.parameter.is_some() {
+			self.release_parameter(instance);
+			return;
+		}
 		let mut slot = instance.interact.lock().unwrap_or_else(|e| e.into_inner());
 		if slot
 			.as_deref()
@@ -518,6 +538,9 @@ impl Interact {
 	pub(crate) fn destroy_locked(&self, instance: Option<&Instance>) {
 		if self.destroyed.swap(true, Ordering::AcqRel) {
 			return;
+		}
+		if let Some(instance) = instance {
+			self.end_drag(instance);
 		}
 		if self.edit_active.swap(false, Ordering::AcqRel) {
 			if let Some(instance) = instance {

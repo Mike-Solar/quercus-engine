@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `c8c5aa7d57b40c0be3e21967eba397a754828001ceb6543095a8af0ee015ec70` |
-| Header lines | 1610 |
-| Functions | 755 |
+| Header SHA-256 | `7b0d4fc8e6624cc1ebcf4e3d86ea08ea7a1b36486c20757a198dff01612e5eaa` |
+| Header lines | 1612 |
+| Functions | 757 |
 | Modules | 26 |
 | Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 96 |
+| [`ofx`](#module-ofx) | 98 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **755** |
+| **Total** | **757** |
 
 ## Enums (15)
 
@@ -3747,7 +3747,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (96 functions)
+## Module: `ofx` (98 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4020,6 +4020,14 @@ int32_t quercus_ofx_param_get_int(uint64_t id, const uint8_t* name, size_t name_
 ### `quercus_ofx_param_get_string` — Reads a string-family parameter (String/StrChoice) as UTF-8 text.
 ```c
 int32_t quercus_ofx_param_get_string(uint64_t id, const uint8_t* name, size_t name_len, uint8_t* buf, size_t buf_len);
+```
+### `quercus_ofx_param_interact_create` — Opens a custom parameter control from a node's instance registry ID.
+```c
+uint64_t quercus_ofx_param_interact_create(uint64_t instance, const uint8_t* name, size_t name_len);
+```
+### `quercus_ofx_param_interact_size` — Returns the parameter viewport size in pixels, initially the preferred size constrained by minimum dimensions and aspect. Overlays return None.
+```c
+double quercus_ofx_param_interact_size(uint64_t id, int32_t axis);
 ```
 ### `quercus_ofx_param_label_at` — The display label (`kOfxPropLabel`) of the parameter at `index`, as shown in the inspector.
 ```c
@@ -4621,6 +4629,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 688 | 755 |
-| Functions (neutral fallback) | 67 | 755 |
+| Functions (Rust SDK summary) | 690 | 757 |
+| Functions (neutral fallback) | 67 | 757 |
 | Types and callbacks (Rust SDK summary) | 68 | 91 |

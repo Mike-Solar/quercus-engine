@@ -404,3 +404,220 @@ fn interact_draw_renders_plugin_colours() {
 		host::Host::global().shutdown();
 	});
 }
+
+#[test]
+fn parameter_control_edits_once_and_dies_with_owner() {
+	common::with_host(|| {
+		use quercus_node::{
+			input::Input,
+			node::NodeCore,
+			nodes::EmptyBehavior,
+			project::Project,
+			value::{NodeValue, ValueType},
+		};
+		use quercus_ofx_plugin::node;
+		if !scan_and_register() {
+			return;
+		}
+		let marker = marker_path("parameter");
+		let _ = fs::remove_file(&marker);
+		unsafe { env::set_var(MARKER_ENV, &marker) };
+		let inst = host::Host::global()
+			.create_instance(INTERACT_PLUGIN_ID, None)
+			.unwrap();
+		let project = Project::new();
+		let mut core = NodeCore::new();
+		core.add_input(Input::new("gain", ValueType::Float, NodeValue::Float(0.)));
+		let id = project
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(core, Box::new(EmptyBehavior));
+		let identity = node::register_node(project.clone(), id);
+		inst.value.bind_node(identity as usize);
+		let gain = || {
+			project
+				.lock()
+				.unwrap()
+				.graph
+				.get(id)
+				.unwrap()
+				.core
+				.standard_value("gain", -1)
+		};
+		quercus_undo::global::clear().unwrap();
+		assert!(inst.new_parameter_interact("mode").is_none());
+		let control = inst.new_parameter_interact("gain").unwrap();
+		assert!(inst.new_parameter_interact("gain").is_none());
+		assert_eq!(control.parameter_size(), Some((120., 60.)));
+		assert_eq!(control.gain_focus(0.), status::REPLY_DEFAULT);
+		assert_eq!(control.pen_down((-1., 1.), 2.), status::REPLY_DEFAULT);
+		assert!(!inst.value.in_edit());
+		let base = quercus_undo::global::count().unwrap();
+		assert_eq!(control.pen_down((25., 20.), 2.), status::OK);
+		assert!(inst.value.in_edit());
+		assert_eq!(control.pen_motion((75., 20.), true, 2.), status::OK);
+		assert_eq!(control.pen_up((75., 20.), 0.), status::OK);
+		assert!(matches!(gain(),NodeValue::Float(v) if v==0.75));
+		assert_eq!(quercus_undo::global::count().unwrap(), base + 1);
+		quercus_undo::global::undo().unwrap();
+		assert!(matches!(gain(),NodeValue::Float(v) if v==0.));
+		quercus_undo::global::redo().unwrap();
+		assert!(matches!(gain(),NodeValue::Float(v) if v==0.75));
+		for focus in [false, true] {
+			assert_eq!(control.pen_down((25., 20.), 0.), status::OK);
+			let result = if focus {
+				control.lose_focus(f64::NAN)
+			} else {
+				control.pen_up((25., 20.), f64::NAN)
+			};
+			assert_eq!(result, status::ERR_VALUE);
+			assert!(!inst.value.in_edit());
+		}
+		assert_eq!(control.key_down(65, "A", 0.), status::OK);
+		assert_eq!(control.lose_focus(0.), status::REPLY_DEFAULT);
+		control.destroy();
+		assert_eq!(control.parameter_size(), None);
+		let other = inst.new_parameter_interact("gain").unwrap();
+		drop(inst);
+		assert_eq!(other.pen_down((10., 10.), 0.), status::ERR_BAD_HANDLE);
+		let lines = read_marker(&marker);
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| *l == "control OfxActionDescribe")
+				.count(),
+			2
+		);
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| *l == "control OfxActionCreateInstance")
+				.count(),
+			2
+		);
+		assert_eq!(
+			lines
+				.iter()
+				.filter(|l| *l == "control OfxActionDestroyInstance")
+				.count(),
+			2
+		);
+		assert_eq!(
+			lines.iter().filter(|l| *l == "control changed 48").count(),
+			2
+		);
+		node::unregister_node(identity);
+		quercus_undo::global::clear().unwrap();
+		unsafe { env::remove_var(MARKER_ENV) };
+		let _ = fs::remove_file(marker);
+		host::Host::global().shutdown();
+	});
+}
+
+#[test]
+fn parameter_control_draws_into_its_own_viewport() {
+	common::with_host(|| {
+		if !scan_and_register() || !gl_bridge::gl_available() {
+			common::skip("parameter control needs a GL context");
+			return;
+		}
+		let inst = host::Host::global()
+			.create_instance(INTERACT_PLUGIN_ID, None)
+			.unwrap();
+		let control = inst.new_parameter_interact("shape").unwrap();
+		let (w, h) = (40, 20);
+		let params = render::VideoParams {
+			width: w,
+			height: h,
+			format: render::PIXEL_FORMAT_F32,
+			..Default::default()
+		};
+		let _gl = gl_bridge::acquire().unwrap();
+		let tex = gl_bridge::create_output_texture(w, h, &params).unwrap();
+		let fbo = gl_bridge::create_fbo(tex, w, h).unwrap();
+		gl_bridge::bind_fbo(fbo);
+		gl_bridge::set_viewport(w, h);
+		assert_eq!(control.draw((40., 20.), (1., 1.), 0., None), status::OK);
+		assert_eq!(control.parameter_size(), Some((40., 20.)));
+		assert_eq!(
+			control.draw((60., 30.), (2., 2.), f64::NAN, None),
+			status::ERR_VALUE
+		);
+		assert_eq!(control.parameter_size(), Some((40., 20.)));
+		assert!(
+			matches!(control.props.get("OfxInteractPropPixelScale",0),Some(quercus_ofx_plugin::property::Value::Double(v)) if v==1.)
+		);
+		let gain = inst.new_parameter_interact("gain").unwrap();
+		assert_eq!(
+			gain.draw((100., 100.), (2., 2.), 0., None),
+			status::ERR_VALUE
+		);
+		assert_eq!(gain.parameter_size(), Some((120., 60.)));
+		let img = gl_bridge::read_pixels_to_image(w, h, &params).unwrap();
+		gl_bridge::delete_fbo(fbo);
+		gl_bridge::delete_gl_texture(tex);
+		for (bytes, want) in img.data[..16].chunks_exact(4).zip([0.25, 0.5, 0.75, 1.]) {
+			assert_eq!(f32::from_ne_bytes(bytes.try_into().unwrap()), want);
+		}
+		drop(inst);
+		host::Host::global().shutdown();
+	});
+}
+
+#[test]
+fn custom_value_round_trips_and_undo_restores_binary_input() {
+	common::with_host(|| {
+		use quercus_node::{
+			input::Input,
+			node::NodeCore,
+			nodes::EmptyBehavior,
+			project::Project,
+			value::{NodeValue, ValueType},
+		};
+		use quercus_ofx_plugin::node;
+		if !scan_and_register() {
+			return;
+		}
+		let inst = host::Host::global()
+			.create_instance(INTERACT_PLUGIN_ID, None)
+			.unwrap();
+		let project = Project::new();
+		let mut core = NodeCore::new();
+		core.add_input(Input::new(
+			"shape",
+			ValueType::Binary,
+			NodeValue::Binary(b"square".to_vec()),
+		));
+		let id = project
+			.lock()
+			.unwrap()
+			.graph
+			.add_node(core, Box::new(EmptyBehavior));
+		let identity = node::register_node(project.clone(), id);
+		inst.value.bind_node(identity as usize);
+		let shape = || {
+			project
+				.lock()
+				.unwrap()
+				.graph
+				.get(id)
+				.unwrap()
+				.core
+				.standard_value("shape", -1)
+		};
+		quercus_undo::global::clear().unwrap();
+		let control = inst.new_parameter_interact("shape").unwrap();
+		let before = quercus_undo::global::count().unwrap();
+		assert_eq!(control.pen_down((1., 1.), 0.), status::OK);
+		assert_eq!(control.pen_up((1., 1.), 0.), status::OK);
+		assert!(matches!(shape(),NodeValue::Binary(ref b) if b==b"circle"));
+		assert_eq!(quercus_undo::global::count().unwrap(), before + 1);
+		quercus_undo::global::undo().unwrap();
+		assert!(matches!(shape(),NodeValue::Binary(ref b) if b==b"square"));
+		node::unregister_node(identity);
+		quercus_undo::global::clear().unwrap();
+		drop(inst);
+		host::Host::global().shutdown();
+	});
+}
