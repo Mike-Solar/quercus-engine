@@ -49,6 +49,7 @@ fn cuda_plugin_renders_deterministic_device_buffer() {
 			effect_input_id: Some("Source".into()),
 			inputs: Vec::new(),
 			values: Vec::new(),
+			metadata: Default::default(),
 			animations: Vec::new(),
 			renderer: None,
 			clear_destination: false,

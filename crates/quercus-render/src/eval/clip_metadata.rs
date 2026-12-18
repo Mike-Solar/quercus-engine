@@ -1,0 +1,220 @@
+// Quercus Video Editor - Non-Linear Video Editor
+// Copyright (C) 2026 Quercus Team
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! OFX clip time domains are independent of the frames currently in memory.
+
+use quercus_node::block::{AdjustmentBlockBehavior, ClipBlockBehavior, TransitionBlockBehavior};
+use quercus_node::footage::FootageBehavior;
+use quercus_node::graph::Graph;
+use quercus_node::id::NodeId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+/// Original media parameters before conversion to a working texture.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceMetadata {
+	/// Frames per second.
+	pub frame_rate: f64,
+	/// Full source duration in seconds.
+	pub duration_seconds: f64,
+	/// Original pixel format code.
+	pub pixel_format: i32,
+	/// Source channel count.
+	pub channels: i32,
+}
+
+/// A block's half-open interval (seconds) and the original media for each input.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipMetadata {
+	/// Frames per second.
+	pub frame_rate: f64,
+	/// Half-open interval in seconds, when available.
+	pub interval: Option<[f64; 2]>,
+	/// Original media by input name.
+	pub sources: BTreeMap<String, SourceMetadata>,
+}
+
+impl Default for ClipMetadata {
+	fn default() -> Self {
+		Self {
+			frame_rate: 24.0,
+			interval: None,
+			sources: BTreeMap::new(),
+		}
+	}
+}
+
+impl ClipMetadata {
+	pub(super) fn for_graph(
+		rate: f64,
+		interval: Option<[f64; 2]>,
+		context: Option<(&Graph, NodeId)>,
+	) -> Self {
+		let mut job = Self {
+			frame_rate: if rate.is_finite() && rate > 0.0 {
+				rate
+			} else {
+				24.0
+			},
+			interval,
+			..Self::default()
+		};
+		if let Some((graph, node)) = context {
+			for (source, input, _) in graph.input_connections(node) {
+				if let Some(media) = source_metadata(graph, source) {
+					job.sources.insert(input, media);
+				}
+			}
+		}
+		job
+	}
+
+	/// Capture source information while the montage builder still has a graph.
+	pub fn for_montage(
+		graph: &Graph,
+		effect: NodeId,
+		block: NodeId,
+		sequence: &quercus_node::sequence::SequenceBehavior,
+	) -> Self {
+		let rate = sequence
+			.video_params
+			.first()
+			.map(|p| p.frame_rate.to_f64())
+			.unwrap_or(24.0);
+		let interval = graph
+			.get(block)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+			.map(|clip| [clip.core.in_().to_f64(), clip.core.out().to_f64()])
+			.or_else(|| block_interval(graph, block, rate));
+		Self::for_graph(rate, interval, Some((graph, effect)))
+	}
+}
+
+// Follow a single unambiguous chain. A composite has its own working format.
+fn source_metadata(graph: &Graph, mut id: NodeId) -> Option<SourceMetadata> {
+	let mut visited = HashSet::new();
+	while visited.insert(id) {
+		let entry = graph.get(id)?;
+		if let Some(media) = entry
+			.behavior
+			.as_any()
+			.and_then(|a| a.downcast_ref::<FootageBehavior>())
+		{
+			let stream = media.streams.iter().find(|s| s.video.is_some())?;
+			let video = stream.video?;
+			if !video.frame_rate.to_f64().is_finite() || !stream.duration.to_f64().is_finite() {
+				return None;
+			}
+			return Some(SourceMetadata {
+				frame_rate: video.frame_rate.to_f64(),
+				duration_seconds: stream.duration.to_f64(),
+				pixel_format: video.pixel_format,
+				channels: video.channels,
+			});
+		}
+		let connections = graph.input_connections(id);
+		let [(upstream, _, _)] = connections.as_slice() else {
+			return None;
+		};
+		id = *upstream;
+	}
+	None
+}
+
+pub(super) fn block_interval(graph: &Graph, id: NodeId, rate: f64) -> Option<[f64; 2]> {
+	let block = graph.get(id)?.behavior.as_any()?;
+	if let Some(clip) = block.downcast_ref::<ClipBlockBehavior>() {
+		let start = clip.core.media_in.to_f64();
+		let span = clip.core.length().to_f64();
+		let offset = if clip.core.reversed { span } else { 0.0 };
+		let first = start + offset;
+		// Sample the last timeline frame before applying speed and reversal.
+		let last_tick = ((span * rate - 1e-9).ceil() - 1.).max(0.) / rate;
+		let last =
+			first + last_tick * clip.core.speed * if clip.core.reversed { -1.0 } else { 1.0 };
+		return Some([first.min(last), first.max(last) + 1. / rate]);
+	}
+	let core = if let Some(t) = block.downcast_ref::<TransitionBlockBehavior>() {
+		&t.core
+	} else {
+		&block.downcast_ref::<AdjustmentBlockBehavior>()?.core
+	};
+	Some([core.in_().to_f64(), core.out().to_f64()])
+}
+
+#[test]
+fn graph_preserves_original_stream_and_sequence_rates() {
+	use quercus_core::Rational;
+	use quercus_node::{block, footage::StreamInfo, value::VideoParams};
+	let project = quercus_node::project::Project::new();
+	let graph = &mut project.lock().unwrap().graph;
+	let (core, mut behavior) = FootageBehavior::create();
+	behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<FootageBehavior>()
+		.unwrap()
+		.streams
+		.push(StreamInfo {
+			index: 0,
+			is_video: true,
+			audio: None,
+			duration: Rational::new(5, 1),
+			video: Some(VideoParams {
+				frame_rate: Rational::new(25, 1),
+				pixel_format: 0,
+				channels: 3,
+				..Default::default()
+			}),
+		});
+	let source = graph.add_node(core, behavior);
+	let (core, behavior) = block::clip_create();
+	let clip = graph.add_node(core, behavior);
+	graph
+		.connect(source, clip, block::clip_input::TEXTURE_INPUT, -1)
+		.unwrap();
+	let metadata = ClipMetadata::for_graph(30., Some([1., 3.]), Some((graph, clip)));
+	let stream = &metadata.sources[block::clip_input::TEXTURE_INPUT];
+	assert_eq!(
+		(
+			metadata.frame_rate,
+			stream.frame_rate,
+			stream.duration_seconds
+		),
+		(30., 25., 5.)
+	);
+}
+
+#[test]
+fn reversed_interval_includes_first_sample() {
+	let project = quercus_node::project::Project::new();
+	let graph = &mut project.lock().unwrap().graph;
+	let (core, mut behavior) = quercus_node::block::clip_create();
+	let clip = behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<ClipBlockBehavior>()
+		.unwrap();
+	clip.core
+		.set_length_and_media_out(quercus_core::Rational::new(1, 1));
+	clip.core.reversed = true;
+	let node = graph.add_node(core, behavior);
+	let [start, end] = block_interval(graph, node, 30.).unwrap();
+	assert!((start * 30. - 1.).abs() < 1e-8);
+	assert!((end * 30. - 31.).abs() < 1e-8);
+}

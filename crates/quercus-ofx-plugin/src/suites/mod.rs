@@ -29,6 +29,37 @@
 //! Reference: HS: ofxhImageEffect.cpp:2776 (the fetchSuite dispatch table and
 //! version negotiation).
 
+// Engine jobs and animation keys use seconds. OFX actions and suite calls
+// use frames. Restore the outer clock after nested actions, including errors.
+thread_local! {
+	static FRAME_RATE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+pub(crate) struct FrameClock(f64);
+
+impl FrameClock {
+	pub(crate) fn enter(rate: f64) -> crate::error::Result<Self> {
+		if !rate.is_finite() || rate <= 0.0 {
+			return Err(crate::error::Error::Invalid);
+		}
+		Ok(Self(FRAME_RATE.replace(rate)))
+	}
+}
+
+impl Drop for FrameClock {
+	fn drop(&mut self) {
+		FRAME_RATE.set(self.0);
+	}
+}
+
+pub(crate) fn frame_time(seconds: f64) -> f64 {
+	seconds * FRAME_RATE.get()
+}
+
+pub(crate) fn seconds(frame: f64) -> f64 {
+	frame / FRAME_RATE.get()
+}
+
 use crate::image;
 use crate::instance;
 use crate::render;

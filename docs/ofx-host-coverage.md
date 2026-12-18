@@ -20,9 +20,9 @@ Legend:
 
 ## 1. Headline findings
 
-1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`), the `GetFramesNeeded` action is never sent, and `ClipInstance::frame_range` returns an error (`src/clip.rs:475-483`). Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
+1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`) and the `GetFramesNeeded` action is never sent. Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
 2. **Project metadata is hard-coded.** Every instance reports a 1920×1080 project at 24 fps with a 1-second duration (`src/host.rs:1758-1772`). Nothing updates these values from the actual project. Plug-ins that derive time or geometry from the instance see the wrong project.
-3. **The clip instance property set is incomplete.** Seven properties that `ofxs` validates and reads on every clip are never written by the host (frame rate, frame range, unmapped values, continuous samples). `ofxs` getters such as `Clip::getFrameRate()` and `Clip::getFrameRange()` read without defaults, so they throw for these clips.
+3. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
 4. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
 5. **Custom parameter interacts are advertised but never created.** `kOfxParamHostPropSupportsCustomInteract = 1` (`src/host.rs:1682`), yet only overlay interacts are instantiated; `kOfxParamPropInteractV1` is only pre-set to null (`src/param.rs:536`) and never consumed.
 6. **Several lifecycle actions are never sent**: `kOfxActionUnload`, `kOfxActionPurgeCaches`, `kOfxActionSyncPrivateData`, `kOfxActionBeginInstanceChanged`, `kOfxActionEndInstanceChanged`, `kOfxActionBeginInstanceEdit`, `kOfxActionEndInstanceEdit`.
@@ -31,7 +31,7 @@ Legend:
 
 | Host property | Declared | Actual behaviour | Risk |
 | --- | --- | --- | --- |
-| `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded`; clip frame range unavailable | **High** — wrong frames for temporal effects |
+| `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded` | **High** — wrong frames for temporal effects |
 | `kOfxImageEffectPropSupportsMultiResolution` | `1` (`src/host.rs:1688`) | Render scale is pinned to 1 in the production driver (`src/render_driver.rs:433/469/491/512`); input fetch ignores scale (`src/clip.rs:260`) | Medium — proxy/multi-res rendering not available |
 | `kOfxImageEffectPropSupportsTiles` | `1` (`src/host.rs:1689`) | `clipGetImage` with a region returns `kOfxStatFailed` for input clips (`src/clip.rs:261-265`); render window is always the full frame (`src/render_driver.rs:402-407`) | Medium — tiled fetches fail |
 | `kOfxImageEffectPropSupportsMultipleClipPARs` | `1` (`src/host.rs:1690`) | CPU images hard-code `OfxImagePropPixelAspectRatio = 1.0` (`src/image.rs:317`) even when the clip negotiated another PAR | Medium — wrong geometry for anamorphic clips |
@@ -149,17 +149,17 @@ The clip instance property set is built by cloning the descriptor (`src/clip.rs:
 | `kOfxImageEffectPropSupportedComponents` | Yes | — |
 | `kOfxImageClipPropFieldExtraction` | Yes | — |
 | `kOfxImageEffectPropPixelDepth` / `Components` | Yes (after prefs) | — |
-| `kOfxImageClipPropUnmappedPixelDepth` / `UnmappedComponents` | **No** | `Clip::getUnmappedPixelDepth()` throws |
+| `kOfxImageClipPropUnmappedPixelDepth` / `UnmappedComponents` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropPreMultiplication` | Yes (after prefs) | — |
 | `kOfxImageClipPropFieldOrder` | Yes | — |
 | `kOfxImageEffectPropTemporalClipAccess` / `Optional` / `IsMask` / `SupportsTiles` / `Connected` | Yes | — |
-| `kOfxImageClipPropContinuousSamples` | **No** | `Clip::hasContinuousSamples()` throws |
+| `kOfxImageClipPropContinuousSamples` | Yes | Available before render and refreshed for each job |
 | `kOfxImagePropPixelAspectRatio` | Yes (after prefs) | CPU images still report 1.0 |
-| `kOfxImageEffectPropFrameRate` | **No** | `Clip::getFrameRate()` throws |
-| `kOfxImageEffectPropFrameRange` | **No** | `Clip::getFrameRange()` throws; `ClipInstance::frame_range()` returns an error (`src/clip.rs:475-483`) |
-| `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | **No** | Corresponding getters throw |
+| `kOfxImageEffectPropFrameRate` | Yes | Available before render and refreshed for each job |
+| `kOfxImageEffectPropFrameRange` | Yes | Available before render and refreshed for each job |
+| `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | Yes | Available before render and refreshed for each job |
 
-The missing entries only produce log lines during `ofxs` validation, but the corresponding getters (`getFrameRate`, `getFrameRange`, `getUnmappedFrameRate`, `getUnmappedFrameRange`, `getUnmappedPixelDepth`, `getUnmappedComponents`, `hasContinuousSamples`) read them without defaults, so a plug-in that calls one of them throws and typically reports a missing host feature.
+Graph jobs carry the block interval in seconds and source metadata from unambiguous upstream media. The host converts half-open intervals to inclusive frame ranges. Unconnected clips expose safe defaults from creation. When neither an interval nor a media duration is known, the range covers the current sample only. Montage jobs carry the sequence time base. Render actions and time-based suite calls translate between engine seconds and OFX frames. Legacy jobs default to 24 fps.
 
 ### 5.2 Time and space
 
@@ -254,7 +254,7 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 1. Either implement random temporal access (`time`-keyed clip fetches, `GetFramesNeeded`, clip frame rate/range) or set `kOfxImageEffectPropTemporalClipAccess = 0` so temporal plug-ins decline to load instead of producing wrong frames.
 2. Populate instance metadata from the real project/composition before rendering (size, offset, extent, PAR, frame rate, duration), or explicitly document the supported fixed format and reject others.
-3. Write the missing clip instance properties (`FrameRate`, `FrameRange`, `UnmappedFrameRate`, `UnmappedFrameRange`, `UnmappedPixelDepth`, `UnmappedComponents`, `ContinuousSamples`) and derive them from the render job.
+3. Clip instance metadata is implemented (see §5).
 4. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
 
 **P1 — missing capability that is currently advertised or commonly used**

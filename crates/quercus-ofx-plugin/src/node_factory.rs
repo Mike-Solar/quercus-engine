@@ -1096,6 +1096,7 @@ fn execute_plugin_job(
 		time,
 		effect_input_id,
 		inputs,
+		metadata,
 		values,
 		animations,
 	} = req.spec
@@ -1191,6 +1192,7 @@ fn execute_plugin_job(
 		src: Some(req.src.clone()),
 		effect_input_id: effect_input_id.clone(),
 		inputs: inputs.clone(),
+		metadata: metadata.clone(),
 		values: pod_values,
 		animations: animations.clone(),
 		// GL render path: OpenGL-only plugins (CImg suite) return
@@ -1221,6 +1223,9 @@ fn execute_plugin_job(
 			_ => {}
 		}
 	}
+	let _clock =
+		crate::suites::FrameClock::enter(job.metadata.frame_rate).map_err(|_| Error::Invalid)?;
+	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

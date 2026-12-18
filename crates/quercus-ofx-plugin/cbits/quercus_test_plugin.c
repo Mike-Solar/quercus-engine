@@ -352,7 +352,6 @@ static OfxStatus actionGetClipPreferences(OfxPropertySetHandle outArgs)
     setClipPref(outArgs, "OfxImageClipPropDepth", "Source", kOfxBitDepthFloat);
     setClipPref(outArgs, "OfxImageClipPropComponents", "Output", kOfxImageComponentRGBA);
     setClipPref(outArgs, "OfxImageClipPropDepth", "Output", kOfxBitDepthFloat);
-    g_propSuite->propSetDouble(outArgs, kOfxImageEffectPropFrameRate, 0, 24.0);
     g_propSuite->propSetString(outArgs, kOfxImageClipPropFieldOrder, 0, kOfxImageFieldNone);
     return kOfxStatOK;
 }
@@ -387,8 +386,33 @@ static OfxStatus actionGetRoI(OfxImageEffectHandle inst, OfxPropertySetHandle in
     return kOfxStatOK;
 }
 
+/* Exercise the same seven required properties as ofxs during both effect
+ * rendering and overlay events, including before the first render. */
+static OfxStatus checkClipMetadata(OfxImageEffectHandle inst, const char *name)
+{
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle props = NULL;
+    double rate, rawRate, range[2], rawRange[2];
+    char *depth = NULL, *components = NULL;
+    int continuous;
+    if (g_imageEffectSuite->clipGetHandle(inst, name, &clip, &props) != kOfxStatOK ||
+        propGetDouble(props, kOfxImageEffectPropFrameRate, 0, &rate) != kOfxStatOK ||
+        propGetDouble(props, kOfxImageEffectPropUnmappedFrameRate, 0, &rawRate) != kOfxStatOK ||
+        g_propSuite->propGetDoubleN(props, kOfxImageEffectPropFrameRange, 2, range) != kOfxStatOK ||
+        g_propSuite->propGetDoubleN(props, kOfxImageEffectPropUnmappedFrameRange, 2, rawRange) != kOfxStatOK ||
+        g_propSuite->propGetString(props, kOfxImageClipPropUnmappedPixelDepth, 0, &depth) != kOfxStatOK ||
+        g_propSuite->propGetString(props, kOfxImageClipPropUnmappedComponents, 0, &components) != kOfxStatOK ||
+        g_propSuite->propGetInt(props, kOfxImageClipPropContinuousSamples, 0, &continuous) != kOfxStatOK)
+        return kOfxStatErrMissingHostFeature;
+    return rate > 0 && rawRate > 0 && range[0] <= range[1] && rawRange[0] <= rawRange[1] &&
+           depth && components && (continuous == 0 || continuous == 1) ? kOfxStatOK : kOfxStatFailed;
+}
+
 static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs)
 {
+    if (checkClipMetadata(inst, "Source") != kOfxStatOK ||
+        checkClipMetadata(inst, "Output") != kOfxStatOK)
+        return kOfxStatErrMissingHostFeature;
     const char *render_status = marker_env("QUERCUS_TEST_PLUGIN_RENDER_STATUS");
     if (render_status)
         return (OfxStatus)atoi(render_status);
@@ -1180,6 +1204,11 @@ static OfxStatus mainEntryInteract(const char *action, const void *handle,
         return actionInteractDraw(inArgs);
     }
     if (strcmp(action, kOfxInteractActionPenMotion) == 0) {
+        void *effect = NULL;
+        if (propGetPointer(inArgs, kOfxPropEffectInstance, 0, &effect) != kOfxStatOK ||
+            checkClipMetadata((OfxImageEffectHandle)effect, "Source") != kOfxStatOK ||
+            checkClipMetadata((OfxImageEffectHandle)effect, "Output") != kOfxStatOK)
+            return kOfxStatErrMissingHostFeature;
         record_pen("pen_motion", inArgs);
         return kOfxStatOK;
     }

@@ -87,6 +87,8 @@ pub struct RenderJob {
 	pub effect_input_id: Option<String>,
 	/// Texture table for the remaining input clips (clip name → texture).
 	pub inputs: Vec<(String, Texture)>,
+	/// Composition interval and original clip parameters.
+	pub metadata: quercus_render::eval::ClipMetadata,
 	/// Parameter overrides (parameter name → quercusnode_value POD; corresponds to NodeValueRow).
 	pub values: Vec<(String, crate::node::Value)>,
 	/// Non-empty keyframe tracks for animatable parameters (render-time snapshot).
@@ -109,6 +111,7 @@ impl Default for RenderJob {
 			src: None,
 			effect_input_id: None,
 			inputs: Vec::new(),
+			metadata: Default::default(),
 			values: Vec::new(),
 			animations: Vec::new(),
 			renderer: None,
@@ -348,7 +351,25 @@ pub fn render_frame(
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+	let _clock = crate::suites::FrameClock::enter(job.metadata.frame_rate)?;
+	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
+}
+
+pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
+	// Refresh disconnected clips too: instances can be reused across jobs.
+	for clip in &inst.clips {
+		let input = pick_input(&clip.name, job).filter(usable);
+		let texture = if clip.name == "Output" {
+			Some(&job.dst)
+		} else {
+			input.as_ref()
+		};
+		clip.apply_metadata(&job.metadata, texture, job.time);
+		if clip.name != "Output" {
+			clip.set_input_texture(input, job.time);
+		}
+	}
 }
 
 pub(crate) fn render_frame_locked(
@@ -437,18 +458,6 @@ pub(crate) fn render_frame_locked(
 		x2: w * par,
 		y2: h,
 	};
-
-	// 3. Input texture collection (pluginrenderer.cpp:1518-1552).
-	for clip in &inst.clips {
-		if clip.name == "Output" {
-			continue;
-		}
-		if let Some(tex) = pick_input(&clip.name, job) {
-			if usable(&tex) {
-				clip.set_input_texture(Some(tex), job.time);
-			}
-		}
-	}
 
 	// Install render-time keyframe snapshots before any plugin actions
 	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.

@@ -150,7 +150,7 @@ unsafe extern "C" fn timeline_get_time(handle: *mut c_void, time: *mut c_double)
 			}
 			// Render context → active viewer → 0 (headless default).
 			*time = render_ctx()
-				.map(|c| c.time)
+				.map(|c| crate::suites::frame_time(c.time))
 				.or_else(|| active_viewer().map(|v| v.time))
 				.unwrap_or(0.0);
 			status::OK
@@ -218,7 +218,12 @@ unsafe extern "C" fn timeline_get_time_bounds(
 			}
 			// Render context → active viewer → (0,0) (headless default).
 			let r = render_ctx()
-				.map(|c| (c.range.min, c.range.max))
+				.map(|c| {
+					(
+						crate::suites::frame_time(c.range.min),
+						crate::suites::frame_time(c.range.max),
+					)
+				})
 				.or_else(|| active_viewer().map(|v| (v.range_min, v.range_max)))
 				.unwrap_or((0.0, 0.0));
 			*min = r.0;
