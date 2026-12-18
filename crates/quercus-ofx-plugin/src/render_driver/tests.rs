@@ -203,6 +203,12 @@ unsafe extern "C" fn test_entry(
 		}
 	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
+		if let Some(par) = inst_props.get("test.source_par", 0) {
+			out_args.set_one(
+				&crate::host::clip_pref_prop(crate::host::CLIP_PREF_PAR, "Source"),
+				par,
+			);
+		}
 		if let Some(rate) = inst_props.get("test.rate", 0) {
 			out_args.set_one(crate::host::PROP_FRAME_RATE, rate);
 			out_args.set_one(crate::host::PROP_CONTINUOUS_SAMPLES, Value::Int(1));
@@ -234,6 +240,68 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		if inst_props.get("test.source_par", 0).is_some() {
+			// Request the right half in canonical coordinates, crossing the RoD.
+			let region = OfxRectD {
+				x1: 4.,
+				y1: -1.,
+				x2: 12.,
+				y2: 8.,
+			};
+			let suite = crate::suites::image_effect::suite_v1();
+			let mut clip = std::ptr::null_mut();
+			let mut image = std::ptr::null_mut();
+			// SAFETY: live fixture instance, stack arguments and a balanced image handle.
+			unsafe {
+				if (suite.clip_get_handle)(
+					handle.cast_mut(),
+					c"Source".as_ptr(),
+					&mut clip,
+					std::ptr::null_mut(),
+				) != 0
+					|| (suite.clip_get_image)(
+						clip,
+						0.,
+						std::ptr::from_ref(&region).cast(),
+						&mut image,
+					) != 0
+				{
+					return crate::suites::status::FAILED;
+				}
+				let props = &*(crate::suites::tag::strip(image) as *const PropertySet);
+				for name in [
+					crate::image::K_IMAGE_PROP_BOUNDS,
+					crate::image::K_IMAGE_PROP_ROD,
+					crate::image::K_IMAGE_PROP_ROW_BYTES,
+					"OfxImagePropPixelAspectRatio",
+					crate::host::PROP_RENDER_SCALE,
+				] {
+					for index in 0..4 {
+						if let Some(v) = props.get(name, index) {
+							inst_props.set_one(&format!("test.{name}.{index}"), v);
+						}
+					}
+				}
+				if let Some(Value::Pointer(ptr)) = props.get(crate::image::K_IMAGE_PROP_DATA, 0) {
+					let value = std::ptr::read_unaligned(ptr.cast::<f32>());
+					inst_props.set_one("test.sample", Value::Double(value as f64));
+				}
+				(suite.clip_release_image)(image);
+			}
+			if let Some(output) = crate::suites::current_output() {
+				if let Some(par) = output.props().get("OfxImagePropPixelAspectRatio", 0) {
+					inst_props.set_one("test.output_par", par);
+				}
+			}
+			for key in [
+				crate::host::PROP_RENDER_WINDOW,
+				crate::host::PROP_RENDER_SCALE,
+			] {
+				if let Some(v) = in_args.get(key, 0) {
+					inst_props.set_one(&format!("action.{key}"), v);
+				}
+			}
+		}
 		if let Some(time) = in_args.get(crate::host::PROP_TIME, 0) {
 			inst_props.set_one("test.time", time);
 		}
@@ -1850,4 +1918,154 @@ fn interrupted_ordered_frame_requires_new_sequence() {
 		render_frame(&inst, &j).unwrap();
 		end_sequence(&inst, range, None).unwrap();
 	}
+}
+
+#[test]
+fn proxy_tile_preserves_exterior_and_maps_canonical_inputs() {
+	for name in [
+		"OfxImageEffectPropSupportsTiles",
+		"OfxImageEffectPropSupportsMultiResolution",
+		"OfxImageEffectPropSupportsMultipleClipPARs",
+	] {
+		assert!(matches!(
+			crate::host::Host::global().props.get(name, 0),
+			Some(Value::Int(1))
+		));
+	}
+	let inst = make_instance(
+		vec![("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1))],
+		vec![("test.source_par", Value::Double(2.))],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut frame = f32_frame(4, 4, 0.);
+	for (i, p) in frame.data.chunks_exact_mut(16).enumerate() {
+		p[..4].copy_from_slice(&(i as f32).to_le_bytes());
+	}
+	let mut j = job(f32_texture(2, 2, 0.75), Some(Texture::wrap_frame(frame)));
+	j.project.pixel_aspect_ratio = 1.5;
+	let window = OfxRectD {
+		x1: 1.,
+		y1: 0.,
+		x2: 2.,
+		y2: 2.,
+	};
+	let scale = RenderScale { x: 0.5, y: 0.5 };
+	let (out, _) = render_frame_region(&inst, &j, scale, Some(window)).unwrap();
+	let frame = render::texture_get_frame(&out).unwrap();
+	let red: Vec<_> = frame
+		.data
+		.chunks_exact(16)
+		.map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()))
+		.collect();
+	assert_eq!(red, vec![0.75, 0., 0.75, 0.]);
+	for (key, expected) in [
+		("test.sample", 7.),
+		("test.OfxImagePropPixelAspectRatio.0", 2.),
+		("test.output_par", 1.5),
+		("test.OfxImageEffectPropRenderScale.0", 0.5),
+		("action.OfxImageEffectPropRenderScale", 0.5),
+	] {
+		assert!(
+			matches!(inst.props.get(key,0),Some(Value::Double(v)) if v==expected),
+			"{key}"
+		);
+	}
+	for (key, expected) in [
+		("test.OfxImagePropBounds.0", 1),
+		("test.OfxImagePropBounds.1", 0),
+		("test.OfxImagePropBounds.2", 2),
+		("test.OfxImagePropBounds.3", 2),
+		("test.OfxImagePropRegionOfDefinition.0", 0),
+		("test.OfxImagePropRowBytes.0", 16),
+		("action.OfxImageEffectPropRenderWindow", 1),
+	] {
+		assert!(
+			matches!(inst.props.get(key,0),Some(Value::Int(v)) if v==expected),
+			"{key}"
+		);
+	}
+	assert!(render_frame_region(&inst, &j, scale, Some(OfxRectD { x2: 3., ..window })).is_err());
+	assert!(render_frame_region(
+		&inst,
+		&j,
+		RenderScale {
+			x: f64::NAN,
+			..scale
+		},
+		None
+	)
+	.is_err());
+}
+
+#[test]
+fn non_tiled_effect_receives_full_raster_for_tile_request() {
+	let inst = make_instance(
+		vec![("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1))],
+		vec![
+			("test.source_par", Value::Double(2.)),
+			(crate::host::PROP_SUPPORTS_TILES, Value::Int(0)),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let j = job(f32_texture(2, 2, 0.75), Some(f32_texture(4, 4, 0.25)));
+	let tile = OfxRectD {
+		x1: 1.,
+		x2: 2.,
+		y1: 0.,
+		y2: 2.,
+	};
+	let (out, _) =
+		render_frame_region(&inst, &j, RenderScale { x: 0.5, y: 0.5 }, Some(tile)).unwrap();
+	for key in [
+		"test.OfxImagePropBounds.0",
+		"action.OfxImageEffectPropRenderWindow",
+	] {
+		assert!(matches!(inst.props.get(key, 0), Some(Value::Int(0))));
+	}
+	assert_eq!(first_pixel(&out), [0.75; 4]);
+	assert!(render_frame_region(&inst, &j, RenderScale { x: 1e-310, y: 1. }, None).is_err());
+}
+
+#[test]
+fn square_input_keeps_its_own_aspect_in_anamorphic_project() {
+	let inst = make_instance(
+		vec![("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1))],
+		vec![],
+		&["Source", "Output"],
+		vec![],
+	);
+	let mut source = f32_frame(4, 2, 0.);
+	source.params.pixel_aspect_num = 1;
+	source.params.pixel_aspect_den = 1;
+	let mut j = job(f32_texture(4, 2, 0.), Some(Texture::wrap_frame(source)));
+	j.project.pixel_aspect_ratio = 1.5;
+	let single = make_instance(vec![], vec![], &["Source", "Output"], vec![]);
+	assert!(render_frame(&single, &j).is_err());
+	let (output, _) = render_frame(&inst, &j).unwrap();
+	let next = make_instance(
+		vec![("OfxImageEffectPropSupportsMultipleClipPARs", Value::Int(1))],
+		vec![],
+		&["Source", "Output"],
+		vec![],
+	);
+	let next_job = job(f32_texture(4, 2, 0.), Some(output));
+	render_frame(&next, &next_job).unwrap();
+	assert_eq!(next.clips[0].pixel_aspect(), 1.5);
+	assert_eq!(inst.clips[0].pixel_aspect(), 1.);
+	assert_eq!(inst.clips[1].pixel_aspect(), 1.5);
+	let region = OfxRectD {
+		x1: 2.,
+		x2: 4.,
+		y1: 0.,
+		y2: 2.,
+	};
+	// A render may release its input snapshot when the action ends.
+	inst.clips[0].set_input_texture(j.src.clone(), j.time);
+	let bounds = inst.clips[0]
+		.fetch_image(0., RenderScale { x: 1., y: 1. }, Some(region))
+		.unwrap()
+		.bounds();
+	assert_eq!((bounds.x1, bounds.x2), (2., 4.));
 }

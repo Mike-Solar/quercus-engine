@@ -76,6 +76,7 @@ pub struct ClipInstance {
 	pub name: String,
 	pub(crate) continuous_default: i32,
 	/// The current input texture (a quercusrender value; None for the output clip).
+	pub(crate) effect_tiles: std::sync::atomic::AtomicBool,
 	input_texture: std::sync::Mutex<Option<crate::render::Texture>>,
 	/// Linux zero-copy: the GL texture imported from the input's
 	/// `OPAQUE_FD` memory (same pixels, no CPU download/upload).
@@ -157,6 +158,7 @@ impl ClipInstance {
 			continuous_default,
 			props,
 			name,
+			effect_tiles: std::sync::atomic::AtomicBool::new(true),
 			input_texture: std::sync::Mutex::new(None),
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			input_gl_texture: std::sync::Mutex::new(None),
@@ -325,6 +327,21 @@ impl ClipInstance {
 			.unwrap_or_else(|e| e.into_inner()) = texture;
 	}
 
+	pub(crate) fn supports_tiles(&self) -> bool {
+		self.effect_tiles.load(std::sync::atomic::Ordering::Relaxed)
+			&& !matches!(
+				self.props.get(crate::host::PROP_SUPPORTS_TILES, 0),
+				Some(Value::Int(0))
+			)
+	}
+
+	pub(crate) fn pixel_aspect(&self) -> f64 {
+		match self.props.get("OfxImagePropPixelAspectRatio", 0) {
+			Some(Value::Double(par)) if par.is_finite() && par > 0. => par,
+			_ => 1.,
+		}
+	}
+
 	/// Fetch this clip's image at `time` (the host side of OFX clipGetImage).
 	/// CPU path: read back the quercusrender texture into a [`crate::image::Image`]
 	/// (pixel format per the negotiated result, F32 throughout the chain).
@@ -333,8 +350,7 @@ impl ClipInstance {
 	/// Input frames may be U8/U16/F16/F32: non-F32 input is normalized to F32
 	/// (matching oliveclip.cpp setInputTexture's format-conversion path); NaN/Inf
 	/// values encountered during the conversion are scrubbed to 0 (oliveclip.cpp
-	/// copy_pixels' scrub). `region` only supports None (the whole frame) —
-	/// sub-regions arrive with the renderer bridge.
+	/// copy_pixels' scrub). Canonical regions are clipped to the scaled raster.
 	pub fn fetch_image(
 		&self,
 		time: f64,
@@ -344,24 +360,29 @@ impl ClipInstance {
 		use crate::error::Error;
 		use crate::render::PIXEL_FORMAT_F32;
 
-		let _ = (time, scale);
-		if region.is_some() {
-			return Err(Error::Failed(
-				"fetch_image sub-region not supported in Phase 1".into(),
-			));
+		let _ = time;
+		if !(0. < scale.x && scale.x <= 2. && 0. < scale.y && scale.y <= 2.) {
+			return Err(Error::Invalid);
 		}
-		let texture = self
-			.input_texture
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.clone()
+		if region.is_some_and(|r| {
+			![r.x1, r.y1, r.x2, r.y2].iter().all(|v| v.is_finite()) || r.x1 >= r.x2 || r.y1 >= r.y2
+		}) {
+			return Err(Error::Failed("invalid canonical image region".into()));
+		}
+		// Borrow CPU pixels in place instead of cloning the full frame per tile.
+		let input = self.input_texture.lock().unwrap_or_else(|e| e.into_inner());
+		let texture = input
+			.as_ref()
+			.filter(|t| !t.is_dummy())
 			.ok_or(Error::NotFound)?;
-		// Placeholder texture (dummy): treated as no input.
-		if texture.is_dummy() {
-			return Err(Error::NotFound);
-		}
-		// Texture → CPU frame (GPU textures downloaded via the backend; frame released on drop).
-		let frame = crate::render::texture_get_frame(&texture)?;
+		let downloaded;
+		let frame = match texture {
+			crate::render::Texture::Cpu(frame) => frame,
+			_ => {
+				downloaded = crate::render::texture_get_frame(texture)?;
+				&downloaded
+			}
+		};
 		let params = frame.video_params();
 		let format = params.format;
 		if format != PIXEL_FORMAT_F32
@@ -373,84 +394,131 @@ impl ClipInstance {
 				"input frame format {format} not supported (only U8/U16/F16/F32)"
 			)));
 		}
-		let (w, h) = (params.width as f64, params.height as f64);
-		// Components per negotiation result (getClipPreferences already wrote clip.props).
+		let par = self.pixel_aspect();
+		if region.is_some_and(|r| {
+			r.x2 <= 0.
+				|| r.y2 <= 0.
+				|| r.x1 >= frame.width as f64 * par
+				|| r.y1 >= frame.height as f64
+		}) {
+			return Err(Error::NotFound);
+		}
+		let (width, height) = (frame.width, frame.height);
+		if width <= 0 || height <= 0 {
+			return Err(Error::Invalid);
+		}
+		let rod = OfxRectD {
+			x1: 0.,
+			y1: 0.,
+			x2: (width as f64 * scale.x).ceil(),
+			y2: (height as f64 * scale.y).ceil(),
+		};
+		// OFX requests are canonical. Enclose fractional edges in pixel space.
+		let bounds = region
+			.filter(|_| self.supports_tiles())
+			.map_or(rod, |r| OfxRectD {
+				x1: (r.x1 * scale.x / par).floor().max(0.),
+				y1: (r.y1 * scale.y).floor().max(0.),
+				x2: (r.x2 * scale.x / par).ceil().min(rod.x2),
+				y2: (r.y2 * scale.y).ceil().min(rod.y2),
+			});
+		if bounds.x1 >= bounds.x2 || bounds.y1 >= bounds.y2 {
+			return Err(Error::NotFound);
+		}
+		if rod.x2 > i32::MAX as f64 || rod.y2 > i32::MAX as f64 {
+			return Err(Error::Invalid);
+		}
+		let w = (bounds.x2 - bounds.x1) as usize;
+		let h = (bounds.y2 - bounds.y1) as usize;
 		let components =
 			components_from_props(&self.props).unwrap_or(crate::image::Components::Rgba);
-
-		let mut image = crate::image::Image::allocate(
-			crate::image::BitDepth::Float,
-			components,
-			OfxRectD {
-				x1: 0.0,
-				y1: 0.0,
-				x2: w,
-				y2: h,
-			},
-		);
-		let src = frame.data();
-		if src.is_null() {
-			return Err(Error::Failed("frame has no data".into()));
-		}
-		// Row-major + format conversion (frame row stride read via linesize — real
-		// quercusrender frames may have row padding; destination Image is always tightly packed F32).
-		// U8/U16/F16 inputs are normalized to [0,1] floats (matching oliveclip.cpp
-		// setInputTexture's swscale conversion path: the plugin always sees the negotiated
-		// depth); NaN/Inf in F32/conversion results is scrubbed to 0 (oliveclip.cpp
-		// copy_pixels' scrub — CImg has undefined behaviour for NaN).
 		let channels = components.channel_count();
-		let samples_per_row = (w as usize) * channels;
+		let source_channels = usize::try_from(frame.channels).map_err(|_| Error::Invalid)?;
+		if !(1..=4).contains(&source_channels) || w > i32::MAX as usize / (channels * 4) {
+			return Err(Error::Invalid);
+		}
 		let src_bpc = match format {
 			f if f == crate::render::PIXEL_FORMAT_U8 => 1,
 			f if f == quercus_core::PixelFormat::U16 as i32 => 2,
 			f if f == quercus_core::PixelFormat::F16 as i32 => 2,
 			_ => 4,
 		};
-		let tight_src = samples_per_row * src_bpc;
 		let row = frame.linesize_bytes();
-		let row = if row > 0 { row } else { tight_src };
-		let src_bytes = unsafe { std::slice::from_raw_parts(src, row * h as usize) };
+		let src_bytes = frame.data.as_slice();
+		if row
+			.checked_mul(height as usize)
+			.is_none_or(|len| len > src_bytes.len())
+			|| row < (width as usize).saturating_mul(source_channels * src_bpc)
+		{
+			return Err(Error::Invalid);
+		}
+		if w.checked_mul(h)
+			.and_then(|n| n.checked_mul(channels * 4))
+			.is_none_or(|n| n > isize::MAX as usize)
+		{
+			return Err(Error::Invalid);
+		}
+		let mut image =
+			crate::image::Image::allocate(crate::image::BitDepth::Float, components, bounds);
 		let dst = image.data.as_mut_slice();
 		let mut scrubbed = false;
-		for y in 0..h as usize {
-			let s = y * row;
-			for i in 0..samples_per_row {
-				let v = match format {
-					f if f == crate::render::PIXEL_FORMAT_U8 => src_bytes[s + i] as f32 / 255.0,
-					f if f == quercus_core::PixelFormat::U16 as i32 => {
-						let off = s + i * 2;
-						let bits = u16::from_le_bytes([src_bytes[off], src_bytes[off + 1]]);
-						bits as f32 / 65535.0
+		// Sample pixel centres on the full-frame grid so tiles share their phase.
+		for y in 0..h {
+			let sy = (((bounds.y1 + y as f64 + 0.5) / scale.y) as usize).min(height as usize - 1);
+			let s = sy * row;
+			for x in 0..w {
+				let sx =
+					(((bounds.x1 + x as f64 + 0.5) / scale.x) as usize).min(width as usize - 1);
+				for channel in 0..channels {
+					let d = ((y * w + x) * channels + channel) * 4;
+					let c = if channels == 1 && source_channels == 4 {
+						3
+					} else {
+						channel
+					};
+					if c >= source_channels {
+						let fill = if c == 3 { 1.0_f32 } else { 0. };
+						dst[d..d + 4].copy_from_slice(&fill.to_le_bytes());
+						continue;
 					}
-					f if f == quercus_core::PixelFormat::F16 as i32 => {
-						let off = s + i * 2;
-						let bits = u16::from_le_bytes([src_bytes[off], src_bytes[off + 1]]);
-						let v = f16_to_f32(bits);
-						if v.is_nan() || v.is_infinite() {
-							scrubbed = true;
-							0.0
-						} else {
-							v
+					let i = sx * source_channels + c;
+					let v = match format {
+						f if f == crate::render::PIXEL_FORMAT_U8 => src_bytes[s + i] as f32 / 255.0,
+						f if f == quercus_core::PixelFormat::U16 as i32 => {
+							let off = s + i * 2;
+							let bits = u16::from_le_bytes([src_bytes[off], src_bytes[off + 1]]);
+							bits as f32 / 65535.0
 						}
-					}
-					_ => {
-						let off = s + i * 4;
-						let v = f32::from_le_bytes([
-							src_bytes[off],
-							src_bytes[off + 1],
-							src_bytes[off + 2],
-							src_bytes[off + 3],
-						]);
-						if v.is_nan() || v.is_infinite() {
-							scrubbed = true;
-							0.0
-						} else {
-							v
+						f if f == quercus_core::PixelFormat::F16 as i32 => {
+							let off = s + i * 2;
+							let bits = u16::from_le_bytes([src_bytes[off], src_bytes[off + 1]]);
+							let v = f16_to_f32(bits);
+							if v.is_nan() || v.is_infinite() {
+								scrubbed = true;
+								0.0
+							} else {
+								v
+							}
 						}
-					}
-				};
-				let d = (y * samples_per_row + i) * 4;
-				dst[d..d + 4].copy_from_slice(&v.to_le_bytes());
+						_ => {
+							let off = s + i * 4;
+							let v = f32::from_le_bytes([
+								src_bytes[off],
+								src_bytes[off + 1],
+								src_bytes[off + 2],
+								src_bytes[off + 3],
+							]);
+							if v.is_nan() || v.is_infinite() {
+								scrubbed = true;
+								0.0
+							} else {
+								v
+							}
+						}
+					};
+
+					dst[d..d + 4].copy_from_slice(&v.to_le_bytes());
+				}
 			}
 		}
 		if scrubbed {
@@ -473,6 +541,7 @@ impl ClipInstance {
 		if negotiated != crate::image::BitDepth::Float {
 			image = image.convert_depth(negotiated);
 		}
+		image.set_geometry(par, scale, rod);
 		Ok(image)
 	}
 
