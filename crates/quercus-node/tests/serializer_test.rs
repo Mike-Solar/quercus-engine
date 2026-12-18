@@ -1648,6 +1648,124 @@ fn track_without_solo_element_defaults_solo_to_false() {
 	assert!(!loaded_track.solo);
 }
 
+#[test]
+fn track_audio_effects_roundtrip_and_legacy_defaults() {
+	use quercus_node::block::{
+		ClipAudioEffect, AUDIO_EFFECT_EQ_TYPE_ID, AUDIO_EFFECT_LIMITER_TYPE_ID,
+		AUDIO_EQ_LOW_GAIN_INPUT, AUDIO_LIMITER_CEILING_INPUT,
+	};
+	use quercus_node::node::NodeCore;
+	use quercus_node::project::Project;
+	use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
+	use quercus_node::value::NodeValue;
+
+	let build_project = |effects: Vec<ClipAudioEffect>| {
+		let project = Project::new();
+		{
+			let mut p = project.lock().unwrap();
+			p.initialize().unwrap();
+			let (seq_core, seq_behavior) = quercus_node::sequence::SequenceBehavior::create();
+			let seq_id = p.graph.add_node(seq_core, seq_behavior);
+			let mut list_behavior = TrackListBehavior::new(TrackType::Audio);
+			list_behavior.sequence = Some(seq_id);
+			let list_id = p.graph.add_node(NodeCore::new(), Box::new(list_behavior));
+			let mut track_behavior = TrackBehavior::new(TrackType::Audio);
+			track_behavior.track_list = Some(list_id);
+			track_behavior.audio_effects = effects;
+			let track_id = p.graph.add_node(NodeCore::new(), Box::new(track_behavior));
+			p.graph
+				.get_mut(seq_id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<quercus_node::sequence::SequenceBehavior>()
+				.unwrap()
+				.track_lists = vec![list_id];
+			p.graph
+				.get_mut(list_id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackListBehavior>()
+				.unwrap()
+				.tracks = vec![track_id];
+		}
+		project
+	};
+
+	// 1. Empty audio_effects omits <audio_effects> from XML and loads back empty.
+	let empty_project = build_project(Vec::new());
+	let empty_xml = {
+		let p = empty_project.lock().unwrap();
+		quercus_node::serializer::save(&p).unwrap()
+	};
+	assert!(
+		!empty_xml.contains("<audio_effects>"),
+		"empty track audio_effects should omit <audio_effects> element"
+	);
+	let loaded_legacy = quercus_node::serializer::load(&empty_xml).unwrap();
+	let loaded_legacy_track = {
+		let l = loaded_legacy.lock().unwrap();
+		l.graph
+			.node_ids()
+			.into_iter()
+			.find_map(|id| {
+				l.graph
+					.get(id)?
+					.behavior
+					.as_any()?
+					.downcast_ref::<TrackBehavior>()
+					.cloned()
+			})
+			.expect("loaded legacy track")
+	};
+	assert!(loaded_legacy_track.audio_effects.is_empty());
+
+	// 2. Populated audio_effects round-trip (multiple effects, enabled=false,
+	//    float/int/bool/text params, unknown type_id preserved).
+	let mut eq = ClipAudioEffect::new(AUDIO_EFFECT_EQ_TYPE_ID);
+	eq.set_param(AUDIO_EQ_LOW_GAIN_INPUT, NodeValue::Float(3.5));
+	eq.set_param("mode", NodeValue::Int(2));
+	eq.set_param("linear_phase", NodeValue::Boolean(true));
+	eq.set_param("preset", NodeValue::Text("warm-vocal".to_string()));
+
+	let mut limiter = ClipAudioEffect::new(AUDIO_EFFECT_LIMITER_TYPE_ID);
+	limiter.enabled = false;
+	limiter.set_param(AUDIO_LIMITER_CEILING_INPUT, NodeValue::Float(-0.5));
+
+	let mut unknown = ClipAudioEffect::new("com.example.custom.reverb");
+	unknown.set_param("room_size", NodeValue::Float(0.8));
+
+	let expected = vec![eq, limiter, unknown];
+	let populated = build_project(expected.clone());
+	let xml = {
+		let p = populated.lock().unwrap();
+		quercus_node::serializer::save(&p).unwrap()
+	};
+	assert!(xml.contains("<audio_effects>"));
+	assert!(xml.contains("type_id=\"com.example.custom.reverb\""));
+
+	let loaded = quercus_node::serializer::load(&xml).unwrap();
+	let loaded_track = {
+		let l = loaded.lock().unwrap();
+		l.graph
+			.node_ids()
+			.into_iter()
+			.find_map(|id| {
+				l.graph
+					.get(id)?
+					.behavior
+					.as_any()?
+					.downcast_ref::<TrackBehavior>()
+					.cloned()
+			})
+			.expect("loaded track")
+	};
+	assert_eq!(loaded_track.audio_effects, expected);
+}
+
 #[cfg(feature = "test-stubs")]
 #[test]
 fn extrapolation_behavior_roundtrip() {

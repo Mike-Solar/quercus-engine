@@ -68,9 +68,10 @@ fn worker_bin() -> Option<path::PathBuf> {
 		return path.is_file().then_some(path);
 	}
 	let target = path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-	["debug/quercus-worker", "release/quercus-worker"]
+	let name = format!("quercus-worker{}", env::consts::EXE_SUFFIX);
+	["debug", "release"]
 		.into_iter()
-		.map(|relative| target.join(relative))
+		.map(|profile| target.join(profile).join(&name))
 		.find(|path| path.is_file())
 }
 
@@ -1284,4 +1285,152 @@ fn set_graph_snapshot_after_start_reroutes_tickets() {
 	dispatcher.shutdown();
 	let _ = fs::remove_file(&clip);
 	let _ = fs::remove_file(&snapshot);
+}
+
+/// Out-of-process worker audio rendering with `track_buses` matches inline
+/// rendering bit-for-bit (within f32 tolerance).
+#[test]
+fn audio_tickets_with_track_buses_match_inline_rendering() {
+	use quercus_codec::encoder::create_from_params;
+	use quercus_codec::encodingparams::EncodingParams as CodecParams;
+	use quercus_node::block::{AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT};
+	use quercus_render::eval;
+	use quercus_render::ticket::{AudioTrackBus, MontageAudioEffect, MontageClip};
+
+	if skip_without_worker() {
+		return;
+	}
+	let _guard = lock_test();
+
+	let wav_path =
+		env::temp_dir().join(format!("quercus-procpool-track-bus-{}.wav", process::id()));
+	let _ = fs::remove_file(&wav_path);
+	let path_str = wav_path.to_string_lossy().into_owned();
+	let mut filename = [0u8; 1024];
+	let bytes = path_str.as_bytes();
+	filename[..bytes.len()].copy_from_slice(bytes);
+	let enc_params = CodecParams {
+		filename,
+		format: quercus_codec::exportformat::Format::WAV as i32,
+		audio_enabled: 1,
+		audio_codec: quercus_codec::exportcodec::Codec::PCM as i32,
+		audio_sample_rate: 48_000,
+		audio_channel_layout: 0x3,
+		audio_sample_format: quercus_core::SampleFormat::F32,
+		..Default::default()
+	};
+	let enc = create_from_params(&enc_params).expect("wav encoder");
+	enc.open().expect("open wav");
+	let frames = 2400usize;
+	let mut pcm = Vec::with_capacity(frames * 2);
+	for i in 0..frames {
+		let v = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+		pcm.push(v);
+		pcm.push(v);
+	}
+	enc.write_audio(&pcm, frames as i32).expect("write wav");
+	let _ = enc.flush();
+	let _ = enc.close();
+
+	let audio_params = AudioTicketParams {
+		viewer: 1,
+		range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 20)),
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		montage: vec![MontageClip {
+			filename: path_str,
+			stream_index: 0,
+			in_time: Rational::new(0, 1),
+			out_time: Rational::new(1, 20),
+			media_in: Rational::new(0, 1),
+			gain: 1.0,
+			pan: 0.0,
+			fade_in: Rational::new(0, 1),
+			fade_out: Rational::new(0, 1),
+			effects: Vec::new(),
+			audio_effects: Vec::new(),
+		}],
+		track_buses: vec![AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![MontageAudioEffect {
+				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![(
+					AUDIO_VOLUME_INPUT.to_string(),
+					quercus_node::value::NodeValue::Float(0.25),
+				)],
+			}],
+		}],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let inline = match eval::render_audio_samples(&audio_params).expect("inline render") {
+		TicketPayload::Audio(s) => s.samples,
+		_ => panic!("expected Audio payload"),
+	};
+
+	let dispatcher = ProcessDispatcher::new(config(1, 4)).expect("dispatcher config");
+	dispatcher.start().expect("worker starts");
+	let results = Arc::new(Mutex::new(Vec::new()));
+	let results_cb = results.clone();
+	let job = Job {
+		node_identity: 1,
+		time: Rational::new(0, 1),
+		params: Arc::new(VideoTicketParams {
+			viewer: 1,
+			project: String::new(),
+			time: Rational::new(0, 1),
+			force_size: None,
+			force_format: None,
+			cache: None,
+			cache_dir: None,
+			cache_id: None,
+			cache_timebase: None,
+			footage: None,
+			montage: Vec::new(),
+			adjustments: Vec::new(),
+		}),
+		audio: Some(Arc::new(audio_params)),
+		produce: Arc::new(|_, _| {
+			Err(error::Error::Failed(
+				"process backend does not use the in-process producer".into(),
+			))
+		}),
+		done: Box::new(move |result| {
+			results_cb
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(result);
+		}),
+		schedule: JobSchedule::seek(),
+		cancelled: None,
+	};
+	assert!(
+		dispatcher.post(job),
+		"worker must accept track_buses ticket"
+	);
+	pump_until(&dispatcher, &results, 1);
+
+	let result = results
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.pop()
+		.unwrap()
+		.expect("worker audio ticket succeeded");
+	let TicketPayload::ShmAudio(shm) = result else {
+		panic!("expected ShmAudio payload");
+	};
+	let worker_samples = shm.samples().to_vec();
+	dispatcher.release_audio_frame(&shm);
+	dispatcher.shutdown();
+	let _ = fs::remove_file(&wav_path);
+
+	assert_eq!(worker_samples.len(), inline.len());
+	for (w, i) in worker_samples.iter().zip(inline.iter()) {
+		assert!(
+			(w - i).abs() < 1e-6,
+			"out-of-process worker/inline mismatch: worker={w} inline={i}"
+		);
+	}
 }

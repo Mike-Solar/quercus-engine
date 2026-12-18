@@ -249,6 +249,50 @@ pub struct AdjustmentSpan {
 	pub effects: Vec<MontageEffect>,
 }
 
+/// One track-level audio bus over a contiguous slice of
+/// [`AudioTicketParams::montage`] clips.
+///
+/// The mixer sums the clips in `clip_start..clip_end` into a temporary
+/// per-track buffer, runs `effects` in order on that track buffer (with the
+/// prior-tracks accumulator as sidechain for `Ducking`), and accumulates the
+/// processed track buffer into the master accumulator.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioTrackBus {
+	/// Inclusive start index into [`AudioTicketParams::montage`].
+	pub clip_start: usize,
+	/// Exclusive end index into [`AudioTicketParams::montage`].
+	pub clip_end: usize,
+	/// Ordered track-level audio effect chain.
+	pub effects: Vec<MontageAudioEffect>,
+}
+
+impl AudioTrackBus {
+	/// Build an active track bus from a track's clip slice and persisted audio
+	/// effect chain. Returns `None` when the slice is empty
+	/// (`clip_start >= clip_end`) or when no effect is enabled.
+	pub fn from_track_effects(
+		clip_start: usize,
+		clip_end: usize,
+		effects: &[block::ClipAudioEffect],
+	) -> Option<Self> {
+		if clip_start >= clip_end || !effects.iter().any(|e| e.enabled) {
+			return None;
+		}
+		Some(Self {
+			clip_start,
+			clip_end,
+			effects: effects
+				.iter()
+				.map(|effect| MontageAudioEffect {
+					type_id: effect.type_id.clone(),
+					enabled: effect.enabled,
+					params: effect.params.clone(),
+				})
+				.collect(),
+		})
+	}
+}
+
 /// Audio ticket parameters (M12 P1): the output format plus the audio
 /// montage to mix over the requested range.
 #[derive(Clone, Debug, Default)]
@@ -265,6 +309,10 @@ pub struct AudioTicketParams {
 	/// elsewhere). Clips are mixed in list order; a clip's ducking
 	/// effects see this accumulator as their sidechain.
 	pub montage: Vec<MontageClip>,
+	/// Optional per-track audio effect buses referencing contiguous clip
+	/// ranges in [`Self::montage`]. Empty means clips mix directly into
+	/// the master accumulator with no per-track pass.
+	pub track_buses: Vec<AudioTrackBus>,
 	/// Sequence master-bus effect chain, applied to the mixed accumulator
 	/// after every clip and before the final full-scale clamp. Additive
 	/// field: older callers leave it empty (no bus processing).
@@ -274,6 +322,18 @@ pub struct AudioTicketParams {
 	/// normalization enables this so true-peak measurement sees unclipped
 	/// post-bus floats.
 	pub unclipped: bool,
+}
+
+impl AudioTicketParams {
+	/// True when at least one track bus covers a non-empty, in-range slice of
+	/// [`Self::montage`] and has at least one enabled effect.
+	pub fn has_active_track_buses(&self) -> bool {
+		self.track_buses.iter().any(|bus| {
+			bus.clip_start < bus.clip_end
+				&& bus.clip_start < self.montage.len()
+				&& bus.effects.iter().any(|e| e.enabled)
+		})
+	}
 }
 
 /// Ticket parameters (Rust view of `quercusrender_video_ticket_params`).

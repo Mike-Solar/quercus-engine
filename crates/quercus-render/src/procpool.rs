@@ -2054,23 +2054,22 @@ impl ProcessDispatcher {
 			let mut audio_tickets: Vec<AudioTicketSpec> = Vec::with_capacity(audio_reqs.len());
 			for req in video_reqs.into_iter().chain(audio_reqs) {
 				let ticket = req.payload;
-				if inner.tickets.get(&ticket).is_some_and(|pt| {
-					pt.audio.as_ref().is_some_and(|audio| {
-						audio.unclipped
-							&& !inner.workers[worker]
-								.caps
-								.as_ref()
-								.is_some_and(|c| c.unclipped_audio)
-					})
+				if let Some(reason) = inner.tickets.get(&ticket).and_then(|pt| {
+					let audio = pt.audio.as_ref()?;
+					let caps = inner.workers[worker].caps.as_ref();
+					if audio.unclipped && !caps.is_some_and(|c| c.unclipped_audio) {
+						Some("worker does not support unclipped audio")
+					} else if audio.has_active_track_buses()
+						&& !caps.is_some_and(|c| c.track_audio_effects)
+					{
+						Some("worker does not support track audio effects")
+					} else {
+						None
+					}
 				}) {
 					if let Some(mut removed) = inner.tickets.remove(&ticket) {
 						if let Some(done) = removed.done.take() {
-							rejected.push((
-								done,
-								Err(Error::Failed(
-									"worker does not support unclipped audio".into(),
-								)),
-							));
+							rejected.push((done, Err(Error::Failed(reason.into()))));
 						}
 					}
 					continue;
@@ -2405,16 +2404,16 @@ impl ProcessDispatcher {
 }
 
 /// True when at least one worker is `Alive` and every alive worker explicitly
-/// advertised `unclipped_audio: true` in its `hello_caps`. Returning `false`
-/// causes `ProcessDispatcher::post` to decline unclipped audio tickets so the
-/// caller falls back to inline rendering instead of letting a legacy worker
-/// silently clamp samples.
-fn workers_support_unclipped_audio(workers: &[WorkerHandle]) -> bool {
+/// satisfies `cap` in its `hello_caps`. Returning `false` causes
+/// `ProcessDispatcher::post` to decline tickets requiring that capability so
+/// the caller falls back to inline rendering instead of letting a legacy
+/// worker silently clamp samples or drop track effects.
+fn workers_support_cap(workers: &[WorkerHandle], cap: impl Fn(&HelloCapsMsg) -> bool) -> bool {
 	let mut any_alive = false;
 	for w in workers {
 		if matches!(w.state, WorkerState::Alive) {
 			any_alive = true;
-			if !w.caps.as_ref().is_some_and(|c| c.unclipped_audio) {
+			if !w.caps.as_ref().is_some_and(&cap) {
 				return false;
 			}
 		}
@@ -2466,7 +2465,12 @@ impl JobDispatch for ProcessDispatcher {
 				if too_large {
 					return false;
 				}
-				if audio.unclipped && !workers_support_unclipped_audio(&inner.workers) {
+				if audio.unclipped && !workers_support_cap(&inner.workers, |c| c.unclipped_audio) {
+					return false;
+				}
+				if audio.has_active_track_buses()
+					&& !workers_support_cap(&inner.workers, |c| c.track_audio_effects)
+				{
 					return false;
 				}
 			}
@@ -2817,6 +2821,11 @@ fn build_audio_ticket_spec(ticket: i64, slot: u32, params: &AudioTicketParams) -
 		.iter()
 		.map(crate::ipc::wire_montage_clip_from)
 		.collect();
+	let track_buses = params
+		.track_buses
+		.iter()
+		.map(crate::ipc::wire_audio_track_bus_from)
+		.collect();
 	let bus_effects = params
 		.bus_effects
 		.iter()
@@ -2833,6 +2842,7 @@ fn build_audio_ticket_spec(ticket: i64, slot: u32, params: &AudioTicketParams) -
 		channel_layout: params.channel_layout,
 		channels: params.channel_layout.count_ones().max(1) as i32,
 		montage,
+		track_buses,
 		bus_effects,
 		unclipped: params.unclipped,
 	}

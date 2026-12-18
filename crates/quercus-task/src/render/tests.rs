@@ -519,7 +519,7 @@ fn audio_montage_in_includes_clips_overlapping_the_range() {
 		}
 	}
 
-	let montage = RenderTask::audio_montage_in(
+	let (montage, _) = RenderTask::audio_montage_in(
 		&project,
 		sequence,
 		Rational::new(0, 1),
@@ -597,6 +597,108 @@ fn build_audio_ticket_reads_sequence_params_and_montage() {
 		.build_audio_ticket(TimeRange::new(Rational::new(0, 1), Rational::new(1, 2)))
 		.unwrap();
 	assert!(params.montage.is_empty());
+}
+
+#[test]
+fn build_audio_ticket_collects_track_buses_and_respects_audibility() {
+	use quercus_node::block::{
+		ClipAudioEffect, AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT,
+	};
+
+	let project = project();
+	let sequence = add_sequence(&project);
+	let f0a = add_footage(&project, "t0a.mp4");
+	let f0b = add_footage(&project, "t0b.mp4");
+	let f1 = add_footage(&project, "t1.mp4");
+	let f2 = add_footage(&project, "t2.mp4");
+	let f3 = add_footage(&project, "t3.mp4");
+
+	let span = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+	let late = TimeRange::new(Rational::new(5, 1), Rational::new(7, 1));
+	let c0a = add_clip(&project, Some(f0a), span);
+	let c0b = add_clip(&project, Some(f0b), span);
+	let c1 = add_clip(&project, Some(f1), span);
+	let c2 = add_clip(&project, Some(f2), span);
+	let c3 = add_clip(&project, Some(f3), late);
+
+	let t0 = track_with(&project, TrackType::Audio, vec![c0a, c0b]);
+	let t1 = track_with(&project, TrackType::Audio, vec![c1]);
+	let t2 = track_with(&project, TrackType::Audio, vec![c2]);
+	let t3 = track_with(&project, TrackType::Audio, vec![c3]);
+	let list = track_list_with(&project, TrackType::Audio, vec![t0, t1, t2, t3]);
+	push_track_list(&project, sequence, list);
+
+	let mut vol = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+	vol.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.5));
+	let mut disabled_pan = ClipAudioEffect::new(AUDIO_EFFECT_PAN_TYPE_ID);
+	disabled_pan.enabled = false;
+
+	{
+		let mut guard = project.lock().unwrap();
+		for (track_id, effects, muted, solo) in [
+			(t0, vec![vol.clone(), disabled_pan.clone()], false, false),
+			(t1, vec![disabled_pan.clone()], false, false),
+			(t2, vec![vol.clone()], true, false),
+			(t3, vec![vol.clone()], false, false),
+		] {
+			let t = guard
+				.graph
+				.get_mut(track_id)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t.audio_effects = effects;
+			t.muted = muted;
+			t.solo = solo;
+		}
+	}
+
+	let task = RenderTask::new(
+		Task::new("t", None),
+		None,
+		(project.clone(), sequence),
+		ForceParams::default(),
+		None,
+	);
+	let params = task.build_audio_ticket(span).unwrap();
+	// t0 contributes 2 clips, t1 contributes 1 clip; t2 is muted, t3 is outside range.
+	assert_eq!(params.montage.len(), 3);
+	// Only t0 has overlapping clips AND at least one enabled track effect.
+	assert_eq!(params.track_buses.len(), 1);
+	assert_eq!(params.track_buses[0].clip_start, 0);
+	assert_eq!(params.track_buses[0].clip_end, 2);
+	assert_eq!(params.track_buses[0].effects.len(), 2);
+	assert_eq!(
+		params.track_buses[0].effects[0].type_id,
+		AUDIO_EFFECT_VOLUME_TYPE_ID
+	);
+	assert!(params.track_buses[0].effects[0].enabled);
+	assert_eq!(
+		params.track_buses[0].effects[0].param(AUDIO_VOLUME_INPUT),
+		Some(&NodeValue::Float(0.5))
+	);
+	assert!(!params.track_buses[0].effects[1].enabled);
+
+	// Solo t1 (disabled-only effect): t0 is excluded so track_buses becomes empty.
+	{
+		let mut guard = project.lock().unwrap();
+		guard
+			.graph
+			.get_mut(t1)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.solo = true;
+	}
+	let solo_params = task.build_audio_ticket(span).unwrap();
+	assert_eq!(solo_params.montage.len(), 1);
+	assert!(solo_params.track_buses.is_empty());
 }
 
 #[test]

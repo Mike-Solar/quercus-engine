@@ -74,8 +74,8 @@ use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
 use quercus_render::procpool::{bgra8_to_f32_rgba, ShmFrameRef};
 use quercus_render::ticket::{
-	ticket_kind, AudioTicketParams, MontageAudio, MontageClip, MontageEffect, TicketArena,
-	TicketId, TicketPayload, TicketResult, VideoTicketParams,
+	ticket_kind, AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, MontageEffect,
+	TicketArena, TicketId, TicketPayload, TicketResult, VideoTicketParams,
 };
 use quercus_render::worker::{InlineDispatcher, JobDispatch};
 
@@ -606,11 +606,12 @@ impl RenderTask {
 		time: Rational,
 	) -> Vec<MontageClip> {
 		// A point query is the half-open range [time, time + 1µs).
-		Self::audio_montage_in(project, sequence, time, time + Rational::new(1, 1_000_000))
+		Self::audio_montage_in(project, sequence, time, time + Rational::new(1, 1_000_000)).0
 	}
 
 	/// Resolve every audible clip of `sequence` that overlaps the half-open
-	/// range `[range_in, range_out)`.
+	/// range `[range_in, range_out)` along with any active per-track audio
+	/// effect buses.
 	///
 	/// Export renders the audio of a whole range in one ticket, so the
 	/// montage must contain every clip overlapping that range. Filtering on
@@ -624,20 +625,21 @@ impl RenderTask {
 		sequence: id::NodeId,
 		range_in: Rational,
 		range_out: Rational,
-	) -> Vec<MontageClip> {
+	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		let Some(entry) = guard.graph.get(sequence) else {
-			return Vec::new();
+			return (Vec::new(), Vec::new());
 		};
 		let Some(seq) = entry
 			.behavior
 			.as_any()
 			.and_then(|a| a.downcast_ref::<SequenceBehavior>())
 		else {
-			return Vec::new();
+			return (Vec::new(), Vec::new());
 		};
 		let any_solo = quercus_node::track::any_audio_track_solo(&guard.graph, &seq.track_lists);
 		let mut montage = Vec::new();
+		let mut track_buses = Vec::new();
 		for list_id in seq.track_lists.iter().filter(|i| i.valid()) {
 			let Some(le) = guard.graph.get(*list_id) else {
 				continue;
@@ -666,11 +668,20 @@ impl RenderTask {
 				if !quercus_node::track::is_audio_track_audible(track.muted, track.solo, any_solo) {
 					continue;
 				}
+				let clip_start = montage.len();
+				let decode_start = range_in
+					- quercus_node::block::track_preroll(
+						track
+							.audio_effects
+							.iter()
+							.filter(|e| e.enabled)
+							.map(|e| e.type_id.as_str()),
+					);
 				for block_id in &track.blocks {
 					let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
 						continue;
 					};
-					if core.out() <= range_in || core.in_() >= range_out {
+					if core.out() <= decode_start || core.in_() >= range_out {
 						continue;
 					}
 					let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {
@@ -706,9 +717,15 @@ impl RenderTask {
 						audio_effects: audio.effects,
 					});
 				}
+				let clip_end = montage.len();
+				if let Some(bus) =
+					AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
+				{
+					track_buses.push(bus);
+				}
 			}
 		}
-		montage
+		(montage, track_buses)
 	}
 
 	/// Build the video ticket params for the frame at `time` (mirrors the
@@ -815,7 +832,8 @@ impl RenderTask {
 		let (seq_rate, seq_layout) = crate::nodeops::sequence_audio_params(project, *viewer_id);
 		let sample_rate = self.audio_override.0.unwrap_or(seq_rate);
 		let channel_layout = self.audio_override.1.unwrap_or(seq_layout);
-		let montage = Self::audio_montage_in(project, *viewer_id, range.in_(), range.out());
+		let (montage, track_buses) =
+			Self::audio_montage_in(project, *viewer_id, range.in_(), range.out());
 		let bus_effects = {
 			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 			audio::load_bus_effects(&guard.settings, viewer_id.identity())
@@ -826,6 +844,7 @@ impl RenderTask {
 			sample_rate,
 			channel_layout,
 			montage,
+			track_buses,
 			bus_effects,
 			..Default::default()
 		})
@@ -1717,6 +1736,7 @@ mod audio_export_tests {
 				Rational::new(0, 1),
 				Rational::new(2, 1),
 			)
+			.0
 			.into_iter()
 			.map(|clip| clip.filename)
 			.collect()

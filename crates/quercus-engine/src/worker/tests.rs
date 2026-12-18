@@ -222,6 +222,7 @@ fn handshake_attaches_real_output_pool() {
 	assert_eq!(resp["type"], crate::worker::ipc::TYPE_HELLO_CAPS);
 	assert_eq!(resp["protocol_version"], PROTOCOL_VERSION);
 	assert_eq!(resp["unclipped_audio"], true);
+	assert_eq!(resp["track_audio_effects"], true);
 	let formats: Vec<i64> = resp["formats"]
 		.as_array()
 		.unwrap()
@@ -1436,11 +1437,35 @@ fn audio_ticket_params_maps_montage_and_effects() {
 				}],
 			}],
 		}],
+		track_buses: vec![crate::worker::ipc::WireAudioTrackBus {
+			clip_start: 0,
+			clip_end: 5,
+			effects: vec![crate::worker::ipc::WireMontageAudioEffect {
+				type_id: "org.olivevideoeditor.Olive.volume".to_string(),
+				enabled: true,
+				params: vec![WireEffectParam {
+					input: "volume_in".to_string(),
+					value: WireNodeValue::Float(0.25),
+				}],
+			}],
+		}],
 		bus_effects: Vec::new(),
 		unclipped: true,
 	};
 	let params = s.audio_ticket_params(&spec).expect("valid geometry");
 	assert!(params.unclipped);
+	assert_eq!(params.track_buses.len(), 1);
+	assert_eq!(params.track_buses[0].clip_start, 0);
+	assert_eq!(params.track_buses[0].clip_end, 1);
+	assert_eq!(params.track_buses[0].effects.len(), 1);
+	assert_eq!(
+		params.track_buses[0].effects[0].type_id,
+		"org.olivevideoeditor.Olive.volume"
+	);
+	assert_eq!(
+		params.track_buses[0].effects[0].param("volume_in"),
+		Some(&quercus_node::value::NodeValue::Float(0.25))
+	);
 	assert_eq!(params.viewer, 0);
 	assert_eq!(params.range.in_(), Rational::new(3, 2));
 	assert_eq!(params.range.out(), Rational::new(7, 4));
@@ -1906,4 +1931,132 @@ fn render_audio_ticket_to_slot_reports_shutdown() {
 		s.render_audio_ticket_to_slot(&spec).unwrap_err(),
 		"no free shm slot (shutdown or timeout)"
 	);
+}
+
+#[test]
+fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
+	use quercus_codec::encoder::create_from_params;
+	use quercus_codec::encodingparams::EncodingParams as CodecParams;
+	use quercus_node::block::{AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT};
+	use quercus_render::ticket::{AudioTrackBus, MontageAudioEffect};
+
+	let wav_path = env::temp_dir().join(format!(
+		"quercus_worker_track_bus_test_{}.wav",
+		process::id()
+	));
+	let _ = fs::remove_file(&wav_path);
+	let path_str = wav_path.to_string_lossy().into_owned();
+	let mut filename = [0u8; 1024];
+	let bytes = path_str.as_bytes();
+	filename[..bytes.len()].copy_from_slice(bytes);
+	let enc_params = CodecParams {
+		filename,
+		format: quercus_codec::exportformat::Format::WAV as i32,
+		audio_enabled: 1,
+		audio_codec: quercus_codec::exportcodec::Codec::PCM as i32,
+		audio_sample_rate: 48_000,
+		audio_channel_layout: 0x3,
+		audio_sample_format: quercus_core::SampleFormat::F32,
+		..Default::default()
+	};
+	let enc = create_from_params(&enc_params).expect("wav encoder");
+	enc.open().expect("open wav");
+	let frames = 2400usize;
+	let mut pcm = Vec::with_capacity(frames * 2);
+	for i in 0..frames {
+		let v = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+		pcm.push(v);
+		pcm.push(v);
+	}
+	enc.write_audio(&pcm, frames as i32).expect("write wav");
+	let _ = enc.flush();
+	let _ = enc.close();
+
+	let params = AudioTicketParams {
+		viewer: 0,
+		range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 20)),
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		montage: vec![MontageClip {
+			filename: path_str.clone(),
+			stream_index: 0,
+			in_time: Rational::new(0, 1),
+			out_time: Rational::new(1, 20),
+			media_in: Rational::new(0, 1),
+			gain: 1.0,
+			pan: 0.0,
+			fade_in: Rational::new(0, 1),
+			fade_out: Rational::new(0, 1),
+			effects: Vec::new(),
+			audio_effects: Vec::new(),
+		}],
+		track_buses: vec![AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![MontageAudioEffect {
+				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![(
+					AUDIO_VOLUME_INPUT.to_string(),
+					quercus_node::value::NodeValue::Float(0.25),
+				)],
+			}],
+		}],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let inline = match eval::render_audio_samples(&params).expect("inline audio") {
+		quercus_render::ticket::TicketPayload::Audio(s) => s.samples,
+		_ => panic!("expected Audio payload"),
+	};
+
+	let slot_bytes = (inline.len() * std::mem::size_of::<f32>()) as i64;
+	let mut s = WorkerSession::create("none").unwrap();
+	let (hs, out_region, _in) = parent_side(1, slot_bytes, false);
+	assert!(s.handle_line(&hs.to_string()).is_some());
+	let spec = AudioTicketSpec {
+		ticket: 7,
+		slot: 0,
+		time_num: 0,
+		time_den: 1,
+		duration_num: 1,
+		duration_den: 20,
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		channels: 2,
+		montage: params
+			.montage
+			.iter()
+			.map(crate::worker::ipc::wire_montage_clip_from)
+			.collect(),
+		track_buses: params
+			.track_buses
+			.iter()
+			.map(crate::worker::ipc::wire_audio_track_bus_from)
+			.collect(),
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let slot = s
+		.render_audio_ticket_to_slot(&spec)
+		.expect("worker audio slot render");
+	let pool = unsafe { FrameSlotPool::attach(out_region.data()) };
+	let worker_samples = unsafe {
+		let ptr = pool.slot_data(slot) as *const f32;
+		std::slice::from_raw_parts(ptr, inline.len()).to_vec()
+	};
+	let _ = fs::remove_file(&wav_path);
+
+	assert_eq!(worker_samples.len(), inline.len());
+	let peak: f32 = worker_samples.iter().map(|v| v.abs()).fold(0.0, f32::max);
+	assert!(
+		peak > 0.05 && peak < 0.2,
+		"expected scaled peak, got {peak}"
+	);
+	for (w, i) in worker_samples.iter().zip(inline.iter()) {
+		assert!(
+			(w - i).abs() < 1e-6,
+			"worker/inline sample mismatch: worker={w} inline={i}"
+		);
+	}
 }

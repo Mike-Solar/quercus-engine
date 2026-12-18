@@ -281,6 +281,8 @@ pub struct HelloCapsMsg {
 	pub max_slot_bytes: i64,
 	/// Whether the worker honors `AudioTicketSpec::unclipped` (additive v2 cap).
 	pub unclipped_audio: bool,
+	/// Whether the worker honors `AudioTicketSpec::track_buses` (additive v2 cap).
+	pub track_audio_effects: bool,
 }
 
 /// A node value on the wire (protocol v2, montage effect parameters).
@@ -510,6 +512,19 @@ pub struct WireMontageAudioEffect {
 	pub params: Vec<WireEffectParam>,
 }
 
+/// One track-level audio effect bus on the wire (protocol v2 additive field
+/// of [`AudioTicketSpec`]).
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct WireAudioTrackBus {
+	/// Inclusive start index into [`AudioTicketSpec::montage`].
+	pub clip_start: usize,
+	/// Exclusive end index into [`AudioTicketSpec::montage`].
+	pub clip_end: usize,
+	/// Ordered track-level effect chain.
+	pub effects: Vec<WireMontageAudioEffect>,
+}
+
 /// One montage clip on the wire (rationals flattened to num/den pairs).
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -613,6 +628,24 @@ pub fn montage_audio_effect_from(
 			.iter()
 			.map(|p| (p.input.clone(), p.value.to_node_value()))
 			.collect(),
+	}
+}
+
+/// Map a ticket-side track audio bus to its wire form.
+pub fn wire_audio_track_bus_from(bus: &crate::ticket::AudioTrackBus) -> WireAudioTrackBus {
+	WireAudioTrackBus {
+		clip_start: bus.clip_start,
+		clip_end: bus.clip_end,
+		effects: bus.effects.iter().map(wire_audio_effect_from).collect(),
+	}
+}
+
+/// Map a wire track audio bus back to the ticket-side form (worker).
+pub fn audio_track_bus_from(wire: &WireAudioTrackBus) -> crate::ticket::AudioTrackBus {
+	crate::ticket::AudioTrackBus {
+		clip_start: wire.clip_start,
+		clip_end: wire.clip_end,
+		effects: wire.effects.iter().map(montage_audio_effect_from).collect(),
 	}
 }
 
@@ -862,6 +895,10 @@ pub struct AudioTicketSpec {
 	pub channels: i32,
 	/// Sequence montage (ordered topmost-last; empty = silence).
 	pub montage: Vec<WireMontageClip>,
+	/// Per-track audio effect buses (protocol v2 additive: older peers omit
+	/// the field and it defaults to no per-track processing).
+	#[serde(default)]
+	pub track_buses: Vec<WireAudioTrackBus>,
 	/// Sequence master-bus chain (protocol v2 additive: older peers omit
 	/// the field and it defaults to no bus processing).
 	pub bus_effects: Vec<WireMontageAudioEffect>,

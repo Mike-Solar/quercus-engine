@@ -836,6 +836,297 @@ pub unsafe extern "C" fn quercus_editor_set_audio_bus_effect_param(
 	.is_ok()
 }
 
+/// Number of entries in an audio track's effect chain.
+///
+/// Returns 0 for a null session, a `0`/malformed track identity, or a node
+/// that is not an audio track.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI; it is dereferenced
+/// only for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_track_audio_effect_count(
+	session: *const EditorSessionHandle,
+	track: u64,
+) -> i32 {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return 0;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return 0;
+	};
+	crate::editor_commands::track_audio_effect_count(&session.project(), track)
+		.map(|count| i32::try_from(count).unwrap_or(i32::MAX))
+		.unwrap_or(0)
+}
+
+/// Reads one audio-track effect entry's type id and enabled flag into `out`.
+///
+/// `index` is the zero-based position in `track`'s audio effect chain. On
+/// success `out.type_id` is NUL-filled and then holds the NUL-terminated type
+/// id, and `out.enabled` mirrors the chain entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative or out-of-range `index`, a null `out`, or a type id that contains
+/// an interior NUL or does not fit the 128-byte `type_id` buffer (leaving room
+/// for the NUL).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out` must be
+/// null or point to one writable [`QuercusClipAudioEffectInfo`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_track_audio_effect_info(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	out: *mut QuercusClipAudioEffectInfo,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let Ok(Some(info)) =
+		crate::editor_commands::with_track_audio_effects(&session.project(), track, |effects| {
+			let effect = effects.get(index)?;
+			let bytes = effect.type_id.as_bytes();
+			let mut info = QuercusClipAudioEffectInfo {
+				enabled: effect.enabled,
+				..Default::default()
+			};
+			if bytes.len() >= info.type_id.len() || bytes.contains(&0) {
+				return None;
+			}
+			info.type_id[..bytes.len()].copy_from_slice(bytes);
+			Some(info)
+		})
+	else {
+		return false;
+	};
+	unsafe { out.write(info) };
+	true
+}
+
+/// Reads one static scalar parameter of an audio-track effect entry into `out`.
+///
+/// `index` is the zero-based position in `track`'s audio effect chain and
+/// `input` names the parameter; the stored node value is converted to `f64`
+/// the same way the mixer converts it.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative or out-of-range `index`, a null/non-UTF-8 `input`, a parameter
+/// that is not stored on the effect, or a null `out` (nothing is written).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, `input` must be
+/// null or point to `input_len` readable bytes of valid UTF-8, and `out` must
+/// be null or point to one writable `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_track_audio_effect_param(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	input: *const u8,
+	input_len: usize,
+	out: *mut f64,
+) -> bool {
+	let (Some(session), Some(input)) = (unsafe { session.as_ref() }, unsafe {
+		str_arg(input, input_len)
+	}) else {
+		return false;
+	};
+	if out.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let Some(value) =
+		crate::editor_commands::track_audio_effect_param(&session.project(), track, index, input)
+	else {
+		return false;
+	};
+	unsafe { out.write(value) };
+	true
+}
+
+/// Appends an effect to an audio track's effect chain at `index` (clamped to
+/// the chain length) as one undo entry.
+///
+/// `index` is the zero-based insertion position; values past the end append.
+/// The type id is trimmed and stored even when the renderer does not know it
+/// yet (unknown entries are bypassed with a warning). The new entry starts
+/// enabled with no parameters.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// null/non-UTF-8 `type_id`, an empty (or whitespace-only), `>= 128`-byte, or
+/// XML-incompatible `type_id` (control characters or Unicode non-characters),
+/// or a negative `index`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `type_id` must
+/// be null or point to `type_id_len` readable bytes of valid UTF-8. The
+/// session must not be used concurrently from another thread during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_add_track_audio_effect(
+	session: *const EditorSessionHandle,
+	track: u64,
+	type_id: *const u8,
+	type_id_len: usize,
+	index: i32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(type_id) = (unsafe { str_arg(type_id, type_id_len) }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	crate::editor_commands::add_track_audio_effect(&session.project(), track, type_id, index)
+		.is_ok()
+}
+
+/// Removes one entry of an audio track's effect chain as one undo entry.
+///
+/// `index` is the zero-based chain position and must be in `0..chain_len`.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative `index`, or an `index` at/after the chain length.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and it must not be
+/// used concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_remove_track_audio_effect(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	crate::editor_commands::remove_track_audio_effect(&session.project(), track, index).is_ok()
+}
+
+/// Enables or disables one entry of an audio track's effect chain as one undo
+/// entry. Writing the state already stored is a no-op and records no undo
+/// entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, or a
+/// negative or out-of-range `index`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and it must not be
+/// used concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_track_audio_effect_enabled(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	enabled: bool,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	crate::editor_commands::set_track_audio_effect_enabled(
+		&session.project(),
+		track,
+		index,
+		enabled,
+	)
+	.is_ok()
+}
+
+/// Sets one static float parameter of an audio-track effect entry as one undo
+/// entry. Writing the value already stored is a no-op and records no undo
+/// entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative or out-of-range `index`, a null/non-UTF-8 `input_id`, an empty or
+/// XML-incompatible `input_id` (control characters or Unicode non-characters),
+/// or a non-finite `value`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `input_id` must
+/// be null or point to `input_id_len` readable bytes of valid UTF-8. The
+/// session must not be used concurrently from another thread during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_track_audio_effect_param(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+	value: f64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(input_id) = (unsafe { str_arg(input_id, input_id_len) }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	crate::editor_commands::set_track_audio_effect_param(
+		&session.project(),
+		track,
+		index,
+		input_id,
+		value,
+	)
+	.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1215,5 +1506,490 @@ mod tests {
 		assert!(!scaled_peak_representable_f32(20.0 * 2.0_f64.log10(), 2e38));
 		// Normal gain stays finite and non-zero.
 		assert!(scaled_peak_representable_f32(-20.0, 2.0));
+	}
+
+	#[test]
+	fn track_audio_effect_ffi_boundary_and_roundtrip() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		quercus_undo::global::clear().unwrap();
+
+		let vol = quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID;
+		let input = quercus_node::block::AUDIO_VOLUME_INPUT;
+		let bad_utf8: [u8; 2] = [0xFF, 0xFE];
+		let mut info = QuercusClipAudioEffectInfo::default();
+		let mut param_out = 99.0_f64;
+
+		// Null session / null out / invalid ids.
+		unsafe {
+			assert_eq!(
+				quercus_editor_track_audio_effect_count(std::ptr::null(), 1),
+				0
+			);
+			assert!(!quercus_editor_track_audio_effect_info(
+				std::ptr::null(),
+				1,
+				0,
+				&mut info
+			));
+			assert!(!quercus_editor_track_audio_effect_param(
+				std::ptr::null(),
+				1,
+				0,
+				input.as_ptr(),
+				input.len(),
+				&mut param_out
+			));
+			assert!(!quercus_editor_add_track_audio_effect(
+				std::ptr::null(),
+				1,
+				vol.as_ptr(),
+				vol.len(),
+				0
+			));
+			assert!(!quercus_editor_remove_track_audio_effect(
+				std::ptr::null(),
+				1,
+				0
+			));
+			assert!(!quercus_editor_set_track_audio_effect_enabled(
+				std::ptr::null(),
+				1,
+				0,
+				false
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				std::ptr::null(),
+				1,
+				0,
+				input.as_ptr(),
+				input.len(),
+				0.5
+			));
+		}
+
+		let session_ptr = quercus_editor_new();
+		assert!(!session_ptr.is_null());
+		let session = unsafe { &*session_ptr };
+		let project = session.project();
+		let seq = crate::editor_commands::create_sequence(&project, "Track FFI");
+		let audio_idx = crate::editor_commands::add_track(&project, seq, TrackType::Audio).unwrap();
+		let video_idx = crate::editor_commands::add_track(&project, seq, TrackType::Video).unwrap();
+		let (audio_track, video_track) = {
+			let g = project.lock().unwrap_or_else(|e| e.into_inner());
+			(
+				crate::editor_commands::track_ids(&g.graph, seq, TrackType::Audio)[audio_idx],
+				crate::editor_commands::track_ids(&g.graph, seq, TrackType::Video)[video_idx],
+			)
+		};
+
+		unsafe {
+			// Invalid / non-audio track rejected.
+			assert_eq!(quercus_editor_track_audio_effect_count(session_ptr, 0), 0);
+			assert_eq!(
+				quercus_editor_track_audio_effect_count(session_ptr, video_track.identity()),
+				0
+			);
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				video_track.identity(),
+				vol.as_ptr(),
+				vol.len(),
+				0
+			));
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				0,
+				vol.as_ptr(),
+				vol.len(),
+				0
+			));
+
+			// Invalid UTF-8, empty type_id, negative index rejected.
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				bad_utf8.as_ptr(),
+				bad_utf8.len(),
+				0
+			));
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				b"   ".as_ptr(),
+				3,
+				0
+			));
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				vol.as_ptr(),
+				vol.len(),
+				-1
+			));
+
+			// Valid add + info + param + enable + remove.
+			assert!(quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				vol.as_ptr(),
+				vol.len(),
+				0
+			));
+			assert_eq!(
+				quercus_editor_track_audio_effect_count(session_ptr, audio_track.identity()),
+				1
+			);
+
+			// Null out, negative/oob index rejected.
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				std::ptr::null_mut()
+			));
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				-1,
+				&mut info
+			));
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				2,
+				&mut info
+			));
+
+			assert!(quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				&mut info
+			));
+			let end = info
+				.type_id
+				.iter()
+				.position(|&b| b == 0)
+				.unwrap_or(info.type_id.len());
+			assert_eq!(&info.type_id[..end], vol.as_bytes());
+			assert!(info.enabled);
+
+			// Invalid param writes (NaN, Inf, bad UTF-8, empty, negative/oob).
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				f64::NAN
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				f64::INFINITY
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				bad_utf8.as_ptr(),
+				bad_utf8.len(),
+				0.5
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				b"".as_ptr(),
+				0,
+				0.5
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				-1,
+				input.as_ptr(),
+				input.len(),
+				0.5
+			));
+			assert!(!quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				5,
+				input.as_ptr(),
+				input.len(),
+				0.5
+			));
+
+			// Valid param write + read + null out check.
+			assert!(quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				0.4
+			));
+			assert!(!quercus_editor_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				std::ptr::null_mut()
+			));
+			assert!(!quercus_editor_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				bad_utf8.as_ptr(),
+				bad_utf8.len(),
+				&mut param_out
+			));
+			assert!(quercus_editor_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				&mut param_out
+			));
+			assert!((param_out - 0.4).abs() < 1e-12);
+
+			// Toggle enabled + remove + oob checks.
+			assert!(!quercus_editor_set_track_audio_effect_enabled(
+				session_ptr,
+				audio_track.identity(),
+				-1,
+				false
+			));
+			assert!(quercus_editor_set_track_audio_effect_enabled(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				false
+			));
+			assert!(quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				&mut info
+			));
+			assert!(!info.enabled);
+
+			assert!(!quercus_editor_remove_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				-1
+			));
+			assert!(!quercus_editor_remove_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				5
+			));
+			assert!(quercus_editor_remove_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				0
+			));
+			assert_eq!(
+				quercus_editor_track_audio_effect_count(session_ptr, audio_track.identity()),
+				0
+			);
+
+			// Overlong (>= 128 bytes), interior-NUL, and other XML-incompatible
+			// type_ids / input_ids are rejected at the C ABI boundary; 127 bytes succeeds.
+			let len_128 = "a".repeat(128);
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				len_128.as_ptr(),
+				len_128.len(),
+				0
+			));
+			let with_nul = b"org.olivevideoeditor.Olive.vol\0ume";
+			assert!(!quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				with_nul.as_ptr(),
+				with_nul.len(),
+				0
+			));
+			let bad_xml_ids = [
+				"bad\x01id",
+				"bad\x0Bid",
+				"bad\x0Cid",
+				"bad\x1Fid",
+				"bad\tid",
+				"bad\nid",
+				"bad\rid",
+				"bad\x7Fid",
+				"bad\u{0085}id",
+				"bad\u{FDD0}id",
+				"bad\u{FFFE}id",
+				"bad\u{FFFF}id",
+				"bad\u{10FFFF}id",
+			];
+			for bad_id in bad_xml_ids {
+				assert!(
+					!quercus_editor_add_track_audio_effect(
+						session_ptr,
+						audio_track.identity(),
+						bad_id.as_ptr(),
+						bad_id.len(),
+						0
+					),
+					"FFI add_track_audio_effect must reject {bad_id:?}"
+				);
+			}
+			let len_127 = "b".repeat(127);
+			assert!(quercus_editor_add_track_audio_effect(
+				session_ptr,
+				audio_track.identity(),
+				len_127.as_ptr(),
+				len_127.len(),
+				0
+			));
+			for bad_id in bad_xml_ids
+				.iter()
+				.copied()
+				.chain(std::iter::once("bad\0param"))
+			{
+				assert!(
+					!quercus_editor_set_track_audio_effect_param(
+						session_ptr,
+						audio_track.identity(),
+						0,
+						bad_id.as_ptr(),
+						bad_id.len(),
+						0.5
+					),
+					"FFI set_track_audio_effect_param must reject {bad_id:?}"
+				);
+				assert!(
+					!quercus_editor_track_audio_effect_param(
+						session_ptr,
+						audio_track.identity(),
+						0,
+						bad_id.as_ptr(),
+						bad_id.len(),
+						&mut param_out
+					),
+					"FFI track_audio_effect_param must reject {bad_id:?}"
+				);
+			}
+			assert!(quercus_editor_set_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				0.75
+			));
+
+			// Uninitialized out-pointers filled with 0xAA (invalid bool bit-pattern)
+			// must stay untouched on failure and receive valid values on success without UB.
+			let mut uninit_info = std::mem::MaybeUninit::<QuercusClipAudioEffectInfo>::uninit();
+			std::ptr::write_bytes(uninit_info.as_mut_ptr(), 0xAA, 1);
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				99,
+				uninit_info.as_mut_ptr()
+			));
+			let raw_info_bytes = std::slice::from_raw_parts(
+				uninit_info.as_ptr().cast::<u8>(),
+				std::mem::size_of::<QuercusClipAudioEffectInfo>(),
+			);
+			assert!(
+				raw_info_bytes.iter().all(|&b| b == 0xAA),
+				"failed info query must leave out untouched"
+			);
+
+			assert!(quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				uninit_info.as_mut_ptr()
+			));
+			let init_info = uninit_info.assume_init();
+			assert_eq!(&init_info.type_id[..127], len_127.as_bytes());
+			assert_eq!(init_info.type_id[127], 0);
+			assert!(init_info.enabled);
+
+			let mut uninit_param = std::mem::MaybeUninit::<f64>::uninit();
+			std::ptr::write_bytes(uninit_param.as_mut_ptr(), 0xAA, 1);
+			assert!(!quercus_editor_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				b"missing".as_ptr(),
+				7,
+				uninit_param.as_mut_ptr()
+			));
+			let raw_param_bytes = std::slice::from_raw_parts(
+				uninit_param.as_ptr().cast::<u8>(),
+				std::mem::size_of::<f64>(),
+			);
+			assert!(
+				raw_param_bytes.iter().all(|&b| b == 0xAA),
+				"failed param query must leave out untouched"
+			);
+
+			assert!(quercus_editor_track_audio_effect_param(
+				session_ptr,
+				audio_track.identity(),
+				0,
+				input.as_ptr(),
+				input.len(),
+				uninit_param.as_mut_ptr()
+			));
+			assert!((uninit_param.assume_init() - 0.75).abs() < 1e-12);
+
+			// Legacy/tampered .ove entries with >= 128-byte or interior-NUL type_ids
+			// are rejected by quercus_editor_track_audio_effect_info without touching out.
+			{
+				let mut g = project.lock().unwrap_or_else(|e| e.into_inner());
+				let track = g
+					.graph
+					.get_mut(audio_track)
+					.unwrap()
+					.behavior
+					.as_any_mut()
+					.unwrap()
+					.downcast_mut::<quercus_node::track::TrackBehavior>()
+					.unwrap();
+				track
+					.audio_effects
+					.push(quercus_node::block::ClipAudioEffect::new(&len_128));
+				track
+					.audio_effects
+					.push(quercus_node::block::ClipAudioEffect::new("bad\0id"));
+			}
+			std::ptr::write_bytes(uninit_info.as_mut_ptr(), 0xAA, 1);
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				1,
+				uninit_info.as_mut_ptr()
+			));
+			assert!(!quercus_editor_track_audio_effect_info(
+				session_ptr,
+				audio_track.identity(),
+				2,
+				uninit_info.as_mut_ptr()
+			));
+			let raw_info_bytes = std::slice::from_raw_parts(
+				uninit_info.as_ptr().cast::<u8>(),
+				std::mem::size_of::<QuercusClipAudioEffectInfo>(),
+			);
+			assert!(raw_info_bytes.iter().all(|&b| b == 0xAA));
+
+			quercus_editor_release(session_ptr);
+		}
+		quercus_undo::global::clear().unwrap();
 	}
 }

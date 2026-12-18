@@ -70,6 +70,9 @@ pub struct AudioBusEffect {
 	pub params: Vec<(String, f64)>,
 }
 
+/// One entry of an audio track's effect chain.
+pub type TrackAudioEffect = AudioBusEffect;
+
 /// Per-clip audio mix state.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ClipAudioState {
@@ -199,6 +202,95 @@ unsafe extern "C" {
 		input_id_len: usize,
 		value: f64,
 	) -> bool;
+	fn quercus_editor_track_audio_effect_count(session: *const c_void, track: u64) -> i32;
+	fn quercus_editor_track_audio_effect_info(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		out: *mut QuercusClipAudioEffectInfo,
+	) -> bool;
+	fn quercus_editor_track_audio_effect_param(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		input: *const u8,
+		input_len: usize,
+		out: *mut f64,
+	) -> bool;
+	fn quercus_editor_add_track_audio_effect(
+		session: *const c_void,
+		track: u64,
+		type_id: *const u8,
+		type_id_len: usize,
+		index: i32,
+	) -> bool;
+	fn quercus_editor_remove_track_audio_effect(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+	) -> bool;
+	fn quercus_editor_set_track_audio_effect_enabled(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		enabled: bool,
+	) -> bool;
+	fn quercus_editor_set_track_audio_effect_param(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+		value: f64,
+	) -> bool;
+}
+
+/// Known static parameter input ids for each built-in audio effect type.
+fn audio_effect_param_inputs(type_id: &str) -> &'static [&'static str] {
+	match type_id {
+		"org.olivevideoeditor.Olive.volume" => &["volume_in"],
+		"org.olivevideoeditor.Olive.pan" => &["panning_in"],
+		"org.olivevideoeditor.Olive.eq" => &["low_gain_db", "mid_gain_db", "high_gain_db"],
+		"org.olivevideoeditor.Olive.compressor" => &[
+			"threshold_db",
+			"ratio",
+			"attack_ms",
+			"release_ms",
+			"makeup_db",
+		],
+		"org.olivevideoeditor.Olive.limiter" => &["ceiling_db", "release_ms"],
+		"org.olivevideoeditor.Olive.gate" => {
+			&["threshold_db", "attack_ms", "release_ms", "hold_ms"]
+		}
+		"org.olivevideoeditor.Olive.ducking" => {
+			&["threshold_db", "amount_db", "attack_ms", "release_ms"]
+		}
+		_ => &[],
+	}
+}
+
+/// Query all whitelisted static scalar parameters of an audio effect entry.
+fn read_audio_effect_params(
+	type_id: &str,
+	mut get: impl FnMut(&str) -> Option<f64>,
+) -> Vec<(String, f64)> {
+	let mut params = Vec::new();
+	for input in audio_effect_param_inputs(type_id) {
+		if let Some(value) = get(input) {
+			params.push(((*input).to_string(), value));
+		}
+	}
+	params
+}
+
+/// Decode a NUL-terminated type id out of [`QuercusClipAudioEffectInfo`].
+fn decode_effect_type_id(info: &QuercusClipAudioEffectInfo) -> String {
+	let end = info
+		.type_id
+		.iter()
+		.position(|&byte| byte == 0)
+		.unwrap_or(info.type_id.len());
+	String::from_utf8_lossy(&info.type_id[..end]).into_owned()
 }
 
 impl EditorSession {
@@ -229,13 +321,8 @@ impl EditorSession {
 			} {
 				continue;
 			}
-			let end = info
-				.type_id
-				.iter()
-				.position(|&byte| byte == 0)
-				.unwrap_or(info.type_id.len());
-			let type_id = String::from_utf8_lossy(&info.type_id[..end]).into_owned();
-			let get = |input: &str| {
+			let type_id = decode_effect_type_id(&info);
+			let params = read_audio_effect_params(&type_id, |input| {
 				let mut value = 0.0f64;
 				unsafe {
 					quercus_editor_clip_audio_effect_param(
@@ -248,33 +335,7 @@ impl EditorSession {
 					)
 				}
 				.then_some(value)
-			};
-			let inputs: &[&str] = match type_id.as_str() {
-				"org.olivevideoeditor.Olive.volume" => &["volume_in"],
-				"org.olivevideoeditor.Olive.pan" => &["panning_in"],
-				"org.olivevideoeditor.Olive.eq" => &["low_gain_db", "mid_gain_db", "high_gain_db"],
-				"org.olivevideoeditor.Olive.compressor" => &[
-					"threshold_db",
-					"ratio",
-					"attack_ms",
-					"release_ms",
-					"makeup_db",
-				],
-				"org.olivevideoeditor.Olive.limiter" => &["ceiling_db", "release_ms"],
-				"org.olivevideoeditor.Olive.gate" => {
-					&["threshold_db", "attack_ms", "release_ms", "hold_ms"]
-				}
-				"org.olivevideoeditor.Olive.ducking" => {
-					&["threshold_db", "amount_db", "attack_ms", "release_ms"]
-				}
-				_ => &[],
-			};
-			let mut params = Vec::new();
-			for input in inputs {
-				if let Some(value) = get(input) {
-					params.push((input.to_string(), value));
-				}
-			}
+			});
 			let volume = params
 				.iter()
 				.find(|(input, _)| input == "volume_in")
@@ -405,13 +466,8 @@ impl EditorSession {
 			if !unsafe { quercus_editor_audio_bus_effect_info(self.ptr, index, &mut info) } {
 				continue;
 			}
-			let end = info
-				.type_id
-				.iter()
-				.position(|&byte| byte == 0)
-				.unwrap_or(info.type_id.len());
-			let type_id = String::from_utf8_lossy(&info.type_id[..end]).into_owned();
-			let get = |input: &str| {
+			let type_id = decode_effect_type_id(&info);
+			let params = read_audio_effect_params(&type_id, |input| {
 				let mut value = 0.0f64;
 				unsafe {
 					quercus_editor_audio_bus_effect_param(
@@ -423,33 +479,7 @@ impl EditorSession {
 					)
 				}
 				.then_some(value)
-			};
-			let inputs: &[&str] = match type_id.as_str() {
-				"org.olivevideoeditor.Olive.volume" => &["volume_in"],
-				"org.olivevideoeditor.Olive.pan" => &["panning_in"],
-				"org.olivevideoeditor.Olive.eq" => &["low_gain_db", "mid_gain_db", "high_gain_db"],
-				"org.olivevideoeditor.Olive.compressor" => &[
-					"threshold_db",
-					"ratio",
-					"attack_ms",
-					"release_ms",
-					"makeup_db",
-				],
-				"org.olivevideoeditor.Olive.limiter" => &["ceiling_db", "release_ms"],
-				"org.olivevideoeditor.Olive.gate" => {
-					&["threshold_db", "attack_ms", "release_ms", "hold_ms"]
-				}
-				"org.olivevideoeditor.Olive.ducking" => {
-					&["threshold_db", "amount_db", "attack_ms", "release_ms"]
-				}
-				_ => &[],
-			};
-			let mut params = Vec::new();
-			for input in inputs {
-				if let Some(value) = get(input) {
-					params.push((input.to_string(), value));
-				}
-			}
+			});
 			effects.push(AudioBusEffect {
 				type_id,
 				enabled: info.enabled,
@@ -524,6 +554,133 @@ impl EditorSession {
 		unsafe {
 			quercus_editor_set_audio_bus_effect_param(
 				self.ptr,
+				index,
+				input_id.as_ptr(),
+				input_id.len(),
+				value,
+			)
+		}
+	}
+
+	/// Read an audio track's effect chain.
+	///
+	/// Returns one [`TrackAudioEffect`] per chain entry in chain order, or an
+	/// empty vector when `track` is invalid, not an audio track, or has no
+	/// track-level effects. Each entry carries its built-in effect type id,
+	/// `enabled` flag, and whitelisted static scalar parameters (identical to
+	/// [`Self::audio_bus_effects`]).
+	pub fn track_audio_effects(&self, track: NodeId) -> Vec<TrackAudioEffect> {
+		let count =
+			unsafe { quercus_editor_track_audio_effect_count(self.ptr, track.raw()) }.max(0);
+		let mut effects = Vec::new();
+		for index in 0..count {
+			let mut info = QuercusClipAudioEffectInfo::default();
+			if !unsafe {
+				quercus_editor_track_audio_effect_info(self.ptr, track.raw(), index, &mut info)
+			} {
+				effects.push(TrackAudioEffect {
+					type_id: String::new(),
+					enabled: false,
+					params: Vec::new(),
+				});
+				continue;
+			}
+			let type_id = decode_effect_type_id(&info);
+			let params = read_audio_effect_params(&type_id, |input| {
+				let mut value = 0.0f64;
+				unsafe {
+					quercus_editor_track_audio_effect_param(
+						self.ptr,
+						track.raw(),
+						index,
+						input.as_ptr(),
+						input.len(),
+						&mut value,
+					)
+				}
+				.then_some(value)
+			});
+			effects.push(TrackAudioEffect {
+				type_id,
+				enabled: info.enabled,
+				params,
+			});
+		}
+		effects
+	}
+
+	/// Appends an effect to an audio track's effect chain at `index` (clamped
+	/// to the chain length) as one undo entry.
+	///
+	/// Returns `false` when `index` does not fit in `i32`, `track` is not an
+	/// audio track, or `type_id` is empty, `>= 128` bytes, or contains
+	/// XML-incompatible characters (control characters or Unicode
+	/// non-characters).
+	pub fn add_track_audio_effect(&self, track: NodeId, type_id: &str, index: usize) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_add_track_audio_effect(
+				self.ptr,
+				track.raw(),
+				type_id.as_ptr(),
+				type_id.len(),
+				index,
+			)
+		}
+	}
+
+	/// Removes one entry of an audio track's effect chain as one undo entry.
+	///
+	/// Returns `false` when `index` does not fit in `i32`, `track` is not an
+	/// audio track, or `index` is out of range.
+	pub fn remove_track_audio_effect(&self, track: NodeId, index: usize) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe { quercus_editor_remove_track_audio_effect(self.ptr, track.raw(), index) }
+	}
+
+	/// Enables or disables one entry of an audio track's effect chain as one
+	/// undo entry. Writing the already stored state is a no-op that pushes no
+	/// undo entry and returns `true`.
+	pub fn set_track_audio_effect_enabled(
+		&self,
+		track: NodeId,
+		index: usize,
+		enabled: bool,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_set_track_audio_effect_enabled(self.ptr, track.raw(), index, enabled)
+		}
+	}
+
+	/// Sets one static scalar parameter of an audio track's effect entry as
+	/// one undo entry. Writing the already stored value is a no-op that pushes
+	/// no undo entry and returns `true`.
+	///
+	/// Returns `false` when `index` does not fit in `i32`, `track` is not an
+	/// audio track, `index` is out of range, `input_id` is empty or contains
+	/// XML-incompatible characters (control characters or Unicode
+	/// non-characters), or `value` is not finite.
+	pub fn set_track_audio_effect_param(
+		&self,
+		track: NodeId,
+		index: usize,
+		input_id: &str,
+		value: f64,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_set_track_audio_effect_param(
+				self.ptr,
+				track.raw(),
 				index,
 				input_id.as_ptr(),
 				input_id.len(),

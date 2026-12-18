@@ -278,8 +278,21 @@ pub fn group_abort() -> Result<()> {
 /// the open group as an already-done child. On a stack record the command
 /// observers fire (the quercusstorage write-through persists the edit).
 pub fn push(command: UndoCommand, name: &str) -> Result<()> {
+	push_prepared(name, || Ok(Some(command)))
+}
+
+/// Prepare the command under the same history lock as its first redo.
+/// Use for read-modify-write commands whose snapshot could otherwise go
+/// stale between two concurrent pushes. Never re-enter history from
+/// `prepare`. Returning None records no edit and sends no notification.
+pub fn push_prepared(
+	name: &str,
+	prepare: impl FnOnce() -> Result<Option<UndoCommand>>,
+) -> Result<()> {
 	if is_history_replay() || history_recording_suppressed() {
-		let mut command = command;
+		let Some(mut command) = prepare()? else {
+			return Ok(());
+		};
 		command.redo_now();
 		return Ok(());
 	}
@@ -289,17 +302,24 @@ pub fn push(command: UndoCommand, name: &str) -> Result<()> {
 		// redo must run BEFORE the child joins the group (C++ semantics:
 		// add_child + redo_now, net effect identical for the group's
 		// reverse-order undo).
-		let mut command = command;
+		let Some(mut command) = prepare()? else {
+			return Ok(());
+		};
 		command.redo_now();
 		group.multi.multi_add_child(command);
 		mark_edit_committed();
 		return Ok(());
 	}
 	drop(g);
-	with_stack(|s| {
+	if !with_stack(|s| {
+		let Some(command) = prepare()? else {
+			return Ok(false);
+		};
 		s.push(command, name);
-		Ok(())
-	})?;
+		Ok(true)
+	})? {
+		return Ok(());
+	}
 	mark_edit_committed();
 	// The stack took the command; its redo already ran: persist the
 	// write-through subscribers.
