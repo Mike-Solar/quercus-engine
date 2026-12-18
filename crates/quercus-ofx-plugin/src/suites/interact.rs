@@ -291,7 +291,11 @@ impl Interact {
 
 	fn sync_draw_properties(&self, args: &PropertySet) {
 		use crate::host::*;
-		for key in [PROP_INTERACT_PIXEL_SCALE, PROP_INTERACT_VIEWPORT_SIZE] {
+		for key in [
+			PROP_INTERACT_PIXEL_SCALE,
+			PROP_INTERACT_VIEWPORT_SIZE,
+			PROP_RENDER_SCALE,
+		] {
 			if let Some((x, y)) = read_double2(args, key) {
 				self.props
 					.define(key, vec![Value::Double(x), Value::Double(y)]);
@@ -324,6 +328,20 @@ impl Interact {
 		time: f64,
 		background_image: Option<*mut c_void>,
 	) -> i32 {
+		self.draw_scaled(viewport_size, pixel_scale, time, background_image, (1., 1.))
+	}
+	/// Draw over a preview rendered at a fraction of the original raster size.
+	pub fn draw_scaled(
+		&self,
+		viewport_size: (f64, f64),
+		pixel_scale: (f64, f64),
+		time: f64,
+		background_image: Option<*mut c_void>,
+		render_scale: (f64, f64),
+	) -> i32 {
+		if !valid_scales(pixel_scale, render_scale) {
+			return status::ERR_VALUE;
+		}
 		let Some(viewport_size) = self.viewport(viewport_size) else {
 			return status::ERR_VALUE;
 		};
@@ -360,7 +378,7 @@ impl Interact {
 		in_args.set_one(crate::host::PROP_TIME, Value::Double(time));
 		in_args.define(
 			crate::host::PROP_RENDER_SCALE,
-			vec![Value::Double(1.0), Value::Double(1.0)],
+			vec![Value::Double(render_scale.0), Value::Double(render_scale.1)],
 		);
 		in_args.set_one(
 			crate::host::PROP_INTERACT_DRAW_CONTEXT,
@@ -373,6 +391,20 @@ impl Interact {
 
 		// Parameter controls publish draw properties only under their action lock.
 		if self.parameter.is_none() && !self.interactive_overlay() {
+			if let Some(owner) = self.owner.as_ref().and_then(Weak::upgrade) {
+				crate::suites::draw::set_origin(
+					draw_ctx,
+					read_double2(&owner.value.props, crate::host::PROP_PROJECT_OFFSET)
+						.unwrap_or_default(),
+				);
+				in_args.define(
+					crate::host::PROP_INTERACT_PIXEL_SCALE,
+					vec![
+						Value::Double(pixel_scale.0.recip()),
+						Value::Double(pixel_scale.1.recip()),
+					],
+				);
+			}
 			self.sync_draw_properties(&in_args);
 		}
 
@@ -396,13 +428,33 @@ impl Interact {
 	/// * `pressure` - pen pressure, 0.0..=1.0 (a two-state pen uses 1.0/0.0).
 	/// * `time` - current render time, in seconds.
 	fn pen_in_args(&self, pen_viewport: (f64, f64), pressure: f64, time: f64) -> PropertySet {
+		// Controlled overlays convert under the action lock. Ordinary overlays
+		// use the last draw's canonical units per device pixel and bottom-left origin.
+		let mut point = pen_viewport;
+		let mut canonical = point;
 		let (ps_x, ps_y) = if self.interactive_overlay() {
 			(1., 1.)
 		} else {
 			self.pixel_scale()
 		};
-		// canonical = viewport pixels / pixelScale (pixelScale is the
-		// canonical→screen-pixel conversion ratio).
+		if self.parameter.is_none() && !self.interactive_overlay() {
+			if let (Some(owner), Some((_, height))) = (
+				self.owner.as_ref().and_then(Weak::upgrade),
+				read_double2(&self.props, crate::host::PROP_INTERACT_VIEWPORT_SIZE)
+					.filter(|v| v.1 > 0.),
+			) {
+				let offset = read_double2(&owner.value.props, crate::host::PROP_PROJECT_OFFSET)
+					.unwrap_or_default();
+				point.1 = height - point.1;
+				canonical = (offset.0 + point.0 * ps_x, offset.1 + point.1 * ps_y);
+			} else {
+				canonical = (point.0 / ps_x.max(1e-9), point.1 / ps_y.max(1e-9));
+			}
+		} else if self.parameter.is_some() {
+			canonical = (point.0 / ps_x.max(1e-9), point.1 / ps_y.max(1e-9));
+		}
+		let render_scale =
+			read_double2(&self.props, crate::host::PROP_RENDER_SCALE).unwrap_or((1., 1.));
 		let in_args = PropertySet::new();
 		in_args.set_one(
 			crate::host::PROP_EFFECT_INSTANCE,
@@ -419,20 +471,17 @@ impl Interact {
 		in_args.set_one(crate::host::PROP_TIME, Value::Double(time));
 		in_args.define(
 			crate::host::PROP_RENDER_SCALE,
-			vec![Value::Double(1.0), Value::Double(1.0)],
+			vec![Value::Double(render_scale.0), Value::Double(render_scale.1)],
 		);
 		in_args.define(
 			crate::host::PROP_INTERACT_PEN_POSITION,
-			vec![
-				Value::Double(pen_viewport.0 / ps_x.max(1e-9)),
-				Value::Double(pen_viewport.1 / ps_y.max(1e-9)),
-			],
+			vec![Value::Double(canonical.0), Value::Double(canonical.1)],
 		);
 		in_args.define(
 			crate::host::PROP_INTERACT_PEN_VIEWPORT_POSITION,
 			vec![
-				Value::Int(pen_viewport.0.round() as i32),
-				Value::Int(pen_viewport.1.round() as i32),
+				Value::Int(point.0.round() as i32),
+				Value::Int(point.1.round() as i32),
 			],
 		);
 		in_args.set_one(
@@ -499,6 +548,8 @@ impl Interact {
 	///   character are the empty string.
 	/// * `time` - current time, in seconds.
 	fn key_in_args(&self, key_sym: i32, key_string: &str, time: f64) -> PropertySet {
+		let render_scale =
+			read_double2(&self.props, crate::host::PROP_RENDER_SCALE).unwrap_or((1., 1.));
 		let in_args = PropertySet::new();
 		in_args.set_one(
 			crate::host::PROP_EFFECT_INSTANCE,
@@ -514,7 +565,7 @@ impl Interact {
 		in_args.set_one(crate::host::PROP_TIME, Value::Double(time));
 		in_args.define(
 			crate::host::PROP_RENDER_SCALE,
-			vec![Value::Double(1.0), Value::Double(1.0)],
+			vec![Value::Double(render_scale.0), Value::Double(render_scale.1)],
 		);
 		in_args
 	}
@@ -872,3 +923,17 @@ pub fn suite_v1() -> &'static InteractSuiteV1 {
 
 #[cfg(test)]
 mod tests;
+
+fn valid_scales(pixel: (f64, f64), render: (f64, f64)) -> bool {
+	[pixel.0, pixel.1, render.0, render.1]
+		.iter()
+		.all(|v| v.is_finite() && *v >= 1e-9 && *v <= 1e9)
+}
+#[test]
+fn reject_invalid_interact_scales_before_gl() {
+	for v in [0., -1., f64::NAN, f64::INFINITY, f64::MIN_POSITIVE] {
+		assert!(!valid_scales((v, 1.), (1., 1.)));
+		assert!(!valid_scales((1., 1.), (1., v)));
+	}
+	assert!(valid_scales((2., 2.), (0.5, 0.5)));
+}

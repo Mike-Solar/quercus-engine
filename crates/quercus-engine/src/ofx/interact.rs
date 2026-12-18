@@ -167,6 +167,31 @@ pub extern "C" fn quercus_ofx_interact_draw(
 	)
 }
 
+/// Draw like quercus_ofx_interact_draw, with preview raster scale independent
+/// of viewport zoom. The scale is retained for subsequent pen and key actions.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_interact_draw_scaled(
+	id: u64,
+	viewport_width: f64,
+	viewport_height: f64,
+	pixel_scale_x: f64,
+	pixel_scale_y: f64,
+	time: f64,
+	render_scale_x: f64,
+	render_scale_y: f64,
+) -> i32 {
+	let Some(interact) = interact(id) else {
+		return status::ERR_BAD_HANDLE;
+	};
+	interact.draw_scaled(
+		(viewport_width, viewport_height),
+		(pixel_scale_x, pixel_scale_y),
+		time,
+		None,
+		(render_scale_x, render_scale_y),
+	)
+}
+
 /// The pen motion action; `pen_down` maps to pressure 1.0/0.0
 /// (two-state pens, ofxInteract.h:114).
 #[unsafe(no_mangle)]

@@ -204,6 +204,16 @@ unsafe extern "C" {
 	fn quercus_ofx_param_interact_create(instance: u64, name: *const u8, name_len: usize) -> u64;
 	fn quercus_ofx_param_interact_size(id: u64, axis: i32) -> f64;
 	fn quercus_ofx_interact_destroy(id: u64);
+	fn quercus_ofx_interact_draw_scaled(
+		id: u64,
+		viewport_width: f64,
+		viewport_height: f64,
+		pixel_scale_x: f64,
+		pixel_scale_y: f64,
+		time: f64,
+		render_scale_x: f64,
+		render_scale_y: f64,
+	) -> i32;
 	fn quercus_ofx_interact_draw(
 		id: u64,
 		viewport_width: f64,
@@ -1573,6 +1583,28 @@ impl Interact {
 				pixel_scale.0,
 				pixel_scale.1,
 				time,
+			)
+		}
+	}
+
+	/// Draw with a separate preview raster scale retained for subsequent input.
+	pub fn draw_scaled(
+		&self,
+		viewport: (f64, f64),
+		pixel_scale: (f64, f64),
+		time: f64,
+		render_scale: (f64, f64),
+	) -> i32 {
+		unsafe {
+			quercus_ofx_interact_draw_scaled(
+				self.id,
+				viewport.0,
+				viewport.1,
+				pixel_scale.0,
+				pixel_scale.1,
+				time,
+				render_scale.0,
+				render_scale.1,
 			)
 		}
 	}

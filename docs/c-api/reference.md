@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `3b450bbcd18486c86208a0f7c99bdd6f31af0c2f3efda77d18c05b2a88b9174b` |
-| Header lines | 1640 |
-| Functions | 770 |
+| Header SHA-256 | `1172ad6aa93aa58ac6d1f3577ac7be68492f748ce1cb85431c50bc61dd18edf3` |
+| Header lines | 1641 |
+| Functions | 771 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 101 |
+| [`ofx`](#module-ofx) | 102 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **770** |
+| **Total** | **771** |
 
 ## Enums (15)
 
@@ -3808,7 +3808,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (101 functions)
+## Module: `ofx` (102 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4017,6 +4017,10 @@ void quercus_ofx_interact_destroy(uint64_t id);
 ### `quercus_ofx_interact_draw` — The draw action: the plugin paints its overlay into the currently bound framebuffer (acquire the GL bridge first — see `gl`). `viewport` is the viewport size in pixels, `pixel_scale` the canonical→pixel ratio. No background image is passed; composite the overlay over the frame yourself.
 ```c
 int32_t quercus_ofx_interact_draw(uint64_t id, double viewport_width, double viewport_height, double pixel_scale_x, double pixel_scale_y, double time);
+```
+### `quercus_ofx_interact_draw_scaled` — Draw with a separate preview raster scale retained for subsequent input.
+```c
+int32_t quercus_ofx_interact_draw_scaled(uint64_t id, double viewport_width, double viewport_height, double pixel_scale_x, double pixel_scale_y, double time, double render_scale_x, double render_scale_y);
 ```
 ### `quercus_ofx_interact_gain_focus` — Notifies the plugin that its overlay gained viewer focus at `time`; the pen and key actions are only meaningful while the interact holds focus.
 ```c
@@ -4702,6 +4706,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 703 | 770 |
-| Functions (neutral fallback) | 67 | 770 |
+| Functions (Rust SDK summary) | 704 | 771 |
+| Functions (neutral fallback) | 67 | 771 |
 | Types and callbacks (Rust SDK summary) | 69 | 92 |
