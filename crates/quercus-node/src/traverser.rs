@@ -48,6 +48,18 @@ use crate::value::{NodeValue, NodeValueRow, NodeValueTable, ValueType};
 /// Backend hooks supplied by the consumer (quercusrender). Default no-ops
 /// give the C++ "offline evaluation" behavior.
 pub trait RenderHooks {
+	/// Supply virtual inputs, such as the composite below an adjustment layer,
+	/// at the actual sample time in both the main sweep and temporal pulls.
+	fn prepare_inputs(
+		&mut self,
+		_graph: &Graph,
+		_node: NodeId,
+		_time: Rational,
+		_row: &mut NodeValueRow,
+	) -> crate::error::Result<()> {
+		Ok(())
+	}
+
 	/// Whether cached textures may be used (C++ `use_cache()`).
 	fn use_cache(&self) -> bool {
 		false
@@ -84,9 +96,28 @@ pub trait RenderHooks {
 pub struct EvaluationMemo {
 	tables: HashMap<(NodeId, Rational), NodeValueTable>,
 	pulls: usize,
+	reserved_bytes: u64,
 	depth: usize,
 }
 impl EvaluationMemo {
+	/// Charge only new temporal pulls. A memo hit reuses its existing texture.
+	pub fn reserve_sample(
+		&mut self,
+		node: NodeId,
+		time: Rational,
+		bytes: u64,
+		limit: u64,
+	) -> crate::error::Result<()> {
+		if !self.tables.contains_key(&(node, time)) {
+			self.reserved_bytes = self
+				.reserved_bytes
+				.checked_add(bytes)
+				.filter(|total| *total <= limit)
+				.ok_or(crate::error::Error::NoMem)?;
+		}
+		Ok(())
+	}
+
 	/// Evaluate an additional upstream sample within the current traversal.
 	pub fn sample(
 		&mut self,
@@ -270,7 +301,8 @@ impl Traverser {
 			// that case it is not evaluated (and resolved) twice.
 			pull_adjusted_upstreams(graph, &mut cache, entry, node, time, hooks)?;
 			if !cache.tables.contains_key(&(node, time)) {
-				let row = build_row(graph, &cache.tables, entry, node, time);
+				let mut row = build_row(graph, &cache.tables, entry, node, time);
+				hooks.prepare_inputs(graph, node, time, &mut row)?;
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
 				hooks.resolve_in_graph(graph, node, &row, &mut table, &mut cache);
@@ -397,7 +429,8 @@ fn walk_dfs(
 				let Some(entry) = graph.get(node) else {
 					continue;
 				};
-				let row = build_row(graph, &cache.tables, entry, node, time);
+				let mut row = build_row(graph, &cache.tables, entry, node, time);
+				hooks.prepare_inputs(graph, node, time, &mut row)?;
 				let mut table = NodeValueTable::default();
 				entry.behavior.value(&entry.core, &row, time, &mut table);
 				hooks.resolve_in_graph(graph, node, &row, &mut table, cache);

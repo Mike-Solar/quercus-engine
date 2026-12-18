@@ -175,6 +175,8 @@ fn animated_spec(
 		time,
 		effect_input_id: Some("Source".to_string()),
 		inputs: vec![("Source".to_string(), src.clone())],
+		temporal_inputs: Vec::new(),
+		metadata: Default::default(),
 		values: vec![("animatedGain".to_string(), value)],
 		animations: vec![("animatedGain".to_string(), track.clone())],
 	}
@@ -661,5 +663,138 @@ fn backend_cpu_is_headless_but_fully_operational() {
 	assert!(
 		first.contains("\"protocol_version\":1"),
 		"protocol version 1, got: {first:?}"
+	);
+}
+
+/// At a cut the previous and next frames come from different clips. Planning
+/// and rendering must both use the worker, even with a local planner installed.
+#[test]
+fn isolated_graph_adjustment_samples_both_sides_of_a_cut() {
+	use quercus_node::{
+		block::{self, AdjustmentBlockBehavior, ClipBlockBehavior},
+		input::Input,
+		node::NodeCore,
+		nodes::plugin::{PluginInstanceHandle, PluginNode},
+		sequence::SequenceBehavior,
+		track::{TrackBehavior, TrackListBehavior},
+		value::{NodeValue, ValueType},
+	};
+	use quercus_render::{eval, ofxhost};
+	let Some(bin) = worker_binary() else {
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("adjustment").unwrap();
+	let client = host(bin, &dir, Vec::new(), 1);
+	let project = quercus_node::project::Project::new();
+	let viewer = {
+		let mut guard = project.lock().unwrap();
+		let graph = &mut guard.graph;
+		let (core, mut lower) = TrackBehavior::create();
+		for (start, level) in [(0, 0.25_f32), (1, 0.75_f32)] {
+			let (mut clip, mut behavior) = block::clip_create();
+			let mut frame =
+				generate_frame(Rational::new(start, 1), (2, 2), PixelFormat::F32).unwrap();
+			for pixel in frame.data.chunks_exact_mut(16) {
+				for (channel, value) in pixel.chunks_exact_mut(4).zip([level, level, level, 1.0]) {
+					channel.copy_from_slice(&value.to_le_bytes());
+				}
+			}
+			clip.set_standard_value(
+				block::clip_input::TEXTURE_INPUT,
+				-1,
+				NodeValue::Texture(quercus_node::handle::make_owned(Texture::wrap_frame(frame))),
+			);
+			behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<ClipBlockBehavior>()
+				.unwrap()
+				.core
+				.range =
+				quercus_core::TimeRange::new(Rational::new(start, 1), Rational::new(start + 1, 1));
+			lower
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.append_block(graph.add_node(clip, behavior));
+		}
+		let lower = graph.add_node(core, lower);
+		let mut core = NodeCore::new();
+		core.add_input(Input::new("Source", ValueType::Texture, NodeValue::None));
+		core.effect_input = "Source".into();
+		let effect = graph.add_node(
+			core,
+			Box::new(PluginNode::new(
+				PluginInstanceHandle(u64::MAX),
+				"Temporal".into(),
+				"org.quercus.test-plugin.temporal".into(),
+				String::new(),
+				"Filter".into(),
+			)),
+		);
+		let (core, mut adjustment) = block::adjustment_create();
+		adjustment
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<AdjustmentBlockBehavior>()
+			.unwrap()
+			.core
+			.range = quercus_core::TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+		let adjustment = graph.add_node(core, adjustment);
+		graph
+			.connect(
+				effect,
+				adjustment,
+				block::adjustment_input::TEXTURE_INPUT,
+				-1,
+			)
+			.unwrap();
+		let (core, mut upper) = TrackBehavior::create();
+		upper
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.append_block(adjustment);
+		let upper = graph.add_node(core, upper);
+		let (core, mut list) = TrackListBehavior::create();
+		list.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackListBehavior>()
+			.unwrap()
+			.tracks
+			.extend([lower, upper]);
+		let list = graph.add_node(core, list);
+		let (core, mut seq) = SequenceBehavior::create();
+		seq.as_any_mut()
+			.unwrap()
+			.downcast_mut::<SequenceBehavior>()
+			.unwrap()
+			.track_lists
+			.push(list);
+		graph.add_node(core, seq)
+	};
+	let old_client = ofxhost::client();
+	let old_planner = eval::plugin_frames_needed();
+	ofxhost::install_client(Some(client.clone()));
+	eval::set_plugin_frames_needed(Some(Arc::new(|_, _, _| {
+		Err(quercus_render::error::Error::Invalid)
+	})));
+	let output = eval::render_graph_frame(
+		&project,
+		viewer,
+		Rational::new(1, 1),
+		(2, 2),
+		PixelFormat::F32,
+	);
+	eval::set_plugin_frames_needed(old_planner);
+	ofxhost::install_client(old_client);
+	client.shutdown();
+	let _ = fs::remove_dir_all(dir);
+	assert_eq!(
+		first_pixel(&output.unwrap().to_frame().unwrap()),
+		[0.625, 0.625, 0.625, 1.0]
 	);
 }

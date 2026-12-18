@@ -495,6 +495,24 @@ fn linear_derivative_integral_and_reverse_suite() {
 			status::OK
 		);
 		assert_eq!(value, 4.0);
+		{
+			let _clock = crate::suites::FrameClock::enter(24.0).unwrap();
+			assert_eq!(
+				(suite.param_get_derivative)(opacity, 12.0, &mut value),
+				status::OK
+			);
+			assert!((value - 1.0 / 24.0).abs() < 1e-12);
+			assert_eq!(
+				(suite.param_get_integral)(opacity, -24.0, 24.0, &mut value),
+				status::OK
+			);
+			assert_eq!(value, 48.0);
+			assert_eq!(
+				(suite.param_get_integral)(opacity, 24.0, 0.0, &mut value),
+				status::OK
+			);
+			assert_eq!(value, -36.0);
+		}
 
 		value = -9.0;
 		assert_eq!(

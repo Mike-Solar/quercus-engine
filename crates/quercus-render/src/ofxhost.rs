@@ -72,7 +72,7 @@ use crate::procpool::{plugin_progress_cb, ShmRegionView};
 pub const HOST_SLOTS: u32 = 2;
 
 /// Initial per-slot capacity. Plugin frames are render-size F32; a 1080p
-/// frame is ~8 MiB, and the pool grows (with a host restart) when a job
+/// frame is ~32 MiB, and the pool grows (with a host restart) when a job
 /// needs more. Small enough that an idle host costs little memory.
 pub const HOST_SLOT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -131,7 +131,7 @@ struct HostInner {
 	output: Option<Arc<ShmRegionView>>,
 	/// Current per-slot capacity (grows on demand).
 	slot_bytes: usize,
-	/// Current slots per direction (grows on demand).
+	/// Input slots. Output capacity stays fixed across temporal requests.
 	slots: u32,
 	generation: u64,
 	consecutive_failures: u32,
@@ -197,10 +197,71 @@ impl HostJobFrames {
 	}
 }
 
+/// Bound the combined pixel payload before staging temporal textures or
+/// reserving shared memory. The OS can impose a smaller mapping quota.
+pub(crate) const MAX_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn pool_layout(config: &OfxHostConfig, inputs: u32, bytes: usize) -> Result<(u32, usize)> {
+	let outputs = config.slots.max(1);
+	let slots = inputs.max(outputs);
+	let stride = bytes
+		.max(config.slot_bytes)
+		.max(1)
+		.checked_next_multiple_of(4096)
+		.ok_or(Error::NoMem)?;
+	let total = (slots as u64 + outputs as u64)
+		.checked_mul(stride as u64)
+		.ok_or(Error::NoMem)?;
+	// Reserve address space for both rings and metadata on 32-bit hosts.
+	if total > MAX_POOL_BYTES || total > isize::MAX as u64 {
+		return Err(Error::NoMem);
+	}
+	Ok((slots, stride))
+}
+
+/// Preflight the complete request before evaluating any neighbor. In-process
+/// jobs also retain the source textures until the plugin finishes rendering.
+pub(crate) fn check_temporal_capacity(
+	src: &Texture,
+	inputs: &[(String, Texture)],
+	extra: usize,
+) -> Result<()> {
+	if extra == 0 {
+		return Ok(());
+	}
+	let count = inputs
+		.len()
+		.checked_add(extra)
+		.and_then(|n| n.checked_add(usize::from(!src.is_dummy())))
+		.and_then(|n| u32::try_from(n).ok())
+		.ok_or(Error::NoMem)?;
+	let bytes = inputs
+		.iter()
+		.map(|(_, t)| t)
+		.chain(std::iter::once(src))
+		.map(texture_bytes)
+		.max()
+		.unwrap_or(0);
+	if let Some(host) = client() {
+		pool_layout(&host.config, count, bytes)?;
+	} else if (count as u64).saturating_mul(bytes as u64) > MAX_POOL_BYTES {
+		return Err(Error::NoMem);
+	}
+	Ok(())
+}
+
+pub(crate) fn texture_bytes(texture: &Texture) -> usize {
+	let (w, h) = texture.size();
+	(w.max(0) as usize)
+		.saturating_mul(h.max(0) as usize)
+		.saturating_mul(16)
+}
+
 impl OfxHost {
 	/// A client for `config`; the host process starts lazily on the first
 	/// submit (or via [`OfxHost::start`]).
 	pub fn new(config: OfxHostConfig) -> Result<Arc<Self>> {
+		pool_layout(&config, 1, 0)?;
 		Ok(Arc::new(Self {
 			config,
 			inner: Mutex::new(HostInner {
@@ -275,7 +336,7 @@ impl OfxHost {
 
 	fn request(&self, spec: &JobSpec, src: &Texture, plan: bool) -> Result<HostReply> {
 		let _submit = lock(&self.submit_lock);
-		let frames = Self::read_job_frames(spec, src)?;
+		let frames = Self::read_job_frames(&self.config, spec, src)?;
 		let job = self.next_job.fetch_add(1, Ordering::Relaxed);
 		loop {
 			match self.attempt(job, &frames, plan) {
@@ -382,16 +443,24 @@ impl OfxHost {
 		// Size the pools before the first spawn (and restart the host when
 		// a job outgrows them; no in-flight job exists — submits are
 		// synchronous).
-		let needed_bytes = frames.max_bytes();
-		let needed_slots = frames.input_slots().max(1);
-		if needed_bytes > inner.slot_bytes || needed_slots > inner.slots {
+		let (slots, bytes) = pool_layout(&self.config, frames.input_slots(), frames.max_bytes())
+			.map_err(|_| SubmitError::Failed("OFX shared memory request too large".into()))?;
+		if bytes > inner.slot_bytes || slots > inner.slots {
 			if inner.child.is_some() {
 				Self::reap(&mut inner);
 			}
-			inner.slot_bytes = needed_bytes.next_power_of_two().max(self.config.slot_bytes);
-			inner.slots = needed_slots.next_power_of_two().max(self.config.slots);
+			inner.slot_bytes = bytes;
+			inner.slots = slots;
 		}
 		if let Err(err) = Self::ensure_started(&mut inner, &self.config, &self.wait) {
+			if matches!(err, Error::NoMem) {
+				// Retry the next job at its own size, without consuming a crash.
+				inner.slot_bytes = 0;
+				inner.slots = 0;
+				return Err(SubmitError::Failed(
+					"cannot reserve OFX shared memory".into(),
+				));
+			}
 			return Err(SubmitError::Died(err.to_string()));
 		}
 		let input = inner
@@ -461,7 +530,11 @@ impl OfxHost {
 	/// `src` frame is kept separate: plugin jobs may name no clip for it
 	/// (montage) or the evaluator's `src` may be a clone the host cannot
 	/// re-identify by pointer.
-	fn read_job_frames(spec: &JobSpec, src: &Texture) -> Result<HostJobFrames> {
+	fn read_job_frames(
+		config: &OfxHostConfig,
+		spec: &JobSpec,
+		src: &Texture,
+	) -> Result<HostJobFrames> {
 		let JobSpec::Plugin {
 			instance,
 			type_id,
@@ -477,6 +550,22 @@ impl OfxHost {
 		else {
 			return Err(Error::Invalid);
 		};
+		// Reject oversized batches before duplicating the textures in CPU frames.
+		let count = inputs
+			.len()
+			.checked_add(temporal_inputs.len())
+			.and_then(|n| n.checked_add(usize::from(!src.is_dummy())))
+			.and_then(|n| u32::try_from(n).ok())
+			.ok_or(Error::NoMem)?;
+		let bytes = inputs
+			.iter()
+			.map(|(_, t)| t)
+			.chain(temporal_inputs.iter().map(|(_, _, t)| t))
+			.chain(std::iter::once(src))
+			.map(texture_bytes)
+			.max()
+			.unwrap_or(0);
+		pool_layout(config, count, bytes)?;
 		let frames = inputs
 			.iter()
 			.map(|(name, texture)| (name, None, texture))
@@ -546,10 +635,7 @@ impl OfxHost {
 			return Ok(());
 		}
 		if inner.slot_bytes == 0 {
-			inner.slot_bytes = config.slot_bytes;
-		}
-		if inner.slots == 0 {
-			inner.slots = config.slots.max(1);
+			(inner.slots, inner.slot_bytes) = pool_layout(config, 1, 0)?;
 		}
 		inner.generation += 1;
 		let generation = inner.generation;
@@ -558,12 +644,15 @@ impl OfxHost {
 			&format!("quercus-ofx-in-{}-{generation}", std::process::id()),
 			slots,
 			inner.slot_bytes,
-		)?;
+		)
+		.map_err(|_| Error::NoMem)?;
+		let output_slots = config.slots.max(1);
 		let output = ShmRegionView::create(
 			&format!("quercus-ofx-out-{}-{generation}", std::process::id()),
-			slots,
+			output_slots,
 			inner.slot_bytes,
-		)?;
+		)
+		.map_err(|_| Error::NoMem)?;
 		let bin = resolve_host_bin(config)?;
 		let mut command = Command::new(&bin);
 		command
@@ -593,13 +682,15 @@ impl OfxHost {
 			shm_key: output.key().to_string(),
 			input_shm_key: input.key().to_string(),
 			input_slots: slots as i32,
-			output_slots: slots as i32,
+			output_slots: output_slots as i32,
 			slot_data_bytes: inner.slot_bytes as i64,
 			input_slot_data_bytes: inner.slot_bytes as i64,
 		};
 		write_message(&mut stdin, &handshake.to_json())
 			.and_then(|_| stdin.flush())
 			.map_err(|e| Error::Failed(format!("OFX host handshake: {e}")))?;
+		// An intentional resize joins the previous reader, which marked it dead.
+		lock(&wait.0).dead = false;
 		let reader = spawn_reader(stdout, output.clone(), wait.clone());
 		inner.child = Some(child);
 		inner.stdin = Some(stdin);
@@ -929,6 +1020,37 @@ mod tests {
 	}
 
 	#[test]
+	fn temporal_pool_uses_exact_slot_counts_and_rejects_oversize_without_crashing() {
+		let config = OfxHostConfig::default();
+		let bytes = if usize::BITS >= 64 {
+			3840 * 2160 * 16
+		} else {
+			1920 * 1080 * 16
+		};
+		let (slots, stride) = pool_layout(&config, 17, bytes).unwrap();
+		assert_eq!(slots, 17);
+		assert!((bytes..bytes + 4096).contains(&stride));
+		assert!(pool_layout(&config, 258, bytes).is_err());
+		assert!(pool_layout(&config, 2, usize::MAX).is_err());
+
+		let host = OfxHost::new(config).unwrap();
+		let mut spec = plugin_spec("test");
+		if let JobSpec::Plugin {
+			temporal_inputs, ..
+		} = &mut spec
+		{
+			*temporal_inputs = vec![("Source".into(), 1.0, small_texture()); 512];
+		}
+		assert!(matches!(
+			host.submit(&spec, &small_texture()),
+			Err(Error::NoMem)
+		));
+		assert!(!host.is_permanently_dead());
+		assert_eq!(host.failures(), 0);
+		assert_eq!(host.restarts(), 0);
+	}
+
+	#[test]
 	fn read_job_frames_keeps_the_source_mapping() {
 		let mut source = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::F32).unwrap();
 		source.data[0] = 0x7F;
@@ -949,7 +1071,7 @@ mod tests {
 			metadata: Default::default(),
 			animations: Vec::new(),
 		};
-		let frames = OfxHost::read_job_frames(&spec, &source).unwrap();
+		let frames = OfxHost::read_job_frames(&OfxHostConfig::default(), &spec, &source).unwrap();
 		assert!(frames.src.is_some(), "a real source is sent separately");
 		assert_eq!(frames.src.as_ref().unwrap().data[0], 0x7F);
 		assert_eq!(frames.effect_input_id, "Source");

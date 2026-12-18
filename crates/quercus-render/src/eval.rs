@@ -206,6 +206,8 @@ pub struct RenderEvalHooks {
 	/// fade its result across the layer's span. Only shaders declaring a
 	/// `progress_in` uniform consume it.
 	pub layer_progress: Option<f64>,
+	adjustment: Option<AdjustmentInput>,
+	stack: Option<StackSample>,
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +455,22 @@ fn purple_frame(time: Rational, size: (i32, i32)) -> Texture {
 }
 
 impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
+	fn prepare_inputs(
+		&mut self,
+		graph: &quercus_node::graph::Graph,
+		node: quercus_node::id::NodeId,
+		time: Rational,
+		row: &mut NodeValueRow,
+	) -> quercus_node::error::Result<()> {
+		if let Some(input) = self.adjustment.as_mut().filter(|input| input.head == node) {
+			let texture = input
+				.sample(graph, time)
+				.map_err(|e| quercus_node::error::Error::Failed(e.to_string()))?;
+			row.insert(input.name.clone(), texture_value(texture));
+		}
+		Ok(())
+	}
+
 	fn use_cache(&self) -> bool {
 		self.use_cache
 	}
@@ -1702,6 +1720,7 @@ enum TrackRenderStep {
 	/// underneath). `progress` is the block's position across its own
 	/// span, in `0..=1`.
 	Adjustment {
+		track: quercus_node::id::NodeId,
 		block: quercus_node::id::NodeId,
 		progress: f64,
 	},
@@ -1876,20 +1895,69 @@ fn adjustment_chain_head(
 	}
 }
 
-/// Run the effect chain of the adjustment `block` over `below` (the
-/// frames of every track underneath it, topmost first): composite them,
-/// stand up a temporary texture source holding the result, wire it into
-/// the chain head, evaluate the block, and tear the temporary node back
-/// down before returning — the graph is part of the live project, so
-/// anything inspecting it concurrently must never see a half-wired
-/// sweep.
+/// Every temporal pull re-plans only tracks below the requesting adjustment.
+/// All descendants share the sample budget, even across separate traversers.
+#[derive(Clone)]
+struct StackSample {
+	viewer: quercus_node::id::NodeId,
+	stop_before: Option<quercus_node::id::NodeId>,
+	depth: usize,
+	remaining: Arc<Mutex<usize>>,
+}
+
+struct AdjustmentInput {
+	span: TimeRange,
+	head: quercus_node::id::NodeId,
+	name: String,
+	size: (i32, i32),
+	stack: Option<StackSample>,
+	frames: std::collections::HashMap<Rational, Texture>,
+}
+
+// All composites in a stack have the same F32 output geometry. Reserve
+// room for the current frame too, even across nested adjustment sweeps.
+fn adjustment_sample_limit(size: (i32, i32)) -> usize {
+	let bytes = (size.0 as u64)
+		.saturating_mul(size.1 as u64)
+		.saturating_mul(16);
+	(crate::ofxhost::MAX_POOL_BYTES / bytes.max(1))
+		.saturating_sub(1)
+		.min(256) as usize
+}
+
+impl AdjustmentInput {
+	fn sample(&mut self, graph: &quercus_node::graph::Graph, time: Rational) -> Result<Texture> {
+		if let Some(texture) = self.frames.get(&time) {
+			return Ok(texture.clone());
+		}
+		let stack = self
+			.stack
+			.as_ref()
+			.ok_or_else(|| Error::Failed("no lower track context".into()))?;
+		{
+			let mut remaining = stack.remaining.lock().unwrap_or_else(|e| e.into_inner());
+			if stack.depth > 8 || *remaining == 0 {
+				return Err(Error::Failed(
+					"adjustment temporal sampling limit exceeded".into(),
+				));
+			}
+			*remaining -= 1;
+		}
+		let frame = render_graph_stack(graph, time, self.size, stack.clone())?;
+		self.frames.insert(time, frame.clone());
+		Ok(frame)
+	}
+}
+
+/// Feed the lower composite through a virtual input at the open chain head.
+/// The live graph remains immutable while nested samples are evaluated.
 ///
 /// `Ok(None)` means the boundary changes nothing (no effect chain, or the
 /// chain produced no texture); `Ok(Some(texture))` is the chain's output,
 /// which replaces the lower layers. The sweep stays on the GPU when the
 /// collected layers are GPU textures (M2).
 fn flush_adjustment_layer(
-	graph: &mut quercus_node::graph::Graph,
+	graph: &quercus_node::graph::Graph,
 	traverser: &mut quercus_node::traverser::Traverser,
 	hooks: &mut RenderEvalHooks,
 	block: quercus_node::id::NodeId,
@@ -1901,22 +1969,31 @@ fn flush_adjustment_layer(
 	let Some((head, head_input)) = adjustment_chain_head(graph, block) else {
 		return Ok(None);
 	};
-	let below = composite_tracks(below.to_vec(), size);
-	let (core, behavior) = quercus_node::nodes::compositesource::create();
-	let source = graph.add_node(core, behavior);
-	if let Some(entry) = graph.get_mut(source) {
-		entry.core.set_standard_value(
-			quercus_node::nodes::compositesource::TEXTURE_INPUT,
-			-1,
-			texture_value(below),
-		);
-	}
-	if let Err(err) = graph.connect(source, head, &head_input, -1) {
-		let _ = graph.remove_node(source);
+	use quercus_node::input::flags::{ARRAY, NOT_CONNECTABLE};
+	let input = graph
+		.get(head)
+		.and_then(|entry| entry.core.get_input(&head_input))
+		.ok_or(Error::NotFound)?;
+	if input.flags & (ARRAY | NOT_CONNECTABLE) != 0 {
 		return Err(Error::Failed(format!(
-			"adjustment layer {block:?}: cannot feed {head_input} of {head:?}: {err:?}"
+			"adjustment layer {block:?}: cannot feed {head_input} of {head:?}"
 		)));
 	}
+	let span = graph
+		.get(block)
+		.and_then(|entry| entry.behavior.as_any())
+		.and_then(|b| b.downcast_ref::<quercus_node::block::AdjustmentBlockBehavior>())
+		.ok_or(Error::NotFound)?
+		.core
+		.range;
+	hooks.adjustment = Some(AdjustmentInput {
+		span,
+		head,
+		name: head_input,
+		size,
+		stack: hooks.stack.take(),
+		frames: std::collections::HashMap::from([(time, composite_tracks(below.to_vec(), size))]),
+	});
 	hooks.layer_progress = Some(progress);
 	let evaluated = traverser.evaluate(
 		graph,
@@ -1924,7 +2001,7 @@ fn flush_adjustment_layer(
 		hooks,
 	);
 	hooks.layer_progress = None;
-	let _ = graph.remove_node(source);
+	hooks.adjustment = None;
 	let table = evaluated.map_err(|e| {
 		Error::Failed(format!(
 			"graph evaluation of adjustment layer {block:?} failed: {e:?}"
@@ -1981,18 +2058,36 @@ pub fn render_graph_frame(
 	if w <= 0 || h <= 0 {
 		return Err(Error::Invalid);
 	}
-	let mut project_guard = project.lock().unwrap();
+	let project_guard = project.lock().unwrap();
+	render_graph_stack(
+		&project_guard.graph,
+		time,
+		size,
+		StackSample {
+			viewer,
+			stop_before: None,
+			depth: 0,
+			remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
+		},
+	)
+}
+
+fn render_graph_stack(
+	graph: &quercus_node::graph::Graph,
+	time: Rational,
+	size: (i32, i32),
+	stack: StackSample,
+) -> Result<Texture> {
+	let viewer = stack.viewer;
 
 	// Plan the video tracks bottommost-first, one step per track: the
 	// sequence's track lists (video then audio — C++ `Sequence` keeps them
 	// in the `k_track_input_format` array order), the video list's tracks
 	// in stacking order (the list's last track is the top of the stack;
 	// `composite_tracks` walks the frames in reverse and draws the first
-	// frame last), then each track's blocks. The plan holds plain ids so
-	// the evaluation pass below can borrow the graph mutably for an
-	// adjustment sweep's temporary source node.
+	// frame last), then each track's blocks. Stop before the requesting adjustment
+	// track when rendering one of its neighboring input frames.
 	let (steps, sequence_size, frame_rate) = {
-		let graph = &project_guard.graph;
 		let entry = graph.get(viewer).ok_or(Error::NotFound)?;
 		let sequence = entry
 			.behavior
@@ -2001,7 +2096,7 @@ pub fn render_graph_frame(
 			.ok_or(Error::NotFound)?;
 
 		let mut steps: Vec<TrackRenderStep> = Vec::new();
-		for tl_id in &sequence.track_lists {
+		'lists: for tl_id in &sequence.track_lists {
 			let Some(tl) = graph.get(*tl_id) else {
 				continue;
 			};
@@ -2016,6 +2111,9 @@ pub fn render_graph_frame(
 				continue;
 			}
 			for track_id in &tl.tracks {
+				if stack.stop_before == Some(*track_id) {
+					break 'lists;
+				}
 				let Some(track) = graph.get(*track_id) else {
 					continue;
 				};
@@ -2046,6 +2144,7 @@ pub fn render_graph_frame(
 						&& time < adjustment.core.out()
 					{
 						step = Some(TrackRenderStep::Adjustment {
+							track: *track_id,
 							block: *block_id,
 							progress: layer_progress(
 								adjustment.core.in_(),
@@ -2173,7 +2272,6 @@ pub fn render_graph_frame(
 	// resolution): the sequence's native size, so proxy-size playback and
 	// full-res paused frames draw generated layers identically.
 	hooks.sequence_size = sequence_size;
-	hooks.frame_rate = frame_rate;
 	let perf = std::env::var_os("QUERCUS_PERF").is_some();
 	let mut perf_collect = perf.then(std::time::Instant::now);
 	let mut perf_collect_ms = 0.0f64;
@@ -2184,12 +2282,11 @@ pub fn render_graph_frame(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for clip in clips {
-					hooks.clip_interval =
-						clip_metadata::block_interval(&project_guard.graph, clip, frame_rate);
+					hooks.clip_interval = clip_metadata::block_interval(graph, clip, frame_rate);
 					let clip_sw = perf.then(std::time::Instant::now);
 					let request = quercus_node::traverser::EvalRequest::new(clip, time);
 					let table = traverser
-						.evaluate(&project_guard.graph, &request, &mut hooks)
+						.evaluate(graph, &request, &mut hooks)
 						.map_err(|e| {
 							Error::Failed(format!(
 								"graph evaluation of clip {clip:?} failed: {e:?}"
@@ -2231,11 +2328,10 @@ pub fn render_graph_frame(
 				progress,
 				shader,
 			} => {
-				hooks.clip_interval =
-					clip_metadata::block_interval(&project_guard.graph, block, frame_rate);
+				hooks.clip_interval = clip_metadata::block_interval(graph, block, frame_rate);
 				let transition_sw = perf.then(std::time::Instant::now);
 				let blended = blend_transition(
-					&project_guard.graph,
+					graph,
 					&mut traverser,
 					&mut hooks,
 					out_block,
@@ -2261,12 +2357,20 @@ pub fn render_graph_frame(
 					frames.insert(0, frame);
 				}
 			}
-			TrackRenderStep::Adjustment { block, progress } => {
-				hooks.clip_interval =
-					clip_metadata::block_interval(&project_guard.graph, block, frame_rate);
+			TrackRenderStep::Adjustment {
+				track,
+				block,
+				progress,
+			} => {
+				hooks.stack = Some(StackSample {
+					stop_before: Some(track),
+					depth: stack.depth + 1,
+					..stack.clone()
+				});
+				hooks.clip_interval = clip_metadata::block_interval(graph, block, frame_rate);
 				let sweep_sw = perf.then(std::time::Instant::now);
 				let swept = flush_adjustment_layer(
-					&mut project_guard.graph,
+					graph,
 					&mut traverser,
 					&mut hooks,
 					block,
@@ -3403,12 +3507,11 @@ fn apply_effect_with_source(
 					.flat_map(|(_, ranges)| ranges),
 			)
 		};
-		let rate = effect.metadata.frame_rate;
-		let result = plan().and_then(|frames| {
+		let rate = effect.metadata.effective_frame_rate();
+		let result = plan().and_then(|mut frames| {
+			frames.retain(|frame| (*frame - time.to_f64() * rate).abs() >= 1e-9);
+			crate::ofxhost::check_temporal_capacity(&src, &[], frames.len())?;
 			for frame in frames {
-				if (frame - time.to_f64() * rate).abs() < 1e-9 {
-					continue;
-				}
 				let seconds = frame / rate;
 				temporal_inputs.push((
 					name.clone(),

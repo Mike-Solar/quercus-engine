@@ -4815,7 +4815,7 @@ fn montage_plans_neighbors_from_media_time() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).unwrap();
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
 	set_plugin_frames_needed(Some(Arc::new(|payload, _, _| {
 		Ok(vec![(payload.effect_input_id.clone(), vec![(4., 6.)])])
 	})));
@@ -4926,4 +4926,49 @@ fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
 	assert_eq!((time, start), (14.5, 10.0));
 	assert!((end - 15.0).abs() < 1e-12);
 	assert_eq!(hooks.clip_interval, Some([4.0, 6.0]));
+}
+
+#[test]
+fn stacked_temporal_requests_share_a_byte_limit() {
+	let size = (3840, 2160);
+	assert_eq!(adjustment_sample_limit(size), 31);
+	assert_eq!(adjustment_sample_limit((16, 16)), 256);
+	let mut memo = quercus_node::traverser::EvaluationMemo::default();
+	let mut graph = quercus_node::graph::Graph::new();
+	let clip = add_bare_clip(&mut graph, Rational::new(0, 1), Rational::new(2, 1));
+	for frame in 0..33 {
+		let reserved = memo.reserve_sample(
+			clip,
+			Rational::new(frame, 24),
+			3840 * 2160 * 16,
+			crate::ofxhost::MAX_POOL_BYTES,
+		);
+		assert_eq!(reserved.is_ok(), frame < 32);
+	}
+}
+
+#[test]
+fn oversized_temporal_plan_is_rejected_before_sampling() {
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	crate::ofxhost::install_client(None);
+	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
+	set_plugin_frames_needed(Some(Arc::new(|_, _, _| {
+		Ok(vec![("Source".into(), vec![(1.0, 256.0)])])
+	})));
+	let effect =
+		montage_params_with_effect("", "com.example.temporal").montage[0].effects[0].clone();
+	let mut calls = 0;
+	let output = apply_effect_with_source(
+		filled_frame((1024, 1024), [0.0; 4]),
+		&effect,
+		Rational::new(0, 1),
+		Some(&mut |_| {
+			calls += 1;
+			Err(Error::Invalid)
+		}),
+	);
+	set_plugin_frames_needed(None);
+	set_plugin_instance_factory(None);
+	assert_eq!(calls, 0);
+	assert_eq!(first_pixel(&output), [1., 0., 1., 1.]);
 }

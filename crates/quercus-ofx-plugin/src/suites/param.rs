@@ -1215,17 +1215,21 @@ pub unsafe extern "C" fn ofx_param_get_derivative_impl(
 			ParamRef::Instance(param) => param,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		let rational = crate::node::ofx_time_to_rational(time).ok_or(status::ERR_VALUE)?;
+		let rational = crate::node::ofx_time_to_rational(crate::suites::seconds(time))
+			.ok_or(status::ERR_VALUE)?;
 		let mut components = [0.0; 4];
 		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
 			let value = track.value_at(rational).ok_or(status::FAILED)?;
 			let value = param.value_from_node_value(&value).ok_or(status::FAILED)?;
 			math_components(&value, kind)?;
 			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
-				*component = track
-					.derivative_at(rational, index)
-					.map_err(math_status)?
-					.ok_or(status::FAILED)?;
+				// Track slopes are per second. OFX requests the slope per frame.
+				*component = crate::suites::seconds(
+					track
+						.derivative_at(rational, index)
+						.map_err(math_status)?
+						.ok_or(status::FAILED)?,
+				);
 			}
 		} else {
 			math_components(&param.get(), kind)?;
@@ -1259,8 +1263,10 @@ pub unsafe extern "C" fn ofx_param_get_integral_impl(
 			ParamRef::Instance(param) => param,
 			ParamRef::Def(_) => return Err(status::ERR_BAD_HANDLE),
 		};
-		let rational1 = crate::node::ofx_time_to_rational(time1).ok_or(status::ERR_VALUE)?;
-		let rational2 = crate::node::ofx_time_to_rational(time2).ok_or(status::ERR_VALUE)?;
+		let rational1 = crate::node::ofx_time_to_rational(crate::suites::seconds(time1))
+			.ok_or(status::ERR_VALUE)?;
+		let rational2 = crate::node::ofx_time_to_rational(crate::suites::seconds(time2))
+			.ok_or(status::ERR_VALUE)?;
 		let mut components = [0.0; 4];
 		if let Some(track) = resolve_track(param).filter(|track| !track.keys().is_empty()) {
 			for (index, component) in components.iter_mut().take(dimensions).enumerate() {
@@ -1275,6 +1281,10 @@ pub unsafe extern "C" fn ofx_param_get_integral_impl(
 			for index in 0..dimensions {
 				components[index] = static_components[index] * duration;
 			}
+		}
+		// Integrating on the frame axis scales the area by frames per second.
+		for component in &mut components[..dimensions] {
+			*component = crate::suites::frame_time(*component);
 		}
 		if !components[..dimensions]
 			.iter()

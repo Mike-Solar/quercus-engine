@@ -190,7 +190,7 @@ Each side of a transition uses its own media interval during evaluation. The out
 ### 5.2 Time and space
 
 - `clipGetImage(time, region)` looks up `time` in the job's time-keyed cache and returns `kOfxStatFailed` when it is absent. Valid CPU region requests receive the full frame.
-- Graph jobs reuse upstream samples within a traversal. Montage clips and adjustment layers replay the lower stack at requested times. Isolated montage jobs ask the worker for ranges before dispatching frames. Missing samples fail explicitly. Each clip request is capped at 256 samples. Graph traversal also limits additional upstream pulls to 256 and nested temporal depth to 32.
+- Graph jobs reuse upstream samples within a traversal. Montage clips and adjustment layers replay the lower stack at requested times. Isolated graph and montage jobs ask the worker for ranges before dispatching frames. Graph adjustments re-evaluate lower tracks across cuts. Montage snapshots can only sample clips included in the snapshot. Missing samples fail explicitly. Each clip request is capped at 256 samples. Graph traversal also limits additional upstream pulls to 256 and nested temporal depth to 32. Graph adjustment sampling stops after eight nested sweeps. Each temporal plan, graph adjustment stack, graph traversal memo and worker pool payload has its own 4 GiB budget. These limits do not cap total process memory. An oversized job leaves the worker crash budget intact.
 - Input images are always allocated at `0,0..width,height` (`src/clip.rs:292-300`); project offsets and negative bounds are not represented.
 - The region of definition is stored in a single slot per clip; `set_region_of_definition` ignores its `time` argument (`src/clip.rs:162-173`), so time-varying RoDs collapse to the last write.
 - `set_input_frames` replaces the clip's snapshot for each render job; the render guard releases all time-keyed input textures on every exit path.
@@ -306,7 +306,7 @@ The functional gaps above are tracked in the upstream repository:
 | Gap | Issue |
 | --- | --- |
 | Random temporal access / `GetFramesNeeded` implemented | [#32](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/32) |
-| Clip instance metadata | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
+| Clip instance metadata implemented | [#33](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/33) |
 | Project metadata / `GetTimeDomain` | [#34](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/34) |
 | Tiles / multi-resolution / multiple-clip PAR / RoI | [#35](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/35) |
 | Sequential render requirement | [#36](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/36) |

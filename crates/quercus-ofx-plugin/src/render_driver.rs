@@ -372,6 +372,36 @@ pub fn render_frame(
 	render_frame_locked(inst, job)
 }
 
+// A plugin may cache its temporal radius in InstanceChanged. Install the
+// same time-dependent state before planning and validating the render.
+fn notify_animated_params(
+	inst: &Instance,
+	animations: &[(String, quercus_node::keyframe::KeyframeTrack)],
+	time: f64,
+) -> crate::error::Result<()> {
+	let mut time_params: Vec<&str> = Vec::new();
+	for (name, track) in animations {
+		let name = name.as_str();
+		if !track.keys().is_empty()
+			&& inst
+				.params
+				.find(name)
+				.is_some_and(|param| param.can_animate())
+			&& !time_params.contains(&name)
+		{
+			time_params.push(name);
+		}
+	}
+	for param_name in time_params {
+		if let Err(error) = inst.time_changed(param_name, time, RenderScale { x: 1.0, y: 1.0 }) {
+			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
+			return Err(error);
+		}
+	}
+
+	Ok(())
+}
+
 /// Runs GetFramesNeeded with the same parameter snapshot used for rendering.
 pub(crate) fn frames_needed_for_job(
 	inst: &Instance,
@@ -397,6 +427,7 @@ pub(crate) fn frames_needed_for_job(
 	}
 	let _anim_guard = AnimationSnapshotGuard::install(inst, animations, values);
 	apply_param_overrides(inst, values);
+	notify_animated_params(inst, animations, time)?;
 	Ok(inst
 		.get_frames_needed(time, metadata.effective_frame_rate())?
 		.into_iter()
@@ -543,31 +574,14 @@ pub(crate) fn render_frame_locked(
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
 	apply_param_overrides(inst, &job.values);
 
-	let mut time_params: Vec<&str> = Vec::new();
-	for (name, track) in &job.animations {
-		let name = name.as_str();
-		if !track.keys().is_empty()
-			&& inst
-				.params
-				.find(name)
-				.is_some_and(|param| param.can_animate())
-			&& !time_params.contains(&name)
-		{
-			time_params.push(name);
-		}
-	}
-	for param_name in time_params {
-		if let Err(error) = inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })
-		{
-			eprintln!("[ofx] TimeChanged for {param_name} failed: {error}");
-			return Err(error);
-		}
-	}
+	notify_animated_params(inst, &job.animations, job.time)?;
 
 	// Fetching an image outside the ranges requested here is an explicit error;
 	// missing frames in a requested range are a job construction error, never a
 	// silent substitution of the current frame.
-	for (clip_name, ranges) in inst.get_frames_needed(job.time, job.metadata.effective_frame_rate())? {
+	for (clip_name, ranges) in
+		inst.get_frames_needed(job.time, job.metadata.effective_frame_rate())?
+	{
 		let Some(clip) = inst.clips.iter().find(|clip| clip.name == clip_name) else {
 			continue;
 		};

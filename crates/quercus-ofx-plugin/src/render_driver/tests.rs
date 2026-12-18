@@ -1270,6 +1270,20 @@ fn render_frame_propagates_time_changed_failure() {
 	let mut j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
 	j.animations.push(("gain".into(), track));
 	assert!(matches!(
+		frames_needed_for_job(
+			&inst,
+			&j.values,
+			&j.animations,
+			j.time,
+			&j.metadata,
+			&j.inputs
+		),
+		Err(Error::OfxAction {
+			action: crate::host::ACTION_INSTANCE_CHANGED,
+			status: crate::suites::status::FAILED,
+		})
+	));
+	assert!(matches!(
 		render_frame(&inst, &j),
 		Err(Error::OfxAction {
 			action: crate::host::ACTION_INSTANCE_CHANGED,

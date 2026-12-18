@@ -518,7 +518,7 @@ impl Instance {
 			}
 			let name = format!("OfxImageClipPropFrameRange_{}", clip.name);
 			let count = out.dimension(&name);
-			if count == 0 || count % 2 != 0 {
+			if count % 2 != 0 {
 				return Err(crate::error::Error::Failed(format!(
 					"GetFramesNeeded returned an invalid range count for {}",
 					clip.name
