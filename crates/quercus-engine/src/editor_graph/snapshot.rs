@@ -192,7 +192,7 @@ fn type_id(g: &Graph, id: NodeId) -> String {
 /// The sequence and virtual endpoints are intentionally outside this view.
 fn clip_context_nodes(g: &Graph, clip: NodeId) -> Vec<NodeId> {
 	let mut nodes = vec![clip];
-	nodes.extend(effect::chain(g, clip));
+	nodes.extend(effect::full_chain(g, clip));
 	nodes
 }
 

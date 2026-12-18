@@ -54,7 +54,7 @@ fn clip_effects(
 	clip: NodeId,
 	time: Rational,
 ) -> Vec<MontageEffect> {
-	effect::chain(&project.graph, clip)
+	effect::full_chain(&project.graph, clip)
 		.into_iter()
 		.filter(|&effect| effect::effect_input_of(&project.graph, effect).is_some())
 		.filter_map(|effect| {
@@ -67,7 +67,8 @@ fn clip_effects(
 					!matches!(
 						input.value_type,
 						ValueType::Texture | ValueType::Samples | ValueType::Matrix
-					) && input.flags & input::flags::HIDDEN == 0
+					) && (input.flags & input::flags::HIDDEN == 0
+						|| input.value_type == ValueType::Binary)
 						&& input.id != node::ENABLED_INPUT
 				})
 				.map(|input| {
@@ -269,20 +270,22 @@ fn has_temporal_effect(project: &Project, block: NodeId) -> bool {
 	use quercus_node::nodes::plugin::PluginNode;
 	use quercus_ofx_plugin::node_factory;
 
-	effect::chain(&project.graph, block).into_iter().any(|id| {
-		let Some(plugin) = project
-			.graph
-			.get(id)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|a| a.downcast_ref::<PluginNode>())
-		else {
-			return false;
-		};
-		// Worker-only instances may have no descriptor in this process.
-		effect::is_enabled(&project.graph, id)
-			&& node_factory::instance_from_id(plugin.instance_handle().0)
-				.is_none_or(|instance| instance.value.uses_temporal_access())
-	})
+	effect::full_chain(&project.graph, block)
+		.into_iter()
+		.any(|id| {
+			let Some(plugin) = project
+				.graph
+				.get(id)
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<PluginNode>())
+			else {
+				return false;
+			};
+			// Worker-only instances may have no descriptor in this process.
+			effect::is_enabled(&project.graph, id)
+				&& node_factory::instance_from_id(plugin.instance_handle().0)
+					.is_none_or(|instance| instance.value.uses_temporal_access())
+		})
 }
 
 /// A montage snapshots effect parameters only at the requested time.

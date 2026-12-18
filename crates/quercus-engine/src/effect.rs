@@ -67,6 +67,20 @@ fn connected_node(g: &Graph, node: NodeId, input_id: &str) -> Option<NodeId> {
 /// input). The walk follows each node's effect input upstream until an
 /// unconnected input or a node without an effect input; a `seen` guard
 /// protects against malformed cycles.
+pub(crate) fn full_chain(g: &Graph, host: NodeId) -> Vec<NodeId> {
+	let mut nodes = chain(g, host);
+	let first = nodes.first().copied().unwrap_or(host);
+	if let Some(source) =
+		effect_input_of(g, first).and_then(|input| connected_node(g, first, &input))
+	{
+		if source != host && !nodes.contains(&source) {
+			nodes.insert(0, source);
+		}
+	}
+	nodes
+}
+
+/// Editable positions exclude the terminal source.
 pub(crate) fn chain(g: &Graph, host: NodeId) -> Vec<NodeId> {
 	let mut chain = Vec::new();
 	let mut cur = host;
@@ -82,6 +96,9 @@ pub(crate) fn chain(g: &Graph, host: NodeId) -> Vec<NodeId> {
 		let Some(up) = connected_node(g, cur, &input) else {
 			break;
 		};
+		if effect_input_of(g, up).is_none() || seen.contains(&up) {
+			break;
+		}
 		chain.push(up);
 		cur = up;
 	}
@@ -150,7 +167,10 @@ fn neighbors(g: &Graph, host: NodeId, chain: &[NodeId], pos: usize) -> (Option<N
 	let len = chain.len();
 	if pos == 0 {
 		if len == 0 {
-			(None, host)
+			(
+				effect_input_of(g, host).and_then(|i| connected_node(g, host, &i)),
+				host,
+			)
 		} else {
 			let d = chain[0];
 			let up = effect_input_of(g, d).and_then(|i| connected_node(g, d, &i));
@@ -284,6 +304,14 @@ fn connect_command(
 /// Returns `Err` when `to` does not exist or has no input named `input_id`
 /// (the disconnect itself always succeeds, even with nothing connected).
 fn disconnect_command(p: &ProjectRef, to: NodeId, input_id: &str) -> Result<UndoCommand, String> {
+	disconnect_element(p, to, input_id, -1)
+}
+fn disconnect_element(
+	p: &ProjectRef,
+	to: NodeId,
+	input_id: &str,
+	element: i32,
+) -> Result<UndoCommand, String> {
 	let source = {
 		let g = lock(p);
 		let has_input = g
@@ -294,19 +322,19 @@ fn disconnect_command(p: &ProjectRef, to: NodeId, input_id: &str) -> Result<Undo
 		if !has_input {
 			return Err(format!("disconnect: no input \"{input_id}\""));
 		}
-		g.graph.connected_output(to, input_id, -1)
+		g.graph.connected_output(to, input_id, element)
 	};
 	let (p1, p2) = (p.clone(), p.clone());
 	let (id1, id2) = (input_id.to_string(), input_id.to_string());
 	Ok(UndoCommand::from_closures(
 		move || {
 			let mut g = lock(&p1);
-			g.graph.disconnect_input(to, &id1, -1);
+			g.graph.disconnect_input(to, &id1, element);
 		},
 		move || {
 			if let Some(from) = source {
 				let mut g = lock(&p2);
-				let _ = g.graph.connect(from, to, &id2, -1);
+				let _ = g.graph.connect(from, to, &id2, element);
 			}
 		},
 	))
@@ -354,6 +382,161 @@ fn add_node_command(
 	)
 }
 
+/// A clipboard snapshot owns parameter values, never a live plugin instance.
+#[derive(Clone)]
+pub(crate) struct CopiedEffect {
+	name: String,
+	core: quercus_node::node::NodeCore,
+	auxiliary: Vec<(NodeId, String, i32)>,
+}
+
+impl std::fmt::Debug for CopiedEffect {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.name)
+	}
+}
+
+pub(crate) fn chain_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
+	let first = chain(graph, clip).first().copied().unwrap_or(clip);
+	connected_node(graph, first, &effect_input_of(graph, first)?)
+}
+
+pub(crate) fn snapshot_chain(graph: &Graph, clip: NodeId) -> Vec<CopiedEffect> {
+	chain(graph, clip)
+		.into_iter()
+		.filter_map(|id| {
+			let entry = graph.get(id)?;
+			let mut core = entry.core.clone();
+			core.links.clear();
+			let auxiliary = graph
+				.input_connections(id)
+				.into_iter()
+				.filter(|(_, input, _)| input != &core.effect_input)
+				.collect();
+			Some(CopiedEffect {
+				name: entry.behavior.type_id().to_owned(),
+				core,
+				auxiliary,
+			})
+		})
+		.collect()
+}
+
+type PreparedEffect = (quercus_node::graph::NodeEntry, Vec<(NodeId, String, i32)>);
+
+/// Preflight all factories before placing any clip or creating history.
+pub(crate) fn prepare_chain(
+	p: &ProjectRef,
+	item: &editor_commands::ClipboardClip,
+	start: f64,
+	end: f64,
+) -> Result<Vec<PreparedEffect>, String> {
+	if editor_commands::footage_behavior(&lock(p).graph, item.footage).is_none() {
+		return Err("The copied source is no longer available".into());
+	}
+	if item.effects.is_empty() {
+		return Ok(Vec::new());
+	}
+	let project = quercus_ofx_plugin::host::current_project_metadata();
+	let mut metadata = {
+		let g = lock(p);
+		if item
+			.effects
+			.iter()
+			.flat_map(|e| &e.auxiliary)
+			.any(|(id, _, _)| !g.graph.is_valid(*id))
+		{
+			return Err("An auxiliary effect input is no longer available".into());
+		}
+		quercus_render::eval::ClipMetadata::for_insert(
+			&g.graph,
+			item.footage,
+			Some(item.footage),
+			project.frame_rate,
+		)
+	};
+	metadata.interval = Some([start, end]);
+	item.effects
+		.iter()
+		.map(|effect| {
+			let (_, behavior) =
+				quercus_ofx_plugin::host::with_clip_metadata(metadata.clone(), || {
+					Factory::global().create_any(&effect.name)
+				})
+				.ok_or_else(|| {
+					format!(
+						"Cannot copy {}. Check plugin availability and instance limits.",
+						effect.name
+					)
+				})?;
+			Ok((
+				quercus_node::graph::NodeEntry {
+					core: effect.core.clone(),
+					behavior,
+					generation: 0,
+					vacant: false,
+				},
+				effect.auxiliary.clone(),
+			))
+		})
+		.collect()
+}
+
+/// Effects receive fresh identities on first redo and keep them across undo.
+pub(crate) fn paste_chain(
+	p: &ProjectRef,
+	source: NodeId,
+	clip: NodeId,
+	effects: Vec<PreparedEffect>,
+) -> UndoCommand {
+	let commands: Vec<_> = effects
+		.into_iter()
+		.map(|(entry, aux)| {
+			let input = entry.core.effect_input.clone();
+			let (command, state) = add_node_command(p, entry);
+			(command, state, input, aux)
+		})
+		.collect();
+	let commands = sync::Arc::new(sync::Mutex::new(commands));
+	let undo = commands.clone();
+	let p = p.clone();
+	UndoCommand::from_closures(
+		move || {
+			let mut upstream = source;
+			for (cmd, state, input, aux) in commands
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.iter_mut()
+			{
+				cmd.redo_now();
+				let id = state.lock().unwrap_or_else(|e| e.into_inner()).1.unwrap();
+				let mut g = lock(&p);
+				let _ = g.graph.connect(upstream, id, input, -1);
+				for (from, key, index) in aux.iter() {
+					let _ = g.graph.connect(*from, id, key, *index);
+				}
+				upstream = id;
+			}
+			let _ = lock(&p).graph.connect(
+				upstream,
+				clip,
+				quercus_node::block::clip_input::TEXTURE_INPUT,
+				-1,
+			);
+		},
+		move || {
+			for (cmd, _, _, _) in undo
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.iter_mut()
+				.rev()
+			{
+				cmd.undo_now();
+			}
+		},
+	)
+}
+
 pub(crate) fn create_impl(
 	p: &ProjectRef,
 	context: NodeId,
@@ -362,6 +545,11 @@ pub(crate) fn create_impl(
 	y: f64,
 ) -> Result<NodeId, String> {
 	let Some((core, behavior)) = Factory::global().create_any(type_id) else {
+		if Factory::global().find_dynamic(type_id).is_some() {
+			return Err(format!(
+				"Plugin {type_id} refused creation. Check its instance limit or configuration."
+			));
+		}
 		return Err(format!("unknown node type id \"{type_id}\""));
 	};
 	let entry = quercus_node::graph::NodeEntry {
@@ -415,6 +603,11 @@ pub(crate) fn insert_impl(
 		let Some((core, behavior)) = quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
 			Factory::global().create_any(type_id)
 		}) else {
+			if Factory::global().find_dynamic(type_id).is_some() {
+				return Err(format!(
+					"Plugin {type_id} refused creation. Check its instance limit or configuration."
+				));
+			}
 			return Err(format!("unknown node type id \"{type_id}\""));
 		};
 		if core.effect_input.is_empty() {
@@ -468,10 +661,7 @@ pub(crate) fn insert_impl(
 }
 
 /// Undoable removal of `effect`: unhook both edges and bridge the gap,
-/// one undo row ("Remove Effect"). The node itself is left orphaned in
-/// the project graph: the node-transfer commands are one-way, so a
-/// reversible detach does not exist — documented limitation carried over
-/// from the facade.
+/// one undo row ("Remove Effect"). Detach unshared instances into history.
 pub(crate) fn remove_impl(p: &ProjectRef, host: NodeId, effect: NodeId) -> Result<(), String> {
 	let (chain_vec, pos) = {
 		let g = lock(p);
@@ -496,17 +686,21 @@ pub(crate) fn remove_impl(p: &ProjectRef, host: NodeId, effect: NodeId) -> Resul
 		};
 		(upstream, downstream)
 	};
-	let (eff_input, downstream_input) = {
+	let downstream_input =
+		effect_input_of(&lock(p).graph, downstream).ok_or("Missing effect input")?;
+	let unshared = {
 		let g = lock(p);
-		(
-			effect_input_of(&g.graph, effect).unwrap_or_default(),
-			effect_input_of(&g.graph, downstream).unwrap_or_default(),
-		)
+		g.graph.output_connections(effect).len() == 1 && g.graph.links_of(effect).is_empty()
 	};
-
+	let inputs = lock(p).graph.input_connections(effect);
 	grouped("Remove Effect", || {
-		if upstream.is_some() {
-			push(disconnect_command(p, effect, &eff_input)?, "Remove Effect")?;
+		if unshared {
+			for (_, input, element) in &inputs {
+				push(
+					disconnect_element(p, effect, input, *element)?,
+					"Remove Effect",
+				)?;
+			}
 		}
 		push(
 			disconnect_command(p, downstream, &downstream_input)?,
@@ -517,6 +711,9 @@ pub(crate) fn remove_impl(p: &ProjectRef, host: NodeId, effect: NodeId) -> Resul
 				connect_command(p, upstream, downstream, &downstream_input)?,
 				"Remove Effect",
 			)?;
+		}
+		if unshared {
+			editor_commands::remove_node(p, effect)?;
 		}
 		Ok(())
 	})
@@ -541,6 +738,9 @@ pub(crate) fn move_impl(
 	};
 	let len = chain_vec.len();
 	let to = new_index.min(len - 1);
+	if from == to {
+		return Ok(());
+	}
 
 	let (upstream, downstream, eff_input, downstream_input) = {
 		let g = lock(p);
@@ -792,7 +992,7 @@ pub extern "C" fn quercus_effect_chain_count(project: *const ProjectHandle, host
 	let Some(host) = NodeId::from_identity(host) else {
 		return 0;
 	};
-	crate::node::with_project(project, |p| chain(&p.graph, host).len() as i32).unwrap_or(0)
+	crate::node::with_project(project, |p| full_chain(&p.graph, host).len() as i32).unwrap_or(0)
 }
 
 /// The chain node at `index` (closest-to-source first);
@@ -810,7 +1010,7 @@ pub extern "C" fn quercus_effect_chain_at(
 		return QUERCUS_NODE_ID_INVALID;
 	}
 	crate::node::with_project(project, |p| {
-		chain(&p.graph, host)
+		full_chain(&p.graph, host)
 			.get(index as usize)
 			.map(|id| id.identity())
 			.unwrap_or(QUERCUS_NODE_ID_INVALID)
@@ -858,7 +1058,11 @@ pub unsafe extern "C" fn quercus_effect_chain_insert(
 		return QUERCUS_NODE_ID_INVALID;
 	}
 	let inner = unsafe { &*project }.project().clone();
-	let index = if index < 0 { 0 } else { index as usize };
+	// The legacy chain ABI includes the media source. Editor commands
+	// address effect cards directly. Clamp both sides of the source to
+	// the first editable position without trying to wire into footage.
+	let offset = usize::from(chain_source(&lock(&inner).graph, host).is_some());
+	let index = (index.max(0) as usize).saturating_sub(offset);
 	insert_impl(&inner, host, index, type_id)
 		.map(|id| id.identity())
 		.unwrap_or(QUERCUS_NODE_ID_INVALID)
@@ -908,7 +1112,8 @@ pub unsafe extern "C" fn quercus_effect_chain_move(
 		return false;
 	}
 	let inner = unsafe { &*project }.project().clone();
-	let new_index = if new_index < 0 { 0 } else { new_index as usize };
+	let offset = usize::from(chain_source(&lock(&inner).graph, host).is_some());
+	let new_index = (new_index.max(0) as usize).saturating_sub(offset);
 	move_impl(&inner, host, effect, new_index).is_ok()
 }
 

@@ -2857,7 +2857,7 @@ uint64_t quercus_effect_chain_insert(const void* project, uint64_t host, int32_t
 ```c
 bool quercus_effect_chain_move(const void* project, uint64_t host, uint64_t effect, int32_t new_index);
 ```
-### `quercus_effect_chain_remove` — Undoable removal ("Remove Effect") of `effect` from `host`'s chain. The node stays in the project graph, orphaned (documented engine limitation: node transfer is one-way).
+### `quercus_effect_chain_remove` — Undoable removal ("Remove Effect") of `effect` from `host`'s chain. Unshared effects detach into undo history.
 ```c
 bool quercus_effect_chain_remove(const void* project, uint64_t host, uint64_t effect);
 ```

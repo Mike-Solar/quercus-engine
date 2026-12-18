@@ -563,7 +563,13 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			// Clipboard ownership belongs to the session, not the project or
 			// an AppEngine widget. A copy also returns an owned DTO snapshot;
 			// a later paste uses the same session clipboard.
-			session.clipboard = ops::copy_clips(project, &ids(&clips)?);
+			let selection = ids(&clips)?;
+			crate::ofx::host::sync_private_data(project, Some(&selection))?;
+			let copied = ops::copy_clips(project, &selection);
+			if copied.len() != selection.len() {
+				return Err("Some selected clips cannot be copied".into());
+			}
+			session.clipboard = copied;
 			Ok(EditResult {
 				clipboard: session
 					.clipboard
@@ -590,6 +596,7 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			empty(ops::rename_blocks(project, &ids(&clips)?, &name))
 		}
 		EditCommand::DuplicateClips { clips } => {
+			crate::ofx::host::sync_private_data(project, Some(&ids(&clips)?))?;
 			many(ops::duplicate_clips(project, sequence, &ids(&clips)?))
 		}
 		EditCommand::PasteClipsInsert { playhead_ts } => many(ops::paste_clips_insert(

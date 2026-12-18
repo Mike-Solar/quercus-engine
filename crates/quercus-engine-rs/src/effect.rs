@@ -261,8 +261,7 @@ impl Project {
 	}
 
 	/// Undoable removal ("Remove Effect") of `effect` from `host`'s
-	/// chain. The node stays in the project graph, orphaned (documented
-	/// engine limitation: node transfer is one-way).
+	/// chain. Unshared effects detach into undo history.
 	pub fn effect_chain_remove(&self, host: NodeId, effect: NodeId) -> bool {
 		unsafe { quercus_effect_chain_remove(self.as_raw(), host.raw(), effect.raw()) }
 	}

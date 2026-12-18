@@ -437,3 +437,82 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	let _ = std::fs::remove_file(&media);
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn pasted_effects_keep_main_and_auxiliary_sources_distinct() {
+	let _guard = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (p, seq, footage, media) = project_with_footage("copy_aux");
+	let host = place_footage_clips_linked(
+		&p,
+		seq,
+		footage,
+		&[(TrackType::Video, 0), (TrackType::Audio, 0)],
+		0,
+		10,
+		0,
+	)
+	.unwrap()[0];
+	let mask = {
+		let mut project = lock(&p);
+		let g = &mut project.graph;
+		let (core, behavior) = quercus_node::footage::FootageBehavior::create();
+		let mask = g.add_node(core, behavior);
+		let input = quercus_node::block::clip_input::TEXTURE_INPUT;
+		g.disconnect_input(host, input, -1);
+		let mut source = footage;
+		for i in 0..2 {
+			let (mut core, behavior) = quercus_node::factory::Factory::global()
+				.create_any("org.olivevideoeditor.Olive.merge")
+				.unwrap();
+			core.effect_input = "base_in".into();
+			let node = g.add_node(core, behavior);
+			if i == 1 {
+				g.connect(mask, node, "blend_in", -1).unwrap();
+			}
+			g.connect(source, node, "base_in", -1).unwrap();
+			source = node;
+		}
+		g.connect(source, host, input, -1).unwrap();
+		mask
+	};
+	let items = copy_clips(&p, &[host]);
+	assert_eq!(items[0].footage, footage);
+	let copies = [
+		duplicate_clips(&p, seq, &[host]).unwrap()[0],
+		paste_clips(&p, seq, &items, 22).unwrap()[0],
+	];
+	for copy in copies {
+		let project = lock(&p);
+		let graph = &project.graph;
+		assert_eq!(crate::effect::chain_source(graph, copy), Some(footage));
+		let chain = crate::effect::chain(graph, copy);
+		assert_eq!(chain.len(), 2);
+		assert!(
+			graph
+				.input_connections(chain[1])
+				.contains(&(mask, "blend_in".into(), -1))
+		);
+	}
+	let before_cut = crate::effect::full_chain(&lock(&p).graph, host);
+	delete_clip(&p, host).unwrap();
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(crate::effect::full_chain(&lock(&p).graph, host), before_cut);
+	let effect = crate::effect::chain(&lock(&p).graph, host)[1];
+	crate::effect::remove_impl(&p, host, effect).unwrap();
+	assert!(!lock(&p).graph.is_valid(effect));
+	quercus_undo::global::undo().unwrap();
+	assert!(
+		lock(&p)
+			.graph
+			.input_connections(effect)
+			.contains(&(mask, "blend_in".into(), -1))
+	);
+	lock(&p).graph.remove_node(footage);
+	assert!(copy_clips(&p, &[host]).is_empty());
+	let before = lock(&p).graph.node_count();
+	assert!(paste_clips(&p, seq, &items, 44).is_err());
+	assert_eq!(lock(&p).graph.node_count(), before);
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}

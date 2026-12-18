@@ -436,7 +436,9 @@ impl RenderTask {
 					) {
 						continue;
 					}
-					if input.flags & input::flags::HIDDEN != 0 {
+					if input.flags & input::flags::HIDDEN != 0
+						&& input.value_type != value::ValueType::Binary
+					{
 						continue;
 					}
 					if input.id == node::ENABLED_INPUT {

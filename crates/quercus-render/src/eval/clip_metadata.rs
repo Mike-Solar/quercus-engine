@@ -40,6 +40,11 @@ pub struct SourceMetadata {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipMetadata {
+	/// Stable per-effect key for the isolated plugin host.
+	pub instance_key: u64,
+	/// Only the originating process can use the editor's live instance.
+	#[serde(skip)]
+	pub local_instance: bool,
 	/// Half-open interval in seconds, when available.
 	pub interval: Option<[f64; 2]>,
 	/// Original media by input name.
@@ -101,7 +106,16 @@ impl ClipMetadata {
 						.frame_rate,
 				)
 			});
-		Self::for_graph(interval, Some((graph, effect)))
+		let mut job = Self::for_graph(interval, Some((graph, effect)));
+		if let Some(plugin) = graph
+			.get(effect)
+			.and_then(|e| e.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<quercus_node::nodes::plugin::PluginNode>())
+		{
+			job.instance_key = plugin.instance_handle().0;
+			job.local_instance = job.instance_key != 0;
+		}
+		job
 	}
 }
 

@@ -3705,8 +3705,10 @@ fn apply_effect_with_source(
 	// executor exactly like the graph path's plugin jobs. When the single
 	// OFX host client is installed the local instance is not needed: the
 	// host resolves the identifier itself.
-	let instance = if crate::ofxhost::client().is_some() {
-		0
+	let instance = if crate::ofxhost::client().is_some() || effect.metadata.local_instance {
+		// In-process dispatch uses the owning node. An isolated host treats
+		// the same number only as a cache key, never a local handle.
+		effect.metadata.instance_key
 	} else {
 		let Some(factory) = plugin_instance_factory() else {
 			warn_unsupported_once(
@@ -3715,7 +3717,7 @@ fn apply_effect_with_source(
 			);
 			return src;
 		};
-		let Some(instance) = factory(&effect.type_id, 0) else {
+		let Some(instance) = factory(&effect.type_id, effect.metadata.instance_key) else {
 			warn_unsupported_once(
 				&effect.type_id,
 				"no evaluator: unknown built-in effect or OFX plugin unavailable in this process",

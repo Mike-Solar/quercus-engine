@@ -35,13 +35,24 @@ const PROP_LABEL: &str = "OfxPropLabel";
 /// commonly writes parameters, which can re-enter node/undo bridges. Repeated
 /// handles are synchronized only once per operation.
 pub(crate) fn sync_project_ofx_private_data(project: &Arc<Mutex<Project>>) -> Result<(), String> {
+	sync_private_data(project, None)
+}
+
+pub(crate) fn sync_private_data(
+	project: &Arc<Mutex<Project>>,
+	clips: Option<&[quercus_node::id::NodeId]>,
+) -> Result<(), String> {
 	let mut seen = HashSet::new();
 	let handles = {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-		guard
-			.graph
-			.node_ids()
-			.into_iter()
+		let ids = match clips {
+			None => guard.graph.node_ids(),
+			Some(clips) => clips
+				.iter()
+				.flat_map(|&clip| crate::effect::chain(&guard.graph, clip))
+				.collect(),
+		};
+		ids.into_iter()
 			.filter_map(|id| {
 				let behavior = guard.graph.get(id)?.behavior.as_any()?;
 				let plugin = behavior.downcast_ref::<PluginNode>()?;

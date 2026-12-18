@@ -168,7 +168,18 @@ pub(crate) fn paste_clips_commands(
 
 	let mut new_ids = Vec::with_capacity(items.len());
 	let mut commands = Vec::new();
-	for (item, start, out) in clips {
+	let effects = clips
+		.iter()
+		.map(|(item, start, out)| {
+			crate::effect::prepare_chain(
+				p,
+				item,
+				ts_to_rational(*start, tb).to_f64(),
+				ts_to_rational(*out, tb).to_f64(),
+			)
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	for ((item, start, out), chain) in clips.into_iter().zip(effects) {
 		let list = {
 			let g = lock(p);
 			track_list_of(&g.graph, seq, item.kind)
@@ -206,12 +217,16 @@ pub(crate) fn paste_clips_commands(
 			)
 			.to_command(),
 		);
-		commands.push(connect_command(
-			p,
-			item.footage,
-			clip,
-			quercus_node::block::clip_input::TEXTURE_INPUT,
-		)?);
+		if chain.is_empty() {
+			commands.push(connect_command(
+				p,
+				item.footage,
+				clip,
+				quercus_node::block::clip_input::TEXTURE_INPUT,
+			)?);
+		} else {
+			commands.push(crate::effect::paste_chain(p, item.footage, clip, chain));
+		}
 	}
 	if new_ids.len() > 1 {
 		let first = new_ids[0];

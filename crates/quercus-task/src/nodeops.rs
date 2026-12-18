@@ -1133,10 +1133,10 @@ pub fn folder_add_child_command(folder: NodeRef, child: NodeRef) -> UndoCommand 
 /// `RemoveNodeCommand` — detach a node from the project graph
 /// (`quercusnode_command_create_remove_node`). The node's entry (core +
 /// behavior + generation) is kept between redo and undo; undo re-inserts
-/// it into its original slot. Edges are dropped on redo and not restored
-/// on undo (the C++ command's connections survive; this task module only
-/// removes unconnected nodes).
+/// it into its original slot with media connections and clip links.
 struct RemoveNodeCommand {
+	inputs: Vec<(NodeId, String, i32)>,
+	outputs: Vec<(NodeId, String, i32)>,
 	/// The owning project.
 	project: ProjectRef,
 	/// The node to remove.
@@ -1172,6 +1172,8 @@ impl TaskCommand for RemoveNodeCommand {
 				}
 			}
 		}
+		self.inputs = guard.graph.input_connections(self.node);
+		self.outputs = guard.graph.output_connections(self.node);
 		let entry = guard.graph.take_node(self.node);
 		self.entry = entry;
 		self.folder = bin_folder;
@@ -1179,11 +1181,21 @@ impl TaskCommand for RemoveNodeCommand {
 	}
 
 	fn undo(&mut self) {
-		let Some(entry) = self.entry.take() else {
+		let Some(mut entry) = self.entry.take() else {
 			return;
 		};
 		let mut guard = lock_project(&self.project);
+		let links = std::mem::take(&mut entry.core.links);
 		guard.graph.add_entry(entry, self.node);
+		for partner in links {
+			guard.graph.link(self.node, partner);
+		}
+		for (from, input, index) in &self.inputs {
+			let _ = guard.graph.connect(*from, self.node, input, *index);
+		}
+		for (to, input, index) in &self.outputs {
+			let _ = guard.graph.connect(self.node, *to, input, *index);
+		}
 		if let (Some(fid), Some(index)) = (self.folder, self.folder_index) {
 			if let Some(entry) = guard.graph.get_mut(fid) {
 				if let Some(f) = entry
@@ -1209,6 +1221,8 @@ pub fn remove_node_command(project: ProjectRef, node: NodeId) -> UndoCommand {
 		project,
 		node,
 		entry: None,
+		inputs: Vec::new(),
+		outputs: Vec::new(),
 		folder: None,
 		folder_index: None,
 	})

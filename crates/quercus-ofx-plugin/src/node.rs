@@ -668,6 +668,9 @@ fn notify_instance_user_edit(
 	input: &str,
 	time: f64,
 ) -> Result<bool, String> {
+	let _scope = instance
+		.instance_edit_scope()
+		.map_err(|error| error.to_string())?;
 	instance
 		.instance_changed(
 			input,

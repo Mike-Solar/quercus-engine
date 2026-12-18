@@ -319,10 +319,10 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 // ---------------------------------------------------------------------------
 
 /// One clip captured in the clipboard (Cut/Copy). Everything needed to
-/// re-place it on a timeline is here; effects/multicam contexts are not
-/// modeled yet (footage clips carry their block core only).
+/// re-place it on a timeline is here; effect snapshots stay in the session.
 #[derive(Clone, Debug)]
 pub struct ClipboardClip {
+	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
 	/// The footage node the clip decodes.
 	pub footage: NodeId,
 	/// Track type the clip was on.
@@ -351,7 +351,16 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 	let g = lock(p);
 	let mut out = Vec::new();
 	for &clip in clips {
-		let Some(footage) = find_input_footage(&g.graph, clip) else {
+		let Some(footage) = crate::effect::chain_source(&g.graph, clip)
+			.filter(|&id| super::footage_behavior(&g.graph, id).is_some())
+			.or_else(|| {
+				if crate::effect::chain(&g.graph, clip).is_empty() {
+					find_input_footage(&g.graph, clip)
+				} else {
+					None
+				}
+			})
+		else {
 			continue;
 		};
 		let Some((in_r, out_r, media_in)) = clip_range(&g.graph, clip) else {
@@ -381,6 +390,7 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 			.map(|c| c.core.speed)
 			.unwrap_or(1.0);
 		out.push(ClipboardClip {
+			effects: crate::effect::snapshot_chain(&g.graph, clip),
 			footage,
 			kind: list.kind,
 			track_index: t.index.max(0) as usize,

@@ -260,6 +260,17 @@ pub fn value_to_string(declared: ValueType, value: &NodeValue, key_track: bool) 
 			}
 		}
 		ValueType::Float => format!("{}", value.to_double()),
+		ValueType::Binary => {
+			use std::fmt::Write;
+			let NodeValue::Binary(bytes) = value else {
+				return String::new();
+			};
+			let mut encoded = String::from("hex:");
+			for byte in bytes {
+				let _ = write!(encoded, "{byte:02x}");
+			}
+			encoded
+		}
 		ValueType::Text | ValueType::StrCombo | ValueType::Parametric => match value {
 			NodeValue::Text(s) => s.clone(),
 			NodeValue::StrCombo(s) => s.clone(),
@@ -310,6 +321,19 @@ pub fn string_to_value(declared: ValueType, text: &str) -> NodeValue {
 		ValueType::Int | ValueType::Combo => NodeValue::Int(text.trim().parse().unwrap_or(0)),
 		ValueType::Boolean => NodeValue::Boolean(text.trim() == "1" || text.trim() == "true"),
 		ValueType::Float => NodeValue::Float(text.trim().parse().unwrap_or(0.0)),
+		ValueType::Binary => {
+			let bytes = text
+				.strip_prefix("hex:")
+				.filter(|hex| hex.len() % 2 == 0)
+				.and_then(|hex| {
+					hex.as_bytes()
+						.chunks_exact(2)
+						.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+						.collect::<Option<Vec<u8>>>()
+				})
+				.unwrap_or_default();
+			NodeValue::Binary(bytes)
+		}
 		ValueType::Text => NodeValue::Text(text.to_string()),
 		ValueType::StrCombo => NodeValue::StrCombo(text.to_string()),
 		ValueType::Parametric => NodeValue::Text(text.to_string()),
@@ -1411,6 +1435,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn binary_tracks_survive_xml_text() {
+		let value = NodeValue::Binary((0..=255).collect());
+		let encoded = value_to_string(ValueType::Binary, &value, true);
+		assert_eq!(string_to_value(ValueType::Binary, &encoded), value);
+		for invalid in ["", "hex:0", "hex:gg", "hex:0000zz", "hex:中a"] {
+			assert_eq!(
+				string_to_value(ValueType::Binary, invalid),
+				NodeValue::Binary(Vec::new())
+			);
+		}
+	}
 
 	/// Value codec 对 Parametric 输入的往返（save_immediate /
 	/// load_immediate 对 standard 值走的纯函数路径：split →
