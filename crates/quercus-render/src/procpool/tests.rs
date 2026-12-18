@@ -1015,6 +1015,7 @@ fn on_frame_ready_variants() {
 					channel_layout: 0x3,
 					montage: Vec::new(),
 					bus_effects: Vec::new(),
+					..Default::default()
 				})),
 				done: Some(Box::new(move |result| {
 					sink.lock().unwrap_or_else(|e| e.into_inner()).push(result)
@@ -1360,6 +1361,7 @@ fn dispatch_to_video_audio_and_control_line_sends() {
 					channel_layout: 0x3,
 					montage: Vec::new(),
 					bus_effects: Vec::new(),
+					..Default::default()
 				})),
 				done: None,
 			},
@@ -1511,6 +1513,7 @@ fn post_replace_inflight_oversized_and_shutdown() {
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	});
 	assert!(!dispatcher.post(test_job(6, 0, Some(big), &results)));
 	// An invalid (zero-length) audio range is refused too.
@@ -1524,6 +1527,7 @@ fn post_replace_inflight_oversized_and_shutdown() {
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	});
 	assert!(!dispatcher.post(test_job(6, 0, Some(zero), &results)));
 
@@ -1848,8 +1852,10 @@ fn build_audio_ticket_spec_carries_montage() {
 				quercus_node::value::NodeValue::Float(-1.0),
 			)],
 		}],
+		unclipped: true,
 	};
 	let spec = build_audio_ticket_spec(5, 2, &params);
+	assert!(spec.unclipped);
 	assert_eq!(spec.ticket, 5);
 	assert_eq!(spec.slot, 2);
 	assert_eq!(spec.time_num, 1);
@@ -1871,6 +1877,62 @@ fn build_audio_ticket_spec_carries_montage() {
 		"org.olivevideoeditor.Olive.limiter"
 	);
 	assert_eq!(spec.bus_effects[0].params[0].input, "ceiling_db");
+}
+
+#[test]
+fn post_refuses_unclipped_audio_when_worker_lacks_cap() {
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("unclipped-cap"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		// Legacy worker hello_caps (no `unclipped_audio` field -> defaults to false).
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096}"#,
+			&mut fired,
+		);
+		assert_eq!(inner.workers[0].state, WorkerState::Alive);
+		assert!(!inner.workers[0].caps.as_ref().unwrap().unclipped_audio);
+	}
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+	let make_audio = |unclipped: bool| {
+		Arc::new(AudioTicketParams {
+			viewer: 1,
+			range: quercus_core::TimeRange::new(
+				quercus_core::Rational::new(0, 1),
+				quercus_core::Rational::new(1, 100),
+			),
+			sample_rate: 48_000,
+			channel_layout: 0x3,
+			unclipped,
+			..Default::default()
+		})
+	};
+
+	// Legacy worker must decline unclipped audio (forcing inline fallback) while accepting clipped.
+	assert!(!dispatcher.post(test_job(1, 0, Some(make_audio(true)), &results)));
+	assert!(dispatcher.post(test_job(1, 1, Some(make_audio(false)), &results)));
+
+	// Upgraded worker advertising `unclipped_audio: true` accepts unclipped audio tickets.
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"unclipped_audio":true}"#,
+			&mut fired,
+		);
+		assert!(inner.workers[0].caps.as_ref().unwrap().unclipped_audio);
+	}
+	assert!(dispatcher.post(test_job(1, 2, Some(make_audio(true)), &results)));
 }
 
 #[test]
@@ -1941,6 +2003,7 @@ fn real_worker_video_audio_round_trip_and_release_paths() {
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	});
 	let audio_results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
 	assert!(dispatcher.post(test_job(2, 0, Some(audio), &audio_results)));
@@ -2192,6 +2255,7 @@ fn dispatch_to_audio_only_missing_stdin_recycles_the_worker() {
 					channel_layout: 0x3,
 					montage: Vec::new(),
 					bus_effects: Vec::new(),
+					..Default::default()
 				})),
 				done: None,
 			},

@@ -36,6 +36,29 @@ pub struct QuercusLoudness {
 /// A loudness measurement in LUFS/dBFS. Alias of the C-compatible POD.
 pub type LoudnessMeasurement = QuercusLoudness;
 
+/// Result of normalizing a sequence or clip to a target integrated loudness.
+/// Layout matches `QuercusLoudnessNormalization` in the engine C ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QuercusLoudnessNormalization {
+	/// Gated integrated loudness measured before normalization (LUFS).
+	pub measured_lufs: f64,
+	/// Approximate true peak measured before normalization (dBFS).
+	pub measured_peak_dbfs: f64,
+	/// Gain adjustment actually applied in dB.
+	pub gain_db: f64,
+	/// Linear gain multiplier actually applied (`10^(gain_db / 20)`).
+	pub linear_gain: f64,
+	/// Whether the optional true-peak ceiling constrained the boost.
+	pub peak_clamped: bool,
+	/// Whether a gain change was actually applied and pushed to the undo stack
+	/// (`false` on a successful no-op such as unity gain or an already-capped clip).
+	pub applied: bool,
+}
+
+/// A loudness-normalization result. Alias of the C-compatible POD.
+pub type LoudnessNormalization = QuercusLoudnessNormalization;
+
 /// One entry of the current sequence's master-bus effect chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioBusEffect {
@@ -127,6 +150,22 @@ unsafe extern "C" {
 		session: *const c_void,
 		range: *const TimeRange,
 		out: *mut QuercusLoudness,
+	) -> bool;
+	fn quercus_editor_normalize_loudness(
+		session: *const c_void,
+		range: *const TimeRange,
+		target_lufs: f64,
+		has_peak_ceiling: bool,
+		max_true_peak_dbfs: f64,
+		out: *mut QuercusLoudnessNormalization,
+	) -> bool;
+	fn quercus_editor_normalize_clip_loudness(
+		session: *const c_void,
+		clip: u64,
+		target_lufs: f64,
+		has_peak_ceiling: bool,
+		max_true_peak_dbfs: f64,
+		out: *mut QuercusLoudnessNormalization,
 	) -> bool;
 	fn quercus_editor_audio_bus_effect_count(session: *const c_void) -> i32;
 	fn quercus_editor_audio_bus_effect_info(
@@ -267,6 +306,77 @@ impl EditorSession {
 	pub fn measure_loudness(&self, range: TimeRange) -> Option<LoudnessMeasurement> {
 		let mut out = QuercusLoudness::default();
 		unsafe { quercus_editor_measure_loudness(self.ptr, &range, &mut out) }.then_some(out)
+	}
+
+	/// Measures the current sequence over `range` on unclipped post-bus samples
+	/// and applies the gain adjustment needed to reach `target_lufs` on the
+	/// master bus as one undo entry.
+	///
+	/// When `max_true_peak_dbfs` is `Some(ceiling)`, gain is capped so the
+	/// predicted true peak stays at or below `ceiling` (`peak_clamped = true`).
+	/// Re-normalizing updates an existing trailing master-bus `Volume` effect in
+	/// place rather than stacking duplicates. Because export reads the same
+	/// master-bus chain, two-pass export normalization works by calling this
+	/// over the exact export range (with matching sequence and export sample
+	/// rate / channel layout) before export; for export-only normalization, call
+	/// `undo()` afterwards only when `result.applied` is `true`. Returns `None`
+	/// for silent/unmeasurable audio, non-finite target/ceiling, `f32` gain
+	/// overflow/underflow, no current sequence, or a failed render.
+	pub fn normalize_loudness(
+		&self,
+		range: TimeRange,
+		target_lufs: f64,
+		max_true_peak_dbfs: Option<f64>,
+	) -> Option<LoudnessNormalization> {
+		let mut out = QuercusLoudnessNormalization::default();
+		unsafe {
+			quercus_editor_normalize_loudness(
+				self.ptr,
+				&range,
+				target_lufs,
+				max_true_peak_dbfs.is_some(),
+				max_true_peak_dbfs.unwrap_or(0.0),
+				&mut out,
+			)
+		}
+		.then_some(out)
+	}
+
+	/// Measures a single `clip` over its timeline span on unclipped samples and
+	/// adjusts its clip audio gain (`0..=4`) toward `target_lufs` as one undo
+	/// entry.
+	///
+	/// The clip is rendered in isolation using its owning sequence's sample rate
+	/// and channel layout (ignoring track mute/solo and master-bus effects;
+	/// standalone clips fall back to the current sequence or 48 kHz stereo).
+	/// Disabled clips and clips with enabled non-linear audio effects
+	/// (`Compressor`, `Limiter`, `Gate`, `Ducking`, or unknown effects) are
+	/// rejected — use [`Self::normalize_loudness`] on the sequence master bus
+	/// instead. When `max_true_peak_dbfs` is `Some(ceiling)`, boost is capped so
+	/// the predicted true peak stays at or below `ceiling`. Returned `gain_db`
+	/// and `linear_gain` report the effective gain actually applied (accounting
+	/// for the clip's `0..=4` gain limit), and `applied` indicates whether an
+	/// undo entry was pushed. Returns `None` for invalid/non-clip or disabled
+	/// nodes, enabled non-linear clip effects, silent or audio-less clips,
+	/// non-finite target/ceiling, `f32` gain underflow, or render failure.
+	pub fn normalize_clip_loudness(
+		&self,
+		clip: NodeId,
+		target_lufs: f64,
+		max_true_peak_dbfs: Option<f64>,
+	) -> Option<LoudnessNormalization> {
+		let mut out = QuercusLoudnessNormalization::default();
+		unsafe {
+			quercus_editor_normalize_clip_loudness(
+				self.ptr,
+				clip.raw(),
+				target_lufs,
+				max_true_peak_dbfs.is_some(),
+				max_true_peak_dbfs.unwrap_or(0.0),
+				&mut out,
+			)
+		}
+		.then_some(out)
 	}
 
 	/// Read the current sequence's master-bus effect chain.

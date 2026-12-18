@@ -5,11 +5,11 @@
 
 > **实施状态（2026-11-25，workspace 0.7.2）**
 >
-> - 音频已完成：片段 gain/pan/fade、可撤销的静态效果链、Volume/Pan 接入混音、
->   EQ/Compressor/Limiter/Gate/Ducking 内核、mute、主总线效果、LUFS/峰值测量、
+> - 音频已完成：片段 gain/pan/fade、可撤销的静态效果链、Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking
+>   节点注册与共享混音内核、mute、主总线效果、LUFS/峰值测量、
 >   `.ove` 序列化及 Wire/worker 传递。
 > - 音频未完成：参数关键帧/包络、solo、响度归一化、轨道级效果、子混音/路由、
->   环绕声、音频 OFX，以及完整的端到端验收。EQ 等高级效果尚未注册为独立节点。
+>   环绕声、音频 OFX，以及完整的端到端验收。
 > - 字幕已采用替代路线落地：SRT 导入为视频轨 Text3 片段，因此预览/烧录、撤销和
 >   `.ove` 持久化复用现有文字路径；支持 SRT 导出和部分样式。
 > - 字幕未完成：独立字幕块/字幕轨语义、完整样式（边距/行距/水平对齐）、安全区、

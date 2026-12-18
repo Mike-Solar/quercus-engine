@@ -600,6 +600,7 @@ fn submit_audio(
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	});
 	let results = results.clone();
 	let job = Job {
@@ -855,6 +856,7 @@ fn oversized_audio_ticket_is_refused_by_process_backend() {
 		channel_layout: 0x3,
 		montage: Vec::new(),
 		bus_effects: Vec::new(),
+		..Default::default()
 	});
 	let job = Job {
 		node_identity: 1,
