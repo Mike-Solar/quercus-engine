@@ -690,7 +690,11 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
-				Value::Double(par),
+				Value::Double(if clip.name == "Output" {
+					par
+				} else {
+					clip.pixel_aspect()
+				}),
 			);
 		}
 
@@ -749,10 +753,10 @@ impl Instance {
 			let par = out
 				.get(&par_name, 0)
 				.and_then(|v| match v {
-					Value::Double(d) => Some(d),
+					Value::Double(d) if d.is_finite() && d > 0. => Some(d),
 					_ => None,
 				})
-				.unwrap_or(1.0);
+				.unwrap_or(par);
 			clip.props.set_one(
 				crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS,
 				Value::String(CString::new(comps.clone()).unwrap()),
@@ -899,10 +903,10 @@ impl Instance {
 			out.define(
 				&name,
 				vec![
-					Value::Double(0.0),
-					Value::Double(0.0),
-					Value::Double(0.0),
-					Value::Double(0.0),
+					Value::Double(region.x1),
+					Value::Double(region.y1),
+					Value::Double(region.x2),
+					Value::Double(region.y2),
 				],
 			);
 		}

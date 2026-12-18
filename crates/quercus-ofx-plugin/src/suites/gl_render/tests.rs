@@ -470,7 +470,7 @@ fn clip_load_texture_input_clip() {
 	c.set_input_texture(Some(f32_texture(2, 2, 0.5)), 0.0);
 	crate::suites::set_gl_ctx(Some(gl_ctx(crate::render::Texture::dummy(), None)));
 
-	// Sub-region request (non-null region) → Failed (phase 2 is full-frame only).
+	// Empty canonical region.
 	let region = crate::instance::OfxRectD::default();
 	unsafe {
 		let mut h: *mut c_void = std::ptr::null_mut();
@@ -486,6 +486,34 @@ fn clip_load_texture_input_clip() {
 		);
 	}
 
+	c.props
+		.set_one("OfxImagePropPixelAspectRatio", Value::Double(2.));
+	let region = crate::instance::OfxRectD {
+		x1: 2.,
+		y1: 0.,
+		x2: 4.,
+		y2: 2.,
+	};
+	unsafe {
+		let mut h = std::ptr::null_mut();
+		assert_eq!(
+			(s.clip_load_texture)(
+				clip_handle(&c),
+				0.,
+				std::ptr::null(),
+				std::ptr::from_ref(&region).cast(),
+				&mut h
+			),
+			status::OK
+		);
+		let props = handle_props(h);
+		assert_eq!(prop_double(&props, "OfxImagePropPixelAspectRatio", 0), 2.);
+		assert_eq!(prop_int(&props, crate::image::K_IMAGE_PROP_BOUNDS, 0), 1);
+		assert_eq!(prop_int(&props, crate::image::K_IMAGE_PROP_ROD, 0), 0);
+		assert_eq!((s.clip_free_texture)(h), status::OK);
+	}
+	c.props
+		.set_one("OfxImagePropPixelAspectRatio", Value::Double(1.));
 	// No input texture attached → Failed (fetch_image NotFound mapped).
 	let empty = clip("Source");
 	unsafe {

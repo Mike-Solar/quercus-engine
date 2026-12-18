@@ -2265,7 +2265,12 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 		Value::Pointer(instance.plugin.ofx_plugin),
 	);
 	props.set_one(PROP_SEQUENTIAL, Value::Int(0));
-	props.set_one(PROP_SUPPORTS_TILES, Value::Int(1));
+	props.set_one(
+		PROP_SUPPORTS_TILES,
+		descriptor
+			.get(PROP_SUPPORTS_TILES, 0)
+			.unwrap_or(Value::Int(1)),
+	);
 	// ofxColour instance-time negotiation result (M11 §4; ofxColour.h: the host
 	// must set style/config/OCIOConfig on the instance).
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));
