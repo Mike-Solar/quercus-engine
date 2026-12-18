@@ -387,6 +387,15 @@ mod tests {
 		assert!(fetch_suite("OfxParametricParameterSuite", 1).is_some());
 
 		assert!(fetch_suite("OfxPropertySuite", 2).is_none());
+		for name in [
+			"OfxImageEffectPlaneSuite",
+			"FnOfxImageEffectPlaneSuite",
+			"OfxImageEffectStereoSuite",
+		] {
+			for version in [1, 2] {
+				assert!(fetch_suite(name, version).is_none());
+			}
+		}
 		assert!(fetch_suite("OfxMessageSuite", 3).is_none());
 		assert!(fetch_suite("OfxImageEffectOpenGLRenderSuite", 2).is_none());
 		assert!(fetch_suite("OfxInteractSuite", 2).is_none());

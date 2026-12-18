@@ -2454,6 +2454,7 @@ fn preview_draft_resets_for_export() {
 	let mut j = job(f32_texture(2, 2, 0.), Some(f32_texture(2, 2, 0.2)));
 	for (preview, project) in [(true, false), (false, false), (false, true), (false, false)] {
 		j.interactive = preview;
+		j.project.draft = preview;
 		j.project.interactive = project;
 		render_frame(&inst, &j).unwrap();
 		for k in [
@@ -2461,7 +2462,7 @@ fn preview_draft_resets_for_export() {
 			crate::host::PROP_RENDER_QUALITY_DRAFT,
 		] {
 			assert!(
-				matches!(inst.props.get(&format!("test.{k}"),0),Some(Value::Int(v)) if v==i32::from(preview||project))
+				matches!(inst.props.get(&format!("test.{k}"),0),Some(Value::Int(v)) if v==i32::from(preview || (project && k==crate::host::PROP_INTERACTIVE_RENDER)))
 			)
 		}
 		assert!(
@@ -2518,7 +2519,24 @@ fn fields_plan_both_samples_and_report_matching_sequence() {
 			Some(Value::Int(1))
 		));
 	}
+	assert!(render_frame_region(&inst, &j, RenderScale { x: 0.5, y: 0.5 }, None).is_err());
+	j.dst = f32_texture(2, 3, 0.);
+	assert!(render_frame(&inst, &j).is_err());
+	j.dst = f32_texture(2, 4, 0.);
 	frame.params.interlacing = 2;
+	j.inputs
+		.push(("Other".into(), Texture::wrap_frame(frame.clone())));
+	assert!(render_frame(&inst, &j).is_err());
+	j.inputs.clear();
+	inst.props.set_one(
+		PROP_CPU_RENDER_SUPPORTED,
+		Value::String(std::ffi::CString::new("false").unwrap()),
+	);
+	assert!(render_frame(&inst, &j).is_err());
+	inst.props.set_one(
+		PROP_CPU_RENDER_SUPPORTED,
+		Value::String(std::ffi::CString::new("true").unwrap()),
+	);
 	j.dst = Texture::wrap_frame(frame);
 	assert!(render_frame(&inst, &j).is_err());
 }

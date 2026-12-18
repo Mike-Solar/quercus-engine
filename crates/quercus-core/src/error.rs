@@ -43,6 +43,9 @@ pub enum Error {
 	/// Wrong state.
 	#[error("render: invalid state")]
 	State,
+	/// The stream cannot be rendered with a consistent field order.
+	#[error("render: inconsistent field order")]
+	FieldOrder,
 	/// Operation failed (context string is log-only).
 	#[error("render: operation failed: {0}")]
 	Failed(String),
@@ -60,7 +63,7 @@ impl Error {
 		match self {
 			Error::Invalid => QUERCUSCORE_E_INVALID,
 			Error::State => QUERCUSCORE_E_STATE,
-			Error::Failed(_) => QUERCUSCORE_E_FAILED,
+			Error::FieldOrder | Error::Failed(_) => QUERCUSCORE_E_FAILED,
 			Error::NotFound => QUERCUSCORE_E_NOT_FOUND,
 			Error::NoMem => QUERCUSCORE_E_NOMEM,
 		}

@@ -4398,6 +4398,7 @@ fn scale_rgba_f32_bilinear_scales_and_clamps_alpha() {
 		dst_stride as i32,
 		dst_w,
 		dst_h,
+		false,
 	);
 	let read = |dst: &[u8], x: usize, y: usize| -> [f32; 4] {
 		let off = y * dst_stride + x * 16;
@@ -4430,6 +4431,7 @@ fn scale_rgba_f32_bilinear_scales_and_clamps_alpha() {
 		16,
 		0,
 		1,
+		false,
 	);
 	assert!(untouched.iter().all(|&b| b == 0xAA));
 }
@@ -6680,4 +6682,121 @@ fn track_bus_eq_at_seek_matches_continuous_render() {
 		.iter()
 		.zip(chunk)
 		.all(|(a, b)| (a - b).abs() < 1e-5));
+}
+
+#[test]
+fn native_downscale_interpolates_within_each_field() {
+	let src: Vec<_> = (0..8)
+		.flat_map(|i| [(i % 2) as f32; 4])
+		.flat_map(f32::to_le_bytes)
+		.collect();
+	let mut dst = [0; 64];
+	scale_rgba_f32(src.as_ptr(), 16, 1, 8, &mut dst, 16, 1, 4, true);
+	assert_eq!(&dst[..], &src[..64]);
+}
+
+#[test]
+fn rejects_midstream_field_order_change() {
+	if std::env::var_os("QUERCUS_TEST_INTERLACED_DECODE").is_none() {
+		return;
+	}
+	let path = std::env::temp_dir().join(format!("mixed-fields-{}.mpg", std::process::id()));
+	assert!(std::process::Command::new("ffmpeg")
+		.args([
+			"-v",
+			"error",
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=red:s=64x64:d=0.4:r=25",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=blue:s=64x64:d=0.4:r=25",
+			"-filter_complex",
+			"[0:v]setfield=tff[a];[1:v]setfield=bff[b];[a][b]concat=n=2:v=1:a=0",
+			"-c:v",
+			"mpeg2video",
+			"-flags",
+			"+ildct+ilme",
+			"-f",
+			"mpeg"
+		])
+		.arg(&path)
+		.status()
+		.unwrap()
+		.success());
+	let sample = |n| {
+		render_footage_frame(
+			path.to_str().unwrap(),
+			0,
+			Rational::new(n, 25),
+			(64, 32),
+			PixelFormat::F32,
+		)
+	};
+	let old = crate::pipeline::decode_service();
+	let service = crate::pipeline::DecodeService::new(4, Arc::new(|| true));
+	crate::pipeline::install_decode_service(Some(service.clone()));
+	// FFmpeg may expose the first or the last field order after probing.
+	// One half of this stream must disagree with either selection.
+	let error = checked_plugins(false, || {
+		let _ = sample(0);
+		let _ = sample(14);
+		Ok(())
+	})
+	.unwrap_err();
+	crate::pipeline::install_decode_service(old);
+	service.shutdown();
+	assert!(format!("{error:?}").contains("Field order"), "{error:?}");
+	let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn field_order_survives_track_composite_and_adjustment() {
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	let layer = |order| {
+		let mut f = generate_frame(Rational::new(0, 1), (2, 4), PixelFormat::F32).unwrap();
+		f.params.interlacing = order;
+		Texture::wrap_frame(f)
+	};
+	for order in [1, 2] {
+		let out = composite_tracks(vec![layer(0), layer(order)], (2, 4));
+		assert_eq!(out.to_frame().unwrap().params.interlacing, order);
+	}
+	assert!(checked_plugins(false, || Ok(composite_tracks(
+		vec![layer(1), layer(2)],
+		(2, 4)
+	)))
+	.is_err());
+	crate::ofxhost::install_client(None);
+	set_plugin_instance_factory(Some(Arc::new(|_, _| Some(7))));
+	let seen = Arc::new(std::sync::atomic::AtomicI32::new(0));
+	let capture = seen.clone();
+	set_plugin_executor(Some(Arc::new(move |req: &PluginJobRequest<'_>| {
+		capture.store(
+			req.src.to_frame()?.params.interlacing,
+			std::sync::atomic::Ordering::SeqCst,
+		);
+		Ok(req.src.clone())
+	})));
+	let mut params = montage_params_for_clip("");
+	let span = adjustment_span(0, 2, 0, vec![unknown_effect("com.example.field")]);
+	params.adjustments.push(span.clone());
+	for order in [1, 2] {
+		let mut dst = f32_frame_bytes((2, 4), [0., 0., 0., 1.]);
+		apply_adjustment_span(
+			&mut dst,
+			32,
+			2,
+			4,
+			&params.adjustments[0],
+			Rational::new(0, 1),
+			Some((&params, &mut 256, 0, order)),
+		);
+		assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), order);
+	}
+	set_plugin_executor(None);
+	set_plugin_instance_factory(None);
 }

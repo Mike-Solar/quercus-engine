@@ -142,7 +142,8 @@ impl FrameCache {
 					.entries
 					.values()
 					.map(|e| e.bytes.len() as u64)
-					.sum::<u64>() <= self.budget_bytes
+					.sum::<u64>()
+					<= self.budget_bytes
 			{
 				return;
 			}
@@ -192,6 +193,9 @@ impl Default for FrameCache {
 /// delivery fields (`ticket`, `slot`, `format`, `channels`).
 #[derive(Serialize)]
 struct SpecKey {
+	interactive: bool,
+	draft: bool,
+	adjustments: Vec<crate::worker::ipc::WireAdjustmentSpan>,
 	time_num: i64,
 	time_den: i64,
 	width: i32,
@@ -208,6 +212,9 @@ struct SpecKey {
 /// failure yields the empty key (a cache miss, never a wrong hit).
 pub fn spec_cache_key(spec: &BatchTicketSpec) -> String {
 	let key = SpecKey {
+		interactive: spec.interactive,
+		draft: spec.draft,
+		adjustments: spec.adjustments.clone(),
 		time_num: spec.time_num,
 		time_den: spec.time_den,
 		width: spec.width,
@@ -268,6 +275,12 @@ mod tests {
 			..base.clone()
 		};
 		assert_ne!(spec_cache_key(&base), spec_cache_key(&resized));
+		let mut quality = base.clone();
+		quality.interactive = !base.interactive;
+		assert_ne!(spec_cache_key(&base), spec_cache_key(&quality));
+		quality = base.clone();
+		quality.draft = !base.draft;
+		assert_ne!(spec_cache_key(&base), spec_cache_key(&quality));
 	}
 
 	#[test]

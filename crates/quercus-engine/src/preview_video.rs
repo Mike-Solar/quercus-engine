@@ -616,18 +616,20 @@ pub(crate) fn render_video(
 		for i in (0..=(distance + 1e-8).floor() as i64).rev() {
 			let t = time - step * Rational::new(i, 1);
 			last = Some(
-				run.frame(t, || match track {
-					Some(id) => {
-						eval::render_graph_track_frame(&project, viewer, id, t, (width, height))
-					}
-					None => eval::render_graph_frame_with_interactive(
-						&project,
-						viewer,
-						t,
-						(width, height),
-						PixelFormat::F32,
-						true,
-					),
+				run.frame(t, || {
+					eval::with_render_intent(true, playback.is_some(), || match track {
+						Some(id) => {
+							eval::render_graph_track_frame(&project, viewer, id, t, (width, height))
+						}
+						None => eval::render_graph_frame_with_interactive(
+							&project,
+							viewer,
+							t,
+							(width, height),
+							PixelFormat::F32,
+							true,
+						),
+					})
 				})
 				.map_err(|e| e.to_string())?,
 			);
@@ -643,9 +645,11 @@ pub(crate) fn render_video(
 		let temporal =
 			montage::temporal_angle(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);
 		if temporal {
-			let frame = eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
-				.and_then(|texture| Ok(texture.to_frame()?))
-				.map_err(|e| e.to_string())?;
+			let frame = eval::with_render_intent(true, playback.is_some(), || {
+				eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
+			})
+			.and_then(|texture| Ok(texture.to_frame()?))
+			.map_err(|e| e.to_string())?;
 			return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
 		}
 	}
@@ -792,8 +796,10 @@ pub(crate) fn render_video(
 		// GPU montage compositor: the normal F32 path keeps decode, scale
 		// and composition on the GPU; the owned-buffer ABI below is a CPU
 		// boundary, so only this final handoff reads back.
-		let rendered = eval::render_montage_frame(time, &params, (width, height), PixelFormat::F32)
-			.map_err(|error| error.to_string())?;
+		let rendered = eval::with_render_intent(true, playback.is_some(), || {
+			eval::render_montage_frame(time, &params, (width, height), PixelFormat::F32)
+		})
+		.map_err(|error| error.to_string())?;
 		if !HOST_DISPLAY_TRANSFORM_REQUIRED.load(Ordering::Acquire) {
 			if let texture::Texture::Gpu {
 				token,
@@ -832,7 +838,9 @@ pub(crate) fn render_video(
 		};
 		return frame_from_cpu(frame, FrameOrigin::Gpu, pixel_format);
 	}
-	let samples = render::render_frame_f32_data(project, viewer, time, width, height)?;
+	let samples = eval::with_render_intent(true, playback.is_some(), || {
+		render::render_frame_f32_data(project, viewer, time, width, height)
+	})?;
 	let bytes: Vec<u8> = samples
 		.iter()
 		.flat_map(|sample| sample.to_ne_bytes())

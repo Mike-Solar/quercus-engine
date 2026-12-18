@@ -962,6 +962,11 @@ impl WorkerSession {
 	/// at publish time. On error the slot is not published; the main process
 	/// recycles it after seeing `frame_failed`.
 	fn render_ticket_to_slot(&mut self, spec: &BatchTicketSpec) -> Result<u32, String> {
+		eval::with_render_intent(spec.interactive, spec.draft, || {
+			self.render_slot_with_intent(spec)
+		})
+	}
+	fn render_slot_with_intent(&mut self, spec: &BatchTicketSpec) -> Result<u32, String> {
 		// Clone the pool view (a cheap mapping-shared copy) so the render
 		// path below can borrow `self` mutably (scratch buffer).
 		let pool = match self.output_pool.clone() {

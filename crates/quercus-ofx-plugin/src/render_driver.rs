@@ -103,7 +103,7 @@ pub struct RenderJob {
 	/// Whether to clear the destination before rendering (informational — C++ render_plugin
 	/// does not handle it either; the upper-layer renderer does; see the plugin renderer notes).
 	pub clear_destination: bool,
-	/// Preview requests enable interactive and draft rendering.
+	/// Interactive render flag. Draft quality is independent.
 	pub interactive: bool,
 }
 
@@ -543,6 +543,10 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	inst.lifecycle
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
+		.draft = job.project.draft;
+	inst.lifecycle
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
 		.half_step = fields::job_order(job) != 0 && fields::twice(inst, &job.animations);
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
@@ -815,6 +819,10 @@ fn render_pixels_locked(
 	// same instance may be reused by another project on a shared worker.
 	inst.set_project_metadata(job.project);
 	inst.set_interactive(job.project.interactive || job.interactive);
+	inst.lifecycle
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.draft = job.project.draft;
 	apply_param_overrides(inst, &job.values);
 
 	let mut time_params: Vec<&str> = Vec::new();

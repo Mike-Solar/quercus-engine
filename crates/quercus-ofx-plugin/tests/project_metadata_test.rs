@@ -47,6 +47,7 @@ fn marker_path(tag: &str) -> PathBuf {
 fn metadata_a() -> ProjectMetadata {
 	ProjectMetadata {
 		render_size: None,
+		draft: false,
 		width: 1920.0,
 		height: 1080.0,
 		offset_x: 5.0,
@@ -63,6 +64,7 @@ fn metadata_a() -> ProjectMetadata {
 fn metadata_b() -> ProjectMetadata {
 	ProjectMetadata {
 		render_size: None,
+		draft: false,
 		width: 3840.0,
 		height: 2160.0,
 		offset_x: 10.0,

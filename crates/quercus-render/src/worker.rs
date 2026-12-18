@@ -260,8 +260,14 @@ pub(crate) fn execute_job(job: Job) {
 		(job.done)(Err(Error::State));
 		return;
 	}
-	let result = catch_unwind(AssertUnwindSafe(|| (job.produce)(job.time, &job.params)))
-		.unwrap_or_else(|_| Err(Error::Failed("frame producer panicked".into())));
+	let result = catch_unwind(AssertUnwindSafe(|| {
+		crate::eval::with_render_intent(
+			job.schedule.priority != FramePriority::Background,
+			job.schedule.priority == FramePriority::Playback,
+			|| (job.produce)(job.time, &job.params),
+		)
+	}))
+	.unwrap_or_else(|_| Err(Error::Failed("frame producer panicked".into())));
 	(job.done)(result);
 }
 

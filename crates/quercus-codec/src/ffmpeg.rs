@@ -140,6 +140,27 @@ fn ffmpeg_err(e: FfmpegError) -> error::Error {
 	error::Error::Failed(format!("ffmpeg error: {e}"))
 }
 
+fn display_order(order: sys::AVFieldOrder) -> Interlacing {
+	match order {
+		sys::AVFieldOrder::AV_FIELD_TT | sys::AVFieldOrder::AV_FIELD_BT => Interlacing::TopFirst,
+		sys::AVFieldOrder::AV_FIELD_BB | sys::AVFieldOrder::AV_FIELD_TB => Interlacing::BottomFirst,
+		_ => Interlacing::None,
+	}
+}
+fn check_display_order(expected: Interlacing, actual: Interlacing) -> error::Result<()> {
+	if expected == actual {
+		Ok(())
+	} else {
+		Err(error::Error::FieldOrder)
+	}
+}
+#[test]
+fn unknown_order_cannot_describe_fielded_frames() {
+	let unknown = display_order(sys::AVFieldOrder::AV_FIELD_UNKNOWN);
+	assert!(check_display_order(unknown, Interlacing::TopFirst).is_err());
+	assert!(check_display_order(unknown, Interlacing::BottomFirst).is_err());
+	assert!(check_display_order(unknown, Interlacing::None).is_ok());
+}
 /// Build a generic failure from any message convertible to `String`.
 ///
 /// `msg` becomes the payload of [`crate::error::Error::Failed`]; used for the
@@ -459,6 +480,7 @@ impl Decoder for FFmpegDecoder {
 				}
 			})
 			.ok_or(error::Error::State)?;
+		check_display_order(state.declared_order, field_order)?;
 		// swscale may resize horizontally. Vertical resizing must never
 		// interpolate between rows from different points in time.
 		let target = if field_order == Interlacing::None {
@@ -818,6 +840,7 @@ enum PacketFeed {
 
 /// One opened (filename, stream) decode session.
 struct DecoderState {
+	declared_order: Interlacing,
 	input: ffmpeg::format::context::Input,
 	/// The media file (kept for the hardware-decode fallback reopen).
 	filename: String,
@@ -1018,7 +1041,11 @@ impl DecoderState {
 		let source_codec_id = unsafe { (*params.as_ptr()).codec_id } as i32;
 		let source_profile = unsafe { (*params.as_ptr()).profile };
 		let source_pixel_format = unsafe { (*params.as_ptr()).format };
+		// SAFETY: params belongs to the open input. Freeze before the demuxer
+		// can update its stream parameters on an in-band order change.
+		let declared_order = display_order(unsafe { (*params.as_ptr()).field_order });
 		let hw_opened = if allow_hw
+			&& declared_order == Interlacing::None
 			&& matches!(medium, MediaType::Video)
 			&& crate::hwdecode::hardware_decoding_enabled()
 		{
@@ -1151,6 +1178,7 @@ impl DecoderState {
 		});
 
 		Ok(DecoderState {
+			declared_order,
 			input,
 			filename: stream.filename().to_string(),
 			stream_index,
@@ -2906,15 +2934,7 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				vp.channel_count = VIDEO_CHANNELS;
 				// SAFETY: raw still belongs to the probed stream. The second
 				// letter denotes display order when coded and display order differ.
-				vp.interlacing = match unsafe { (*raw).field_order } {
-					sys::AVFieldOrder::AV_FIELD_TT | sys::AVFieldOrder::AV_FIELD_BT => {
-						Interlacing::TopFirst
-					}
-					sys::AVFieldOrder::AV_FIELD_BB | sys::AVFieldOrder::AV_FIELD_TB => {
-						Interlacing::BottomFirst
-					}
-					_ => Interlacing::None,
-				};
+				vp.interlacing = display_order(unsafe { (*raw).field_order });
 				// SAFETY: stream and raw are borrowed from the live input above.
 				let mut sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
 				if sar.num <= 0 || sar.den <= 0 {
@@ -3539,7 +3559,22 @@ impl EncoderState {
 			let mut opened_video = None;
 			let mut failures = Vec::new();
 			for codec in video_encoder_candidates(params.video_codec, codec_id) {
-				let pix_fmt = pixel_format_for_video_encoder(params, codec_id, codec.name());
+				let pix_fmt = if params.video_interlacing != 0 {
+					if codec.name() != "libx264"
+						|| height % 2 != 0
+						|| !matches!(params.video_interlacing, 1 | 2)
+					{
+						failures.push(format!(
+							"{}: interlaced delivery requires libx264 and even height",
+							codec.name()
+						));
+						continue;
+					}
+					// Keep adjacent lines' chroma independent across the two fields.
+					Pixel::YUV422P
+				} else {
+					pixel_format_for_video_encoder(params, codec_id, codec.name())
+				};
 				let mut encoder = match ffmpeg::codec::Context::new_with_codec(codec)
 					.encoder()
 					.video()
@@ -3605,6 +3640,22 @@ impl EncoderState {
 				};
 				let mut open_opts = Dictionary::new();
 				open_opts.set("threads", &threads);
+				if params.video_interlacing != 0 {
+					let top = params.video_interlacing == 1;
+					// SAFETY: exclusive access to the unopened codec context.
+					unsafe {
+						let ctx = encoder.as_mut_ptr();
+						(*ctx).flags |= (sys::AV_CODEC_FLAG_INTERLACED_DCT
+							| sys::AV_CODEC_FLAG_INTERLACED_ME)
+							as i32;
+						(*ctx).field_order = if top {
+							sys::AVFieldOrder::AV_FIELD_TT
+						} else {
+							sys::AVFieldOrder::AV_FIELD_BB
+						};
+					}
+					open_opts.set("x264-params", if top { "tff=1" } else { "bff=1" });
+				}
 				for (key, value) in &rc_plan.opts {
 					open_opts.set(key, value);
 				}
@@ -3905,6 +3956,16 @@ impl EncoderState {
 		let secs = frame.timestamp.to_f64();
 		let tb = video.time_base;
 		let pts = (secs * tb.1 as f64 / tb.0 as f64).round() as i64;
+		if _params.video_interlacing != 0 {
+			// SAFETY: the scaled AVFrame is uniquely held until send_frame.
+			unsafe {
+				let f = scaled.as_mut_ptr();
+				(*f).flags |= sys::AV_FRAME_FLAG_INTERLACED as i32;
+				if _params.video_interlacing == 1 {
+					(*f).flags |= sys::AV_FRAME_FLAG_TOP_FIELD_FIRST as i32;
+				}
+			}
+		}
 		scaled.set_pts(Some(pts));
 
 		video.encoder.send_frame(&scaled).map_err(ffmpeg_err)?;

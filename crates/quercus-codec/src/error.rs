@@ -49,6 +49,9 @@ pub enum Error {
 	/// Wrong state.
 	#[error("codec: invalid state")]
 	State,
+	/// The frame and stream disagree about field order.
+	#[error("codec: field order changed or was missing in stream metadata")]
+	FieldOrder,
 	/// Operation failed (context string is log-only).
 	#[error("codec: operation failed: {0}")]
 	Failed(String),
@@ -69,7 +72,7 @@ impl Error {
 		match self {
 			Error::Invalid => QUERCUSCODEC_E_INVALID,
 			Error::State => QUERCUSCODEC_E_STATE,
-			Error::Failed(_) => QUERCUSCODEC_E_FAILED,
+			Error::FieldOrder | Error::Failed(_) => QUERCUSCODEC_E_FAILED,
 			Error::NotFound => QUERCUSCODEC_E_NOT_FOUND,
 			Error::NoMem => QUERCUSCODEC_E_NOMEM,
 			Error::Cancelled => QUERCUSCODEC_E_CANCELLED,

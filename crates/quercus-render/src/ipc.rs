@@ -850,6 +850,8 @@ pub fn adjustment_from_wire(wire: &WireAdjustmentSpan) -> crate::ticket::Adjustm
 pub struct BatchTicketSpec {
 	/// Seek/playback tickets render interactively.
 	pub interactive: bool,
+	/// Playback may trade quality for latency.
+	pub draft: bool,
 	/// Ticket id (correlates with frame_ready / frame_failed).
 	pub ticket: i64,
 	/// Destination slot index in the worker->main output pool.

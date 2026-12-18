@@ -451,7 +451,10 @@ impl TaskBehavior for ExportTask {
 		// Share the caller's cancellation atom with the inner render base.
 		self.render.base.cancel_atom = task.cancel_atom.clone();
 
-		let codec_params = self.build_codec_params();
+		let mut codec_params = self.build_codec_params();
+		if codec_params.video_enabled != 0 {
+			codec_params.video_interlacing = self.render.export_field_order(self.export_range())?;
+		}
 		let Some(encoder) = create_from_params(&codec_params) else {
 			task.error = Some(("Failed to create encoder").to_string());
 			return Err(Error::Failed("Failed to create encoder".to_string()));

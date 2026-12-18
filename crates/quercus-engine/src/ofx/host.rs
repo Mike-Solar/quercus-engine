@@ -578,6 +578,7 @@ pub extern "C" fn quercus_ofx_set_project_metadata(
 ) {
 	quercus_ofx_plugin::host::set_project_metadata(quercus_render::eval::ProjectMetadata {
 		render_size: None,
+		draft: false,
 		width,
 		height,
 		offset_x,

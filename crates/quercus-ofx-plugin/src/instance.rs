@@ -88,6 +88,7 @@ pub struct LifecycleState {
 	pub(crate) last_dispatch: Option<String>,
 	pub(crate) fallback: Option<String>,
 	pub(crate) half_step: bool,
+	pub(crate) draft: bool,
 	pub(crate) single: Option<crate::host::SingleLease>,
 	instance_changed_depth: u32,
 	instance_changed_reason: Option<crate::param::ChangeReason>,
@@ -1302,7 +1303,12 @@ impl Instance {
 			_ => 0,
 		};
 		in_args.set_one(PROP_INTERACTIVE_RENDER, Value::Int(interactive));
-		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(interactive));
+		let draft = self
+			.lifecycle
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.draft;
+		in_args.set_one(PROP_RENDER_QUALITY_DRAFT, Value::Int(i32::from(draft)));
 		in_args.set_one(PROP_NO_SPATIAL_AWARENESS, Value::Int(0));
 		// Natron support library strongly reads NatronOfxPropNativeOverlays
 		// (0 = the host does not support native overlays — the plugin takes its
@@ -1999,6 +2005,15 @@ impl Instance {
 			.unwrap_or(Value::Int(0));
 		args.set_one("OfxPropIsInteractive", flag.clone());
 		args.set_one(crate::host::PROP_INTERACTIVE_RENDER, flag);
+		args.set_one(
+			crate::host::PROP_RENDER_QUALITY_DRAFT,
+			Value::Int(i32::from(
+				self.lifecycle
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.draft,
+			)),
+		);
 		if self
 			.lifecycle
 			.lock()

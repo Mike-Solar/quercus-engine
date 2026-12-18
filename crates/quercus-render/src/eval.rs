@@ -225,6 +225,8 @@ pub fn grading_stub_for(type_id: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ProjectMetadata {
+	/// Draft rendering is requested only for playback, independently of interactivity.
+	pub draft: bool,
 	/// Render target pixels for source-free generators, independent of canonical project size.
 	pub render_size: Option<(i32, i32)>,
 	/// Project width in canonical pixels.
@@ -249,7 +251,31 @@ pub struct ProjectMetadata {
 	pub interactive: bool,
 }
 
+thread_local! {
+ static INTENT:std::cell::Cell<Option<(bool,bool)>>=const{std::cell::Cell::new(None)};
+}
+
+/// Keep scheduler intent local to the producer thread. The captured project
+/// metadata also carries both flags to isolated OFX jobs.
+pub fn with_render_intent<T>(interactive: bool, draft: bool, render: impl FnOnce() -> T) -> T {
+	struct Reset(Option<(bool, bool)>);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			INTENT.set(self.0);
+		}
+	}
+	let _guard = Reset(INTENT.replace(Some((interactive, draft))));
+	render()
+}
+
 impl ProjectMetadata {
+	fn for_ticket(mut self) -> Self {
+		if let Some((interactive, draft)) = INTENT.get() {
+			self.interactive = interactive;
+			self.draft = draft;
+		}
+		self
+	}
 	/// Output pixel dimensions shared by generators and the isolated host pool.
 	pub fn generator_size(self) -> (i32, i32) {
 		let project = self.sanitized();
@@ -342,6 +368,7 @@ impl Default for ProjectMetadata {
 	fn default() -> Self {
 		Self {
 			render_size: None,
+			draft: false,
 			width: 1920.0,
 			height: 1080.0,
 			offset_x: 0.0,
@@ -1202,6 +1229,9 @@ pub fn render_footage_frame(
 			result.is_ok()
 		);
 	}
+	if matches!(result, Err(Error::FieldOrder)) {
+		plugin_failure("Field order", Error::FieldOrder);
+	}
 	result
 }
 
@@ -1341,9 +1371,12 @@ pub(crate) fn render_footage_frame_inner_opts(
 		}
 	}
 
-	let decoded = decoder
-		.retrieve_video_frame(&params)
-		.map_err(|e| Error::Failed(format!("footage decode at {time:?}: {e:?}")))?;
+	let decoded = decoder.retrieve_video_frame(&params).map_err(|e| {
+		if matches!(e, quercus_codec::error::Error::FieldOrder) {
+			return Error::FieldOrder;
+		}
+		Error::Failed(format!("footage decode at {time:?}: {e:?}"))
+	})?;
 
 	let src_w = decoded.width();
 	let src_h = decoded.height();
@@ -1392,6 +1425,7 @@ pub(crate) fn render_footage_frame_inner_opts(
 			dst_linesize,
 			dw,
 			dh,
+			false,
 		);
 	}
 	// Input node: source colorspace → the pipeline working space (ACEScg
@@ -1892,6 +1926,19 @@ static GPU_COMPOSITE_FAILED: std::sync::atomic::AtomicBool =
 static GPU_MONTAGE_FAILED: std::sync::atomic::AtomicBool =
 	std::sync::atomic::AtomicBool::new(false);
 
+fn merge_field_order(order: &mut i32, texture: &Texture) -> Result<()> {
+	if let Texture::Cpu(frame) = texture {
+		let next = frame.params.interlacing;
+		if next != 0 {
+			if *order != 0 && *order != next {
+				return Err(Error::FieldOrder);
+			}
+			*order = next;
+		}
+	}
+	Ok(())
+}
+
 /// Composite of `frames` into one `size` texture. The GPU path is
 /// preferred whenever a context is available (M2: the graph stays on the
 /// GPU end to end); the CPU path is the no-adapter fallback and the
@@ -1907,6 +1954,16 @@ fn composite_tracks(frames: Vec<Texture>, size: (i32, i32)) -> Texture {
 	let (w, h) = size;
 	if w <= 0 || h <= 0 {
 		return Texture::dummy();
+	}
+	let mut order = 0;
+	for frame in &frames {
+		if let Err(e) = merge_field_order(&mut order, frame) {
+			plugin_failure("Field order", e);
+			return Texture::dummy();
+		}
+	}
+	if order != 0 {
+		return composite_tracks_cpu(&frames, size);
 	}
 	if !GPU_COMPOSITE_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
 		if let Some(ctx) = quercus_core::backend::GpuContext::shared() {
@@ -1942,6 +1999,10 @@ fn composite_tracks_cpu(frames: &[Texture], size: (i32, i32)) -> Texture {
 	};
 	let acc_stride = acc.linesize_bytes() as i32;
 	for texture in frames.iter().rev() {
+		if let Err(e) = merge_field_order(&mut acc.params.interlacing, texture) {
+			plugin_failure("Field order", e);
+			return Texture::dummy();
+		}
 		let Ok(frame) = texture.to_frame() else {
 			continue;
 		};
@@ -2698,6 +2759,10 @@ fn render_graph_stack(
 		}
 		let mut dst = generate_frame(time, size, PixelFormat::F32)?;
 		let dst_stride = dst.linesize_bytes() as i32;
+		dst.params.interlacing = src.params.interlacing;
+		if src.params.interlacing != 0 && (size.1 % 2 != 0 || src.height % 2 != 0) {
+			return Err(Error::Failed("Fielded preview needs even height".into()));
+		}
 		scale_rgba_f32(
 			src.data.as_ptr(),
 			stride as i32,
@@ -2707,10 +2772,11 @@ fn render_graph_stack(
 			dst_stride,
 			size.0,
 			size.1,
+			src.params.interlacing != 0,
 		);
 		return Ok(Texture::wrap_frame(dst));
 	}
-	hooks.project = project_metadata;
+	hooks.project = project_metadata.for_ticket();
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and
@@ -2898,6 +2964,7 @@ fn scale_rgba_f32(
 	dst_stride: i32,
 	dst_w: i32,
 	dst_h: i32,
+	fielded: bool,
 ) {
 	if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
 		return;
@@ -2905,15 +2972,22 @@ fn scale_rgba_f32(
 	// 1:1 copy (no scaling): the caller already handled stride equality;
 	// here we handle the general case with a fast path for integer 1:1.
 	let src_addr = src as usize;
-	let sample = |x: f64, y: f64| -> [f32; 4] {
+	let sample = |x: f64, y: f64, parity: i32| -> [f32; 4] {
 		let x0 = x.floor() as i32;
 		let y0 = y.floor() as i32;
 		let fx = (x - x0 as f64) as f32;
 		let fy = (y - y0 as f64) as f32;
 		let x1 = (x0 + 1).clamp(0, src_w - 1);
-		let y1 = (y0 + 1).clamp(0, src_h - 1);
+		let line = |index: i32| {
+			if fielded {
+				2 * index.clamp(0, src_h / 2 - 1) + parity
+			} else {
+				index.clamp(0, src_h - 1)
+			}
+		};
+		let y1 = line(y0 + 1);
 		let x0 = x0.clamp(0, src_w - 1);
-		let y0 = y0.clamp(0, src_h - 1);
+		let y0 = line(y0);
 		let px = |xx: i32, yy: i32| -> [f32; 4] {
 			let off = (yy as usize) * (src_stride as usize) + (xx as usize) * 16;
 			// SAFETY: coordinates are clamped to the source size.
@@ -2941,12 +3015,14 @@ fn scale_rgba_f32(
 		dst_h as usize,
 		dst_w as usize,
 		|y, row| {
-			let sy = (y as f64 + 0.5) * src_h as f64 / dst_h as f64 - 0.5;
+			let sy = (if fielded { (y / 2) as f64 } else { y as f64 } + 0.5) * src_h as f64
+				/ dst_h as f64
+				- 0.5;
 			let sy = sy.max(0.0);
 			for x in 0..dst_w {
 				let sx = (x as f64 + 0.5) * src_w as f64 / dst_w as f64 - 0.5;
 				let sx = sx.max(0.0);
-				let px = sample(sx, sy);
+				let px = sample(sx, sy, (y % 2) as i32);
 				let off = (x as usize) * 16;
 				// RGB is not clamped: bilinear lerp is a convex combination,
 				// so values cannot overshoot the source range, and HDR/WCG
@@ -3007,7 +3083,8 @@ pub fn render_montage_frame(
 		let mut acc = generate_frame(time, size, format)?;
 		let stride = acc.linesize_bytes();
 		let acc_data = &mut acc.data;
-		render_montage_frame_into(time, params, size, acc_data, stride as i32)?;
+		acc.params.interlacing =
+			render_montage_sample(time, params, size, acc_data, stride as i32, &mut 256, 0)?;
 		Ok(Texture::wrap_frame(acc))
 	})
 }
@@ -3147,6 +3224,12 @@ fn render_montage_frame_gpu(
 		// The clip's effect stack runs between decode and compositing
 		// (C++ semantics: the clip texture passes through the chain
 		// bottom-up, the chain top feeds the track composite).
+		if matches!(&decoded,Texture::Cpu(f) if f.params.interlacing!=0) {
+			if acc_owned {
+				ctx.destroy_texture(acc);
+			}
+			return Err(Error::State);
+		}
 		let effected = apply_clip_effects(decoded, clip, time);
 		current = composite_montage_gpu(ctx, &program, &current, &effected, clip.gain, size)?;
 		initialized = true;
@@ -3285,7 +3368,7 @@ pub fn render_montage_frame_into(
 	dst_stride: i32,
 ) -> Result<()> {
 	checked_plugins(false, || {
-		render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0)
+		render_montage_sample(time, params, size, dst, dst_stride, &mut 256, 0).map(|_| ())
 	})
 }
 
@@ -3297,7 +3380,8 @@ fn render_montage_sample(
 	dst_stride: i32,
 	budget: &mut usize,
 	depth: usize,
-) -> Result<()> {
+) -> Result<i32> {
+	let mut order = 0;
 	let (w, h) = size;
 	let need = (h as usize).saturating_mul(dst_stride as usize);
 	if w <= 0 || h <= 0 || dst.len() < need {
@@ -3319,7 +3403,7 @@ fn render_montage_sample(
 				h,
 				span,
 				time,
-				Some((params, budget, depth)),
+				Some((params, budget, depth, order)),
 			);
 		}
 		if time < clip.in_time || time >= clip.out_time {
@@ -3337,6 +3421,7 @@ fn render_montage_sample(
 		// The clip's effect stack runs between decode and compositing
 		// (C++ semantics: the clip texture passes through the chain
 		// bottom-up, the chain top feeds the track composite).
+		merge_field_order(&mut order, &decoded)?;
 		let effected = apply_clip_effects(decoded, clip, time);
 		// The compositor is CPU-side. The decode is staged above, but a
 		// clip effect may still hand back a GPU texture: read it back
@@ -3369,10 +3454,10 @@ fn render_montage_sample(
 			h,
 			span,
 			time,
-			Some((params, budget, depth)),
+			Some((params, budget, depth, order)),
 		);
 	}
-	Ok(())
+	Ok(order)
 }
 
 /// Apply an adjustment layer's effect stack to the frame accumulated so
@@ -3398,7 +3483,7 @@ fn apply_adjustment_span(
 	h: i32,
 	span: &crate::ticket::AdjustmentSpan,
 	time: Rational,
-	context: Option<(&crate::ticket::VideoTicketParams, &mut usize, usize)>,
+	context: Option<(&crate::ticket::VideoTicketParams, &mut usize, usize, i32)>,
 ) {
 	// Spans are baked for the ticket's own time; one that does not cover
 	// it (a stale or foreign list) is inert, matching the graph path's
@@ -3446,9 +3531,10 @@ fn apply_adjustment_span(
 	) {
 		return;
 	}
+	frame.params.interlacing = context.as_ref().map_or(0, |c| c.3);
 	let src = Texture::wrap_frame(frame);
 	let tex = match context {
-		Some((params, budget, depth)) => {
+		Some((params, budget, depth, _)) => {
 			apply_adjustment_effects(src, span, time, params, budget, depth)
 		}
 		None => apply_effect_list(src, &span.effects, time),
@@ -3733,7 +3819,15 @@ fn apply_adjustment_effects(
 			lower.adjustments[index].effects.truncate(fx);
 			let mut frame = generate_frame(at, size, PixelFormat::F32)?;
 			let stride = frame.linesize_bytes() as i32;
-			render_montage_sample(at, &lower, size, &mut frame.data, stride, budget, depth + 1)?;
+			frame.params.interlacing = render_montage_sample(
+				at,
+				&lower,
+				size,
+				&mut frame.data,
+				stride,
+				budget,
+				depth + 1,
+			)?;
 			Ok(Texture::wrap_frame(frame))
 		};
 		src = apply_effect_with_source(src, effect, time, Some(&mut sample));
@@ -3943,7 +4037,8 @@ fn apply_effect_with_source(
 		project: ProjectMetadata {
 			render_size: Some(src.size()),
 			..effect.project
-		},
+		}
+		.for_ticket(),
 	};
 	let mut temporal_inputs = Vec::new();
 	if let Some(sample) = source {

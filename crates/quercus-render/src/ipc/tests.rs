@@ -118,6 +118,7 @@ fn ofx_job_wire_roundtrip() {
 			frame_rate: 25.0,
 			effect_duration: 4.0,
 			interactive: true,
+			draft: false,
 		},
 	};
 	let value = job.to_json();
@@ -279,6 +280,7 @@ fn render_batch_wire_roundtrip() {
 		tickets: vec![
 			BatchTicketSpec {
 				interactive: true,
+				draft: false,
 				ticket: 41,
 				slot: 0,
 				time_num: 3,
@@ -296,6 +298,7 @@ fn render_batch_wire_roundtrip() {
 			},
 			BatchTicketSpec {
 				interactive: false,
+				draft: false,
 				ticket: 42,
 				slot: 1,
 				time_num: 4,

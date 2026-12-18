@@ -474,6 +474,52 @@ impl RenderTask {
 		sequence: id::NodeId,
 		time: Rational,
 	) -> Vec<MontageClip> {
+		Self::video_montage_in(None, project, sequence, time)
+	}
+
+	/// Resolve order once before opening the muxer. Probe outside the graph
+	/// lock, including sources that start after the first frame of the range.
+	pub(crate) fn export_field_order(&self, range: TimeRange) -> Result<i32> {
+		let mut order = 0;
+		let mut seen = std::collections::HashSet::new();
+		for clip in Self::video_montage_in(
+			Some(range.out()),
+			&self.viewer.0,
+			self.viewer.1,
+			range.in_(),
+		) {
+			if !seen.insert(clip.filename.clone()) {
+				continue;
+			}
+			let next = quercus_codec::decoder::receive_list_of_all_decoders()
+				.into_iter()
+				.find_map(|d| {
+					let desc = d.probe(&clip.filename, None)?;
+					desc.get_video_stream(0).map(|v| v.interlacing as i32)
+				})
+				.ok_or_else(|| {
+					Error::Failed(format!(
+						"Cannot determine video field order for {}",
+						clip.filename
+					))
+				})?;
+			if next != 0 {
+				if order != 0 && next != order {
+					return Err(Error::Failed(
+						"Conflicting field orders in export range".into(),
+					));
+				}
+				order = next;
+			}
+		}
+		Ok(order)
+	}
+	fn video_montage_in(
+		until: Option<Rational>,
+		project: &ProjectRef,
+		sequence: id::NodeId,
+		time: Rational,
+	) -> Vec<MontageClip> {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		let Some(entry) = guard.graph.get(sequence) else {
 			return Vec::new();
@@ -518,7 +564,9 @@ impl RenderTask {
 					let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
 						continue;
 					};
-					if time < core.in_() || time >= core.out() {
+					if until.map_or(time < core.in_(), |end| end <= core.in_())
+						|| time >= core.out()
+					{
 						continue;
 					}
 					let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {
@@ -546,7 +594,11 @@ impl RenderTask {
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
 						gain_keyframes: audio.gain_keyframes,
-						effects: Self::clip_effects(&guard.graph, seq, *block_id, time),
+						effects: if until.is_some() {
+							Vec::new()
+						} else {
+							Self::clip_effects(&guard.graph, seq, *block_id, time)
+						},
 						audio_effects: audio.effects,
 					});
 				}

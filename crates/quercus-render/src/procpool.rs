@@ -2091,6 +2091,7 @@ impl ProcessDispatcher {
 					let mut spec =
 						build_ticket_spec(ticket, slot, &pt.params, inner.config.slot_format);
 					spec.interactive = req.priority != crate::scheduler::FramePriority::Background;
+					spec.draft = req.priority == crate::scheduler::FramePriority::Playback;
 					video_tickets.push(spec);
 				}
 			}
@@ -2836,6 +2837,7 @@ fn build_ticket_spec(
 		viewer_node: params.viewer,
 		project_key: params.project.clone(),
 		interactive: false,
+		draft: false,
 	}
 }
 
