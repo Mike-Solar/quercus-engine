@@ -180,10 +180,12 @@ fn interact_lifecycle_and_events() {
 				.map(String::as_str)
 				.collect::<Vec<_>>(),
 			[
+				// Interact takes seconds. OFX receives frames at the fixture's
+				// default 24 fps (5.25 s = 126, 8 s = 192).
 				"repeat sym=97 str=a",
-				"repeat t=5.25 scale=1x1",
+				"repeat t=126 scale=1x1",
 				"repeat sym=0 str=好",
-				"repeat t=8 scale=1x1"
+				"repeat t=192 scale=1x1"
 			]
 		);
 		// Lifecycle sequence (in order).
