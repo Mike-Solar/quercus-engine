@@ -643,9 +643,8 @@ pub fn set_clip_audio_effect_enabled(
 
 /// Set one static float parameter of a clip's audio effect.
 ///
-/// Phase 1 boundary: only float parameters are exposed here (Volume
-/// `volume_in`, Pan `panning_in`); keyframed/dynamic parameters and
-/// non-float inputs remain a Phase-2 follow-up.
+/// Use `upsert_clip_audio_keyframe` to animate Volume (`volume_in`) or
+/// Pan (`panning_in`). Setting a static value leaves existing keys intact.
 pub fn set_clip_audio_effect_param(
 	project: &ProjectRef,
 	clip: NodeId,

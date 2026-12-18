@@ -107,8 +107,8 @@ pub const AUDIO_DUCKING_RELEASE_INPUT: &str = "release_ms";
 /// see the same ordered list. The built-in float-parameter effects are
 /// `Volume`, `Pan`, `EQ`, `Compressor`, `Limiter`, `Gate` and `Ducking`;
 /// an unknown `type_id` is carried through and skipped with a one-shot
-/// render warning. Dynamic parameters (keyframes) and graph-attached OFX
-/// audio effects remain a Phase-2 follow-up.
+/// render warning. Clip Volume and Pan support keyframes. Other effect
+/// parameters are static. Graph-attached OFX audio effects remain unsupported.
 ///
 /// `Ducking` is a sidechain effect: its detector is the already-mixed
 /// sequence accumulator at this clip's position (clips are mixed in

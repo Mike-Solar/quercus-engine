@@ -48,7 +48,7 @@
   携带 gain/pan/fade 和 `audio_effects`，`AudioTicketParams` 携带 `track_buses`
   与 `bus_effects`；`crates/quercus-render/src/eval/audio.rs` 统一处理片段包络、
   片段效果链、轨道级效果链、ducking 和主总线。预览、导出和 worker 均传递这些字段。
-  当前参数是静态值，尚无关键帧包络；轨道支持 mute/solo 与轨道级效果链。
+  片段增益及 Volume/Pan 效果支持关键帧。轨道支持 mute/solo 与静态效果链。
 - **字幕采用 Text3 工作流**：`crates/quercus-codec/src/subtitles.rs` 提供 SRT
   解析/写出，`crates/quercus-engine/src/editor_commands/subtitles.rs` 把 cue 导入为
   视频轨 Text3 片段并导出。它不是独立字幕块模型；`margin_h/margin_v/line_spacing`
