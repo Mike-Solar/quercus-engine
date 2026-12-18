@@ -131,6 +131,9 @@ pub const TYPE_PLUGIN_PROGRESS: &str = "plugin_progress";
 /// progress reporter then answers false (the plugin aborts at its next
 /// progressUpdate).
 pub const TYPE_PLUGIN_CANCEL: &str = "plugin_cancel";
+/// `"plugin_purge_caches"`: main->ofx-host — ask every live OFX instance
+/// to release reconstructible caches before host-side cache eviction.
+pub const TYPE_PLUGIN_PURGE_CACHES: &str = "plugin_purge_caches";
 /// `"ofx_job"` (M3): main->ofx-host — one OpenFX `PluginJob` to render
 /// against frames in the dedicated input pool; the result returns through
 /// the output pool with [`TYPE_OFX_RESULT`].
@@ -912,6 +915,11 @@ impl PluginProgressMsg {
 /// The wire `plugin_cancel` message (main->worker; no payload).
 pub fn plugin_cancel_json() -> Value {
 	json!({ "type": TYPE_PLUGIN_CANCEL })
+}
+
+/// The wire `plugin_purge_caches` message (main->ofx-host; no payload).
+pub fn plugin_purge_caches_json() -> Value {
+	json!({ "type": TYPE_PLUGIN_PURGE_CACHES })
 }
 
 /// One clip input on an [`OfxJobMsg`]: the OFX clip name and the

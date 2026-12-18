@@ -415,7 +415,7 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	)
 	.expect("linked pair");
 	let (v2, a2) = (pair[0], pair[1]);
-	move_clip_with_links(&project, v2, Some(track2), 100, &[a2]).expect("group move");
+	move_clip_with_links(&project, v2, Some(track2), 100, &[a2, a2]).expect("group move");
 	{
 		let g = lock(&project);
 		assert_eq!(clip_track(&g.graph, v2), Some(track2));

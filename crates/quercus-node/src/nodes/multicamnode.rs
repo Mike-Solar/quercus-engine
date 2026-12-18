@@ -18,10 +18,14 @@
 //! `src/node/src/input/multicam/multicamnode.{h,cpp}`,
 //! `olive::MultiCamNode`).
 
+use crate::block::{clip_input, ClipBlockBehavior};
 use crate::factory::NodeMeta;
+use crate::graph::Graph;
 use crate::id::NodeId;
 use crate::input;
 use crate::node::{Category, NodeBehavior, NodeCore};
+use crate::sequence::SequenceBehavior;
+use crate::track::{TrackBehavior, TrackListBehavior, TrackType};
 use crate::value::{NodeValue, NodeValueRow, NodeValueTable};
 use quercus_core::Rational;
 use std::any;
@@ -63,6 +67,61 @@ pub struct MultiCamNode {
 /// The C++ `k_input_flag_static` mask: not-connectable +
 /// not-keyframable.
 const STATIC_FLAGS: u32 = input::flags::NOT_CONNECTABLE | input::flags::NOT_KEYFRAMABLE;
+
+/// Direct multicam source of a clip, before any graph traversal.
+pub fn multicam_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
+	let source = graph.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
+	graph
+		.get(source)?
+		.behavior
+		.as_any()?
+		.downcast_ref::<MultiCamNode>()?;
+	Some(source)
+}
+
+/// Resolve the selected angle in a nested sequence at the preview time.
+/// Both montage and graph playback must leave gaps in that angle transparent.
+pub fn active_sequence_clip(graph: &Graph, multicam: NodeId, time: Rational) -> Option<NodeId> {
+	let entry = graph.get(multicam)?;
+	let node = entry.behavior.as_any()?.downcast_ref::<MultiCamNode>()?;
+	let index = usize::try_from(node.current_source(&entry.core)).ok()?;
+	let sequence = graph.connected_output(multicam, SEQUENCE_INPUT, -1)?;
+	let sequence = graph
+		.get(sequence)?
+		.behavior
+		.as_any()?
+		.downcast_ref::<SequenceBehavior>()?;
+	let kind = entry
+		.core
+		.standard_value(SEQUENCE_TYPE_INPUT, -1)
+		.to_double() as i32;
+	let kind = TrackType::from_c(kind).unwrap_or(TrackType::Video);
+	let list = sequence.track_lists.iter().find_map(|id| {
+		let list = graph
+			.get(*id)?
+			.behavior
+			.as_any()?
+			.downcast_ref::<TrackListBehavior>()?;
+		(list.kind == kind).then_some(list)
+	})?;
+	let track = graph
+		.get(*list.tracks.get(index)?)?
+		.behavior
+		.as_any()?
+		.downcast_ref::<TrackBehavior>()?;
+	if track.muted {
+		return None;
+	}
+	track.blocks.iter().copied().find(|id| {
+		graph
+			.get(*id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+			.is_some_and(|clip| {
+				clip.core.enabled && time >= clip.core.in_() && time < clip.core.out()
+			})
+	})
+}
 
 impl MultiCamNode {
 	/// Index of the currently selected source (C++

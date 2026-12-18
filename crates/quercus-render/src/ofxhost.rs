@@ -59,9 +59,9 @@ use quercus_core::PixelFormat;
 use crate::error::{Error, Result};
 use crate::eval::JobSpec;
 use crate::ipc::{
-	plugin_cancel_json, write_message, HandshakeMsg, OfxInputRef, OfxJobMsg, OfxResultMsg,
-	PluginProgressMsg, WireEffectAnimation, WireEffectParam, WireNodeValue, TYPE_ERROR,
-	TYPE_OFX_RESULT, TYPE_PLUGIN_PROGRESS, TYPE_SHUTDOWN,
+	plugin_cancel_json, plugin_purge_caches_json, write_message, HandshakeMsg, OfxInputRef,
+	OfxJobMsg, OfxResultMsg, PluginProgressMsg, WireEffectAnimation, WireEffectParam,
+	WireNodeValue, TYPE_ERROR, TYPE_OFX_RESULT, TYPE_PLUGIN_PROGRESS, TYPE_SHUTDOWN,
 };
 use crate::procpool::{plugin_progress_cb, ShmRegionView};
 
@@ -293,6 +293,16 @@ impl OfxHost {
 		}
 	}
 
+	/// Ask the isolated host to purge every live instance's caches. This is a
+	/// best-effort control message and deliberately does not start an idle host.
+	pub fn purge_caches(&self) {
+		let mut inner = lock(&self.inner);
+		if let Some(stdin) = inner.stdin.as_mut() {
+			let _ = write_message(stdin, &plugin_purge_caches_json());
+			let _ = stdin.flush();
+		}
+	}
+
 	/// Stop the host (idempotent). The client is permanently dead
 	/// afterwards, mirroring the evaluation fallback.
 	pub fn shutdown(&self) {
@@ -300,6 +310,21 @@ impl OfxHost {
 		if let Some(stdin) = inner.stdin.as_mut() {
 			let _ = write_message(stdin, &serde_json::json!({ "type": TYPE_SHUTDOWN }));
 			let _ = stdin.flush();
+		}
+		// Give the worker a bounded grace period to run DestroyInstance/Unload.
+		// The previous immediate reap could kill it before it even read the
+		// shutdown message. A wedged plug-in still falls back to forced kill.
+		if let Some(child) = inner.child.as_mut() {
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			loop {
+				match child.try_wait() {
+					Ok(Some(_)) | Err(_) => break,
+					Ok(None) if std::time::Instant::now() < deadline => {
+						std::thread::sleep(std::time::Duration::from_millis(10));
+					}
+					Ok(None) => break,
+				}
+			}
 		}
 		Self::reap(&mut inner);
 		inner.permanently_dead = true;
@@ -593,6 +618,13 @@ pub fn client() -> Option<Arc<OfxHost>> {
 pub fn request_cancel_all() {
 	if let Some(host) = client() {
 		host.cancel();
+	}
+}
+
+/// Broadcast a cache-purge request to the isolated OFX host, if installed.
+pub fn request_purge_caches_all() {
+	if let Some(host) = client() {
+		host.purge_caches();
 	}
 }
 

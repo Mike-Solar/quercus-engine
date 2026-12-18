@@ -77,6 +77,18 @@ static void sequence_record(const char *name)
     fclose(f);
 }
 
+static void lifecycle_record(const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_LIFECYCLE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
 #include "ofxCore.h"
 #include "ofxColour.h"
 #include "ofxDrawSuite.h"
@@ -944,7 +956,26 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
     if (strcmp(action, kOfxActionLoad) == 0) {
         if (handle || inArgs || outArgs)
             return kOfxStatFailed;
+        lifecycle_record("load");
         return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionUnload) == 0) {
+        lifecycle_record("unload");
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionPurgeCaches) == 0) {
+        lifecycle_record("purge");
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionSyncPrivateData) == 0) {
+        lifecycle_record("sync");
+        if (!g_paramSuite)
+            return kOfxStatFailed;
+        OfxParamHandle label = NULL;
+        OfxStatus st = g_paramSuite->paramGetHandle((OfxParamSetHandle)handle, "label", &label, NULL);
+        if (st != kOfxStatOK || !label)
+            return st != kOfxStatOK ? st : kOfxStatFailed;
+        return g_paramSuite->paramSetValue(label, "synced-private-data");
     }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {
         OfxStatus st = checkAbiCreateInstance(handle);
@@ -973,7 +1004,6 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
-        strcmp(action, kOfxActionUnload) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }
@@ -993,6 +1023,7 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         return actionRender((OfxImageEffectHandle)handle, inArgs);
     }
     if (strcmp(action, kOfxActionInstanceChanged) == 0) {
+        lifecycle_record("changed");
         /* Host pressed the push button: kOfxPropName == "button",
          * kOfxPropChangeReason == kOfxChangeUserEdited. Count the button only
          * (other parameter changes stay silent). */

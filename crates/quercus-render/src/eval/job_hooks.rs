@@ -300,6 +300,14 @@ impl RenderEvalHooks {
 		for value in payload.params.values_mut() {
 			self.resolve_value(value, depth, in_flight);
 		}
+		if payload.type_id == "org.olivevideoeditor.Olive.text3"
+			&& payload.shader_id == "cpu_present"
+		{
+			return self
+				.process_text_presentation_job(&payload)
+				.map(texture_value)
+				.unwrap_or(NodeValue::None);
+		}
 		match self.process_shader_job(&payload) {
 			Some(texture) => texture_value(texture),
 			None => payload
@@ -308,6 +316,100 @@ impl RenderEvalHooks {
 				.cloned()
 				.unwrap_or(NodeValue::None),
 		}
+	}
+
+	/// Place a shape-sized text raster on the actual output frame. Text is
+	/// positioned in the sequence's native pixel coordinates, so proxy and
+	/// full-resolution renders keep the same layout. Without this boundary,
+	/// the track compositor rejects the raster's different size and the
+	/// text disappears.
+	fn process_text_presentation_job(&mut self, payload: &ShaderJobPayload) -> Option<Texture> {
+		let NodeValue::Texture(handle) = payload.params.get(&payload.effect_input)? else {
+			return None;
+		};
+		let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }?.clone();
+		let source = texture.to_frame().ok()?;
+		let (src_w, src_h) = (source.width.max(1), source.height.max(1));
+		let native = self
+			.sequence_size
+			.or(self.frame_size)
+			.unwrap_or((src_w, src_h));
+		let output = self.frame_size.unwrap_or(native);
+		if output.0 <= 0 || output.1 <= 0 || native.0 <= 0 || native.1 <= 0 {
+			return None;
+		}
+		let vec2 = |name: &str, fallback: [f64; 2]| match payload.params.get(name) {
+			Some(NodeValue::Vec2(v)) if v.iter().all(|c| c.is_finite()) => *v,
+			_ => fallback,
+		};
+		let pos = vec2("pos_in", [0.0, 0.0]);
+		let size = vec2("size_in", [src_w as f64, src_h as f64]);
+		let shape_w = size[0].abs().max(1.0);
+		let shape_h = size[1].abs().max(1.0);
+		let base_x = pos[0] - shape_w * 0.5 + native.0 as f64 * 0.5;
+		let base_y = pos[1] - shape_h * 0.5 + native.1 as f64 * 0.5;
+		let src_stride = source.linesize_bytes();
+		let sample = |x: f64, y: f64| {
+			let x = x.clamp(0.0, (src_w - 1) as f64);
+			let x0 = x.floor() as i32;
+			let y = y.clamp(0.0, (src_h - 1) as f64);
+			let y0 = y.floor() as i32;
+			let x1 = (x0 + 1).min(src_w - 1);
+			let y1 = (y0 + 1).min(src_h - 1);
+			let fx = (x - x0 as f64) as f32;
+			let fy = (y - y0 as f64) as f32;
+			let read = |px: i32, py: i32| {
+				let at = py as usize * src_stride + px as usize * 16;
+				let mut out = [0.0f32; 4];
+				for (channel, value) in out.iter_mut().enumerate() {
+					let at = at + channel * 4;
+					*value = f32::from_le_bytes(source.data[at..at + 4].try_into().unwrap());
+				}
+				out
+			};
+			let top_left = read(x0, y0);
+			let top_right = read(x1, y0);
+			let bottom_left = read(x0, y1);
+			let bottom_right = read(x1, y1);
+			let mut out = [0.0f32; 4];
+			for channel in 0..4 {
+				let top = top_left[channel] * (1.0 - fx) + top_right[channel] * fx;
+				let bottom = bottom_left[channel] * (1.0 - fx) + bottom_right[channel] * fx;
+				out[channel] = top * (1.0 - fy) + bottom * fy;
+			}
+			out
+		};
+
+		let mut frame = generate_frame(payload.time, output, PixelFormat::F32).ok()?;
+		let dst_stride = frame.linesize_bytes();
+		for y in 0..output.1 {
+			let native_y = (y as f64 + 0.5) * native.1 as f64 / output.1 as f64;
+			let local_y = native_y - base_y;
+			if !(0.0..shape_h).contains(&local_y) {
+				continue;
+			}
+			for x in 0..output.0 {
+				let native_x = (x as f64 + 0.5) * native.0 as f64 / output.0 as f64;
+				let local_x = native_x - base_x;
+				if !(0.0..shape_w).contains(&local_x) {
+					continue;
+				}
+				let src_x = local_x / shape_w * src_w as f64 - 0.5;
+				let src_y = local_y / shape_h * src_h as f64 - 0.5;
+				let pixel = sample(src_x, src_y);
+				let at = y as usize * dst_stride + x as usize * 16;
+				for channel in 0..4 {
+					let value = if channel == 3 {
+						pixel[channel].clamp(0.0, 1.0)
+					} else {
+						pixel[channel]
+					};
+					frame.data[at + channel * 4..at + channel * 4 + 4]
+						.copy_from_slice(&value.to_le_bytes());
+				}
+			}
+		}
+		Some(Texture::wrap_frame(frame))
 	}
 
 	/// Resolve one plugin job (C++ JobEnginePlugin processing in

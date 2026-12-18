@@ -96,7 +96,7 @@ fn base_plugin_has_no_interact() {
 			.create_instance(BASE_PLUGIN_ID, None)
 			.expect("base plugin instance should be creatable");
 		assert!(
-			inst.value.new_interact().is_none(),
+			inst.new_interact().is_none(),
 			"new_interact on a plugin without interact should be None"
 		);
 		host::Host::global().shutdown();
@@ -121,7 +121,6 @@ fn interact_lifecycle_and_events() {
 			.expect("interact variant instance should be creatable");
 
 		let interact_arc = inst
-			.value
 			.new_interact()
 			.expect("interact variant should create an interact");
 		let interact: &Interact = &interact_arc;
@@ -211,10 +210,9 @@ fn interact_passthrough_plugin_status() {
 		let inst = host::Host::global()
 			.create_instance(INTERACT_PLUGIN_ID, None)
 			.expect("interact variant instance should be creatable");
-		let interact = inst
-			.value
-			.new_interact()
-			.expect("interact should be creatable");
+		let interact = inst.new_interact().expect("interact should be creatable");
+		assert_eq!(interact.describe(), status::OK);
+		assert_eq!(interact.create_instance(), status::OK);
 
 		// Escape key_down: plugin returns ReplyDefault → host passes it through.
 		let st = interact.key_down(host::KEY_ESCAPE, "", 0.0);
@@ -252,10 +250,9 @@ fn instance_destroy_cleans_up_interact() {
 		let inst = host::Host::global()
 			.create_instance(INTERACT_PLUGIN_ID, None)
 			.expect("interact variant instance should be creatable");
-		let _interact = inst
-			.value
-			.new_interact()
-			.expect("interact should be creatable");
+		let interact = inst.new_interact().expect("interact should be creatable");
+		assert_eq!(interact.describe(), status::OK);
+		assert_eq!(interact.create_instance(), status::OK);
 
 		// drop the instance (Arc refcount to zero → Drop → notify_destroy → interact destroy).
 		drop(inst);
@@ -304,10 +301,9 @@ fn interact_draw_renders_plugin_colours() {
 		let inst = host::Host::global()
 			.create_instance(INTERACT_PLUGIN_ID, None)
 			.expect("interact variant instance should be creatable");
-		let interact = inst
-			.value
-			.new_interact()
-			.expect("interact should be creatable");
+		let interact = inst.new_interact().expect("interact should be creatable");
+		assert_eq!(interact.describe(), status::OK);
+		assert_eq!(interact.create_instance(), status::OK);
 
 		let (w, h) = (64i32, 64i32);
 		let params = render::VideoParams {

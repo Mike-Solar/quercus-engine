@@ -92,6 +92,7 @@ fn make_instance_with(
 		progress_cb: Mutex::new(None),
 		cancel: AtomicBool::new(false),
 		edit: Mutex::new(EditTransaction::new()),
+		lifecycle: Mutex::new(LifecycleState::new()),
 		render_lock: Mutex::new(()),
 		interact: Mutex::new(None),
 	})
@@ -1174,6 +1175,298 @@ fn cuda_end_context_failure_preserves_sequence_for_retry() {
 
 // ---- instanceChanged / interact --------------------------------------
 
+static LIFECYCLE_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe extern "C" fn entry_record_lifecycle(
+	action: *const c_char,
+	_: *const c_void,
+	in_args: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	let lifecycle = [
+		crate::host::ACTION_PURGE_CACHES,
+		crate::host::ACTION_SYNC_PRIVATE_DATA,
+		crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+		crate::host::ACTION_INSTANCE_CHANGED,
+		crate::host::ACTION_END_INSTANCE_CHANGED,
+		crate::host::ACTION_BEGIN_INSTANCE_EDIT,
+		crate::host::ACTION_END_INSTANCE_EDIT,
+	];
+	let Some(action) = lifecycle.into_iter().find(|name| action_is(action, name)) else {
+		return status::OK;
+	};
+	let mut event = action.to_string();
+	if !in_args.is_null() {
+		let props = unsafe { &*(in_args as *const PropertySet) };
+		if let Some(reason) = prop_string(props, crate::host::PROP_CHANGE_REASON) {
+			event.push('|');
+			event.push_str(&reason);
+		}
+	}
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push(event);
+	status::OK
+}
+
+fn lifecycle_events() -> Vec<String> {
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clone()
+}
+
+#[test]
+fn lifecycle_scopes_nest_and_close_in_order() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let inst = make_instance(entry_record_lifecycle, vec![]);
+	inst.purge_caches().expect("purge action");
+	inst.sync_private_data().expect("sync action");
+
+	{
+		let outer = inst
+			.instance_changed_scope(ChangeReason::UserEdited)
+			.expect("outer change scope");
+		{
+			let _nested = inst
+				.instance_changed_scope(ChangeReason::PluginEdited)
+				.expect("nested change scope");
+			inst.instance_changed("gain", ChangeReason::PluginEdited, 1.0, scale())
+				.expect("nested change");
+		}
+		inst.instance_changed("mode", ChangeReason::UserEdited, 2.0, scale())
+			.expect("outer change");
+		drop(outer);
+	}
+	assert_eq!(
+		lifecycle_events(),
+		vec![
+			"OfxActionPurgeCaches",
+			"OfxActionSyncPrivateData",
+			"OfxActionBeginInstanceChanged|OfxChangeUserEdited",
+			"OfxActionInstanceChanged|OfxChangePluginEdited",
+			"OfxActionInstanceChanged|OfxChangeUserEdited",
+			"OfxActionEndInstanceChanged|OfxChangeUserEdited",
+		]
+	);
+
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let first = inst.instance_edit_scope().expect("first editor");
+	let second = inst.instance_edit_scope().expect("second editor");
+	drop(first);
+	assert_eq!(lifecycle_events(), vec!["OfxActionBeginInstanceEdit"]);
+	second.finish().expect("last editor closes");
+	assert_eq!(
+		lifecycle_events(),
+		vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
+	);
+	assert_eq!(inst.lifecycle.lock().unwrap().instance_changed_depth, 0);
+	assert_eq!(inst.lifecycle.lock().unwrap().instance_edit_depth, 0);
+}
+
+fn overlay_owner(
+	entry: crate::host::EntryPoint,
+	clips: Vec<ClipInstance>,
+) -> Arc<RefBox<Instance>> {
+	Arc::new(RefBox {
+		refs: std::sync::atomic::AtomicU32::new(1),
+		value: Arc::into_inner(make_instance(entry, clips)).unwrap(),
+	})
+}
+
+#[test]
+fn interact_create_and_destroy_bracket_instance_edit() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	LIFECYCLE_EVENTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let inst = overlay_owner(entry_record_lifecycle, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
+		crate::host::PROP_OVERLAY_INTERACT_V2,
+		PropValue::Pointer(entry_record_lifecycle as *const () as *mut c_void),
+	);
+	let interact = inst.new_interact().expect("overlay interact");
+	assert_eq!(interact.create_instance(), status::OK);
+	assert_eq!(lifecycle_events(), vec!["OfxActionBeginInstanceEdit"]);
+	assert!(
+		inst.new_interact().is_none(),
+		"cannot replace a live overlay"
+	);
+	interact.destroy();
+	assert!(inst.value.interact().is_none());
+	let next = inst.new_interact().unwrap();
+	interact.destroy();
+	assert!(Arc::ptr_eq(&next, &inst.value.interact().unwrap()));
+	assert_eq!(interact.create_instance(), status::ERR_BAD_HANDLE);
+	assert_eq!(
+		lifecycle_events(),
+		vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
+	);
+}
+
+#[test]
+fn interact_teardown_balances_edit_on_owner_drop_and_concurrent_destroy() {
+	let _guard = LIFECYCLE_TEST_LOCK
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	for concurrent in [false, true] {
+		LIFECYCLE_EVENTS.lock().unwrap().clear();
+		let inst = overlay_owner(entry_record_lifecycle, vec![]);
+		inst.value.plugin.descriptor.props.set_one(
+			crate::host::PROP_OVERLAY_INTERACT_V2,
+			PropValue::Pointer(entry_record_lifecycle as *const () as *mut c_void),
+		);
+		let interact = inst.new_interact().unwrap();
+		assert_eq!(interact.create_instance(), status::OK);
+		if concurrent {
+			let barrier = std::sync::Barrier::new(2);
+			std::thread::scope(|scope| {
+				scope.spawn(|| {
+					barrier.wait();
+					interact.destroy();
+				});
+				barrier.wait();
+				drop(inst);
+			});
+		} else {
+			drop(inst);
+		}
+		interact.destroy();
+		assert_eq!(interact.create_instance(), status::ERR_BAD_HANDLE);
+		assert_eq!(interact.idle(), status::ERR_BAD_HANDLE);
+		assert_eq!(
+			lifecycle_events(),
+			vec!["OfxActionBeginInstanceEdit", "OfxActionEndInstanceEdit"]
+		);
+	}
+}
+
+#[test]
+fn lifecycle_reply_default_and_unmatched_end() {
+	let inst = make_instance(entry_default, vec![]);
+	inst.purge_caches().expect("purge ReplyDefault");
+	inst.sync_private_data().expect("sync ReplyDefault");
+	inst.instance_changed_scope(ChangeReason::TimeChanged)
+		.expect("change ReplyDefault")
+		.finish()
+		.expect("change end ReplyDefault");
+	inst.instance_edit_scope()
+		.expect("edit ReplyDefault")
+		.finish()
+		.expect("edit end ReplyDefault");
+	assert!(matches!(
+		inst.end_lifecycle_scope(LifecycleScope::InstanceChanged),
+		Err(crate::error::Error::State)
+	));
+	assert!(matches!(
+		inst.end_lifecycle_scope(LifecycleScope::InstanceEdit),
+		Err(crate::error::Error::State)
+	));
+}
+
+unsafe extern "C" fn entry_fail_end_changed(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, crate::host::ACTION_END_INSTANCE_CHANGED) {
+		status::ERR_FATAL
+	} else {
+		status::OK
+	}
+}
+
+#[test]
+fn lifecycle_failures_preserve_status_and_reset_depth() {
+	let inst = make_instance(entry_err, vec![]);
+	for result in [
+		inst.purge_caches(),
+		inst.sync_private_data(),
+		inst.instance_changed_scope(ChangeReason::UserEdited)
+			.map(|_| ()),
+		inst.instance_edit_scope().map(|_| ()),
+	] {
+		assert!(matches!(
+			result,
+			Err(crate::error::Error::OfxAction {
+				status: status::ERR_FATAL,
+				..
+			})
+		));
+	}
+	assert_eq!(inst.lifecycle.lock().unwrap().instance_changed_depth, 0);
+	assert_eq!(inst.lifecycle.lock().unwrap().instance_edit_depth, 0);
+
+	let inst = make_instance(entry_fail_end_changed, vec![]);
+	let error = inst
+		.instance_changed_scope(ChangeReason::UserEdited)
+		.expect("begin succeeds")
+		.finish()
+		.expect_err("end failure is returned");
+	assert_eq!(error.ofx_status(), Some(status::ERR_FATAL));
+	assert_eq!(inst.lifecycle.lock().unwrap().instance_changed_depth, 0);
+}
+
+static LIFECYCLE_ENTRY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_count_lifecycle(
+	_: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	LIFECYCLE_ENTRY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	status::OK
+}
+
+#[test]
+fn lifecycle_destroyed_and_unloaded_instances_do_not_touch_entry() {
+	LIFECYCLE_ENTRY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	let inst = make_instance(entry_count_lifecycle, vec![]);
+	inst.destroyed
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	assert!(matches!(
+		inst.purge_caches(),
+		Err(crate::error::Error::State)
+	));
+	assert!(matches!(
+		inst.instance_changed_scope(ChangeReason::UserEdited),
+		Err(crate::error::Error::State)
+	));
+	inst.destroyed
+		.store(false, std::sync::atomic::Ordering::SeqCst);
+	inst.plugin
+		.unloaded
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	assert!(matches!(
+		inst.sync_private_data(),
+		Err(crate::error::Error::State)
+	));
+	assert!(matches!(
+		inst.instance_edit_scope(),
+		Err(crate::error::Error::State)
+	));
+	assert_eq!(
+		LIFECYCLE_ENTRY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+		0
+	);
+}
+
 static CHANGED_REASONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn entry_record_reason(
@@ -1234,38 +1527,38 @@ unsafe extern "C" fn overlay_default(
 #[test]
 fn new_interact_and_describe_paths() {
 	// Not created → interact None / describe BadHandle.
-	let inst = make_instance(entry_ok, vec![]);
-	assert!(inst.interact().is_none());
-	assert_eq!(inst.describe_interact(), status::ERR_BAD_HANDLE);
+	let inst = overlay_owner(entry_ok, vec![]);
+	assert!(inst.value.interact().is_none());
+	assert_eq!(inst.value.describe_interact(), status::ERR_BAD_HANDLE);
 
 	// ReplyDefault with no overlay declared → no interact.
-	let inst = make_instance(entry_default, vec![]);
+	let inst = overlay_owner(entry_default, vec![]);
 	assert!(inst.new_interact().is_none());
 
 	// The main entry alone does not declare an interact.
-	let inst = make_instance(entry_ok, vec![]);
+	let inst = overlay_owner(entry_ok, vec![]);
 	assert!(inst.new_interact().is_none());
 
 	// A declared overlay entry uses the official describe/create sequence.
-	let inst = make_instance(entry_ok, vec![]);
-	inst.plugin.descriptor.props.set_one(
+	let inst = overlay_owner(entry_ok, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
 		crate::host::PROP_OVERLAY_INTERACT_V2,
 		PropValue::Pointer(entry_ok as *const () as *mut c_void),
 	);
 	let interact = inst.new_interact().expect("new_interact");
-	assert_eq!(inst.describe_interact(), status::OK);
-	assert!(inst.interact().is_some());
+	assert_eq!(inst.value.describe_interact(), status::OK);
+	assert!(inst.value.interact().is_some());
 	assert_eq!(Arc::strong_count(&interact), 2);
 
 	// Overlay entry declared + ReplyDefault → still creates (official
 	// describe/create sequence).
-	let inst = make_instance(overlay_default, vec![]);
-	inst.plugin.descriptor.props.set_one(
+	let inst = overlay_owner(overlay_default, vec![]);
+	inst.value.plugin.descriptor.props.set_one(
 		crate::host::PROP_OVERLAY_INTERACT_V2,
 		PropValue::Pointer(overlay_default as *const () as *mut c_void),
 	);
 	assert!(inst.new_interact().is_some());
-	assert_eq!(inst.describe_interact(), status::REPLY_DEFAULT);
+	assert_eq!(inst.value.describe_interact(), status::REPLY_DEFAULT);
 }
 
 // ---- read_rect --------------------------------------------------------
