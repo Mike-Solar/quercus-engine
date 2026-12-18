@@ -351,7 +351,7 @@ pub fn render_frame(
 	job: &RenderJob,
 ) -> crate::error::Result<(Texture, Vec<(String, OfxRectD)>)> {
 	let _lock = inst.render_lock.lock().unwrap_or_else(|e| e.into_inner());
-	let _clock = crate::suites::FrameClock::enter(job.metadata.frame_rate)?;
+	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())?;
 	prepare_clips(inst, job);
 	render_frame_locked(inst, job)
 }

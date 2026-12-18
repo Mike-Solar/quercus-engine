@@ -175,7 +175,7 @@ The clip instance property set is built by cloning the descriptor (`src/clip.rs:
 | `kOfxImageEffectPropFrameRange` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | Yes | Available before render and refreshed for each job |
 
-Graph jobs carry the block interval in seconds and source metadata from unambiguous upstream media. The host converts half-open intervals to inclusive frame ranges. Unconnected clips expose safe defaults from creation. When neither an interval nor a media duration is known, the range covers the current sample only. Montage jobs carry the sequence time base. Render actions and time-based suite calls translate between engine seconds and OFX frames. Legacy jobs default to 24 fps.
+Each side of a transition uses its own media interval during evaluation. The output stays on the job frame grid because the host disables frame-rate overrides. Graph jobs carry the block interval in seconds and source metadata from unambiguous upstream media. The host converts half-open intervals to inclusive frame ranges. Unconnected clips expose safe defaults from creation. When neither an interval nor a media duration is known, the range covers the current sample only. Montage jobs carry the sequence time base. Render actions and time-based suite calls translate between engine seconds and OFX frames. Legacy jobs default to 24 fps.
 
 ### 5.2 Time and space
 

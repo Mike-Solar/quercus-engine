@@ -1634,13 +1634,13 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	assert!(mask.input_texture_value().is_none());
 	assert!(matches!(
 		output.props.get(PROP_FRAME_RATE, 0),
-		Some(Value::Double(60.0))
+		Some(Value::Double(30.0))
 	));
 	assert!(matches!(
 		output.props.get(PROP_CONTINUOUS_SAMPLES, 0),
 		Some(Value::Int(1))
 	));
-	assert_eq!(output.frame_range().unwrap().max, 179.0);
+	assert_eq!(output.frame_range().unwrap().max, 89.0);
 	assert!(matches!(
 		inst.props.get("test.time", 0),
 		Some(Value::Double(45.0))
@@ -1648,7 +1648,18 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 	render.metadata.interval = Some([0., 0.05]);
 	render.time = 0.;
 	render_frame(&inst, &render).unwrap();
-	assert_eq!(output.frame_range().unwrap().max, 2.0);
+	assert_eq!(output.frame_range().unwrap().max, 1.0);
+	render.metadata.frame_rate = f64::NAN;
+	render.time = 1.0;
+	render_frame(&inst, &render).unwrap();
+	assert!(matches!(
+		inst.props.get("test.time", 0),
+		Some(Value::Double(24.0))
+	));
+	assert!(matches!(
+		output.props.get(PROP_FRAME_RATE, 0),
+		Some(Value::Double(24.0))
+	));
 	inst.props.remove("test.rate");
 	render.metadata.interval = Some([0., 0.]);
 	render_frame(&inst, &render).unwrap();

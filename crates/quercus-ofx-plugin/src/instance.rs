@@ -458,13 +458,19 @@ impl Instance {
 
 		// 1. clipPrefsStuffs (the defaults from HS:1697-1706).
 		let out = PropertySet::new();
-		let rate = self
+		// SetableFrameRate is false. Keep the job grid even if the plugin
+		// attempts to override the rate in the preferences action.
+		let frame_rate = self
 			.clips
 			.iter()
 			.find(|clip| clip.name == "Output")
 			.and_then(|clip| clip.props.get(PROP_FRAME_RATE, 0))
-			.unwrap_or(Value::Double(24.0));
-		out.set_one(PROP_FRAME_RATE, rate);
+			.and_then(|v| match v {
+				Value::Double(rate) if rate.is_finite() && rate > 0.0 => Some(rate),
+				_ => None,
+			})
+			.unwrap_or(24.0);
+		out.set_one(PROP_FRAME_RATE, Value::Double(frame_rate));
 		out.set_one(
 			PROP_PREMULT,
 			Value::String(CString::new(VALUE_PREMULTIPLIED).unwrap()),
@@ -575,14 +581,6 @@ impl Instance {
 			}
 		}
 
-		let frame_rate = out
-			.get(PROP_FRAME_RATE, 0)
-			.and_then(|v| match v {
-				Value::Double(d) => Some(d),
-				_ => None,
-			})
-			.filter(|rate| rate.is_finite() && *rate > 0.0)
-			.unwrap_or(24.0);
 		let continuous = i32::from(matches!(
 			out.get(PROP_CONTINUOUS_SAMPLES, 0),
 			Some(Value::Int(1))

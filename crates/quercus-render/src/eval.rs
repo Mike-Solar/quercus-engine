@@ -1654,8 +1654,13 @@ fn evaluate_block_frame(
 	time: Rational,
 ) -> Result<Option<Texture>> {
 	let request = quercus_node::traverser::EvalRequest::new(block, time);
-	let table = traverser
-		.evaluate(graph, &request, hooks)
+	// A transition's sides evaluate in their own media time. Restore the
+	// enclosing interval before handling either success or failure.
+	let previous = hooks.clip_interval;
+	hooks.clip_interval = clip_metadata::block_interval(graph, block, hooks.frame_rate);
+	let result = traverser.evaluate(graph, &request, hooks);
+	hooks.clip_interval = previous;
+	let table = result
 		.map_err(|e| Error::Failed(format!("graph evaluation of block {block:?} failed: {e:?}")))?;
 	let Some(NodeValue::Texture(handle)) = table.get(quercus_node::value::ValueType::Texture)
 	else {

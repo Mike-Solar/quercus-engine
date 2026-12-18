@@ -4778,3 +4778,69 @@ fn test_context_stubs_report_their_contracts() {
 		.duplicate(&quercus_node::node::NodeCore::new())
 		.is_some());
 }
+
+#[test]
+fn transition_side_plugin_receives_media_interval_and_restores_outer_range() {
+	use quercus_node::block::{clip_input::TEXTURE_INPUT, ClipBlockBehavior};
+	use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode};
+
+	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
+	crate::ofxhost::install_client(None);
+	let mut graph = quercus_node::graph::Graph::new();
+	let source = graph.add_node(
+		quercus_node::node::NodeCore::new(),
+		Box::new(FixedTextureBehavior {
+			value: Some(texture_value(filled_frame((2, 2), [1.0; 4]))),
+		}),
+	);
+	let (core, _) = quercus_node::block::clip_create();
+	let effect = graph.add_node(
+		core,
+		Box::new(PluginNode::new(
+			PluginInstanceHandle(7),
+			"Test".into(),
+			"org.test".into(),
+			String::new(),
+			String::new(),
+		)),
+	);
+	let clip = add_bare_clip(&mut graph, Rational::new(0, 1), Rational::new(5, 1));
+	graph
+		.get_mut(clip)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<ClipBlockBehavior>()
+		.unwrap()
+		.core
+		.media_in = Rational::new(10, 1);
+	graph.connect(source, effect, TEXTURE_INPUT, -1).unwrap();
+	graph.connect(effect, clip, TEXTURE_INPUT, -1).unwrap();
+	let seen = Arc::new(Mutex::new(None));
+	let capture = seen.clone();
+	set_plugin_executor(Some(Arc::new(move |req: &PluginJobRequest<'_>| {
+		if let JobSpec::Plugin { time, metadata, .. } = req.spec {
+			*capture.lock().unwrap() = Some((*time, metadata.interval));
+		}
+		Ok(req.src.clone())
+	})));
+	let mut hooks = RenderEvalHooks::new();
+	hooks.frame_rate = 24.0;
+	hooks.clip_interval = Some([4.0, 6.0]);
+	let mut traverser = quercus_node::traverser::Traverser::new();
+	let result = evaluate_block_frame(
+		&graph,
+		&mut traverser,
+		&mut hooks,
+		clip,
+		Rational::new(9, 2),
+	);
+	set_plugin_executor(None);
+	assert!(result.unwrap().is_some());
+	let (time, interval) = seen.lock().unwrap().expect("plugin ran");
+	let [start, end] = interval.expect("clip media interval");
+	assert_eq!((time, start), (14.5, 10.0));
+	assert!((end - 15.0).abs() < 1e-12);
+	assert_eq!(hooks.clip_interval, Some([4.0, 6.0]));
+}

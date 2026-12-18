@@ -1223,8 +1223,8 @@ fn execute_plugin_job(
 			_ => {}
 		}
 	}
-	let _clock =
-		crate::suites::FrameClock::enter(job.metadata.frame_rate).map_err(|_| Error::Invalid)?;
+	let _clock = crate::suites::FrameClock::enter(job.metadata.effective_frame_rate())
+		.map_err(|_| Error::Invalid)?;
 	crate::render_driver::prepare_clips(&inst.value, &job);
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
