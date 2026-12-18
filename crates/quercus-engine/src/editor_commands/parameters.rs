@@ -180,6 +180,45 @@ pub fn upsert_keyframe(
 	Ok(())
 }
 
+/// Change both endpoint behaviors in one undo command.
+pub fn set_extrapolation(
+	p: &ProjectRef,
+	node: NodeId,
+	input: &str,
+	element: i32,
+	pre: i32,
+	post: usize,
+) -> Result<(), String> {
+	if !(0..=3).contains(&pre) || post > 3 {
+		return Err("invalid extrapolation mode".into());
+	}
+	let old = lock(p)
+		.graph
+		.get(node)
+		.and_then(|e| e.core.keyframe_track(input, element))
+		.filter(|t| !t.keys().is_empty())
+		.cloned()
+		.ok_or("missing animation track")?;
+	let mut new = old.clone();
+	new.behavior.pre = (pre as u8).into();
+	new.behavior.post = (post as u8).into();
+	if old.behavior == new.behavior {
+		return Ok(());
+	}
+	let time = new.keys()[0].time;
+	restore_track_command(
+		p,
+		node,
+		input,
+		element,
+		Some(old),
+		new,
+		"Set keyframe extrapolation",
+	)?;
+	notify_user_edit(p, node, input, time.to_f64())?;
+	Ok(())
+}
+
 /// Removes the keyframe at an exact rational time. Missing tracks or keys are
 /// errors; undo restores the complete prior track, including handles.
 pub fn remove_keyframe(

@@ -41,7 +41,7 @@ OUTPUT = ROOT / "docs" / "c-api" / "reference.md"
 # is wrong; fail loudly instead of publishing an incomplete reference.
 EXPECTED_FUNCTIONS = 775
 EXPECTED_NAMED_STRUCTS = 63
-EXPECTED_ENUMS = 15
+EXPECTED_ENUMS = 16
 EXPECTED_CALLBACKS = 13
 EXPECTED_ALIASES = 3
 

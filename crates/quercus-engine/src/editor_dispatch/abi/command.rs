@@ -305,6 +305,13 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			bezier_in: (p.bezier_in_x, p.bezier_in_y),
 			bezier_out: (p.bezier_out_x, p.bezier_out_y),
 		},
+		QuercusEditOp::SetNodeExtrapolation => EditCommand::SetNodeExtrapolation {
+			node: p.a,
+			input_id: text(p.input_id, p.input_id_len),
+			element: p.element,
+			pre: p.kind,
+			post: p.track_index,
+		},
 		QuercusEditOp::RemoveNodeKeyframe => EditCommand::RemoveNodeKeyframe {
 			node: p.a,
 			input_id: text(p.input_id, p.input_id_len),

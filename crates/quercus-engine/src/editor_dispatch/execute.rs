@@ -664,6 +664,20 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				bezier_out,
 			))
 		}
+		EditCommand::SetNodeExtrapolation {
+			node,
+			input_id,
+			element,
+			pre,
+			post,
+		} => empty(ops::set_extrapolation(
+			project,
+			id(node)?,
+			&input_id,
+			element,
+			pre,
+			post,
+		)),
 		EditCommand::RemoveNodeKeyframe {
 			node,
 			input_id,

@@ -81,6 +81,49 @@ fn metadata_and_keyframe_commands_roundtrip_through_native_snapshots() {
 	assert_eq!(track[2].interpolation, KeyframeInterpolation::Bezier);
 	assert_eq!(track[2].bezier_in, (-0.25, -1.0));
 	assert_eq!(track[2].bezier_out, (0.5, 1.0));
+	use crate::edit::Extrapolation;
+	for post in [Extrapolation::PingPong, Extrapolation::Relative] {
+		session
+			.execute(EditCommand::SetNodeExtrapolation {
+				node: effect,
+				input_id: "saturation_in".into(),
+				element: -1,
+				pre: Extrapolation::Loop,
+				post,
+			})
+			.unwrap();
+		let updated = session.parameters(effect).unwrap();
+		let p = updated.get("saturation_in").unwrap();
+		assert_eq!(p.track(-1).unwrap().len(), 3);
+		for (key, want) in [
+			("pre_extrapolation", 1),
+			("post_extrapolation", post as i64),
+		] {
+			assert_eq!(
+				p.properties
+					.iter()
+					.find(|x| x.key == key)
+					.unwrap()
+					.value
+					.pod
+					.unwrap()
+					.num,
+				want
+			);
+		}
+		assert!(crate::node::undo());
+		assert!(
+			session
+				.parameters(effect)
+				.unwrap()
+				.get("saturation_in")
+				.unwrap()
+				.properties
+				.iter()
+				.all(|x| !x.key.ends_with("_extrapolation"))
+		);
+	}
+
 	assert!(crate::node::undo());
 	assert_eq!(
 		session

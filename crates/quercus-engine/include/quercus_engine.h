@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 15 enums, 775 functions. */
+/* 63 POD structs, 16 enums, 775 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -170,6 +170,12 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_SETTRACKSOLO 75U
 #define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
 #define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
+#define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
+typedef uint8_t Extrapolation;
+#define QUERCUS_EXTRAPOLATION_HOLD 0U
+#define QUERCUS_EXTRAPOLATION_LOOP 1U
+#define QUERCUS_EXTRAPOLATION_PINGPONG 2U
+#define QUERCUS_EXTRAPOLATION_RELATIVE 3U
 typedef enum NodeCategory {
     QUERCUS_NODECATEGORY_OUTPUT = 0,
     QUERCUS_NODECATEGORY_EFFECT = 1,

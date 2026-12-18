@@ -8,6 +8,21 @@ mod execute;
 mod tests;
 
 use crate::editor::{KeyframeInterpolation, TrackKind};
+/// Evaluation before the first or after the last key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Extrapolation {
+	/// Hold the endpoint.
+	#[default]
+	Hold = 0,
+	/// Repeat the track.
+	Loop = 1,
+	/// Alternate playback direction.
+	PingPong = 2,
+	/// Repeat with the accumulated endpoint delta.
+	Relative = 3,
+}
+
 use crate::node::{NodeId, NodeValue};
 use crate::types::{Rational, TimeRange};
 
@@ -527,6 +542,19 @@ pub enum EditCommand {
 		bezier_in: (f64, f64),
 		/// The `bezier_out` field.
 		bezier_out: (f64, f64),
+	},
+	/// Change the endpoint behaviors of a populated track atomically.
+	SetNodeExtrapolation {
+		/// Effect node.
+		node: NodeId,
+		/// Parameter.
+		input_id: String,
+		/// Scalar input or array index.
+		element: i32,
+		/// Before the first key.
+		pre: Extrapolation,
+		/// After the last key.
+		post: Extrapolation,
 	},
 	/// Removes the keyframe at an exact rational time.
 	RemoveNodeKeyframe {

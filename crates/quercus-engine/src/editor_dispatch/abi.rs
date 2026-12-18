@@ -99,6 +99,7 @@ pub enum QuercusEditOp {
 	SetTrackSolo,
 	UpsertClipAudioKeyframe,
 	RemoveClipAudioKeyframe,
+	SetNodeExtrapolation,
 }
 
 impl QuercusEditOp {
@@ -106,7 +107,7 @@ impl QuercusEditOp {
 	/// [`QuercusEditOp`].
 	///
 	/// The numeric values follow the enum's declaration order: 0 = `AddTrack` through
-	/// 77 = `RemoveClipAudioKeyframe`, contiguous and append-only (the SDK mirror depends on the
+	/// 78 = `SetNodeExtrapolation`, contiguous and append-only (the SDK mirror depends on the
 	/// numbering, so new operations must be appended, never inserted). Returns `None`
 	/// for any value outside that range; the FFI entry point turns that into an error
 	/// result instead of dispatching.
@@ -190,6 +191,7 @@ impl QuercusEditOp {
 			75 => Self::SetTrackSolo,
 			76 => Self::UpsertClipAudioKeyframe,
 			77 => Self::RemoveClipAudioKeyframe,
+			78 => Self::SetNodeExtrapolation,
 			_ => return None,
 		})
 	}

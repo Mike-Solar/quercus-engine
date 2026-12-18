@@ -5,13 +5,13 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `26cc2ccf67bcf6c58639bbbbd3fc6e090693ace54e53406fc5086f634e363d3e` |
-| Header lines | 1645 |
+| Header SHA-256 | `378d7fbce0f47038b9158c2eb1b7bad132652bbbd83549dd2cf89429e7f63731` |
+| Header lines | 1651 |
 | Functions | 775 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
-| Enums | 15 |
+| Enums | 16 |
 | Callback typedefs | 13 |
 | Type aliases | 3 |
 
@@ -67,7 +67,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`video`](#module-video) | 5 |
 | **Total** | **775** |
 
-## Enums (15)
+## Enums (16)
 
 The header declares enums in two forms: C `typedef enum` definitions and integer typedefs whose values are macros (`QuercusEditOp`). Enumerator order and values are reproduced verbatim from the header.
 
@@ -99,6 +99,21 @@ typedef enum Codec {
     QUERCUS_CODEC_SRT = 17,
     QUERCUS_CODEC_AV1 = 18
 } Codec;
+```
+
+### `Extrapolation`
+
+Evaluation before the first or after the last key.
+
+Underlying C type: `uint8_t`; values are `#define` constants.
+
+```c
+typedef uint8_t Extrapolation;
+
+#define QUERCUS_EXTRAPOLATION_HOLD 0U
+#define QUERCUS_EXTRAPOLATION_LOOP 1U
+#define QUERCUS_EXTRAPOLATION_PINGPONG 2U
+#define QUERCUS_EXTRAPOLATION_RELATIVE 3U
 ```
 
 ### `Format`
@@ -319,6 +334,7 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_SETTRACKSOLO 75U
 #define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
 #define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
+#define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
 ```
 
 ### `RetrieveAudioStatus`
@@ -4724,4 +4740,4 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 | --- | ---: | ---: |
 | Functions (Rust SDK summary) | 708 | 775 |
 | Functions (neutral fallback) | 67 | 775 |
-| Types and callbacks (Rust SDK summary) | 69 | 92 |
+| Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -300,6 +300,13 @@ pub enum EditCommand {
 		bezier_in: (f64, f64),
 		bezier_out: (f64, f64),
 	},
+	SetNodeExtrapolation {
+		node: u64,
+		input_id: String,
+		element: i32,
+		pre: i32,
+		post: usize,
+	},
 	RemoveNodeKeyframe {
 		node: u64,
 		input_id: String,

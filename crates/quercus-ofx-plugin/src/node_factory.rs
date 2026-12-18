@@ -402,6 +402,16 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String
 	}
 	let _write_guard = crate::suites::param::instance_node_write_guard(&inst)
 		.map_err(|_| "push button: OFX instance is busy or its lock is poisoned".to_string())?;
+	// The properties and values changed by one button click belong to
+	// one undo step, including changes from nested plugin edits.
+	struct Finish<'a>(&'a Instance);
+	impl Drop for Finish<'_> {
+		fn drop(&mut self) {
+			self.0.edit_end();
+		}
+	}
+	inst.value.edit_begin_with_label(Some(param_name));
+	let _finish = Finish(&inst.value);
 	p.set_ofx(ParamValue::PushButton);
 	// The current render context supplies the time / render scale when the
 	// press happens during a render; outside one, time 0 and scale 1:1.
@@ -1134,6 +1144,11 @@ fn build_core(inst: &Instance) -> NodeCore {
 		}
 
 		if matches!(value_type, ValueType::Color) {
+			if def.ofx_type == ofx::TYPE_RGB {
+				input
+					.properties
+					.push(("ofx_rgb".into(), NodeValue::Boolean(true)));
+			}
 			let semantic = deduce_color_semantic(def, &group_labels);
 			input.properties.push((
 				"color_semantic".to_string(),

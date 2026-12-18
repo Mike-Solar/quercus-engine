@@ -1253,6 +1253,7 @@ fn build_core_color_and_combo_property_tables() {
 	let core = build_core(&inst);
 
 	let tint = core.get_input("tint").unwrap();
+	assert_eq!(prop_values(tint, "ofx_rgb"), vec![NodeValue::Boolean(true)]);
 	assert_eq!(
 		prop_values(tint, "color_semantic"),
 		vec![NodeValue::Text("color".into())]

@@ -286,17 +286,22 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 				&& (node_factory::instance_from_id(plugin.instance_handle().0)
 					.is_none_or(|instance| instance.value.uses_temporal_access())
 					|| project.graph.get(id).is_some_and(|entry| {
-						entry.core.inputs.iter().any(|input| {
-							if input
-								.properties
-								.iter()
-								.any(|(key, _)| key == "ofx_native_raster")
-							{
-								return true;
-							}
-							input.properties.iter().any(|(key, _)| key == "ofx_mask")
-								&& project.graph.is_input_connected(id, &input.id, -1)
-						})
+						entry
+							.core
+							.keyframes
+							.iter()
+							.any(|(_, _, track)| !track.keys().is_empty())
+							|| entry.core.inputs.iter().any(|input| {
+								if input
+									.properties
+									.iter()
+									.any(|(key, _)| key == "ofx_native_raster")
+								{
+									return true;
+								}
+								input.properties.iter().any(|(key, _)| key == "ofx_mask")
+									&& project.graph.is_input_connected(id, &input.id, -1)
+							})
 					}))
 		})
 }

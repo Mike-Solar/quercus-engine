@@ -440,6 +440,19 @@ impl CommandArgs {
 				(self.params.bezier_in_x, self.params.bezier_in_y) = bezier_in;
 				(self.params.bezier_out_x, self.params.bezier_out_y) = bezier_out;
 			}
+			EditCommand::SetNodeExtrapolation {
+				node,
+				input_id,
+				element,
+				pre,
+				post,
+			} => {
+				self.simple(QuercusEditOp::SetNodeExtrapolation, node);
+				self.input_id(input_id);
+				self.params.element = element;
+				self.params.kind = pre as i32;
+				self.params.track_index = post as usize;
+			}
 			EditCommand::RemoveNodeKeyframe {
 				node,
 				input_id,
