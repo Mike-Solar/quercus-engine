@@ -22,7 +22,7 @@ Legend:
 
 1. **Random temporal access is advertised but not implemented.** The host declares `kOfxImageEffectPropTemporalClipAccess = 1` (`src/host.rs:1687`), but `clipGetImage` ignores its `time` argument (`src/clip.rs:260`) and the `GetFramesNeeded` action is never sent. Any temporal plug-in (retimer, degrainer, frame hold, time offset) gets the current frame for every requested time.
 2. **Clip metadata is available from instance creation.** Source format and time domains remain separate from the negotiated output.
-3. **Several host capability flags overshoot the implementation**: tiles, multi-resolution and multiple clip PARs are advertised, while clip regions fail, render scale is pinned to 1 and CPU images always report PAR 1.0.
+3. **Spatial rendering** supports scaled CPU windows and canonical region fetches. Input RoI is advisory.
 4. **Custom parameter interacts** are available through the host, C ABI and Rust SDK.
 
 ## 2. Capability advertisement vs. implementation
@@ -30,9 +30,9 @@ Legend:
 | Host property | Declared | Actual behaviour | Risk |
 | --- | --- | --- | --- |
 | `kOfxImageEffectPropTemporalClipAccess` | `1` (`src/host.rs:1687`) | `clipGetImage` ignores `time`; no `GetFramesNeeded` | **High** — wrong frames for temporal effects |
-| `kOfxImageEffectPropSupportsMultiResolution` | `1` (`src/host.rs:1688`) | Render scale is pinned to 1 in the production driver (`src/render_driver.rs:433/469/491/512`); input fetch ignores scale (`src/clip.rs:260`) | Medium — proxy/multi-res rendering not available |
-| `kOfxImageEffectPropSupportsTiles` | `1` (`src/host.rs:1689`) | `clipGetImage` with a region returns `kOfxStatFailed` for input clips (`src/clip.rs:261-265`); render window is always the full frame (`src/render_driver.rs:402-407`) | Medium — tiled fetches fail |
-| `kOfxImageEffectPropSupportsMultipleClipPARs` | `1` (`src/host.rs:1690`) | CPU images hard-code `OfxImagePropPixelAspectRatio = 1.0` (`src/image.rs:317`) even when the clip negotiated another PAR | Medium — wrong geometry for anamorphic clips |
+| `kOfxImageEffectPropSupportsMultiResolution` | 1 | CPU proxy render with independently sized inputs | GPU renders stay at full scale |
+| `kOfxImageEffectPropSupportsTiles` | 1 | CPU tile window and cropped input fetch | Full output backing |
+| `kOfxImageEffectPropSupportsMultipleClipPARs` | 1 | Per-clip PAR in CPU and GL images and canonical geometry | Invalid preferences use project PAR |
 | `kOfxParamHostPropSupportsCustomInteract` | 1 | Per-parameter interact controls and independent viewer overlay | Drawing needs GL |
 | `kOfxImageEffectPropSupportsOverlays` | `1` | Overlay interacts and the Draw suite are implemented | OK |
 | `kOfxImageEffectPropOpenGLRenderSupported` | `"true"` (`src/host.rs:1728`) | GL render path exists on all three supported platforms | OK (platform-dependent) |
@@ -139,7 +139,7 @@ Only the General context receives `GetTimeDomain`, as required by the bundled Op
 | StrChoice | Full | Type, values and keyframes not animatable |
 | String | Full | |
 | RGB / RGBA | Full | |
-| Custom | Partial | Value stored as binary; no custom GUI (see §4.3) |
+| Custom | Partial | Binary values with custom GUI support (see §4.3). No custom interpolation. |
 | Bytes | Partial | Value stored; no variadic get/set |
 | Group / Page | Full | Page/group hierarchy is built in `src/node_factory.rs` |
 | PushButton | Full | Fires `InstanceChanged` |
@@ -194,7 +194,7 @@ The clip instance property set is built by cloning the descriptor (`src/clip.rs:
 | `kOfxImageClipPropFieldOrder` | Yes | — |
 | `kOfxImageEffectPropTemporalClipAccess` / `Optional` / `IsMask` / `SupportsTiles` / `Connected` | Yes | — |
 | `kOfxImageClipPropContinuousSamples` | Yes | Available before render and refreshed for each job |
-| `kOfxImagePropPixelAspectRatio` | Yes (after prefs) | CPU images still report 1.0 |
+| `kOfxImagePropPixelAspectRatio` | Yes | Negotiated per clip |
 | `kOfxImageEffectPropFrameRate` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropFrameRange` | Yes | Available before render and refreshed for each job |
 | `kOfxImageEffectPropUnmappedFrameRate` / `UnmappedFrameRange` | Yes | Available before render and refreshed for each job |
@@ -203,8 +203,8 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 ### 5.2 Time and space
 
-- `clipGetImage(time, region)` ignores `time` and rejects non-NULL `region` for input clips (`src/clip.rs:256-265`).
-- Input images are always allocated at `0,0..width,height` (`src/clip.rs:292-300`); project offsets and negative bounds are not represented.
+- Input requests are canonical. The host converts to scaled pixel coordinates with each negotiated PAR and clips to the source raster.
+- A tile has its own pixel bounds and stride. The image RoD covers the full scaled raster.
 - The region of definition is stored in a single slot per clip; `set_region_of_definition` ignores its `time` argument (`src/clip.rs:162-173`), so time-varying RoDs collapse to the last write.
 - `set_input_texture` also ignores `time` (`src/clip.rs:176-190`): one texture per clip, not a frame-indexed cache.
 - Clip preferences are re-negotiated on every render, so `ClipPreferencesSlaveParam` has no practical effect.
@@ -213,7 +213,7 @@ Each side of a transition uses its own media interval during evaluation. The out
 
 Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`, `RoD`, `Components`, `PixelDepth`, `PreMultiplication`, `Field`, `PAR`, `UniqueIdentifier`, `RenderScale`) — see `src/image.rs:278-340`. Two caveats:
 
-- `OfxImagePropPixelAspectRatio` is hard-coded to 1.0 on the CPU path.
+- CPU and GL image properties use the negotiated clip pixel aspect ratio. The host rejects mixed ratios for effects without multiple-PAR support. CPU outputs and OFX shared-memory slots retain the ratio across effects.
 - All images are float RGBA/RGB/Alpha; the source texture is converted to F32 on fetch (`src/clip.rs:269-340`).
 
 ## 6. Rendering pipeline
@@ -226,17 +226,17 @@ Image handles carry the full required property set (`Data`, `RowBytes`, `Bounds`
 
 `render_in_args` (`src/instance.rs:656-668`) supplies `kOfxPropTime`, `kOfxImageEffectPropRenderScale`, `kOfxImageEffectPropRenderWindow`, `kOfxImageEffectPropFieldToRender`, sequential/interactive/draft status, and `kOfxImageEffectPropOpenGLEnabled` on the GL path. In production:
 
-- render scale is always `1,1` (`src/render_driver.rs:433`);
-- the render window is always the full frame (`src/render_driver.rs:402-407`);
+- `render_driver::render_frame_region` accepts full-resolution inputs, a destination at the requested proxy resolution and an optional half-open integer window. Input sampling uses nearest pixel centres.
+- CPU proxy renders run outside active sequences. Effects that opt out of tiles get full images and the host copies only the requested window. The standard entry point keeps the full-frame path.
 - `kOfxImageEffectPropFieldToRender` is always `OfxFieldNone` (field rendering is not implemented);
 - interactive status comes from the render entry point and per-job project snapshot; draft status is always `0`;
-- the render output is allocated full-frame; sub-window rendering is not exercised.
+- The host supplies a full output backing and preserves pixels outside the window. Input RoI is advisory because upstream textures are already available.
 
 ### 6.3 Sequence and sequential rendering
 
 - `BeginSequenceRender`/`EndSequenceRender` are called with a frame range and step 1.
-- `BeginSequenceRender` declares `kOfxImageEffectPropSequentialRenderStatus = 1` (`src/instance.rs:1116`), but each per-frame `Render` declares `0` (`src/instance.rs:691`). A plug-in that checks the per-frame status sees an inconsistent picture.
-- A plug-in's own `kOfxImageEffectInstancePropSequentialRender` requirement is never read; the host may render frames in any order. Temporal plug-ins that require sequential rendering can produce wrong results.
+- The host reports sequential capability 2. An explicit begin/end bracket for an effect requiring order (1) reports status 1 throughout. The same instance must receive every frame from the start in unit steps at a fixed rate. A one-frame bracket is valid. End and restart before seeking or retrying a failed action. Cancellation before dispatch consumes no frame.
+- Optional and non-sequential effects report status 0 and may seek. Requirement changes take effect before dispatch. Independent graph and worker tickets cannot maintain ordered state across restarts and explicitly reject required effects.
 - Host-frame threading is not performed even though `kOfxImageEffectPluginPropHostFrameThreading` defaults to 1 (performance only).
 
 ### 6.4 Pixel formats and fields
@@ -290,15 +290,15 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 
 1. Either implement random temporal access (`time`-keyed clip fetches, `GetFramesNeeded`, clip frame rate/range) or set `kOfxImageEffectPropTemporalClipAccess = 0` so temporal plug-ins decline to load instead of producing wrong frames.
 2. Clip instance metadata is implemented (see §5).
-3. Stop advertising tiles, multi-resolution and multiple clip PARs until regions, render scale and PAR are actually honoured.
+3. Spatial requests are supported by the CPU driver (see §6).
 
 **P1 — missing capability that is currently advertised or commonly used**
 
 5. Custom parameter controls are implemented (see §4.3).
-6. Honour `kOfxImageEffectInstancePropSequentialRender` and make `Render` status consistent with `BeginSequenceRender`.
+6. Explicit ordered sequences are supported (see §6.3).
 7. Add `GetFramesNeeded`.
 8. Support the Paint and Retimer contexts (or document the narrower context set as a product limitation).
-9. Make CPU images carry the negotiated PAR.
+9. CPU images carry the negotiated PAR.
 
 **P2 — feature breadth**
 

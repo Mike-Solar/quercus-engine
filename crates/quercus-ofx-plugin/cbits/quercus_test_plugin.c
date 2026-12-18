@@ -1864,6 +1864,8 @@ static OfxStatus mainEntryMetadata(const char *action, const void *handle,
     (void)inArgs;
     if (strcmp(action, kOfxActionDescribe) == 0 ||
         strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        /* Metadata tests intentionally mix square source frames and anamorphic projects. */
+        g_propSuite->propSetInt(handle, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 1);
         return actionDescribeMetadata(handle, transition);
     }
     if (strcmp(action, kOfxActionCreateInstance) == 0) {

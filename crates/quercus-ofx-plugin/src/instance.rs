@@ -237,8 +237,17 @@ pub(crate) enum RenderMode {
 /// same stream and that cancellation or instance destruction cannot leave an
 /// unbalanced stream behind.
 pub struct CudaSequence {
+	// OFX frame coordinates. None denotes an unordered sequence.
+	order: Option<FrameOrder>,
 	mode: RenderMode,
 	stream: Option<Arc<crate::host::CudaStream>>,
+}
+
+struct FrameOrder {
+	next: f64,
+	last: f64,
+	rate: f64,
+	failed: bool,
 }
 
 /// A plugin instance. `Arc<RefBox<Instance>>` owns the lifetime (`RefBox` is
@@ -492,6 +501,70 @@ impl Instance {
 			.unwrap_or(OfxRangeD { min: 0., max: 0. })
 	}
 
+	// Re-read after CreateInstance and InstanceChanged. Value 2 is a preference.
+	pub(crate) fn requires_order(&self) -> bool {
+		matches!(
+			self.props.get(crate::host::PROP_SEQUENTIAL, 0),
+			Some(Value::Int(1))
+		)
+	}
+
+	pub(crate) fn ordered_sequence(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.as_ref()
+			.is_some_and(|seq| seq.order.is_some())
+	}
+
+	pub(crate) fn check_frame_order(&self, time: f64) -> crate::error::Result<()> {
+		let active = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(order) = active.as_ref().and_then(|seq| seq.order.as_ref()) else {
+			return if self.requires_order() {
+				Err(crate::error::Error::Failed(
+					"effect requires an explicit sequential render bracket".into(),
+				))
+			} else {
+				Ok(())
+			};
+		};
+		let frame = crate::suites::frame_time(time);
+		if order.failed
+			|| !frame.is_finite()
+			|| order.rate != crate::suites::frame_time(1.)
+			|| (frame - order.next).abs() > 1e-7
+			|| frame > order.last + 1e-7
+		{
+			return Err(crate::error::Error::Failed(format!("expected sequential frame {}, received {frame}. End and restart the sequence to seek or retry a failed action", order.next)));
+		}
+		Ok(())
+	}
+
+	// Called once after dispatch under the instance render lock. A failed action
+	// may already have mutated plugin state, so retry requires a fresh bracket.
+	pub(crate) fn finish_ordered_frame(&self, success: bool) {
+		let mut active = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(order) = active.as_mut().and_then(|seq| seq.order.as_mut()) {
+			order.failed = !success;
+			if success {
+				order.next += 1.;
+			}
+		}
+	}
+
+	fn ordered_interrupted(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.as_ref()
+			.and_then(|seq| seq.order.as_ref())
+			.is_some_and(|order| {
+				order.failed
+					|| self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+					|| progress::is_cancelled()
+			})
+	}
+
 	pub(crate) fn sequence_mode(&self) -> Option<RenderMode> {
 		self.cuda_sequence
 			.lock()
@@ -690,7 +763,11 @@ impl Instance {
 			);
 			out.set_one(
 				&crate::host::clip_pref_prop(CLIP_PREF_PAR, &clip.name),
-				Value::Double(par),
+				Value::Double(if clip.name == "Output" {
+					par
+				} else {
+					clip.pixel_aspect()
+				}),
 			);
 		}
 
@@ -749,10 +826,10 @@ impl Instance {
 			let par = out
 				.get(&par_name, 0)
 				.and_then(|v| match v {
-					Value::Double(d) => Some(d),
+					Value::Double(d) if d.is_finite() && d > 0. => Some(d),
 					_ => None,
 				})
-				.unwrap_or(1.0);
+				.unwrap_or(par);
 			clip.props.set_one(
 				crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS,
 				Value::String(CString::new(comps.clone()).unwrap()),
@@ -899,10 +976,10 @@ impl Instance {
 			out.define(
 				&name,
 				vec![
-					Value::Double(0.0),
-					Value::Double(0.0),
-					Value::Double(0.0),
-					Value::Double(0.0),
+					Value::Double(region.x1),
+					Value::Double(region.y1),
+					Value::Double(region.x2),
+					Value::Double(region.y2),
 				],
 			);
 		}
@@ -1070,7 +1147,10 @@ impl Instance {
 			PROP_FIELD_TO_RENDER,
 			Value::String(CString::new("OfxFieldNone").unwrap()),
 		);
-		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
+		in_args.set_one(
+			PROP_SEQUENTIAL_RENDER,
+			Value::Int(self.ordered_sequence().into()),
+		);
 		let interactive = match self.props.get("OfxPropIsInteractive", 0) {
 			Some(Value::Int(value)) if value != 0 => 1,
 			_ => 0,
@@ -1247,6 +1327,12 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+		if let Err(error) = self.check_frame_order(time) {
+			if let Some(context) = &_cuda_action {
+				context.synchronize(cuda_stream)?;
+			}
+			return Err(error);
+		}
 		let in_args = self.render_in_args(time, scale, window, mode, cuda_stream);
 
 		// facade cancel flag: the render entry short-circuits immediately
@@ -1300,8 +1386,15 @@ impl Instance {
 		// Clean up TLS (the render context must disappear once the action returns).
 		set_current_output(None);
 		set_render_ctx(None);
+		let interrupted = self.ordered_interrupted();
 		progress::set_current(None);
-
+		if interrupted {
+			self.finish_ordered_frame(false);
+			return Err(crate::error::Error::Failed(
+				"ordered render interrupted".into(),
+			));
+		}
+		self.finish_ordered_frame(stat == status::OK && sync_result.is_ok());
 		if stat != status::OK {
 			return Err(crate::error::Error::OfxAction {
 				action: ACTION_RENDER,
@@ -1382,6 +1475,7 @@ impl Instance {
 		let _unsafe_render_guard = unsafe_render_lock
 			.as_ref()
 			.map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+		self.check_frame_order(time)?;
 		let in_args = self.render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1461,8 +1555,15 @@ impl Instance {
 		gl_render::purge_leftovers();
 		set_gl_ctx(None);
 		set_render_ctx(None);
+		let interrupted = self.ordered_interrupted();
 		progress::set_current(None);
-
+		if interrupted {
+			self.finish_ordered_frame(false);
+			return Err(crate::error::Error::Failed(
+				"ordered render interrupted".into(),
+			));
+		}
+		self.finish_ordered_frame(stat == status::OK);
 		if stat != status::OK {
 			return Err(crate::error::Error::OfxAction {
 				action: ACTION_RENDER,
@@ -1680,7 +1781,22 @@ impl Instance {
 			None
 		};
 		let raw_stream = cuda_stream.as_ref().map(|stream| stream.raw());
+		let order = self.requires_order().then(|| FrameOrder {
+			next: crate::suites::frame_time(range.min),
+			last: crate::suites::frame_time(range.max),
+			rate: crate::suites::frame_time(1.),
+			failed: false,
+		});
+		if order.as_ref().is_some_and(|o| {
+			!o.next.is_finite() || !o.last.is_finite() || o.last < o.next || o.next + 1. == o.next
+		}) {
+			return Err(crate::error::Error::Invalid);
+		}
 		let in_args = Self::sequence_in_args(range, mode, raw_stream);
+		in_args.set_one(
+			crate::host::PROP_SEQUENTIAL_RENDER,
+			Value::Int(order.is_some().into()),
+		);
 		self.sequence_range
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1707,6 +1823,7 @@ impl Instance {
 			});
 		}
 		*self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner()) = Some(CudaSequence {
+			order,
 			mode,
 			stream: cuda_stream,
 		});
@@ -1718,8 +1835,7 @@ impl Instance {
 	/// `range` is the `[min, max]` frame range of the sequence render
 	/// (written to `kOfxImageEffectPropFrameRange`, Double×2); when
 	/// `mode` determines the OpenGL/CUDA enable flags and optional stream.
-	/// frameStep is fixed at 1.0, renderScale at 1/1 and sequentialRender at
-	/// 1 (the in args contract of HS: ofxhImageEffect.cpp:473-513).
+	/// frameStep is fixed at 1.0, renderScale at 1/1 and the bracket supplies the order flag.
 	fn sequence_in_args(
 		range: OfxRangeD,
 		mode: RenderMode,
@@ -1743,7 +1859,7 @@ impl Instance {
 			PROP_RENDER_SCALE,
 			vec![Value::Double(1.0), Value::Double(1.0)],
 		);
-		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(1));
+		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(0));
 		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
 	}
@@ -1828,6 +1944,10 @@ impl Instance {
 			None
 		};
 		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
+		in_args.set_one(
+			crate::host::PROP_SEQUENTIAL_RENDER,
+			Value::Int(self.ordered_sequence().into()),
+		);
 
 		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();

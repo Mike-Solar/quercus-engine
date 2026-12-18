@@ -2205,7 +2205,7 @@ fn init_host_props(props: &PropertySet) {
 	// render quality support (playback downshift); no parameter-count cap; no
 	// parametric curve animation; no OS window handle on macOS; native
 	// coordinate origin defaults to BottomLeft per the OFX spec.
-	props.set_one("OfxImageEffectInstancePropSequentialRender", Value::Int(0));
+	props.set_one(PROP_SEQUENTIAL, Value::Int(2));
 	props.set_one("OfxImageEffectPropRenderQualityDraft", Value::Int(1));
 	props.set_one("OfxParamHostPropMaxParameters", Value::Int(-1));
 	// No cap on parameter pages; page row/column 0,0 = automatic layout
@@ -2264,8 +2264,16 @@ fn init_instance_props(props: &PropertySet, instance: &Instance, descriptor: &Pr
 		PROP_PLUGIN_HANDLE,
 		Value::Pointer(instance.plugin.ofx_plugin),
 	);
-	props.set_one(PROP_SEQUENTIAL, Value::Int(0));
-	props.set_one(PROP_SUPPORTS_TILES, Value::Int(1));
+	props.set_one(
+		PROP_SEQUENTIAL,
+		descriptor.get(PROP_SEQUENTIAL, 0).unwrap_or(Value::Int(0)),
+	);
+	props.set_one(
+		PROP_SUPPORTS_TILES,
+		descriptor
+			.get(PROP_SUPPORTS_TILES, 0)
+			.unwrap_or(Value::Int(1)),
+	);
 	// ofxColour instance-time negotiation result (M11 §4; ofxColour.h: the host
 	// must set style/config/OCIOConfig on the instance).
 	props.set_one(PROP_COLOUR_STYLE, Value::String(cs(COLOUR_STYLE_OCIO)));

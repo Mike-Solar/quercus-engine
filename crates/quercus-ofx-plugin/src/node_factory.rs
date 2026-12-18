@@ -1531,6 +1531,13 @@ fn execute_plugin_job(
 		.map_err(|_| Error::Invalid)?;
 	inst.value.set_project_metadata(job.project);
 	crate::render_driver::prepare_clips(&inst.value, &job);
+	// Independent tickets (including restarted workers) have no ordered
+	// session. Bracketing each one separately cannot preserve effect state.
+	if inst.value.requires_order() {
+		return Err(Error::Failed(
+			"sequential OFX effects require an explicit ordered sequence on one instance".into(),
+		));
+	}
 	let sequence_started =
 		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
 		{

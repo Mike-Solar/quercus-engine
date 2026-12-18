@@ -633,6 +633,10 @@ fn host_renders_source_free_generator_across_project_changes() {
 		let out = client.submit(&spec, &Texture::dummy()).unwrap();
 		assert_eq!((out.width, out.height), (2, 2));
 		assert_eq!(
+			out.params.pixel_aspect_num as f64 / out.params.pixel_aspect_den as f64,
+			par
+		);
+		assert_eq!(
 			first_pixel(&out),
 			[
 				(width / 3840.) as f32,

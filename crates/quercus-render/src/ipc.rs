@@ -1134,6 +1134,23 @@ pub struct FrameSlotMeta {
 	pub colorspace: [c_char; QUERCUS_IPC_COLORSPACE_CAP],
 }
 
+impl FrameSlotMeta {
+	/// OFX pools use the caller-defined tag for the frame's pixel aspect.
+	/// Other pool users keep their existing ticket ids and ABI.
+	pub fn set_ofx_aspect(&mut self, num: i32, den: i32) {
+		self.id = ((num as i64) << 32) | (den as u32 as i64);
+	}
+
+	/// A zero tag from an older OFX sender denotes square pixels.
+	pub fn ofx_aspect(&self) -> (i32, i32) {
+		if self.id == 0 {
+			(1, 1)
+		} else {
+			((self.id >> 32) as i32, self.id as i32)
+		}
+	}
+}
+
 impl Default for FrameSlotMeta {
 	fn default() -> Self {
 		FrameSlotMeta {
