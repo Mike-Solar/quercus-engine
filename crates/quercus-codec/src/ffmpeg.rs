@@ -1842,14 +1842,21 @@ impl DecoderState {
 		// probed (on the builds that have it, e.g. the system FFmpeg,
 		// it works). High-bit-depth YUV sources fall back to 16-bit
 		// planar YUV 4:4:4 (converted to F32 RGBA in Rust) so their
-		// precision survives; 8-bit and RGB sources take the universal
-		// 8-bit RGBA path.
+		// precision survives. Use planar GBR with alpha for high-depth
+		// RGB to avoid both the packed RGBA64 path and 8-bit truncation.
 		let supported = ffmpeg::software::scaling::support::output(Pixel::RGBAF32LE);
 		let (depth, is_yuv) = pix_fmt_depth_and_yuv(src_format);
-		let (out_fmt, f32_ok) = if supported {
+		// Keep planar integer RGB at source precision: expanding 10-bit
+		// samples to 16 bits in swscale can map white to 65473, not 65535.
+		let planar_rgb = planar_rgb_output(src_format);
+		let (out_fmt, f32_ok) = if let Some(format) = planar_rgb {
+			(format, false)
+		} else if supported {
 			(Pixel::RGBAF32LE, true)
 		} else if depth > 8 && is_yuv {
 			(Pixel::YUV444P16LE, false)
+		} else if depth > 8 {
+			(Pixel::GBRAP16LE, false)
 		} else {
 			(Pixel::RGBA, false)
 		};
@@ -1889,6 +1896,8 @@ impl DecoderState {
 		let bytes = if f32_ok {
 			let stride = out.stride(0);
 			convert_rgba_f32_le(out.data(0), w, h, stride)
+		} else if planar_rgb.is_some() || out_fmt == Pixel::GBRAP16LE {
+			convert_gbr_to_rgba_f32(&out)
 		} else if out_fmt == Pixel::YUV444P16LE {
 			convert_yuv444p16_to_rgba_f32(
 				&out,
@@ -2743,6 +2752,47 @@ fn convert_rgba_f32_le(data: &[u8], w: u32, h: u32, stride: usize) -> Vec<u8> {
 		dst.copy_from_slice(row);
 		for px in dst.chunks_exact_mut(PIXEL_F32_BYTES) {
 			px[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+		}
+	});
+	out
+}
+
+/// Normalize endianness without changing the nominal code range.
+fn planar_rgb_output(format: Pixel) -> Option<Pixel> {
+	Some(match format {
+		Pixel::GBRP9LE | Pixel::GBRP9BE => Pixel::GBRP9LE,
+		Pixel::GBRP10LE | Pixel::GBRP10BE => Pixel::GBRP10LE,
+		Pixel::GBRP12LE | Pixel::GBRP12BE => Pixel::GBRP12LE,
+		Pixel::GBRP14LE | Pixel::GBRP14BE => Pixel::GBRP14LE,
+		Pixel::GBRP16LE | Pixel::GBRP16BE => Pixel::GBRP16LE,
+		Pixel::GBRAP10LE | Pixel::GBRAP10BE => Pixel::GBRAP10LE,
+		Pixel::GBRAP12LE | Pixel::GBRAP12BE => Pixel::GBRAP12LE,
+		Pixel::GBRAP14LE | Pixel::GBRAP14BE => Pixel::GBRAP14LE,
+		Pixel::GBRAP16LE | Pixel::GBRAP16BE => Pixel::GBRAP16LE,
+		_ => return None,
+	})
+}
+
+/// Swscale stores planar GBR(A) in green, blue, red, alpha order.
+fn convert_gbr_to_rgba_f32(frame: &ffmpeg::frame::Video) -> Vec<u8> {
+	let (depth, _) = pix_fmt_depth_and_yuv(frame.format());
+	let max = ((1u32 << depth) - 1) as f32;
+	let (w, h) = (frame.width() as usize, frame.height() as usize);
+	let rgb = [2, 0, 1].map(|p| (frame.data(p), frame.stride(p)));
+	let alpha = (frame.planes() == 4).then(|| (frame.data(3), frame.stride(3)));
+	let row_bytes = w * PIXEL_F32_BYTES;
+	let mut out = vec![0; row_bytes * h];
+	cpuparallel::for_each_row(&mut out, row_bytes, h, w, |y, dst| {
+		for (x, pixel) in dst.chunks_exact_mut(PIXEL_F32_BYTES).enumerate() {
+			let sample = |(data, stride): (&[u8], usize)| {
+				let offset = y * stride + 2 * x;
+				let code = u16::from_le_bytes([data[offset], data[offset + 1]]);
+				f32::from(code) / max
+			};
+			for (channel, plane) in pixel.chunks_exact_mut(4).zip(rgb) {
+				channel.copy_from_slice(&sample(plane).to_le_bytes());
+			}
+			pixel[12..16].copy_from_slice(&alpha.map_or(1.0, sample).to_le_bytes());
 		}
 	});
 	out

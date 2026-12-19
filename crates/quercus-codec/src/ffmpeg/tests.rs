@@ -2204,3 +2204,68 @@ fn audio_frame_position_rejects_extreme_timestamp_arithmetic() {
 	assert!(audio_frame_position(i64::MAX, 100, 50).is_err());
 	assert!(audio_frame_position(0, i64::MIN, 1).is_err());
 }
+
+#[test]
+fn gbrap16_fallback_preserves_precision_plane_order_alpha_and_stride() {
+	let mut frame = ffmpeg::frame::Video::new(Pixel::GBRAP16LE, 3, 2);
+	for (plane, base) in [2000u16, 3000, 1000, 4000].into_iter().enumerate() {
+		let stride = frame.stride(plane);
+		for y in 0..2 {
+			for x in 0..3 {
+				let offset = y * stride + 2 * x;
+				let code = base + (3 * y + x) as u16;
+				frame.data_mut(plane)[offset..offset + 2].copy_from_slice(&code.to_le_bytes());
+			}
+		}
+	}
+	let bytes = convert_gbr_to_rgba_f32(&frame);
+	assert_eq!(bytes.len(), 6 * 16);
+	for (i, pixel) in bytes.chunks_exact(16).enumerate() {
+		for (channel, sample) in pixel.chunks_exact(4).enumerate() {
+			let value = f32::from_le_bytes(sample.try_into().unwrap());
+			assert_eq!((value * 65535.0).round() as usize, 1000 * (channel + 1) + i);
+		}
+	}
+}
+
+#[test]
+fn gbrp10_keeps_all_codes_and_opaque_alpha() {
+	for format in [Pixel::GBRP10LE, Pixel::GBRP10BE] {
+		let mut frame = ffmpeg::frame::Video::new(format, 1024, 2);
+		for plane in 0..3 {
+			let stride = frame.stride(plane);
+			for (y, row) in frame.data_mut(plane).chunks_exact_mut(stride).enumerate() {
+				for (x, sample) in row.chunks_exact_mut(2).take(1024).enumerate() {
+					let value = if y == 0 { x } else { 1023 - x } as u16;
+					sample.copy_from_slice(&if format == Pixel::GBRP10BE {
+						value.to_be_bytes()
+					} else {
+						value.to_le_bytes()
+					});
+				}
+			}
+		}
+		let mut cache = None;
+		let ctx = get_or_create_scaler(
+			&mut cache,
+			format,
+			1024,
+			2,
+			planar_rgb_output(format).unwrap(),
+			1024,
+			2,
+		)
+		.unwrap();
+		let mut out = ffmpeg::frame::Video::empty();
+		ctx.run(&frame, &mut out).unwrap();
+		let bytes = convert_gbr_to_rgba_f32(&out);
+		assert_eq!(bytes.len(), 1024 * 2 * 16);
+		for (i, pixel) in bytes.chunks_exact(16).enumerate() {
+			let i = if i < 1024 { i } else { 2047 - i };
+			for (channel, sample) in pixel.chunks_exact(4).enumerate() {
+				let value = f32::from_le_bytes(sample.try_into().unwrap());
+				assert_eq!(value, if channel == 3 { 1.0 } else { i as f32 / 1023.0 });
+			}
+		}
+	}
+}
