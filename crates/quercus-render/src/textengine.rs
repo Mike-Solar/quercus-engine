@@ -123,7 +123,13 @@ fn system() -> &'static Mutex<TextSystem> {
 	static SYSTEM: OnceLock<Mutex<TextSystem>> = OnceLock::new();
 	SYSTEM.get_or_init(|| {
 		Mutex::new(TextSystem {
-			font_system: FontSystem::new(),
+			font_system: {
+				let mut fonts = FontSystem::new();
+				if let Some(dir) = std::env::var_os("QUERCUS_FONT_DIR") {
+					fonts.db_mut().load_fonts_dir(dir);
+				}
+				fonts
+			},
 			swash_cache: SwashCache::new(),
 		})
 	})
@@ -150,12 +156,15 @@ pub fn install() {
 /// Measure hook: lays the request out and returns the document size in
 /// device pixels (C++ `QTextDocument::size()`).
 pub fn measure(req: &TextLayoutRequest) -> TextLayoutSize {
+	measure_aligned(req, None)
+}
+pub(crate) fn measure_aligned(req: &TextLayoutRequest, align: Option<Align>) -> TextLayoutSize {
 	let text = request_text(req);
 	if text.is_empty() {
 		return TextLayoutSize::default();
 	}
 	let mut sys = lock_system();
-	let buffer = layout(&mut sys.font_system, req, &text);
+	let buffer = layout(&mut sys.font_system, req, &text, align);
 	let mut width = 0.0f32;
 	let mut height = 0.0f32;
 	for run in buffer.layout_runs() {
@@ -190,6 +199,14 @@ pub fn measure(req: &TextLayoutRequest) -> TextLayoutSize {
 /// * `target` - destination buffer and geometry; `channel_count == 1` is
 ///   8-bit grayscale coverage, `4` is premultiplied RGBA.
 pub fn render(req: &TextLayoutRequest, transform: &TextRenderTransform, target: TextRenderTarget) {
+	render_aligned(req, transform, target, None)
+}
+pub(crate) fn render_aligned(
+	req: &TextLayoutRequest,
+	transform: &TextRenderTransform,
+	target: TextRenderTarget,
+	align: Option<Align>,
+) {
 	let TextRenderTarget {
 		data,
 		width,
@@ -216,7 +233,7 @@ pub fn render(req: &TextLayoutRequest, transform: &TextRenderTransform, target: 
 	}
 
 	let mut sys = lock_system();
-	let buffer = layout(&mut sys.font_system, req, &text);
+	let buffer = layout(&mut sys.font_system, req, &text, align);
 	let TextSystem {
 		font_system,
 		swash_cache,
@@ -493,7 +510,12 @@ fn request_text(req: &TextLayoutRequest) -> Cow<'_, str> {
 /// * `req` - the layout request (family, point size, dots-per-meter, wrap
 ///   width, horizontal centering).
 /// * `text` - flattened text to shape (`request_text(req)`).
-fn layout(font_system: &mut FontSystem, req: &TextLayoutRequest, text: &str) -> Buffer {
+fn layout(
+	font_system: &mut FontSystem,
+	req: &TextLayoutRequest,
+	text: &str,
+	align: Option<Align>,
+) -> Buffer {
 	let metrics = Metrics::relative(font_px(req), LINE_HEIGHT_SCALE);
 	let mut buffer = Buffer::new(font_system, metrics);
 	let mut attrs = Attrs::new();
@@ -505,7 +527,7 @@ fn layout(font_system: &mut FontSystem, req: &TextLayoutRequest, text: &str) -> 
 	} else {
 		None
 	};
-	buffer.set_text(text, &attrs, Shaping::Advanced, alignment);
+	buffer.set_text(text, &attrs, Shaping::Advanced, align.or(alignment));
 	if req.wrap_width.is_finite() && req.wrap_width > 0.0 {
 		buffer.set_size(Some(req.wrap_width.min(MAX_WRAP_PX as f64) as f32), None);
 	}
@@ -534,7 +556,7 @@ fn font_px(req: &TextLayoutRequest) -> f32 {
 	if !px.is_finite() || px <= 0.0 {
 		return DEFAULT_FONT_PX;
 	}
-	(px as f32).min(MAX_FONT_PX)
+	(px as f32).clamp(0.5, MAX_FONT_PX)
 }
 
 /// Flattens the HTML the text nodes may carry into plain text.

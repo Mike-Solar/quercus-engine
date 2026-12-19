@@ -213,3 +213,19 @@ impl Captions {
 
 mod edit;
 pub use edit::Edit;
+
+impl Layout {
+	/// Normalized origin of a measured paragraph in the displayed aperture.
+	/// A short line hugs its anchor rather than occupying the entire wrap width.
+	pub fn origin(&self, width: f64, height: f64) -> (f64, f64) {
+		let axis = |slot, extent: f64, margin: f64| match slot {
+			0 => margin,
+			1 => (1. - extent) * 0.5,
+			_ => 1. - margin - extent,
+		};
+		(
+			axis(self.anchor % 3, width, self.margin_x) + self.x,
+			axis(self.anchor / 3, height, self.margin_y) + self.y,
+		)
+	}
+}

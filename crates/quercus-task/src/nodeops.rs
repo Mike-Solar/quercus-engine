@@ -240,7 +240,7 @@ pub fn node_length(project: &ProjectRef, node: NodeId) -> Rational {
 		let tracks = GraphTrackRange {
 			graph: &guard.graph,
 		};
-		let mut longest = Rational::new(0, 1);
+		let mut longest = subtitle_length(&guard.graph, seq);
 		for list_id in seq.track_lists.iter().filter(|i| i.valid()) {
 			let Some(le) = guard.graph.get(*list_id) else {
 				continue;
@@ -287,7 +287,7 @@ pub fn video_length(project: &ProjectRef, node: NodeId) -> Rational {
 		let tracks = GraphTrackRange {
 			graph: &guard.graph,
 		};
-		let mut longest = Rational::new(0, 1);
+		let mut longest = subtitle_length(&guard.graph, seq);
 		for list_id in seq.track_lists.iter().filter(|i| i.valid()) {
 			let Some(le) = guard.graph.get(*list_id) else {
 				continue;
@@ -1325,3 +1325,40 @@ pub fn add_track_command(project: ProjectRef, list: NodeId) -> UndoCommand {
 
 #[cfg(test)]
 mod tests;
+
+fn subtitle_length(graph: &quercus_node::graph::Graph, seq: &SequenceBehavior) -> Rational {
+	let Some(rate) = seq
+		.video_params
+		.first()
+		.map(|p| p.frame_rate)
+		.filter(|r| r.numerator() > 0 && r.denominator() > 0)
+	else {
+		return Rational::new(0, 1);
+	};
+	let last = seq
+		.track_lists
+		.iter()
+		.filter_map(|id| {
+			graph
+				.get(*id)?
+				.behavior
+				.as_any()?
+				.downcast_ref::<TrackListBehavior>()
+		})
+		.flat_map(|l| &l.tracks)
+		.filter_map(|id| {
+			graph
+				.get(*id)?
+				.behavior
+				.as_any()?
+				.downcast_ref::<quercus_node::track::TrackBehavior>()?
+				.captions
+				.as_ref()?
+				.cues
+				.last()
+		})
+		.map(|c| c.end)
+		.max()
+		.unwrap_or(0);
+	Rational::new(last, 1) / rate
+}

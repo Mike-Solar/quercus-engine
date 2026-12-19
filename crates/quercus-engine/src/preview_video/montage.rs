@@ -356,6 +356,9 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 		else {
 			continue;
 		};
+		if list.kind == TrackType::Subtitle && !list.tracks.is_empty() {
+			return true;
+		}
 		if list.kind != TrackType::Video {
 			continue;
 		}

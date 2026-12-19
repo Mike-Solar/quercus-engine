@@ -2918,6 +2918,11 @@ fn render_graph_stack(
 		}
 	}
 
+	if stack.only_track.is_none() && stack.stop_before.is_none() {
+		if let Some(layer) = captions::overlay(graph, viewer, time, size, project_metadata)? {
+			frames.insert(0, layer);
+		}
+	}
 	let composite_started = perf.then(std::time::Instant::now);
 	let frame = composite_tracks(frames, size).with_timestamp(time);
 	if perf {
@@ -4163,3 +4168,5 @@ pub(crate) fn working_space_test_lock() -> &'static Mutex<()> {
 
 #[cfg(test)]
 mod tests;
+
+mod captions;
