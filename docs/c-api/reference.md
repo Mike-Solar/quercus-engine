@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `f67027c6d675005fa606d57f86365870e90b2447a7aeaef80ad7269cf5d97ba4` |
-| Header lines | 1654 |
-| Functions | 778 |
+| Header SHA-256 | `6330e3201e7197102d0b7b44f66b24fdbc0b5e357fc6d0f0b824dfdf2ad6e333` |
+| Header lines | 1656 |
+| Functions | 780 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 111 |
+| [`editor`](#module-editor) | 113 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **778** |
+| **Total** | **780** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (111 functions)
+## Module: `editor` (113 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2095,6 +2095,10 @@ int32_t quercus_editor_clip_media_filename(const void* session, uint64_t clip, u
 ### `quercus_editor_clip_sync_info` — Resolves a block and its upstream footage into an owned sync DTO.
 ```c
 bool quercus_editor_clip_sync_info(const void* session, uint64_t clip, ClipSyncInfo* out);
+```
+### `quercus_editor_convert_text_v1` — Commit the preview and disable originals in a single undo row.
+```c
+bool quercus_editor_convert_text_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len, const uint8_t* selection, size_t selection_len);
 ```
 ### `quercus_editor_create_library` — Creates a blank row in the default library without reloading it.
 ```c
@@ -2191,6 +2195,10 @@ int32_t quercus_editor_import_subtitles(const void* session, const uint8_t* path
 ### `quercus_editor_import_subtitles_styled` — Imports an SRT file as styled Text clips on the current sequence and `track_index`. Returns the cue count.
 ```c
 int32_t quercus_editor_import_subtitles_styled(const void* session, const uint8_t* path, size_t path_len, int32_t track_index, const QuercusSubtitleStyle* style);
+```
+### `quercus_editor_legacy_text_v1` — Snapshot direct plain text generators only. No automatic project-wide classification.
+```c
+int32_t quercus_editor_legacy_text_v1(const void* session, uint64_t sequence, uint64_t clip, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_editor_marker_at` — The session's markers (owned DTOs).
 ```c
@@ -4750,6 +4758,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 710 | 778 |
-| Functions (neutral fallback) | 68 | 778 |
+| Functions (Rust SDK summary) | 712 | 780 |
+| Functions (neutral fallback) | 68 | 780 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

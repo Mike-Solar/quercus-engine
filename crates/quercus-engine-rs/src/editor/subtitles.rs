@@ -403,3 +403,106 @@ impl EditorSession {
 		.then_some(rect)
 	}
 }
+
+use quercus_captions::LegacyText;
+unsafe extern "C" {
+	fn quercus_editor_legacy_text_v1(
+		session: *const c_void,
+		sequence: u64,
+		clip: u64,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_editor_convert_text_v1(
+		session: *const c_void,
+		sequence: u64,
+		old: *const u8,
+		old_len: usize,
+		new_doc: *const u8,
+		new_len: usize,
+		selection: *const u8,
+		selection_len: usize,
+	) -> bool;
+}
+impl EditorSession {
+	/// Snapshot direct plain text generators only. No automatic project-wide classification.
+	pub fn legacy_text(&self, seq: NodeId, clip: u64) -> Option<LegacyText> {
+		let mut buf = Vec::new();
+		loop {
+			let len = usize::try_from(unsafe {
+				quercus_editor_legacy_text_v1(
+					self.ptr,
+					seq.raw(),
+					clip,
+					buf.as_mut_ptr(),
+					buf.len(),
+				)
+			})
+			.ok()?;
+			if len < buf.len() {
+				return LegacyText::decode(std::str::from_utf8(&buf[..len]).ok()?)?.pop();
+			}
+			buf.resize(len + 1, 0);
+		}
+	}
+	/// Commit the preview and disable originals in a single undo row.
+	pub fn convert_text(
+		&self,
+		seq: NodeId,
+		old: &Captions,
+		new: &Captions,
+		items: &[LegacyText],
+	) -> Result<(), String> {
+		old.check_edit(new)?;
+		let a = old.encode();
+		let b = new.encode();
+		let c = LegacyText::encode(items);
+		unsafe {
+			quercus_editor_convert_text_v1(
+				self.ptr,
+				seq.raw(),
+				a.as_ptr(),
+				a.len(),
+				b.as_ptr(),
+				b.len(),
+				c.as_ptr(),
+				c.len(),
+			)
+		}
+		.then_some(())
+		.ok_or_else(|| "Caption or source selection changed".into())
+	}
+}
+
+#[test]
+fn bilingual_srt_project() {
+	let _guard = crate::node::UNDO_SERIAL
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let s = EditorSession::new().unwrap();
+	let seq = s.create_sequence("Bilingual").unwrap();
+	assert!(
+		s.project()
+			.sequence_set_video_params(seq, 640, 360, 24000, 1001)
+	);
+	let old = s.captions(seq).unwrap();
+	let mut d = old.clone();
+	for (lang, text) in [("zh", "你好"), ("en", "Hello")] {
+		let src = format!("1\n01:00:00,000 --> 01:00:01,500\n{text}\n");
+		let a = quercus_captions::parse_srt(src.as_bytes(), (1001, 24000), 0).unwrap();
+		d = d.imported(a, None, lang).unwrap();
+	}
+	d.tracks[1].layout.anchor = 1;
+	s.replace_captions(seq, &old, &d).unwrap();
+	let path = std::env::temp_dir()
+		.join(format!("q-bilingual-{}.ove", std::process::id()))
+		.to_string_lossy()
+		.into_owned();
+	s.save(&path).unwrap();
+	let opened = EditorSession::open(&path).unwrap();
+	let doc = opened.captions(opened.snapshot().sequences[0].id).unwrap();
+	assert_eq!(doc, d);
+	assert_eq!(doc.tracks[1].cues[0].start, 86314);
+	assert_eq!(doc.end(), 86350);
+	std::fs::remove_file(path).unwrap();
+}

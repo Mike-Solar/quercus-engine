@@ -63,6 +63,17 @@ pub unsafe extern "C" fn quercus_editor_replace_captions_v1(
 	new_doc: *const u8,
 	new_len: usize,
 ) -> bool {
+	unsafe { replace(session, sequence, old, old_len, new_doc, new_len, vec![]) }
+}
+unsafe fn replace(
+	session: *const EditorSessionHandle,
+	sequence: u64,
+	old: *const u8,
+	old_len: usize,
+	new_doc: *const u8,
+	new_len: usize,
+	items: Vec<LegacyText>,
+) -> bool {
 	let (Some(s), Some(seq), Some(before), Some(after)) = (
 		unsafe { session.as_ref() },
 		NodeId::from_identity(sequence),
@@ -78,6 +89,49 @@ pub unsafe extern "C" fn quercus_editor_replace_captions_v1(
 		return false;
 	};
 	let p = s.project();
+	if !items.is_empty() {
+		let mut originals = std::collections::HashSet::new();
+		if !items.iter().all(|item| originals.insert(item.clip)) {
+			return false;
+		}
+		let mut expected = items
+			.iter()
+			.map(|item| (item.start, item.end, item.text.as_str()))
+			.collect::<Vec<_>>();
+		let mut added = vec![];
+		if after.tracks.len() < before.tracks.len() {
+			return false;
+		}
+		for (i, t) in after.tracks.iter().enumerate() {
+			let mut preserved = t.clone();
+			let mut old = before
+				.tracks
+				.get(i)
+				.into_iter()
+				.flat_map(|t| &t.cues)
+				.peekable();
+			preserved.cues.retain(|c| {
+				if old.peek() == Some(&c) {
+					old.next();
+					true
+				} else {
+					added.push((c.start, c.end, c.text.clone()));
+					false
+				}
+			});
+			if before.tracks.get(i).is_some_and(|t| t != &preserved) {
+				return false;
+			}
+		}
+		expected.sort_unstable();
+		added.sort_unstable();
+		if !expected
+			.into_iter()
+			.eq(added.iter().map(|(a, b, t)| (*a, *b, t.as_str())))
+		{
+			return false;
+		}
+	}
 	if before.check_edit(&after).is_err() {
 		return false;
 	}
@@ -86,6 +140,14 @@ pub unsafe extern "C" fn quercus_editor_replace_captions_v1(
 		if read(&ops::lock(&p).graph, seq).as_ref() != Some(&before) {
 			return Err(Error::State);
 		}
+		{
+			let guard = ops::lock(&p);
+			for item in &items {
+				if legacy(&guard.graph, seq, item.clip).as_ref() != Some(item) {
+					return Err(Error::State);
+				}
+			}
+		}
 		if before == after {
 			return Ok(None);
 		}
@@ -93,13 +155,19 @@ pub unsafe extern "C" fn quercus_editor_replace_captions_v1(
 			ops::find_or_create_track_list(&p, seq, TrackType::Subtitle).ok_or(Error::Invalid)?;
 		// Keep detached nodes for redo, retaining graph identities and heights.
 		let detached = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-		let write = |doc: Captions| {
+		let write = |doc: Captions, enabled: bool| {
+			let items = items.clone();
 			let project = p.clone();
 			let detached = detached.clone();
 			move || {
 				let mut saved = detached.lock().unwrap_or_else(|e| e.into_inner());
 				let mut guard = ops::lock(&project);
 				let g = &mut guard.graph;
+				for item in &items {
+					ops::with_block_core_mut(g, NodeId::from_identity(item.clip).unwrap(), |c| {
+						c.enabled = enabled
+					});
+				}
 				let mut existing = HashMap::new();
 				for id in ops::track_ids(g, seq, TrackType::Subtitle) {
 					if let Some(t) = ops::track_behavior(g, id).and_then(|n| n.captions.as_ref()) {
@@ -149,8 +217,8 @@ pub unsafe extern "C" fn quercus_editor_replace_captions_v1(
 			}
 		};
 		Ok(Some(quercus_undo::undocommand::UndoCommand::from_closures(
-			write(after),
-			write(before),
+			write(after, false),
+			write(before, true),
 		)))
 	})
 	.is_ok()
@@ -230,4 +298,101 @@ pub unsafe extern "C" fn quercus_editor_caption_bounds(
 	};
 	unsafe { std::ptr::copy_nonoverlapping(bounds.as_ptr(), rect, 4) };
 	true
+}
+
+use quercus_captions::LegacyText;
+fn legacy(g: &Graph, seq: NodeId, clip: u64) -> Option<LegacyText> {
+	let id = NodeId::from_identity(clip)?;
+	let tb = ops::sequence_time_base(g, seq)?;
+	let track = ops::track_ids(g, seq, TrackType::Video)
+		.into_iter()
+		.filter_map(|t| ops::track_behavior(g, t))
+		.find(|t| t.blocks.contains(&id))?;
+	if track.locked || track.muted || !ops::block_core_of(g, id)?.enabled {
+		return None;
+	}
+	let (a, b, _) = ops::clip_range(g, id)?;
+	let source = g.connected_output(id, quercus_node::block::clip_input::TEXTURE_INPUT, -1)?;
+	if ops::node_type_id(g, source) != ops::TEXT_FOOTAGE_TYPE_ID {
+		return None;
+	}
+	let core = &g.get(source)?.core;
+	let quercus_node::value::NodeValue::Text(ref text) = core.standard_value("plain_text_in", -1)
+	else {
+		return None;
+	};
+	if text.trim().is_empty()
+		|| [core, &g.get(id)?.core]
+			.iter()
+			.any(|n| n.keyframes.iter().any(|(_, _, t)| !t.keys().is_empty()))
+		|| core
+			.inputs
+			.iter()
+			.any(|i| g.connected_output(source, &i.id, -1).is_some())
+	{
+		return None;
+	}
+	let mut discarded_inputs = core
+		.inputs
+		.iter()
+		.filter(|i| i.id != "plain_text_in" && core.standard_value(&i.id, -1) != i.default)
+		.map(|i| i.id.clone())
+		.collect::<Vec<_>>();
+	if text.contains('<') && text.contains('>') {
+		discarded_inputs.push("HTML".into());
+	}
+	Some(LegacyText {
+		discarded_inputs,
+		clip,
+		start: ops::rational_to_ts(a, tb),
+		end: ops::rational_to_ts(b, tb),
+		text: text.clone(),
+	})
+}
+
+/// Snapshot one selected, enabled video Text clip on an unlocked visible track.
+/// # Safety
+/// Supply a live session and a writable buffer of buf_len bytes or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_legacy_text_v1(
+	session: *const EditorSessionHandle,
+	sequence: u64,
+	clip: u64,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let (Some(s), Some(seq)) = (unsafe { session.as_ref() }, NodeId::from_identity(sequence))
+	else {
+		return -1;
+	};
+	let p = s.project();
+	let guard = ops::lock(&p);
+	let Some(item) = legacy(&guard.graph, seq, clip) else {
+		return -1;
+	};
+	crate::codec::copy_str_out(&LegacyText::encode(&[item]), buf, buf_len)
+}
+
+/// Replace native captions and disable explicitly selected legacy Text clips together.
+/// # Safety
+/// Serialize edits and supply a live session and readable JSON buffers of the given lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_convert_text_v1(
+	session: *const EditorSessionHandle,
+	sequence: u64,
+	old: *const u8,
+	old_len: usize,
+	new_doc: *const u8,
+	new_len: usize,
+	selection: *const u8,
+	selection_len: usize,
+) -> bool {
+	let Some(items) = unsafe { str_arg(selection, selection_len) }.and_then(LegacyText::decode)
+	else {
+		return false;
+	};
+	if items.is_empty() {
+		return false;
+	}
+	unsafe { replace(session, sequence, old, old_len, new_doc, new_len, items) }
 }

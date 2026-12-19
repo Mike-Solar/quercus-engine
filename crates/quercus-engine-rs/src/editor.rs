@@ -784,6 +784,73 @@ mod subtitle_roundtrip_tests {
 	}
 
 	#[test]
+	fn selected_legacy_conversion() {
+		let _guard = crate::node::UNDO_SERIAL
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let session = EditorSession::new().unwrap();
+		let seq = session.create_sequence("Legacy").unwrap();
+		let input = temp_srt(
+			"convert",
+			"1\n00:00:00,500 --> 00:00:01,500\nFirst\n\n2\n00:00:02,000 --> 00:00:03,000\nTitle\n",
+		);
+		session.import_subtitles(&input, 0).unwrap();
+		std::fs::remove_file(input).unwrap();
+		let snapshot = session.snapshot();
+		let clips = snapshot
+			.sequences
+			.iter()
+			.find(|s| s.id == seq)
+			.unwrap()
+			.tracks
+			.iter()
+			.flat_map(|t| &t.clips)
+			.filter_map(|c| session.legacy_text(seq, c.id.raw()))
+			.collect::<Vec<_>>();
+		assert_eq!(clips.len(), 2);
+		let before = session.captions(seq).unwrap();
+		let after = before.imported(vec![clips[0].cue()], None, "en").unwrap();
+		assert!(
+			session
+				.convert_text(seq, &before, &before, &clips[..1])
+				.is_err()
+		);
+		let mut stale = clips[0].clone();
+		stale.text.clear();
+		assert!(
+			session
+				.convert_text(seq, &before, &after, &[stale])
+				.is_err()
+		);
+		session
+			.convert_text(seq, &before, &after, &clips[..1])
+			.unwrap();
+		assert!(session.legacy_text(seq, clips[0].clip).is_none());
+		assert_eq!(
+			session.legacy_text(seq, clips[1].clip).unwrap().text,
+			"Title"
+		);
+		assert!(crate::node::undo());
+		assert_eq!(session.captions(seq).unwrap(), before);
+		assert_eq!(
+			session.legacy_text(seq, clips[0].clip),
+			Some(clips[0].clone())
+		);
+		assert!(crate::node::redo());
+		assert_eq!(session.captions(seq).unwrap(), after);
+		assert!(session.legacy_text(seq, clips[0].clip).is_none());
+		let title = crate::node::NodeId::from_raw(clips[1].clip);
+		session
+			.execute(crate::edit::EditCommand::SetNodeTextValue {
+				node: text_source(&session, seq, title),
+				input_id: "plain_text_in".into(),
+				element: -1,
+				value: String::new(),
+			})
+			.unwrap();
+		assert!(session.legacy_text(seq, title.raw()).is_none());
+	}
+	#[test]
 	fn srt_import_export_through_sdk() {
 		let _guard = crate::node::UNDO_SERIAL
 			.lock()

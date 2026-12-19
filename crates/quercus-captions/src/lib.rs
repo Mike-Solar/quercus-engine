@@ -249,3 +249,26 @@ impl Captions {
 		Ok(next)
 	}
 }
+mod srt;
+pub use srt::parse_srt;
+
+/// Snapshot of an enabled Text clip. Conversion copies plain text and timing only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LegacyText {
+	pub discarded_inputs: Vec<String>,
+	pub clip: u64,
+	pub start: i64,
+	pub end: i64,
+	pub text: String,
+}
+impl LegacyText {
+	pub fn cue(&self) -> Cue {
+		Cue::new(self.start, self.end, &self.text)
+	}
+	pub fn encode(list: &[Self]) -> String {
+		serde_json::to_string(list).unwrap()
+	}
+	pub fn decode(s: &str) -> Option<Vec<Self>> {
+		serde_json::from_str(s).ok()
+	}
+}

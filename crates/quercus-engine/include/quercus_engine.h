@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 778 functions. */
+/* 63 POD structs, 16 enums, 780 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1145,6 +1145,7 @@ bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, 
 bool quercus_editor_clip_audio_state(const void* session, uint64_t clip, QuercusClipAudioState* out);
 int32_t quercus_editor_clip_media_filename(const void* session, uint64_t clip, uint8_t* buf, size_t buf_len);
 bool quercus_editor_clip_sync_info(const void* session, uint64_t clip, ClipSyncInfo* out);
+bool quercus_editor_convert_text_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len, const uint8_t* selection, size_t selection_len);
 void* quercus_editor_create_library(const uint8_t* name, size_t name_len, int32_t* error);
 uint64_t quercus_editor_create_sequence(void* session, const uint8_t* name, size_t name_len);
 uint64_t quercus_editor_current_sequence(const void* session);
@@ -1169,6 +1170,7 @@ int64_t quercus_editor_graph_revision(const void* graph);
 void* quercus_editor_graph_snapshot(void* session, uint64_t sequence, uint64_t clip);
 int32_t quercus_editor_import_subtitles(const void* session, const uint8_t* path, size_t path_len, int32_t track_index);
 int32_t quercus_editor_import_subtitles_styled(const void* session, const uint8_t* path, size_t path_len, int32_t track_index, const QuercusSubtitleStyle* style);
+int32_t quercus_editor_legacy_text_v1(const void* session, uint64_t sequence, uint64_t clip, uint8_t* buf, size_t buf_len);
 bool quercus_editor_marker_at(const void* session, int32_t index, EditorMarkerRaw* out);
 int32_t quercus_editor_marker_count(const void* session);
 int32_t quercus_editor_marker_name_at(const void* session, int32_t index, uint8_t* buf, size_t buf_len);
