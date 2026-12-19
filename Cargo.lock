@@ -2979,6 +2979,7 @@ version = "0.8.0-beta-rc1"
 dependencies = [
  "quercus-captions",
  "quercus-engine",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

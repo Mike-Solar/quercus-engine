@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 794 functions. */
+/* 63 POD structs, 16 enums, 796 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1213,6 +1213,7 @@ int32_t quercus_editor_params_track_element_at(const void* params, int32_t param
 bool quercus_editor_params_value_at(const void* params, int32_t param, int32_t element, ValueRaw* out);
 int32_t quercus_editor_params_value_element_at(const void* params, int32_t param, int32_t index);
 int32_t quercus_editor_params_value_text_at(const void* params, int32_t param, int32_t element, uint8_t* buf, size_t len);
+int32_t quercus_editor_preview_subtitles_v1(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint8_t* buf, size_t buf_len);
 void* quercus_editor_project(const void* session);
 bool quercus_editor_proxy_complete(const void* session, uint64_t footage, uint64_t task_id, bool succeeded);
 uint64_t quercus_editor_proxy_generate(const void* session, uint64_t footage, const uint8_t* cache_path, size_t cache_path_len, uint8_t* error, size_t error_len);
@@ -1226,6 +1227,7 @@ bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t trac
 bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len);
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
 int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
+int32_t quercus_editor_serialize_subtitles_v1(const uint8_t* doc, size_t doc_len, size_t track_index, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint32_t width, uint32_t height, uint8_t* buf, size_t buf_len);
 bool quercus_editor_set_audio_bus_effect_enabled(const void* session, int32_t index, bool enabled);
 bool quercus_editor_set_audio_bus_effect_param(const void* session, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
 bool quercus_editor_set_clip_audio_effect_enabled(const void* session, uint64_t clip, int32_t index, bool enabled);

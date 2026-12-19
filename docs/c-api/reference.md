@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `0bae7c3e9c4271a5fa903095f78dd054dd5316aba9d29aec1af3541abe0b437e` |
-| Header lines | 1670 |
-| Functions | 794 |
+| Header SHA-256 | `763c5b862345fc525d9a161ae335b28554d52a30b811301766d7da19e287843f` |
+| Header lines | 1672 |
+| Functions | 796 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 121 |
+| [`editor`](#module-editor) | 123 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 14 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **794** |
+| **Total** | **796** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (121 functions)
+## Module: `editor` (123 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2368,6 +2368,10 @@ int32_t quercus_editor_params_value_element_at(const void* params, int32_t param
 ```c
 int32_t quercus_editor_params_value_text_at(const void* params, int32_t param, int32_t element, uint8_t* buf, size_t len);
 ```
+### `quercus_editor_preview_subtitles_v1` — Preview UTF-8 srt, vtt or ass (no dot, seconds per frame) on new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_preview_subtitles_v1(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_editor_project` — A new safe handle to the same live project used by storage binding.
 ```c
 void* quercus_editor_project(const void* session);
@@ -2419,6 +2423,10 @@ int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t pat
 ### `quercus_editor_save_to_bytes` — Captures OVE bytes for a recovery file or a copy, including editor markers and work area. Leaves the save target and dirty flag intact.
 ```c
 int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
+```
+### `quercus_editor_serialize_subtitles_v1` — Format one zero-based track as srt, vtt or ass (no dot, seconds per frame). C output is UTF-8 JSON {text} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_serialize_subtitles_v1(const uint8_t* doc, size_t doc_len, size_t track_index, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint32_t width, uint32_t height, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_editor_set_audio_bus_effect_enabled` — Enable or disable one entry of the current sequence's master-bus effect chain, as one undo row.
 ```c
@@ -4814,6 +4822,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 725 | 794 |
-| Functions (neutral fallback) | 69 | 794 |
+| Functions (Rust SDK summary) | 727 | 796 |
+| Functions (neutral fallback) | 69 | 796 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

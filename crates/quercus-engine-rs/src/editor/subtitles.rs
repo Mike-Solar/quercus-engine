@@ -861,3 +861,135 @@ fn project_style_across_sequences() {
 		assert_eq!(s.captions(seq).unwrap().tracks[0].style, Style::default())
 	}
 }
+
+unsafe extern "C" {
+	fn quercus_editor_preview_subtitles_v1(
+		doc: *const u8,
+		doc_len: usize,
+		data: *const u8,
+		data_len: usize,
+		ext: *const u8,
+		ext_len: usize,
+		tb_num: i32,
+		tb_den: i32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_editor_serialize_subtitles_v1(
+		doc: *const u8,
+		doc_len: usize,
+		track_index: usize,
+		ext: *const u8,
+		ext_len: usize,
+		tb_num: i32,
+		tb_den: i32,
+		width: u32,
+		height: u32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+}
+
+fn subtitle_result(call: impl Fn(*mut u8, usize) -> i32) -> Result<serde_json::Value, String> {
+	let mut bytes = vec![];
+	loop {
+		let count = usize::try_from(call(bytes.as_mut_ptr(), bytes.len()))
+			.map_err(|_| "Subtitle conversion failed")?;
+		if count >= bytes.len() {
+			bytes.resize(count + 1, 0);
+			continue;
+		}
+		let result: serde_json::Value =
+			serde_json::from_slice(&bytes[..count]).map_err(|e| e.to_string())?;
+		if let Some(error) = result["error"].as_str() {
+			return Err(error.to_owned());
+		}
+		return Ok(result);
+	}
+}
+
+impl EditorSession {
+	/// Preview UTF-8 srt, vtt or ass (no dot, seconds per frame) on new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+	pub fn preview_subtitles(
+		doc: &Captions,
+		bytes: &[u8],
+		ext: &str,
+		tb: (i32, i32),
+	) -> Result<(Captions, Vec<String>), String> {
+		let doc = doc.encode();
+		let mut out = subtitle_result(|buf, n| unsafe {
+			quercus_editor_preview_subtitles_v1(
+				doc.as_ptr(),
+				doc.len(),
+				bytes.as_ptr(),
+				bytes.len(),
+				ext.as_ptr(),
+				ext.len(),
+				tb.0,
+				tb.1,
+				buf,
+				n,
+			)
+		})?;
+		let doc = serde_json::from_value(out["document"].take()).map_err(|e| e.to_string())?;
+		let warnings = serde_json::from_value(out["warnings"].take()).map_err(|e| e.to_string())?;
+		Ok((doc, warnings))
+	}
+
+	/// Format one zero-based track as srt, vtt or ass (no dot, seconds per frame). C output is UTF-8 JSON {text} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+	pub fn serialize_subtitles(
+		doc: &Captions,
+		track: usize,
+		ext: &str,
+		tb: (i32, i32),
+		size: (u32, u32),
+	) -> Result<String, String> {
+		let doc = doc.encode();
+		let out = subtitle_result(|buf, n| unsafe {
+			quercus_editor_serialize_subtitles_v1(
+				doc.as_ptr(),
+				doc.len(),
+				track,
+				ext.as_ptr(),
+				ext.len(),
+				tb.0,
+				tb.1,
+				size.0,
+				size.1,
+				buf,
+				n,
+			)
+		})?;
+		out["text"]
+			.as_str()
+			.map(str::to_owned)
+			.ok_or_else(|| "Missing subtitle data".into())
+	}
+}
+
+#[test]
+fn subtitle_interchange_abi() {
+	let empty = Captions::default();
+	let src =
+		"1\n00:00:01,001 --> 00:00:02,002\n你好\n\n2\n00:00:01,001 --> 00:00:03,003\nsecond\n";
+	let tb = (1001, 30000);
+	let size = (1920, 1080);
+	let (doc, warnings) =
+		EditorSession::preview_subtitles(&empty, src.as_bytes(), "SRT", tb).unwrap();
+	assert!(warnings.is_empty());
+	assert_eq!(doc.tracks.len(), 2);
+	for ext in ["srt", "vtt", "ass"] {
+		let text = EditorSession::serialize_subtitles(&doc, 0, ext, tb, size).unwrap();
+		assert!(!text.contains("second"));
+		let (next, warnings) =
+			EditorSession::preview_subtitles(&doc, text.as_bytes(), ext, tb).unwrap();
+		assert_eq!(warnings.is_empty(), ext == "srt");
+		let cue = &next.tracks[2].cues[0];
+		assert_eq!((cue.start, cue.end, cue.text.as_str()), (30, 60, "你好"));
+		assert_eq!(next.tracks[..2], doc.tracks);
+	}
+	assert!(EditorSession::preview_subtitles(&empty, &[255], "vtt", tb).is_err());
+	assert!(EditorSession::preview_subtitles(&empty, src.as_bytes(), "srt", (0, 30)).is_err());
+	assert!(EditorSession::serialize_subtitles(&doc, 2, "srt", tb, size).is_err());
+	assert!(EditorSession::serialize_subtitles(&doc, 0, "x.srt", tb, size).is_err());
+}

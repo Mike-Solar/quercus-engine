@@ -437,3 +437,135 @@ pub unsafe extern "C" fn quercus_editor_convert_text_v1(
 	}
 	unsafe { replace(session, sequence, old, old_len, new_doc, new_len, items) }
 }
+
+fn interchange_result(
+	output: Result<serde_json::Value, String>,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let value = output.unwrap_or_else(|error| serde_json::json!({"error":error}));
+	let json = value.to_string();
+	if i32::try_from(json.len()).is_err() {
+		return -1;
+	}
+	crate::codec::copy_str_out(&json, buf, buf_len)
+}
+
+/// Preview UTF-8 srt, vtt or ass (extension without dot) on new lanes.
+/// Timebase is seconds per frame. Returns UTF-8 JSON {document,warnings}
+/// or {error}. Only apply the filled result with editor_replace_captions_v1.
+/// Returns byte count excluding NUL. Pass null for sizing, then allocate count + 1.
+/// Returns -1 without writing if the output exceeds i32::MAX bytes.
+/// # Safety
+/// Supply readable input slices and a separate writable output buffer or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_preview_subtitles_v1(
+	doc: *const u8,
+	doc_len: usize,
+	data: *const u8,
+	data_len: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let result = (|| -> Result<_, String> {
+		if data_len > 16 * 1024 * 1024 {
+			return Err("16 MiB maximum".into());
+		}
+		let ext = unsafe { str_arg(ext, ext_len) }.ok_or("Invalid extension")?;
+		let data = unsafe { str_arg(data, data_len) }.ok_or("Expected UTF-8 subtitles")?;
+		let before = Captions::decode(
+			unsafe { str_arg(doc, doc_len) }
+				.ok_or("Invalid document")?
+				.as_bytes(),
+		)?;
+		let import = quercus_captions::parse_subtitles(
+			data.as_bytes(),
+			ext,
+			(tb_num.into(), tb_den.into()),
+		)?;
+		let after = before.imported(import.cues, None, "und")?;
+		Ok(serde_json::json!({"document":after,"warnings":import.warnings}))
+	})();
+	interchange_result(result, buf, buf_len)
+}
+
+/// Serialize one zero-based track to srt, vtt or ass (extension without dot).
+/// Timebase is seconds per frame. No file I/O. Returns UTF-8 JSON {text}
+/// or {error}. Returns byte count excluding NUL. Reserve count + 1 bytes.
+/// Returns -1 without writing if the output exceeds i32::MAX bytes.
+/// # Safety
+/// Supply readable input slices and a separate writable output buffer or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_serialize_subtitles_v1(
+	doc: *const u8,
+	doc_len: usize,
+	track_index: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	width: u32,
+	height: u32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let result = (|| -> Result<_, String> {
+		let ext = unsafe { str_arg(ext, ext_len) }
+			.ok_or("Invalid extension")?
+			.to_ascii_lowercase();
+		if !matches!(ext.as_str(), "srt" | "vtt" | "ass") {
+			return Err("Choose SRT, WebVTT or ASS".into());
+		}
+		let doc = Captions::decode(
+			unsafe { str_arg(doc, doc_len) }
+				.ok_or("Invalid document")?
+				.as_bytes(),
+		)?;
+		let track = doc.tracks.get(track_index).ok_or("Missing track")?;
+		let delivery = quercus_captions::Delivery {
+			sidecars: vec![track.id],
+			..Default::default()
+		};
+		let path = format!("track.{ext}");
+		let mut files = doc.subtitle_files(
+			&delivery,
+			std::path::Path::new(&path),
+			(tb_num.into(), tb_den.into()),
+			(width, height),
+		)?;
+		let (_, text) = files.pop().ok_or("Missing subtitle data")?;
+		Ok(serde_json::json!({"text":text}))
+	})();
+	interchange_result(result, buf, buf_len)
+}
+
+#[test]
+fn subtitle_buffer_contract() {
+	let run = |buf, n| unsafe {
+		quercus_editor_preview_subtitles_v1(
+			std::ptr::null(),
+			0,
+			std::ptr::null(),
+			0,
+			std::ptr::null(),
+			0,
+			1,
+			25,
+			buf,
+			n,
+		)
+	};
+	let count = run(std::ptr::null_mut(), 0);
+	assert!(count > 2);
+	let mut short = [255; 3];
+	assert_eq!(run(short.as_mut_ptr(), 2), count);
+	assert_eq!(short, [b'{', 0, 255]);
+	let mut result = vec![255; count as usize + 1];
+	assert_eq!(run(result.as_mut_ptr(), result.len()), count);
+	assert_eq!(result.pop(), Some(0));
+	assert!(serde_json::from_slice::<serde_json::Value>(&result).unwrap()["error"].is_string());
+}
