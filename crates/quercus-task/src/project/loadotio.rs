@@ -85,6 +85,49 @@ impl LoadOTIOTask {
 	}
 }
 
+/// Automatic discovery must not open a network share from imported metadata.
+pub fn is_local(path: &Path) -> bool {
+	use std::path::{Component, Prefix};
+	match path.components().next() {
+		Some(Component::Prefix(p)) => matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+		_ => true,
+	}
+}
+
+// Keep network and unknown references offline. Only resolve local file
+// URLs and paths relative to the interchange file, never the process cwd.
+fn media_path(document: &str, reference: &str) -> String {
+	let path = Path::new(reference);
+	if reference.is_empty() || path.is_absolute() {
+		return reference.to_owned();
+	}
+	let local = if let Ok(url) = url::Url::parse(reference) {
+		if url.scheme() != "file" || url.host_str().is_some() {
+			return reference.to_owned();
+		}
+		url.to_file_path().ok()
+	} else {
+		let document = std::path::absolute(document).ok();
+		document.as_deref().and_then(Path::parent).map(|dir| {
+			let literal = dir.join(path);
+			if !reference.contains('%') || !is_local(&literal) || literal.is_file() {
+				return literal;
+			}
+			url::Url::from_directory_path(dir)
+				.ok()
+				.and_then(|base| base.join(reference).ok())
+				.filter(|url| url.host_str().is_none())
+				.and_then(|url| url.to_file_path().ok())
+				.filter(|path| is_local(path) && path.is_file())
+				.unwrap_or(literal)
+		})
+	};
+	local
+		.and_then(|p| p.into_os_string().into_string().ok())
+		.filter(|s| !s.contains('\0'))
+		.unwrap_or_else(|| reference.to_owned())
+}
+
 fn effective_range(block: &quercus_otio::Composable) -> Option<quercus_otio::TimeRange> {
 	block.source_range().or_else(|| {
 		block
@@ -427,7 +470,8 @@ impl TaskBehavior for LoadOTIOTask {
 						};
 						if let Some(external) = media_reference.as_external_reference() {
 							// Link footage
-							let footage_url = external.target_url().to_string();
+							let footage_url =
+								media_path(&self.base.filename, external.target_url());
 
 							let probed_item: Option<NodeRef> = if let Some(existing) =
 								imported_footage.get(&footage_url)
@@ -599,4 +643,54 @@ fn parse_timelines(
 			Error::Failed("Failed to load FCPXML".to_string())
 		}),
 	}
+}
+
+#[cfg(test)]
+mod media_path_tests {
+	use super::*;
+
+	#[test]
+	fn resolves_local_files_without_rewriting_remote_references() {
+		let dir = std::env::temp_dir();
+		let file = dir.join("剪 辑.mov");
+		let document = dir.join("cuts.otio");
+		let doc = document.to_str().unwrap();
+		let uri = url::Url::from_file_path(&file).unwrap();
+		assert_eq!(media_path(doc, uri.as_str()), file.to_str().unwrap());
+		assert_eq!(media_path(doc, "剪 辑.mov"), file.to_str().unwrap());
+		for value in [
+			"",
+			"file://server/share/clip.mov",
+			"https://example.org/c.mov",
+			"file:///bad%00.mov",
+		] {
+			assert_eq!(media_path(doc, value), value);
+		}
+	}
+}
+
+#[test]
+fn encoded_relative_paths_prefer_literal_files() {
+	use std::fs;
+	let dir = std::env::temp_dir().join(format!("quercus-local-{}", std::process::id()));
+	fs::create_dir(&dir).unwrap();
+	let doc = dir.join("cuts.otio");
+	let doc = doc.to_str().unwrap();
+	let plain = dir.join("clip a.mov");
+	let literal = dir.join("clip%20a.mov");
+	fs::write(&plain, []).unwrap();
+	assert_eq!(media_path(doc, "clip%20a.mov"), plain.to_str().unwrap());
+	fs::write(&literal, []).unwrap();
+	assert_eq!(media_path(doc, "clip%20a.mov"), literal.to_str().unwrap());
+	fs::remove_file(plain).unwrap();
+	fs::remove_file(literal).unwrap();
+	fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn skip_network_shares_on_automatic_probe() {
+	assert!(!is_local(Path::new(r"\\server\share\clip.mov")));
+	assert!(!is_local(Path::new(r"\\?\UNC\server\share\clip.mov")));
+	assert!(is_local(Path::new(r"C:\media\clip.mov")));
 }
