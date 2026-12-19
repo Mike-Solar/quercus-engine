@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `d19fdb3358c1dc99339a986929a08ebce2b9c9ed33ba1059eabfd1397448891c` |
-| Header lines | 1664 |
-| Functions | 788 |
+| Header SHA-256 | `939688b8f0df8bd990cc5f75d8ed1b29d3d8ddae42f2384865e5b47894884c87` |
+| Header lines | 1666 |
+| Functions | 790 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
-| [`storage`](#module-storage) | 28 |
+| [`storage`](#module-storage) | 30 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **788** |
+| **Total** | **790** |
 
 ## Enums (16)
 
@@ -4481,7 +4481,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (28 functions)
+## Module: `storage` (30 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4498,6 +4498,10 @@ int32_t quercus_storage_backend_name_at(int32_t index, uint8_t* buf, size_t buf_
 ### `quercus_storage_backend_scheme_at` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
 int32_t quercus_storage_backend_scheme_at(int32_t index, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_close_sqlite_copy` — Close the cached connection for an exclusively owned SQLite copy.
+```c
+int32_t quercus_storage_close_sqlite_copy(const uint8_t* uri, size_t uri_len);
 ```
 ### `quercus_storage_default_library_uri` — The configured default library URI (`None` when storage is disabled).
 ```c
@@ -4550,6 +4554,10 @@ int32_t quercus_storage_library_footage_count(const uint8_t* uri, size_t uri_len
 ### `quercus_storage_library_import` — Imports the project document at `file_uri` into this library as a new row.
 ```c
 int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const uint8_t* file_uri, size_t file_uri_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
+```
+### `quercus_storage_library_list_json` — List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
+```c
+int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_storage_library_modified_at` — Lists the project rows of the library at `uri`.
 ```c
@@ -4790,6 +4798,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 719 | 788 |
-| Functions (neutral fallback) | 69 | 788 |
+| Functions (Rust SDK summary) | 721 | 790 |
+| Functions (neutral fallback) | 69 | 790 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -51,6 +51,10 @@ fn library_on_empty_database() {
 	// the Windows form root-relative, failing is_absolute).
 	let uri = format!("quercusdb+sqlite://{path}");
 	assert_eq!(library_projects(&uri).expect("list"), vec![]);
+	assert_eq!(library_list_json(&uri).expect("batch list"), "[]");
+	close_sqlite_copy(&uri).unwrap();
+	close_sqlite_copy(&uri).unwrap();
+	assert!(close_sqlite_copy("file:///tmp/test").is_err());
 	assert!(library_delete(&uri, "no-such-uuid").is_err());
 	assert!(library_rename(&uri, "no-such-uuid", "x").is_err());
 	let _ = std::fs::remove_file(&path);

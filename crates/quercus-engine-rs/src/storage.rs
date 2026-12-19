@@ -47,6 +47,13 @@ unsafe extern "C" {
 		buf: *mut u8,
 		buf_len: usize,
 	) -> i32;
+	fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_len: usize) -> i32;
+	fn quercus_storage_library_list_json(
+		uri: *const u8,
+		uri_len: usize,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
 	fn quercus_storage_library_count(uri: *const u8, uri_len: usize) -> i32;
 	fn quercus_storage_library_uuid_at(
 		uri: *const u8,
@@ -1117,6 +1124,47 @@ pub struct LibraryProject {
 	pub clip_count: i32,
 	/// The `footage_count` field.
 	pub footage_count: i32,
+}
+
+/// Close the cached connection for an exclusively owned SQLite copy.
+/// Release all its projects first. Unopened copies are a no-op.
+///
+/// # Errors
+///
+/// Invalid library root or database close failure.
+pub fn close_sqlite_copy(uri: &str) -> Result<(), StorageError> {
+	let code = unsafe { quercus_storage_close_sqlite_copy(uri.as_ptr(), uri.len()) };
+	if code == 0 {
+		Ok(())
+	} else {
+		Err(StorageError(code))
+	}
+}
+
+/// List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
+/// First access can create or migrate a database and cache a connection.
+/// Use a private copy if the original must remain unchanged.
+///
+/// # Errors
+///
+/// Returns a storage error if listing fails or changes size repeatedly.
+pub fn library_list_json(uri: &str) -> Result<String, StorageError> {
+	let mut buf = vec![0; 65536];
+	for _ in 0..3 {
+		let len = unsafe {
+			quercus_storage_library_list_json(uri.as_ptr(), uri.len(), buf.as_mut_ptr(), buf.len())
+		};
+		if len < 0 {
+			return Err(StorageError(len));
+		}
+		let len = len as usize;
+		if len < buf.len() {
+			buf.truncate(len);
+			return String::from_utf8(buf).map_err(|_| StorageError(-1));
+		}
+		buf.resize(len + 1, 0);
+	}
+	Err(StorageError(-1))
 }
 
 /// Lists the project rows of the library at `uri`.

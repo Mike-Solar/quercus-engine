@@ -797,6 +797,90 @@ pub unsafe extern "C" fn quercus_storage_library_count(uri: *const u8, uri_len: 
 	}
 }
 
+/// Release a private SQLite copy from the built-in connection cache.
+/// The caller must own the copy exclusively and release its project handles
+/// first. No project is saved or file removed. Unopened copies are a no-op.
+///
+/// # Returns
+///
+/// Zero on success or a negative storage error.
+///
+/// # Safety
+///
+/// `uri` must reference `uri_len` readable bytes of a SQLite library root URI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_len: usize) -> i32 {
+	let Some(text) = (unsafe { str_arg(uri, uri_len) }) else {
+		return code(Error::Invalid);
+	};
+	let Ok(parsed) = StorageUri::parse(text) else {
+		return code(Error::Invalid);
+	};
+	std::thread::scope(|scope| {
+		std::thread::Builder::new()
+			.spawn_scoped(scope, || {
+				quercus_storage::backends::database::DatabaseBackend::shared()
+					.close_sqlite_copy(&parsed)
+					.map_or_else(code, |_| 0)
+			})
+			.ok()
+			.and_then(|t| t.join().ok())
+			.unwrap_or_else(|| code(Error::Invalid))
+	})
+}
+
+/// Returns one consistent project listing in backend order, as a UTF-8 JSON
+/// array of objects with string fields `uuid` and `name`. No project content
+/// is opened. Each call performs one listing, including size queries.
+/// A database backend can create, migrate and cache a connection on first
+/// use. Supply a working copy when the original must remain unchanged.
+///
+/// # Arguments
+///
+/// * `uri` - library root URI, encoded as UTF-8.
+/// * `uri_len` - URI size in bytes.
+/// * `buf` - optional destination. Pass null to query the size.
+/// * `buf_len` - destination capacity including the terminating NUL.
+///
+/// # Returns
+///
+/// Full byte count excluding NUL or a negative storage error. Only parse
+/// the result if the returned count is smaller than the capacity. A short
+/// buffer contains a truncated prefix. A retry may see a newer listing.
+///
+/// # Safety
+///
+/// `uri` must point to `uri_len` readable bytes. A non-null `buf` must
+/// have `buf_len` writable bytes, separate from the input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_list_json(
+	uri: *const u8,
+	uri_len: usize,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	#[derive(serde::Serialize)]
+	struct Entry {
+		uuid: String,
+		name: String,
+	}
+	let projects = match library_projects(uri, uri_len) {
+		Ok(rows) => rows,
+		Err(e) => return e,
+	};
+	let entries: Vec<_> = projects
+		.into_iter()
+		.map(|row| Entry {
+			uuid: row.uuid,
+			name: row.name,
+		})
+		.collect();
+	match serde_json::to_string(&entries) {
+		Ok(json) if json.len() < i32::MAX as usize => copy_str_out(&json, buf, buf_len),
+		_ => code(Error::Invalid),
+	}
+}
+
 /// Shared body of `..._library_name_at` and `..._library_uuid_at`: copies
 /// either the display name (`name == true`) or the uuid of the library row at
 /// `index` out through `copy_str_out`.

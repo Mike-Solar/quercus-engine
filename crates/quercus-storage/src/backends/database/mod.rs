@@ -356,6 +356,32 @@ impl DatabaseBackend {
 		SHARED.get_or_init(|| Arc::new(DatabaseBackend::new()))
 	}
 
+	/// Close a private SQLite copy after all its projects have been released.
+	/// The caller must own the path exclusively. This does not flush pending
+	/// project edits or delete files. Unopened paths are a no-op.
+	pub fn close_sqlite_copy(&self, uri: &StorageUri) -> Result<()> {
+		let DbTarget::Sqlite {
+			path,
+			project: None,
+		} = parse_target(uri)?
+		else {
+			return Err(Error::Invalid);
+		};
+		let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+		let cached = self
+			.connections
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&DbKey::Sqlite(path));
+		if let Some(cached) = cached {
+			let runtime = self.runtime.get_or_init(Self::build_runtime);
+			runtime
+				.block_on(cached.connection.close())
+				.map_err(db_err)?;
+		}
+		Ok(())
+	}
+
 	/// Construct (no connection is opened until first use).
 	pub fn new() -> Self {
 		DatabaseBackend {

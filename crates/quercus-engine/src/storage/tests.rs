@@ -269,6 +269,25 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 			.to_string();
 		assert_eq!(quercus_storage_library_count(u, ul), 1);
 		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("First"));
+		assert!(quercus_storage_library_list_json(ptr::null(), 0, ptr::null_mut(), 0) < 0);
+		let len = quercus_storage_library_list_json(u, ul, ptr::null_mut(), 0);
+		assert!(len > 2);
+		let mut short = [42u8; 3];
+		assert_eq!(
+			quercus_storage_library_list_json(u, ul, short.as_mut_ptr(), 2),
+			len
+		);
+		assert_eq!(short, [b'[', 0, 42]);
+		let mut listing = vec![42u8; len as usize + 1];
+		assert_eq!(
+			quercus_storage_library_list_json(u, ul, listing.as_mut_ptr(), listing.len()),
+			len
+		);
+		assert_eq!(listing.pop(), Some(0));
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&listing).unwrap(),
+			serde_json::json!([{"name": "First", "uuid": uuid}])
+		);
 		assert!(quercus_storage_library_created_at(u, ul, 0) >= 0);
 		assert!(quercus_storage_library_modified_at(u, ul, 0) >= 0);
 		// An initialized but sequence-less project derives zero stats.
