@@ -861,3 +861,19 @@ mod tests {
 		assert!(size >= -1);
 	}
 }
+
+/// Start the render/decode thread pipeline with a dedicated OFX rendering
+/// process. Discovery and UI calls remain local. Shutdown the manager after
+/// all external renders finish, before unloading plugins.
+/// # Safety
+/// Supply a readable UTF-8 absolute path to a trusted quercus-worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_manager_init_ofx_worker(
+	worker: *const u8,
+	worker_len: usize,
+) -> bool {
+	let Some(path) = (unsafe { crate::codec::str_arg(worker, worker_len) }) else {
+		return false;
+	};
+	quercus_render::manager::RenderManager::init_with_ofx_worker(std::path::Path::new(path)).is_ok()
+}

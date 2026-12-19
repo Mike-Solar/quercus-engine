@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `f6aca7806f7dfe2812a7d42a18aca345cf10dfeea550eec8021fbb1c4761228b` |
-| Header lines | 1673 |
-| Functions | 797 |
+| Header SHA-256 | `3dd44281c821c474af93704cf49bb304e69fbe7e59dfc092d0e2f7647fffc8aa` |
+| Header lines | 1674 |
+| Functions | 798 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 36 |
+| [`render`](#module-render) | 37 |
 | [`storage`](#module-storage) | 30 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **797** |
+| **Total** | **798** |
 
 ## Enums (16)
 
@@ -4362,7 +4362,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (36 functions)
+## Module: `render` (37 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4443,6 +4443,10 @@ void quercus_render_manager_clear_graph_snapshot(void);
 ### `quercus_render_manager_init` — Initializes the process-wide render manager. The render/export tasks (`crate::task::export`) need a manager — or a worker pool — to render. False when already initialized.
 ```c
 bool quercus_render_manager_init(int32_t backend);
+```
+### `quercus_render_manager_init_ofx_worker` — Start the thread pipeline with OFX rendering in a trusted quercus-worker (absolute UTF-8 path). Discovery and UI remain local. Success confirms spawn and handshake write, not plugin readiness. Drain external renders before manager shutdown.
+```c
+bool quercus_render_manager_init_ofx_worker(const uint8_t* worker, size_t worker_len);
 ```
 ### `quercus_render_manager_is_initialized` — Whether the render manager is initialized.
 ```c
@@ -4826,6 +4830,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 728 | 797 |
-| Functions (neutral fallback) | 69 | 797 |
+| Functions (Rust SDK summary) | 729 | 798 |
+| Functions (neutral fallback) | 69 | 798 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

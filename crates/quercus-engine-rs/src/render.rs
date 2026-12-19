@@ -596,3 +596,15 @@ mod tests {
 pub fn gpu_shutdown() -> bool {
 	unsafe { quercus_render_gpu_shutdown() }
 }
+
+unsafe extern "C" {
+	fn quercus_render_manager_init_ofx_worker(worker: *const u8, worker_len: usize) -> bool;
+}
+
+/// Start the thread pipeline with OFX rendering in a trusted quercus-worker (absolute UTF-8 path). Discovery and UI remain local. Success confirms spawn and handshake write, not plugin readiness. Drain external renders before manager shutdown.
+pub fn manager_init_ofx_worker(worker: &path::Path) -> bool {
+	let Some(path) = worker.to_str() else {
+		return false;
+	};
+	unsafe { quercus_render_manager_init_ofx_worker(path.as_ptr(), path.len()) }
+}

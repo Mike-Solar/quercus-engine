@@ -281,6 +281,18 @@ pub(crate) fn texture_bytes(texture: &Texture) -> usize {
 		.saturating_mul(16)
 }
 
+// A spawned child must be reaped even if stdio setup, handshake or
+// reader thread creation fails before HostInner takes ownership.
+struct StartingChild(Option<Child>);
+impl Drop for StartingChild {
+	fn drop(&mut self) {
+		if let Some(child) = self.0.as_mut() {
+			let _ = child.kill();
+			let _ = child.wait();
+		}
+	}
+}
+
 impl OfxHost {
 	/// A client for `config`; the host process starts lazily on the first
 	/// submit (or via [`OfxHost::start`]).
@@ -693,9 +705,11 @@ impl OfxHost {
 		}
 		// A GUI Quercus spawning a console child would flash a console window.
 		miscutils::hide_console_window(&mut command);
-		let mut child = command
+		let child = command
 			.spawn()
 			.map_err(|e| Error::Failed(format!("spawn OFX host {}: {e}", bin.display())))?;
+		let mut pending = StartingChild(Some(child));
+		let child = pending.0.as_mut().unwrap();
 		let mut stdin = child
 			.stdin
 			.take()
@@ -718,8 +732,8 @@ impl OfxHost {
 			.map_err(|e| Error::Failed(format!("OFX host handshake: {e}")))?;
 		// An intentional resize joins the previous reader, which marked it dead.
 		lock(&wait.0).dead = false;
-		let reader = spawn_reader(stdout, output.clone(), wait.clone());
-		inner.child = Some(child);
+		let reader = spawn_reader(stdout, output.clone(), wait.clone())?;
+		inner.child = pending.0.take();
 		inner.stdin = Some(stdin);
 		inner.input = Some(input);
 		inner.output = Some(output);
@@ -933,7 +947,7 @@ fn spawn_reader(
 	stdout: std::process::ChildStdout,
 	output: Arc<ShmRegionView>,
 	wait: Arc<(Mutex<WaitState>, Condvar)>,
-) -> JoinHandle<()> {
+) -> Result<JoinHandle<()>> {
 	std::thread::Builder::new()
 		.name("quercus-ofx-host-reader".into())
 		.spawn(move || {
@@ -986,7 +1000,7 @@ fn spawn_reader(
 			lock(state).dead = true;
 			cv.notify_all();
 		})
-		.expect("spawn OFX host reader")
+		.map_err(|e| Error::Failed(format!("spawn OFX host reader: {e}")))
 }
 
 #[cfg(test)]
@@ -1014,6 +1028,33 @@ mod tests {
 
 	fn small_texture() -> Texture {
 		Texture::wrap_frame(generate_frame(Rational::new(0, 1), (4, 4), PixelFormat::F32).unwrap())
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn early_handshake_failure_reaps_each_child() {
+		for _ in 0..2 {
+			let child = Command::new("/bin/false")
+				.stdin(Stdio::piped())
+				.spawn()
+				.unwrap();
+			let pid = child.id() as libc::pid_t;
+			let mut guard = StartingChild(Some(child));
+			let mut stdin = guard.0.as_mut().unwrap().stdin.take().unwrap();
+			// Writing past pipe capacity guarantees a broken pipe even if
+			// the child hasn't exited yet when the write starts.
+			assert!(stdin.write_all(&vec![0; 2 * 1024 * 1024]).is_err());
+			drop(guard);
+			// SAFETY: wait for this test's child only, without an exit buffer.
+			assert_eq!(
+				unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+				-1
+			);
+			assert_eq!(
+				std::io::Error::last_os_error().raw_os_error(),
+				Some(libc::ECHILD)
+			);
+		}
 	}
 
 	#[test]
