@@ -1255,6 +1255,7 @@ mod imp {
 	const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
 	const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
 	const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x00000001;
+	const EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: i32 = 0x00000002;
 	const EGL_VENDOR: i32 = 0x3053;
 	const EGL_VERSION: i32 = 0x3054;
 	const EGL_RENDERER_EXT: i32 = 0x335F;
@@ -1729,7 +1730,7 @@ mod imp {
 	/// `libGL.so`), resolves the EGL and GL entry point tables
 	/// ([`EglFns::load`], [`GlFns::load`]), picks a display with
 	/// [`pick_display`], chooses a pbuffer-capable OpenGL config, binds the
-	/// desktop GL API, creates a 3.2 core-profile context and a 16×16
+	/// desktop GL API, requests GL 3.2 (compatibility, then core) and a 16×16
 	/// pbuffer surface, makes them current, and verifies that `GL_VERSION`
 	/// is non-empty. Also probes the optional memory-object entry points
 	/// ([`GlMemoryFns::load`]).
@@ -1785,18 +1786,27 @@ mod imp {
 			unsafe { (egl.terminate)(display) };
 			return Err("eglBindAPI(OpenGL) failed".into());
 		}
-		let context_attrs = [
-			EGL_CONTEXT_MAJOR_VERSION,
-			3,
-			EGL_CONTEXT_MINOR_VERSION,
-			2,
-			EGL_CONTEXT_OPENGL_PROFILE_MASK,
-			EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-			EGL_NONE,
-		];
-		let context = unsafe {
-			(egl.create_context)(display, config, EGL_NO_CONTEXT, context_attrs.as_ptr())
+		// OFX plugins such as Shadertoy use matrix stacks and GL_QUADS.
+		// Core-only drivers can still run plugins using modern OpenGL.
+		let create = |profile| {
+			let attrs = [
+				EGL_CONTEXT_MAJOR_VERSION,
+				3,
+				EGL_CONTEXT_MINOR_VERSION,
+				2,
+				EGL_CONTEXT_OPENGL_PROFILE_MASK,
+				profile,
+				EGL_NONE,
+			];
+			// SAFETY: EGL is initialized and attrs lives through the call.
+			unsafe { (egl.create_context)(display, config, EGL_NO_CONTEXT, attrs.as_ptr()) }
 		};
+		let mut context = create(EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT);
+		let compatibility = !context.is_null();
+		if !compatibility {
+			unsafe { (egl.get_error)() };
+			context = create(EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT);
+		}
 		if context.is_null() {
 			unsafe { (egl.terminate)(display) };
 			return Err(format!("eglCreateContext failed: 0x{:x}", unsafe {
@@ -1836,6 +1846,7 @@ mod imp {
 			return Err("glGetString(GL_VERSION) returned null".into());
 		}
 		if std::env::var_os("QUERCUS_OFX_GL_TRACE").is_some() {
+			eprintln!("[ofx-gl] EGL compatibility={compatibility}");
 			eprintln!("[ofx-gl] GL_VERSION={gl_version}");
 		}
 		Ok(Arc::new(GlContext {

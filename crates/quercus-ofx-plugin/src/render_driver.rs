@@ -1175,7 +1175,12 @@ fn render_pixels_locked(
 			// pluginrenderer.cpp:1784-1834 + this implementation's read-back assembly). GL failure
 			// falls back to CPU (matching existing failure semantics; final failure is still propagated).
 			match render_gl_frame(inst, job, scale, render_window, w, h, &dst_params) {
-				Ok(image) => write_output_frame(&mut dst, &image)?,
+				Ok(image) => {
+					write_output_frame(&mut dst, &image)?;
+					if std::env::var_os("QUERCUS_OFX_GL_TRACE").is_some() {
+						eprintln!("[ofx-gl] readback complete: {}", inst.plugin.identifier);
+					}
+				}
 				Err(gl_err) => {
 					if inst.ordered_sequence() {
 						return Err(gl_err);
