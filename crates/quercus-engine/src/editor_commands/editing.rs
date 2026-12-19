@@ -28,6 +28,9 @@ pub fn trim_clip(
 	}
 	let (tb, old_in, old_out, old_length) = {
 		let g = lock(p);
+		if !is_timeline_clip(&g.graph, clip) {
+			return Err("the node is not a clip".into());
+		}
 		let tb = clip_track(&g.graph, clip)
 			.and_then(|t| track_behavior(&g.graph, t))
 			.and_then(|t| t.track_list)
@@ -46,7 +49,7 @@ pub fn trim_clip(
 	let new_in = ts_to_rational(new_in_ts, tb);
 	let new_out = ts_to_rational(new_out_ts, tb);
 
-	let mut children = Vec::new();
+	let mut children = trim_gap_commands(p, clip, new_in, new_out)?;
 	if new_in != old_in {
 		// in-trim: length = block out - new in (out anchored).
 		children.push(trim_command(p, clip, true, old_length, old_out - new_in));
@@ -59,6 +62,58 @@ pub fn trim_clip(
 		children.push(trim_command(p, clip, false, post_in_trim, new_out - new_in));
 	}
 	push_multi(children, "Trim Clip")
+}
+
+/// Consume explicit gap blocks under a non-ripple trim. Empty space without
+/// a block needs no change. Process right to left so undo always restores a
+/// predecessor before reattaching the next block.
+fn trim_gap_commands(
+	p: &ProjectRef,
+	clip: NodeId,
+	start: Rational,
+	end: Rational,
+) -> Result<Vec<quercus_undo::undocommand::UndoCommand>, String> {
+	use quercus_timeline::util::{track_insert_block_after, track_ripple_remove_block};
+	use quercus_undo::undocommand::UndoCommand;
+	let g = lock(p);
+	let track = clip_track(&g.graph, clip).ok_or("missing trim track")?;
+	let blocks = &track_behavior(&g.graph, track)
+		.ok_or("missing trim track")?
+		.blocks;
+	let mut changes = Vec::new();
+	for (i, &id) in blocks.iter().enumerate().rev() {
+		if !g
+			.graph
+			.get(id)
+			.and_then(|node| node.behavior.as_any())
+			.is_some_and(|b| b.is::<quercus_node::block::GapBlockBehavior>())
+		{
+			continue;
+		}
+		let (a, b, _) = clip_range(&g.graph, id).ok_or("invalid gap")?;
+		if a >= end || b <= start {
+			continue;
+		}
+		if a < start && b > end {
+			return Err("trim inside overlapping gap".into());
+		}
+		if a < start {
+			changes.push(trim_command(p, id, false, b - a, start - a));
+		} else if b > end {
+			changes.push(trim_command(p, id, true, b - a, b - end));
+		} else {
+			let prev = i.checked_sub(1).map(|k| node_ref(p, blocks[k]));
+			let t = node_ref(p, track);
+			let gap = node_ref(p, id);
+			let (t2, gap2) = (t.clone(), gap.clone());
+			changes.push(UndoCommand::from_closures(
+				move || track_ripple_remove_block(&t, &gap),
+				move || track_insert_block_after(&t2, &gap2, prev.as_ref()),
+			));
+			changes.push(quercus_task::nodeops::remove_node_command(p.clone(), id));
+		}
+	}
+	Ok(changes)
 }
 
 /// Ripple-trim `clip` so its `start_edge` lands on `new_frame` (undoable
