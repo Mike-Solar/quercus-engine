@@ -1,0 +1,26 @@
+# Native SDK for a local Arch build. From the repository root, run
+# cargo build --release --locked -p quercus-engine --features ffmpeg-static
+# then cd tooling/package && makepkg. Oak ships the matching worker.
+_root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../..")
+_bin="${CARGO_TARGET_DIR:-$_root/target}/release"
+pkgname=quercus-engine
+_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$_root/Cargo.toml")
+pkgver=${_version/-/}
+pkgver=${pkgver//-/_}
+pkgrel=1
+pkgdesc='Quercus native video engine and C development files'
+arch=('x86_64')
+url='https://github.com/OakVideoEditorCommunity/quercus-engine'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs' 'alsa-lib' 'libpipewire' 'fontconfig' 'freetype2' 'libx11'
+         'sndio' 'bzip2' 'numactl' 'libva' 'libvdpau' 'libdrm')
+options=('staticlibs' '!debug' '!strip')
+if [[ -f "$_bin/libquercus_engine.so" ]] && readelf -d "$_bin/libquercus_engine.so" | grep -q libOpenColorIO; then
+    depends+=(opencolorio)
+fi
+
+package() {
+    install -Dm755 "$_bin/libquercus_engine.so" "$pkgdir/usr/lib/quercus/libquercus_engine.so"
+    install -Dm644 "$_bin/libquercus_engine.a" "$pkgdir/usr/lib/quercus/libquercus_engine.a"
+    install -Dm644 "$_root/crates/quercus-engine/include/quercus_engine.h" "$pkgdir/usr/include/quercus_engine.h"
+}

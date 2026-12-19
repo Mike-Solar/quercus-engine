@@ -3,7 +3,7 @@
 > 用途：对外介绍 / 宣传材料的能力底稿。只列 **公开 SDK（`quercus-engine-rs`）与稳定 C ABI**
 > 暴露的能力，不包含内部实现 crate。
 >
-> 版本基线：当前 workspace `0.7.2`。crates.io 的实际发布版本以 registry 为准；
+> 版本基线：当前 workspace `0.8.0-beta-rc1`。crates.io 的实际发布版本以 registry 为准；
 > 本文描述当前源码的公开能力，并单独标注「主线」。
 
 ## 1. Quercus 是什么
@@ -161,6 +161,6 @@ export.wait();
 
 ## 8. 版本与许可
 
-- 当前 workspace：`quercus-engine-rs` / `quercus-engine` `0.7.2`。
+- 当前 workspace：`quercus-engine-rs` / `quercus-engine` `0.8.0-beta-rc1`。
 - crates.io 发布版与主线可能不同，集成前请以目标版本的 API 文档为准。
 - 许可：GPL-3.0-or-later，与 Oak Video Editor 一致。

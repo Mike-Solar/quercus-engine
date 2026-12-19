@@ -9,10 +9,10 @@ license = "GPL-3.0-or-later"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-quercus-captions = { version = "=0.7.2", path = "../quercus-captions" }
-quercus-core = { version = "=0.7.2", path = "../quercus-core" }
-quercus-undo = { version = "=0.7.2", path = "../quercus-undo" }
-quercus-codec = { version = "=0.7.2", path = "../quercus-codec" }
+quercus-captions = { version = "=0.8.0-beta-rc1", path = "../quercus-captions" }
+quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
+quercus-undo = { version = "=0.8.0-beta-rc1", path = "../quercus-undo" }
+quercus-codec = { version = "=0.8.0-beta-rc1", path = "../quercus-codec" }
 thiserror = "2"
 
 [features]

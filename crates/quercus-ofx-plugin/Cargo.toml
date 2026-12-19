@@ -15,10 +15,10 @@ crate-type = ["staticlib", "rlib"]
 # Shared ABI types (CHandle etc., unified by the single-library consolidation; see docs/zh/plans/riir/single-lib.md).
 # The module bridge now uses direct Rust calls (single-library consolidation; see docs/zh/plans/riir/single-lib.md);
 # start from zero dependencies only. Any crate that really must be added has to be registered with its reason in the README.
-quercus-core = { version = "=0.7.2", path = "../quercus-core" }
-quercus-undo = { version = "=0.7.2", path = "../quercus-undo" }
-quercus-node = { version = "=0.7.2", path = "../quercus-node" }
-quercus-render = { version = "=0.7.2", path = "../quercus-render" }
+quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
+quercus-undo = { version = "=0.8.0-beta-rc1", path = "../quercus-undo" }
+quercus-node = { version = "=0.8.0-beta-rc1", path = "../quercus-node" }
+quercus-render = { version = "=0.8.0-beta-rc1", path = "../quercus-render" }
 # Error derive (Display + std::error::Error, see src/error.rs); the rationale is registered in the README.
 thiserror = "2"
 # Resolve the platform GL 1.1 entry points for overlay labels.
