@@ -1233,7 +1233,9 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 	let resolve = |id: &NodeId| id_map.get(&id.identity()).copied();
 	let remap_effects = |effects: &mut [crate::block::ClipAudioEffect]| {
 		for effect in effects {
-			effect.sidechain_track = effect.sidechain_track.and_then(|r| resolve(&r));
+			effect.sidechain_track = effect
+				.sidechain_track
+				.map(|r| resolve(&r).unwrap_or(NodeId::INVALID));
 		}
 	};
 

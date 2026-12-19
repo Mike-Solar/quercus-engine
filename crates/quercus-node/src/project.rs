@@ -250,8 +250,9 @@ impl Project {
 		// with arena holes never retain stale or dangling track references.
 		let remap_effects = |effects: &mut [crate::block::ClipAudioEffect]| {
 			for effect in effects {
-				effect.sidechain_track =
-					effect.sidechain_track.and_then(|r| id_map.get(&r).copied());
+				effect.sidechain_track = effect
+					.sidechain_track
+					.map(|r| id_map.get(&r).copied().unwrap_or(NodeId::INVALID));
 			}
 		};
 		for new_id in guard.graph.node_ids() {

@@ -2063,7 +2063,7 @@ fn sidechain_track_ove_roundtrip_with_arena_holes_dangling_and_deep_copy() {
 
 	// 2. Reload via load_with_id_map: arena holes cause NodeIds to shift,
 	//    valid sidechain_track remaps to the NEW dialogue track NodeId,
-	//    dangling sidechain_track drops to None, legacy stays None.
+	//    dangling sidechain_track stays explicitly silent, legacy stays None.
 	let (loaded, id_map) = quercus_node::serializer::load_with_id_map(&xml).unwrap();
 	let new_music = *id_map.get(&track_music.identity()).unwrap();
 	let new_dialogue = *id_map.get(&track_dialogue.identity()).unwrap();
@@ -2089,8 +2089,9 @@ fn sidechain_track_ove_roundtrip_with_arena_holes_dangling_and_deep_copy() {
 			Some(new_dialogue)
 		);
 		assert_eq!(
-			loaded_music.audio_effects[1].sidechain_track, None,
-			"dangling sidechain id must be dropped to None on load"
+			loaded_music.audio_effects[1].sidechain_track,
+			Some(NodeId::INVALID),
+			"missing sidechain must remain silent on load"
 		);
 		assert_eq!(loaded_music.audio_effects[2].sidechain_track, None);
 
@@ -2107,11 +2108,31 @@ fn sidechain_track_ove_roundtrip_with_arena_holes_dangling_and_deep_copy() {
 			loaded_clip.core.audio_effects[0].sidechain_track,
 			Some(new_dialogue)
 		);
-		assert_eq!(loaded_clip.core.audio_effects[1].sidechain_track, None);
+		assert_eq!(
+			loaded_clip.core.audio_effects[1].sidechain_track,
+			Some(NodeId::INVALID)
+		);
 	}
 
 	// 3. Project::deep_copy() with arena holes remaps valid sidechain_track to the
-	//    copied dialogue track NodeId and drops dangling IDs to None.
+	//    copied dialogue track NodeId and keeps missing sources silent.
+	let again = quercus_node::serializer::save(&loaded.lock().unwrap()).unwrap();
+	assert!(again.contains("sidechain_missing=\"1\""));
+	let (reloaded, ids) = quercus_node::serializer::load_with_id_map(&again).unwrap();
+	let r = reloaded.lock().unwrap();
+	let track = r
+		.graph
+		.get(ids[&new_music.identity()])
+		.unwrap()
+		.behavior
+		.as_any()
+		.unwrap()
+		.downcast_ref::<TrackBehavior>()
+		.unwrap();
+	assert_eq!(
+		track.audio_effects[1].sidechain_track,
+		Some(NodeId::INVALID)
+	);
 	let copy = {
 		let p = project.lock().unwrap();
 		p.deep_copy().expect("deep copy")
@@ -2149,13 +2170,19 @@ fn sidechain_track_ove_roundtrip_with_arena_holes_dangling_and_deep_copy() {
 			copied_music.audio_effects[0].sidechain_track,
 			Some(copied_dialogue_id)
 		);
-		assert_eq!(copied_music.audio_effects[1].sidechain_track, None);
+		assert_eq!(
+			copied_music.audio_effects[1].sidechain_track,
+			Some(NodeId::INVALID)
+		);
 		assert_eq!(copied_music.audio_effects[2].sidechain_track, None);
 		let copied_clip = copied_clip.expect("copied music clip");
 		assert_eq!(
 			copied_clip.audio_effects[0].sidechain_track,
 			Some(copied_dialogue_id)
 		);
-		assert_eq!(copied_clip.audio_effects[1].sidechain_track, None);
+		assert_eq!(
+			copied_clip.audio_effects[1].sidechain_track,
+			Some(NodeId::INVALID)
+		);
 	}
 }

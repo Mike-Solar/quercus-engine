@@ -1135,6 +1135,7 @@ pub fn folder_add_child_command(folder: NodeRef, child: NodeRef) -> UndoCommand 
 /// behavior + generation) is kept between redo and undo; undo re-inserts
 /// it into its original slot with media connections and clip links.
 struct RemoveNodeCommand {
+	reservation: std::sync::Arc<()>,
 	inputs: Vec<(NodeId, String, i32)>,
 	outputs: Vec<(NodeId, String, i32)>,
 	/// The owning project.
@@ -1174,7 +1175,7 @@ impl TaskCommand for RemoveNodeCommand {
 		}
 		self.inputs = guard.graph.input_connections(self.node);
 		self.outputs = guard.graph.output_connections(self.node);
-		let entry = guard.graph.take_node(self.node);
+		let entry = guard.graph.take_for_undo(self.node, &self.reservation);
 		self.entry = entry;
 		self.folder = bin_folder;
 		self.folder_index = index;
@@ -1218,6 +1219,7 @@ impl TaskCommand for RemoveNodeCommand {
 /// (`quercusnode_command_create_remove_node`).
 pub fn remove_node_command(project: ProjectRef, node: NodeId) -> UndoCommand {
 	box_command(RemoveNodeCommand {
+		reservation: std::sync::Arc::new(()),
 		project,
 		node,
 		entry: None,

@@ -272,6 +272,13 @@ pub(crate) fn paste_links_the_group_in_node_core_links() {
 			"redo relinks the pair"
 		);
 	}
+	let mixed = copy_clips(&project, &[dropped[0], dropped[1], pasted[0]]);
+	let copies = paste_clips(&project, seq, &mixed, 50).unwrap();
+	{
+		let g = lock(&project);
+		assert!(g.graph.are_linked(copies[0], copies[1]));
+		assert!(g.graph.links_of(copies[2]).is_empty());
+	}
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(&media);
 }

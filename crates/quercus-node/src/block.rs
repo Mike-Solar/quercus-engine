@@ -127,6 +127,7 @@ pub struct ClipAudioEffect {
 	pub keyframes: Vec<(String, KeyframeTrack)>,
 	/// Optional explicit sidechain source audio track id (used by `Ducking`).
 	/// `None` uses the legacy sequence-accumulator fallback.
+	/// `Some(NodeId::INVALID)` preserves a missing source as silence.
 	pub sidechain_track: Option<NodeId>,
 }
 
@@ -454,6 +455,8 @@ pub(crate) fn save_audio_effects(
 		writer.attribute("enabled", if effect.enabled { "1" } else { "0" });
 		if let Some(track) = effect.sidechain_track.filter(|id| id.valid()) {
 			writer.attribute("sidechain_track", &track.identity().to_string());
+		} else if effect.sidechain_track.is_some() {
+			writer.attribute("sidechain_missing", "1");
 		}
 		for (input, value) in &effect.params {
 			let (kind, text) = audio_param_to_text(value);
@@ -603,7 +606,11 @@ pub(crate) fn load_audio_effects(
 			.unwrap_or(true);
 		effect.sidechain_track = reader
 			.attribute("sidechain_track")
-			.and_then(|v| serializer::parse_node_ref(&v));
+			.and_then(|v| serializer::parse_node_ref(&v))
+			.or_else(|| {
+				(reader.attribute("sidechain_missing").as_deref() == Some("1"))
+					.then_some(NodeId::INVALID)
+			});
 		while reader.next_start_element() {
 			match reader.name() {
 				"param" => {

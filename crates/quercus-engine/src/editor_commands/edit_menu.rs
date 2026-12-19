@@ -133,7 +133,7 @@ pub fn paste_clips_insert(
 ///
 /// The returned commands and node IDs follow `items` order and are not executed
 /// here, allowing paste-insert to prepend tail shifts in the same undo entry.
-/// Additional clips are linked to the first new clip in a star topology.
+/// Only links whose endpoints are both in the clipboard are restored.
 /// Clip nodes are allocated while commands are assembled; if a later item
 /// fails validation, earlier allocations are not transactionally rolled back.
 pub(crate) fn paste_clips_commands(
@@ -228,9 +228,20 @@ pub(crate) fn paste_clips_commands(
 			commands.push(crate::effect::paste_chain(p, item.footage, clip, chain));
 		}
 	}
-	if new_ids.len() > 1 {
-		let first = new_ids[0];
-		for &other in &new_ids[1..] {
+	let positions: std::collections::HashMap<_, _> = items
+		.iter()
+		.enumerate()
+		.map(|(i, item)| (item.original, i))
+		.collect();
+	for (i, item) in items.iter().enumerate() {
+		let first = new_ids[i];
+		for &j in item
+			.links
+			.iter()
+			.filter_map(|id| positions.get(id))
+			.filter(|&&j| j > i)
+		{
+			let other = new_ids[j];
 			let (p1, p2) = (p.clone(), p.clone());
 			commands.push(quercus_undo::undocommand::UndoCommand::from_closures(
 				move || {

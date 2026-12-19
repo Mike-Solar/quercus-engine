@@ -322,6 +322,8 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// re-place it on a timeline is here; effect snapshots stay in the session.
 #[derive(Clone, Debug)]
 pub struct ClipboardClip {
+	pub(crate) original: NodeId,
+	pub(crate) links: Vec<NodeId>,
 	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
 	/// The footage node the clip decodes.
 	pub footage: NodeId,
@@ -390,6 +392,8 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 			.map(|c| c.core.speed)
 			.unwrap_or(1.0);
 		out.push(ClipboardClip {
+			original: clip,
+			links: g.graph.links_of(clip),
 			effects: crate::effect::snapshot_chain(&g.graph, clip),
 			footage,
 			kind: list.kind,
@@ -409,8 +413,7 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 /// `items[0]` anchors the paste: its start becomes the playhead and subsequent
 /// entries retain their offsets from that first entry. Each clip reuses its
 /// recorded per-kind track index, clamped to the last available track of that
-/// kind. Every additional pasted clip is linked to the first pasted clip;
-/// original link topology is not stored in `ClipboardClip` and is not restored.
+/// kind. Links between copied clips are reconstructed on the new nodes.
 /// Returned node IDs follow `items` order.
 pub fn paste_clips(
 	p: &ProjectRef,

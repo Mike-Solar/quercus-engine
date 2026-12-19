@@ -65,6 +65,8 @@ pub struct Edge {
 pub struct Graph {
 	entries: Vec<NodeEntry>,
 	free_list: Vec<u32>,
+	// Undoable removals need the original identity until their commands expire.
+	reserved: Vec<(u32, std::sync::Weak<()>)>,
 	edges: BTreeSet<Edge>,
 	/// Arena-side storage for edge input ids (key = hash into this map).
 	input_names: HashMap<u64, String>,
@@ -111,6 +113,7 @@ impl Graph {
 		Graph {
 			entries: Vec::new(),
 			free_list: Vec::new(),
+			reserved: Vec::new(),
 			edges: BTreeSet::new(),
 			input_names: HashMap::new(),
 			owner: None,
@@ -130,6 +133,7 @@ impl Graph {
 		}
 		self.entries.clear();
 		self.free_list.clear();
+		self.reserved.clear();
 		self.edges.clear();
 		self.input_names.clear();
 		removed
@@ -171,7 +175,7 @@ impl Graph {
 	/// ways in: [`Graph::add_entry`] (identity-preserving re-insertion after
 	/// [`Graph::take_node`]) and [`Graph::ensure_endpoints`].
 	pub fn add_node(&mut self, core: NodeCore, behavior: Box<dyn NodeBehavior>) -> NodeId {
-		let (index, generation) = match self.free_list.pop() {
+		let (index, generation) = match self.next_vacancy() {
 			Some(i) => {
 				// Reuse the slot with a fresh generation (the slot's
 				// previous occupant is gone; its generation counter
@@ -218,6 +222,7 @@ impl Graph {
 			// `add_node` hands the same slot out again and silently
 			// clobbers the restored node (the undo/redo divergence).
 			self.free_list.retain(|&i| i != index);
+			self.reserved.retain(|(i, _)| *i != index);
 			let generation = entry.generation;
 			self.entries[index as usize] = entry;
 			let node_id = NodeId::new(index, generation);
@@ -226,7 +231,7 @@ impl Graph {
 			return node_id;
 		}
 		// Slot occupied (or out of range): allocate fresh.
-		match self.free_list.pop() {
+		match self.next_vacancy() {
 			Some(i) => {
 				let gen = self.entries[i as usize].generation.wrapping_add(1);
 				let new_id = NodeId::new(i, gen);
@@ -345,9 +350,32 @@ impl Graph {
 			&& self.entries[id.index() as usize].generation == id.generation()
 	}
 
+	/// Detach a node without recycling its slot while undo can restore it.
+	pub fn take_for_undo(&mut self, id: NodeId, owner: &std::sync::Arc<()>) -> Option<NodeEntry> {
+		let entry = self.take_node(id)?;
+		self.free_list.retain(|&i| i != id.index());
+		self.reserved
+			.push((id.index(), std::sync::Arc::downgrade(owner)));
+		Some(entry)
+	}
+
+	fn next_vacancy(&mut self) -> Option<u32> {
+		if self.free_list.is_empty() {
+			self.reserved.retain(|(i, owner)| {
+				if owner.strong_count() == 0 {
+					self.free_list.push(*i);
+					false
+				} else {
+					true
+				}
+			});
+		}
+		self.free_list.pop()
+	}
+
 	/// Number of live nodes (used by the project node_count family).
 	pub fn node_count(&self) -> usize {
-		self.entries.len() - self.free_list.len()
+		self.entries.len() - self.free_list.len() - self.reserved.len()
 	}
 
 	/// Live node ids in slot order (stable within a session).
@@ -1106,6 +1134,23 @@ mod tests {
 		graph.add_node(core, Box::new(Plain))
 	}
 
+	#[test]
+	fn detached_undo_slots_survive_intervening_insertions() {
+		let mut g = Graph::new();
+		let owner = std::sync::Arc::new(());
+		let id = add_plain(&mut g);
+		let entry = g.take_for_undo(id, &owner).unwrap();
+		assert_eq!(g.node_count(), 0);
+		assert_ne!(add_plain(&mut g).index(), id.index());
+		assert_eq!(g.add_entry(entry, id), id);
+		assert_eq!(g.node_count(), 2);
+		g.take_for_undo(id, &owner).unwrap();
+		drop(owner);
+		let recycled = add_plain(&mut g);
+		assert_eq!(recycled.index(), id.index());
+		assert_ne!(recycled, id);
+		assert_eq!(g.node_count(), 2);
+	}
 	#[test]
 	fn ensure_endpoints_creates_a_wired_pair() {
 		let mut graph = Graph::new();
