@@ -1551,6 +1551,15 @@ static OfxStatus mainEntryInteract(const char *action, const void *handle,
     }
     if (strcmp(action, kOfxInteractActionPenUp) == 0) {
         record_pen("pen_up", inArgs);
+        /* Model an overlay that commits a pending edit only on release. */
+        if (marker_env("QUERCUS_TEST_PEN_COMMIT")) {
+            void *effect = NULL;
+            OfxParamHandle gain = NULL;
+            if (propGetPointer(inArgs, kOfxPropEffectInstance, 0, &effect) != kOfxStatOK ||
+                g_paramSuite->paramGetHandle((OfxParamSetHandle)effect, "gain", &gain, NULL) != kOfxStatOK)
+                return kOfxStatFailed;
+            return g_paramSuite->paramSetValue(gain, 0.375);
+        }
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxInteractActionKeyDown) == 0) {
