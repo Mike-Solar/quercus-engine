@@ -85,6 +85,16 @@ impl LoadOTIOTask {
 	}
 }
 
+fn effective_range(block: &quercus_otio::Composable) -> Option<quercus_otio::TimeRange> {
+	block.source_range().or_else(|| {
+		block
+			.as_clip()?
+			.media_reference()?
+			.as_external_reference()?
+			.available_range()
+	})
+}
+
 impl TaskBehavior for LoadOTIOTask {
 	/// Load and parse the document (`quercusotio`), then convert it into the
 	/// project stored on the base task.
@@ -134,6 +144,44 @@ impl TaskBehavior for LoadOTIOTask {
 			let Some(sequence) = nodeops::sequence_create(&project) else {
 				continue;
 			};
+
+			// Prefer the timeline timebase. Some external OTIO writers only
+			// supply rates on video ranges (audio may be in samples).
+			let rate = timeline
+				.global_start_time
+				.as_ref()
+				.map(|t| t.rate())
+				.into_iter()
+				.chain(
+					timeline
+						.tracks
+						.children()
+						.iter()
+						.filter_map(|c| c.as_track())
+						.filter(|t| t.kind() == "Video")
+						.flat_map(|t| t.children())
+						.filter_map(|b| effective_range(b))
+						.map(|range| range.duration().rate()),
+				)
+				.find(|rate| (0.001..=1000.0).contains(rate));
+			{
+				let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
+				if let Some(params) = guard
+					.graph
+					.get_mut(sequence)
+					.and_then(|e| e.behavior.as_any_mut())
+					.and_then(|a| a.downcast_mut::<quercus_node::sequence::SequenceBehavior>())
+					.and_then(|s| s.video_params.first_mut())
+				{
+					if let Some(rate) = rate {
+						params.frame_rate = Rational::from_double(rate);
+					}
+					if let Some((width, height)) = timeline.canvas() {
+						params.width = width;
+						params.height = height;
+					}
+				}
+			}
 
 			let label = if !timeline.name.as_str().is_empty() {
 				timeline.name.as_str().to_string()
@@ -240,6 +288,7 @@ impl TaskBehavior for LoadOTIOTask {
 				};
 
 				// Get clips from track
+				let mut cursor = Rational::new(0, 1);
 				let mut previous_block: Option<NodeId> = None;
 				let mut prev_block_transition = false;
 
@@ -271,13 +320,21 @@ impl TaskBehavior for LoadOTIOTask {
 					nodeops::track_append_block(&project, track, block_node);
 
 					if otio_block.schema_name() == "Clip" || otio_block.schema_name() == "Gap" {
-						if let Some(source_range) = otio_block.source_range() {
+						let range = effective_range(otio_block);
+						if let Some(source_range) = range {
 							let start_seconds = source_range.start_time().to_seconds();
 							let duration_seconds = source_range.duration().to_seconds();
 
 							let start_time = Rational::from_double(start_seconds);
 							let duration = Rational::from_double(duration_seconds);
 
+							if !start_seconds.is_finite()
+								|| start_seconds.abs() > i32::MAX as f64
+								|| duration <= Rational::new(0, 1)
+								|| !duration_seconds.is_finite()
+							{
+								return Err(Error::Failed("Invalid block range".into()));
+							}
 							if otio_block.schema_name() == "Clip" {
 								nodeops::clip_set_media_in(
 									&project,
@@ -292,7 +349,22 @@ impl TaskBehavior for LoadOTIOTask {
 								duration.numerator(),
 								duration.denominator(),
 							);
+						} else {
+							return Err(Error::Failed("Missing block range".into()));
 						}
+					}
+
+					// OTIO source ranges are media-relative. Track placement is
+					// cumulative, with transitions overlapping the edit point.
+					if let Some(transition) = otio_block.as_transition() {
+						nodeops::position_block(
+							&project,
+							block_node,
+							cursor - transition.in_offset.clone().to_rational(),
+						);
+					} else {
+						nodeops::position_block(&project, block_node, cursor);
+						cursor = cursor + nodeops::block_length(&project, block_node);
 					}
 
 					// If the previous block was a transition, connect the
