@@ -581,6 +581,34 @@ footage_rational! {
 	quercus_footage_video_length => video_length,
 }
 
+/// Duration in seconds of one video stream, in video-only probe order.
+/// Returns a null rational for a missing stream and zero for unknown duration.
+///
+/// # Safety
+///
+/// `project` must be null or a live project handle for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_footage_video_stream_length(
+	project: *const ProjectHandle,
+	id: u64,
+	ordinal: i32,
+) -> QuercusRational {
+	let null = QuercusRational { num: 0, den: 0 };
+	let (Some(id), Ok(index)) = (node_id(id), usize::try_from(ordinal)) else {
+		return null;
+	};
+	with_project(project, |p| {
+		behavior_as::<FootageBehavior>(p, id)?
+			.streams
+			.iter()
+			.filter(|stream| stream.is_video)
+			.nth(index)
+			.map(|stream| QuercusRational::from_native(&stream.duration))
+	})
+	.flatten()
+	.unwrap_or(null)
+}
+
 /// Reads the footage's optional source-start timecode into `*out`.
 ///
 /// The value exists only when the footage was probed with a known source-start

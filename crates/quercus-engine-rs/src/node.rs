@@ -89,6 +89,11 @@ unsafe extern "C" {
 	fn quercus_footage_audio_stream_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_footage_subtitle_stream_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_footage_duration(project: *const c_void, id: u64) -> Rational;
+	fn quercus_footage_video_stream_length(
+		project: *const c_void,
+		id: u64,
+		ordinal: i32,
+	) -> Rational;
 	fn quercus_footage_video_length(project: *const c_void, id: u64) -> Rational;
 	fn quercus_footage_video_params(
 		project: *const c_void,
@@ -762,6 +767,14 @@ impl Project {
 	/// including audio.
 	pub fn footage_video_length(&self, footage: NodeId) -> Rational {
 		unsafe { quercus_footage_video_length(self.ptr, footage.0) }
+	}
+
+	/// Read the duration in seconds of one video stream by zero-based video ordinal.
+	/// Returns zero if unknown, or `None` when the stream does not exist.
+	pub fn footage_video_stream_length(&self, footage: NodeId, ordinal: usize) -> Option<Rational> {
+		let index = i32::try_from(ordinal).ok()?;
+		let length = unsafe { quercus_footage_video_stream_length(self.ptr, footage.0, index) };
+		(length.den != 0).then_some(length)
 	}
 
 	/// Returns the parameters of the `ordinal`-th video stream of `footage`

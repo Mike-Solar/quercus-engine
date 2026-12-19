@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `939688b8f0df8bd990cc5f75d8ed1b29d3d8ddae42f2384865e5b47894884c87` |
-| Header lines | 1666 |
-| Functions | 790 |
+| Header SHA-256 | `224d6f92c74e1d9aa96ff04d2d06cb7317adc22cc44b2b02b840d987dceda647` |
+| Header lines | 1667 |
+| Functions | 791 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -42,7 +42,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`core`](#module-core) | 118 |
 | [`editor`](#module-editor) | 119 |
 | [`project`](#module-project) | 28 |
-| [`footage`](#module-footage) | 13 |
+| [`footage`](#module-footage) | 14 |
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **790** |
+| **Total** | **791** |
 
 ## Enums (16)
 
@@ -2624,7 +2624,7 @@ bool quercus_project_unset_setting(const void* project, const uint8_t* key, size
 int32_t quercus_project_uuid(const void* project, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-footage"></a>
-## Module: `footage` (13 functions)
+## Module: `footage` (14 functions)
 
 ### `quercus_footage_audio_params` — Returns the parameters of the `ordinal`-th audio stream of `footage` (zero-based; counts audio streams only).
 ```c
@@ -2677,6 +2677,10 @@ bool quercus_footage_video_params(const void* project, uint64_t id, int32_t ordi
 ### `quercus_footage_video_stream_count` — Returns the number of video streams in the footage's probed media; `0` for a non-footage token or an unprobed file. Stream ordinals for `Project::footage_video_params` count video streams only.
 ```c
 int32_t quercus_footage_video_stream_count(const void* project, uint64_t id);
+```
+### `quercus_footage_video_stream_length` — Read the duration in seconds of one video stream by zero-based video ordinal.
+```c
+Rational quercus_footage_video_stream_length(const void* project, uint64_t id, int32_t ordinal);
 ```
 <a id="module-sequence"></a>
 ## Module: `sequence` (11 functions)
@@ -4798,6 +4802,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 721 | 790 |
-| Functions (neutral fallback) | 69 | 790 |
+| Functions (Rust SDK summary) | 722 | 791 |
+| Functions (neutral fallback) | 69 | 791 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

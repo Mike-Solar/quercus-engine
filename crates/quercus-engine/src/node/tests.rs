@@ -459,3 +459,51 @@ fn reversed_clip_flag_is_independent_of_speed() {
 		quercus_project_release(p);
 	}
 }
+
+#[test]
+fn video_length_tracks_video_ordinal_not_longest_stream() {
+	let project = project_with_footage();
+	unsafe {
+		let root = quercus_project_root(project);
+		let child = quercus_folder_child_at(project, root, 0);
+		{
+			let mut guard = (*project).inner.lock().unwrap();
+			let entry = guard.graph.get_mut(node_id(child).unwrap()).unwrap();
+			let footage = entry
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<FootageBehavior>()
+				.unwrap();
+			for (index, seconds) in [30, 2, 10, 0].into_iter().enumerate() {
+				footage.streams.push(quercus_node::footage::StreamInfo {
+					index: index as i32,
+					is_video: index != 0,
+					video: None,
+					audio: None,
+					duration: quercus_core::Rational::new(seconds, 1),
+				});
+			}
+		}
+		assert_eq!(quercus_footage_video_length(project, child).num, 10);
+		let unknown = quercus_footage_video_stream_length(project, child, 2);
+		assert_eq!((unknown.num, unknown.den), (0, 1));
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 0).num,
+			2
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 1).num,
+			10
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 3).den,
+			0
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, -1).den,
+			0
+		);
+		quercus_project_release(project);
+	}
+}
