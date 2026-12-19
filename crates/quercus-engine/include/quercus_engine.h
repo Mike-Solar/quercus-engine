@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 787 functions. */
+/* 63 POD structs, 16 enums, 788 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1223,6 +1223,7 @@ bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t cli
 bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t track, int32_t index);
 bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len);
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
+int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
 bool quercus_editor_set_audio_bus_effect_enabled(const void* session, int32_t index, bool enabled);
 bool quercus_editor_set_audio_bus_effect_param(const void* session, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
 bool quercus_editor_set_clip_audio_effect_enabled(const void* session, uint64_t clip, int32_t index, bool enabled);

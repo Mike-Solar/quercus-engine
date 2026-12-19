@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6d99707426a33bea6298a5a4471069fb222a25e0848717c6da6cce59022fc5b8` |
-| Header lines | 1663 |
-| Functions | 787 |
+| Header SHA-256 | `d19fdb3358c1dc99339a986929a08ebce2b9c9ed33ba1059eabfd1397448891c` |
+| Header lines | 1664 |
+| Functions | 788 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 118 |
+| [`editor`](#module-editor) | 119 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **787** |
+| **Total** | **788** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (118 functions)
+## Module: `editor` (119 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2407,6 +2407,10 @@ bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, 
 ### `quercus_editor_save` — Saves through the storage backend selected by the path extension.
 ```c
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
+```
+### `quercus_editor_save_to_bytes` — Captures OVE bytes for a recovery file or a copy, including editor markers and work area. Leaves the save target and dirty flag intact.
+```c
+int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
 ```
 ### `quercus_editor_set_audio_bus_effect_enabled` — Enable or disable one entry of the current sequence's master-bus effect chain, as one undo row.
 ```c
@@ -4786,6 +4790,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 718 | 787 |
-| Functions (neutral fallback) | 69 | 787 |
+| Functions (Rust SDK summary) | 719 | 788 |
+| Functions (neutral fallback) | 69 | 788 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

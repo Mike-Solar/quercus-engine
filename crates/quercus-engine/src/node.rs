@@ -3368,6 +3368,9 @@ pub unsafe extern "C" fn quercus_project_save_to_bytes(
 		Ok(xml) => xml,
 		Err(_) => return QUERCUSSTORAGE_E_FORMAT,
 	};
+	if i32::try_from(xml.len()).is_err() {
+		return QUERCUSSTORAGE_E_FORMAT;
+	}
 	copy_str_out(&xml, buf, cap)
 }
 
