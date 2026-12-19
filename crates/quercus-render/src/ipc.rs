@@ -287,6 +287,10 @@ pub struct HelloCapsMsg {
 	/// and animated `audio_effects` tracks) (additive v2 cap).
 	#[serde(default)]
 	pub clip_audio_keyframes: bool,
+	/// Whether the worker honors explicit `Ducking` sidechain routing via
+	/// `WireMontageAudioEffect::sidechain_track` (additive v2 cap).
+	#[serde(default)]
+	pub sidechain_ducking: bool,
 }
 
 /// A node value on the wire (protocol v2, montage effect parameters).
@@ -518,6 +522,11 @@ pub struct WireMontageAudioEffect {
 	/// peers omit the field and it defaults to an empty list).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub keyframes: Vec<WireEffectAnimation>,
+	/// Optional explicit sidechain track bus index for `Ducking`:
+	/// `None` = legacy accumulator fallback, `Some(-1)` = silent detector,
+	/// `Some(i)` (`i >= 0`) = post-track-FX bus index `i`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sidechain_track: Option<i32>,
 }
 
 /// One track-level audio effect bus on the wire (protocol v2 additive field
@@ -633,6 +642,10 @@ pub fn wire_audio_effect_from(
 				(!anim.keys.is_empty()).then_some(anim)
 			})
 			.collect(),
+		sidechain_track: effect.sidechain.map(|sc| match sc {
+			crate::ticket::AudioSidechainSource::Silent => -1,
+			crate::ticket::AudioSidechainSource::Track(idx) => i32::try_from(idx).unwrap_or(-1),
+		}),
 	}
 }
 
@@ -656,6 +669,13 @@ pub fn montage_audio_effect_from(
 				(!input.is_empty() && !track.is_empty()).then_some((input, track))
 			})
 			.collect(),
+		sidechain: wire.sidechain_track.map(|raw| {
+			if raw >= 0 {
+				crate::ticket::AudioSidechainSource::Track(raw as usize)
+			} else {
+				crate::ticket::AudioSidechainSource::Silent
+			}
+		}),
 	}
 }
 

@@ -6,7 +6,7 @@
 > **实施状态（2026-12-19，workspace 0.7.2）**
 >
 > - 音频已完成：片段 gain/pan/fade、可撤销的片段/轨道/主总线静态效果链、Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking
->   节点注册与共享混音内核、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化、
+>   节点注册与共享混音内核（含 Ducking 显式 sidechain 音轨路由与拓扑求值）、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化、
 >   `.ove` 序列化及 Wire/worker 传递。
 > - 片段增益及 Volume/Pan 效果支持线性、保持和贝塞尔关键帧，按序列时间逐采样计算。
 >   增益已有关键帧时不支持单片段响度归一化。轨道滤波和动态效果随机定位时最多预读 100 毫秒，

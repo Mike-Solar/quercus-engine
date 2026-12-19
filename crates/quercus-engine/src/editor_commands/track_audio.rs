@@ -22,8 +22,8 @@
 //! track fields (`blocks`, `height`, `solo`, `muted`, `locked`) untouched.
 
 use super::prelude::*;
-use super::project::{lock, track_behavior};
-use quercus_node::block::ClipAudioEffect;
+use super::project::{lock, sequence_behavior, track_behavior, track_list_behavior};
+use quercus_node::block::{AUDIO_EFFECT_DUCKING_TYPE_ID, ClipAudioEffect};
 use quercus_node::value::NodeValue;
 use quercus_undo::error::Error;
 
@@ -55,6 +55,76 @@ fn validate_xml_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
 		return Err(format!("{label} must not be empty"));
 	}
 	Ok(trimmed)
+}
+
+/// Find the owning sequence of `track` by walking live sequences and their
+/// track lists. Returns `None` when `track` is not attached to any sequence.
+pub(crate) fn owning_sequence_of_track(graph: &Graph, track: NodeId) -> Option<NodeId> {
+	for seq_id in graph.node_ids() {
+		let Some(seq) = sequence_behavior(graph, seq_id) else {
+			continue;
+		};
+		for &list_id in &seq.track_lists {
+			let Some(list) = track_list_behavior(graph, list_id) else {
+				continue;
+			};
+			if list.tracks.contains(&track) {
+				return Some(seq_id);
+			}
+		}
+	}
+	None
+}
+
+/// Find the owning `(track_id, sequence_id)` of `clip` by walking live
+/// sequences, track lists, and tracks.
+pub(crate) fn owning_track_and_sequence_of_clip(
+	graph: &Graph,
+	clip: NodeId,
+) -> Option<(NodeId, NodeId)> {
+	for seq_id in graph.node_ids() {
+		let Some(seq) = sequence_behavior(graph, seq_id) else {
+			continue;
+		};
+		for &list_id in &seq.track_lists {
+			let Some(list) = track_list_behavior(graph, list_id) else {
+				continue;
+			};
+			for &track_id in &list.tracks {
+				let Some(track) = track_behavior(graph, track_id) else {
+					continue;
+				};
+				if track.blocks.contains(&clip) {
+					return Some((track_id, seq_id));
+				}
+			}
+		}
+	}
+	None
+}
+
+/// Validate that `target` is a live audio track in `own_sequence` and not
+/// `own_track`.
+pub(crate) fn validate_sidechain_target(
+	graph: &Graph,
+	own_track: NodeId,
+	own_sequence: NodeId,
+	target: NodeId,
+) -> Result<(), String> {
+	if target == own_track {
+		return Err("sidechain track cannot reference its own track".into());
+	}
+	let target_behavior = track_behavior(graph, target)
+		.ok_or_else(|| "sidechain target is not a track".to_string())?;
+	if target_behavior.kind != TrackType::Audio {
+		return Err("sidechain target must be an audio track".into());
+	}
+	let target_sequence = owning_sequence_of_track(graph, target)
+		.ok_or_else(|| "sidechain target track is not in a sequence".to_string())?;
+	if target_sequence != own_sequence {
+		return Err("sidechain target track must belong to the same sequence".into());
+	}
+	Ok(())
 }
 
 /// Validate `track` is an audio track and borrow its effect chain from `graph`.
@@ -263,4 +333,75 @@ pub fn set_track_audio_effect_param(
 		effect.set_param(&input_id, NodeValue::Float(value));
 		Ok(true)
 	})
+}
+
+/// Read the explicit sidechain source track of one audio-track effect entry
+/// without cloning the chain.
+///
+/// Returns `Ok(None)` when the entry uses the legacy sequence-accumulator
+/// fallback, or `Ok(Some(track_id))` when an explicit sidechain track is set.
+///
+/// # Errors
+///
+/// Returns `Err` when `track` is invalid or not an audio track, or when
+/// `index` is out of range.
+pub fn track_audio_effect_sidechain_track(
+	project: &ProjectRef,
+	track: NodeId,
+	index: usize,
+) -> Result<Option<NodeId>, String> {
+	with_track_audio_effects(project, track, |effects| {
+		effects
+			.get(index)
+			.map(|effect| effect.sidechain_track)
+			.ok_or_else(|| "track audio effect index out of range".to_string())
+	})?
+}
+
+/// Set or clear the explicit sidechain source track of one audio-track effect
+/// entry as one undo row.
+///
+/// Passing `None` clears the routing back to the legacy sequence-accumulator
+/// fallback. Passing `Some(target)` requires the effect to be `Ducking` and
+/// `target` to be a different `TrackType::Audio` track in the same sequence.
+/// Writing the already stored value is a no-op and pushes no undo row.
+pub fn set_track_audio_effect_sidechain_track(
+	project: &ProjectRef,
+	track: NodeId,
+	index: usize,
+	sidechain_track: Option<NodeId>,
+) -> Result<(), String> {
+	quercus_undo::global::push_prepared("Set Track Audio Effect Sidechain", || {
+		let (old, new) = {
+			let guard = lock(project);
+			let current = audio_track_effects_ref(&guard.graph, track).map_err(Error::Failed)?;
+			let effect = current
+				.get(index)
+				.ok_or_else(|| Error::Failed("track audio effect index out of range".into()))?;
+			if let Some(target) = sidechain_track {
+				if effect.type_id != AUDIO_EFFECT_DUCKING_TYPE_ID {
+					return Err(Error::Failed(
+						"explicit sidechain routing is only supported on Ducking effects".into(),
+					));
+				}
+				let own_seq = owning_sequence_of_track(&guard.graph, track)
+					.ok_or_else(|| Error::Failed("track is not attached to a sequence".into()))?;
+				validate_sidechain_target(&guard.graph, track, own_seq, target)
+					.map_err(Error::Failed)?;
+			}
+			if effect.sidechain_track == sidechain_track {
+				return Ok(None);
+			}
+			let mut new = current.to_vec();
+			new[index].sidechain_track = sidechain_track;
+			(current.to_vec(), new)
+		};
+		let redo_project = project.clone();
+		let undo_project = project.clone();
+		Ok(Some(quercus_undo::undocommand::UndoCommand::from_closures(
+			move || set_track_audio_effects(&redo_project, track, &new),
+			move || set_track_audio_effects(&undo_project, track, &old),
+		)))
+	})
+	.map_err(|e| e.to_string())
 }
