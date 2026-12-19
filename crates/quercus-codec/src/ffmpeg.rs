@@ -3106,6 +3106,7 @@ struct VideoEncoderState {
 
 /// Opened audio encoder + its conversion resampler.
 struct AudioEncoderState {
+	stream_time_base: FfRational,
 	encoder: ffmpeg::codec::encoder::audio::Encoder,
 	stream_index: usize,
 	/// swr from interleaved f32 to the encoder sample format.
@@ -3585,6 +3586,10 @@ impl EncoderState {
 						continue;
 					}
 				};
+				// Matroska needs H.264 parameter sets in CodecPrivate at header time.
+				if params.format == crate::exportformat::Format::Matroska as i32 {
+					encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+				}
 				encoder.set_width(width);
 				encoder.set_height(height);
 				encoder.set_aspect_ratio(FfRational(
@@ -3746,6 +3751,10 @@ impl EncoderState {
 				.map_err(ffmpeg_err)?;
 			stream.set_parameters(&encoder);
 
+			if params.format == crate::exportformat::Format::Matroska as i32 {
+				encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+			}
+			encoder.set_time_base(FfRational(1, sample_rate as i32));
 			encoder.set_rate(sample_rate as i32);
 			encoder.set_channel_layout(layout);
 			if params.audio_bit_rate > 0 {
@@ -3773,6 +3782,7 @@ impl EncoderState {
 			)?;
 
 			audio = Some(AudioEncoderState {
+				stream_time_base: FfRational(1, sample_rate as i32),
 				encoder: opened,
 				stream_index,
 				resampler,
@@ -3790,6 +3800,11 @@ impl EncoderState {
 			}
 		}
 
+		if let Some(audio) = audio.as_mut() {
+			if let Some(tb) = stream_time_base_after_header(&output, audio.stream_index) {
+				audio.stream_time_base = tb
+			}
+		}
 		self.output = Some(OutputState {
 			output,
 			video,
@@ -4034,7 +4049,7 @@ impl EncoderState {
 				}
 			}
 
-			// Presentation timestamp in the output stream time base (1/sample_rate).
+			// Presentation timestamp in the encoder time base (1/sample_rate).
 			let pts = output.audio_pts;
 			let layout = channel_layout_from_mask(params.audio_channel_layout);
 			let chunk = &samples[offset * channels..(offset + take) * channels];
@@ -4141,6 +4156,7 @@ fn drain_audio_encoder(
 		match audio.encoder.receive_packet(&mut pkt) {
 			Ok(()) => {
 				pkt.set_stream(audio.stream_index);
+				pkt.rescale_ts(audio.encoder.time_base(), audio.stream_time_base);
 				pkt.write_interleaved(output).map_err(ffmpeg_err)?;
 			}
 			Err(e) if is_eof_or_eagain(&e) => break,
@@ -4213,6 +4229,7 @@ fn drain_audio_packets(
 		match audio.encoder.receive_packet(&mut pkt) {
 			Ok(()) => {
 				pkt.set_stream(audio.stream_index);
+				pkt.rescale_ts(audio.encoder.time_base(), audio.stream_time_base);
 				pkt.write_interleaved(output).map_err(ffmpeg_err)?;
 			}
 			Err(e) if is_eof_or_eagain(&e) => break,

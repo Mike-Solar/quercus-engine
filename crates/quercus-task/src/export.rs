@@ -478,7 +478,7 @@ impl TaskBehavior for ExportTask {
 			}
 			task.error = Some((&format!("Failed to open file: {err}")).to_string());
 			let _ = e;
-			return Err(Error::Failed("Failed to open file".to_string()));
+			return Err(Error::Failed(format!("Failed to open file: {err}")));
 		}
 
 		let export_range = self.export_range();

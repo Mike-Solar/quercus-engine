@@ -5,6 +5,7 @@ use std::{fs, io};
 
 #[derive(Clone, Debug, Default)]
 pub struct Delivery {
+	pub streams: Vec<SubtitleStream>,
 	pub burn: Vec<Id>,
 	pub sidecars: Vec<Id>,
 	pub overwrite: Vec<PathBuf>,
@@ -187,11 +188,22 @@ impl StagedSidecars {
 		}
 		Ok(stage)
 	}
-	pub fn publish(self) -> io::Result<()> {
+	pub fn publish(mut self) -> io::Result<()> {
+		self.install(|| false)
+	}
+	fn install(&mut self, cancel: impl Fn() -> bool) -> io::Result<()> {
+		let check = || {
+			if cancel() {
+				Err(io::Error::other("Cancelled"))
+			} else {
+				Ok(())
+			}
+		};
 		let mut backups = vec![];
 		let mut installed = vec![];
 		let result = (|| {
 			for (i, path) in self.paths.iter().enumerate() {
+				check()?;
 				if self.overwrite.contains(path) && path.try_exists()? {
 					if !path.is_file() {
 						return Err(io::ErrorKind::AlreadyExists.into());
@@ -210,12 +222,21 @@ impl StagedSidecars {
 						let mut input = fs::File::open(staged)?;
 						let mut output = fs::File::create_new(path)?;
 						installed.push(path);
-						io::copy(&mut input, &mut output)?;
+						use io::{Read, Write};
+						let mut buf = vec![0; 262144];
+						loop {
+							check()?;
+							let n = input.read(&mut buf)?;
+							if n == 0 {
+								break;
+							}
+							output.write_all(&buf[..n])?;
+						}
 						output.sync_all()?;
 					}
 				}
 			}
-			Ok(())
+			check()
 		})();
 		if result.is_err() {
 			for path in installed {
@@ -297,4 +318,268 @@ fn isolated_delivery() {
 		)
 	}
 	fs::remove_dir_all(dir).unwrap();
+}
+/// Stream settings are independent of both burn and companion files.
+#[derive(Clone, Copy, Debug)]
+pub struct SubtitleStream {
+	pub id: Id,
+	pub default: bool,
+	pub forced: bool,
+}
+/// Own the uncaptioned Matroska stage and subtitle sources for one export.
+/// Final files and any companion files are published in a single rollback group.
+pub struct Matroska {
+	stage: StagedSidecars,
+	video: PathBuf,
+	inputs: Vec<(PathBuf, String, String, SubtitleStream)>,
+}
+impl Drop for Matroska {
+	fn drop(&mut self) {
+		let _ = fs::remove_file(&self.video);
+		for (p, ..) in &self.inputs {
+			let _ = fs::remove_file(p);
+		}
+	}
+}
+impl Matroska {
+	pub fn prepare(
+		doc: &Captions,
+		d: &Delivery,
+		path: &Path,
+		tb: (i64, i64),
+		range: Option<((i32, i32), (i32, i32))>,
+	) -> Result<Self, String> {
+		if !path
+			.extension()
+			.is_some_and(|s| s.eq_ignore_ascii_case("mkv"))
+			|| d.streams.is_empty()
+			|| d.streams.iter().filter(|s| s.default).count() > 1
+		{
+			return Err("Use Matroska .mkv and at most one default stream".into());
+		}
+		let selected = Delivery {
+			sidecars: d.streams.iter().map(|s| s.id).collect(),
+			..Default::default()
+		};
+		let subtitles = doc.sidecars(&selected, path, tb, range)?;
+		if subtitles.len() != d.streams.len() {
+			return Err("Duplicate subtitle stream".into());
+		}
+		let output = std::process::Command::new("ffmpeg")
+			.args(["-hide_banner", "-demuxers"])
+			.output()
+			.map_err(|e| format!("Install FFmpeg with SubRip support ({e})"))?;
+		if !output.status.success()
+			|| !String::from_utf8_lossy(&output.stdout)
+				.lines()
+				.any(|l| l.split_whitespace().nth(1) == Some("srt"))
+		{
+			return Err("FFmpeg lacks SRT support".into());
+		}
+		let mut files = vec![(path.to_owned(), String::new())];
+		if !d.sidecars.is_empty() {
+			files.extend(doc.sidecars(d, path, tb, range)?)
+		}
+		let stage = StagedSidecars::new(&files, d.overwrite.clone()).map_err(|e| e.to_string())?;
+		let base = stage.dir.canonicalize().map_err(|e| e.to_string())?;
+		let mut out = Self {
+			stage,
+			video: base.join("video.mkv"),
+			inputs: vec![],
+		};
+		for ((_, text), t) in subtitles.into_iter().zip(
+			doc.tracks
+				.iter()
+				.filter(|t| selected.sidecars.contains(&t.id)),
+		) {
+			let s = d
+				.streams
+				.iter()
+				.find(|s| s.id == t.id)
+				.ok_or("Unknown subtitle stream")?;
+			let file = base.join(format!("{}.srt", t.id));
+			out.inputs
+				.push((file.clone(), t.language.clone(), t.name.clone(), *s));
+			fs::write(file, text).map_err(|e| e.to_string())?;
+		}
+		Ok(out)
+	}
+	pub fn video(&self) -> &Path {
+		&self.video
+	}
+	pub fn finish(mut self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+		use std::process::{Command, Stdio};
+		let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
+		let mut cmd = Command::new("ffmpeg");
+		cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
+			.arg(&self.video);
+		for (p, ..) in &self.inputs {
+			cmd.args(["-f", "srt", "-i"]).arg(p);
+		}
+		cmd.args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy"]);
+		for (i, (_, language, title, s)) in self.inputs.iter().enumerate() {
+			let flags = match (s.default, s.forced) {
+				(true, true) => "default+forced",
+				(true, false) => "default",
+				(false, true) => "forced",
+				_ => "0",
+			};
+			cmd.args([
+				"-map",
+				&format!("{}:s:0", i + 1),
+				&format!("-metadata:s:s:{i}"),
+				&format!("language={language}"),
+				&format!("-metadata:s:s:{i}"),
+				&format!("title={title}"),
+				&format!("-disposition:s:{i}"),
+				flags,
+			]);
+		}
+		let mut child = cmd
+			.args(["-f", "matroska"])
+			.arg(self.video.with_file_name("0"))
+			.stdin(Stdio::null())
+			.spawn()
+			.map_err(|e| e.to_string())?;
+		loop {
+			if cancelled() {
+				let _ = child.kill();
+				let _ = child.wait();
+				return Err("Cancelled".into());
+			}
+			match child.try_wait() {
+				Ok(Some(status)) => {
+					if !status.success() {
+						return Err(format!("Matroska subtitle mux failed {status}"));
+					}
+					break;
+				}
+				Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+				Err(e) => {
+					let _ = child.kill();
+					let _ = child.wait();
+					return Err(e.to_string());
+				}
+			}
+		}
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
+		self.stage.install(cancelled).map_err(|e| e.to_string())
+	}
+}
+#[test]
+fn selectable_streams() {
+	use super::{Cue, Track};
+	use std::process::Command;
+	use std::sync::atomic::AtomicBool;
+	if ["ffmpeg", "ffprobe"]
+		.iter()
+		.any(|cmd| Command::new(cmd).arg("-version").output().is_err())
+	{
+		return;
+	}
+	let dir = std::env::temp_dir().join(Id::new_v4().to_string());
+	fs::create_dir(&dir).unwrap();
+	let path = dir.join("movie.mkv");
+	let mut doc = Captions::default();
+	let mut d = Delivery::default();
+	for (lang, txt) in [("zho", "中文字幕{\\an8}"), ("ara", "مرحبا 12")] {
+		let mut t = Track::new(txt, lang);
+		t.cues.push(Cue::new(15, 22, txt));
+		d.streams.push(SubtitleStream {
+			id: t.id,
+			default: lang == "zho",
+			forced: lang == "ara",
+		});
+		doc.tracks.push(t)
+	}
+	let range = Some(((1, 1), (2, 1)));
+	let plan = || Matroska::prepare(&doc, &d, &path, (1, 10), range).unwrap();
+	assert!(Matroska::prepare(&doc, &d, &path.with_extension("mp4"), (1, 10), range).is_err());
+	assert!(plan().finish(&AtomicBool::new(true)).is_err());
+	assert!(!path.exists());
+	assert!(plan().finish(&AtomicBool::new(false)).is_err());
+	assert!(!path.exists());
+	let m = plan();
+	assert!(Command::new("ffmpeg")
+		.args([
+			"-loglevel",
+			"error",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=size=64x64:rate=10:duration=1",
+			"-f",
+			"lavfi",
+			"-i",
+			"sine=duration=1",
+			"-c:v",
+			"ffv1",
+			"-c:a",
+			"pcm_s16le"
+		])
+		.arg(m.video())
+		.status()
+		.unwrap()
+		.success());
+	let hash = |path: &Path| {
+		Command::new("ffmpeg")
+			.arg("-i")
+			.arg(path)
+			.args(["-map", "0:v", "-map", "0:a", "-f", "hash", "-"])
+			.output()
+			.unwrap()
+			.stdout
+	};
+	let av = hash(m.video());
+	assert!(!av.is_empty());
+	m.finish(&AtomicBool::new(false)).unwrap();
+	assert_eq!(av, hash(&path));
+	let info = Command::new("ffprobe")
+		.args([
+			"-v",
+			"error",
+			"-show_streams",
+			"-show_format",
+			"-of",
+			"json",
+		])
+		.arg(&path)
+		.output()
+		.unwrap();
+	let json: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+	assert_eq!(json["format"]["duration"], "1.000000");
+	for (i, t) in doc.tracks.iter().enumerate() {
+		let s = &json["streams"][2 + i];
+		assert_eq!(s["codec_name"], "subrip");
+		assert_eq!(s["tags"]["title"], t.name);
+		assert_eq!(s["tags"]["language"], t.language);
+		assert_eq!(s["disposition"]["default"], 1 - i);
+		assert_eq!(s["disposition"]["forced"], i);
+		let result = Command::new("ffmpeg")
+			.arg("-i")
+			.arg(&path)
+			.args([
+				"-map",
+				&format!("0:s:{i}"),
+				"-c:s",
+				"copy",
+				"-f",
+				"srt",
+				"-",
+			])
+			.output()
+			.unwrap();
+		let cues = super::parse_srt(&result.stdout, (1, 10), 0).unwrap();
+		assert_eq!(
+			(cues[0].start, cues[0].end, &cues[0].text),
+			(5, 10, &t.name)
+		);
+	}
+	fs::remove_file(&path).unwrap();
+	fs::remove_dir(dir).unwrap();
 }

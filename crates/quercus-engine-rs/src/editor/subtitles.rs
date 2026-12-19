@@ -748,3 +748,116 @@ fn graphics_round_trip() {
 	);
 	std::fs::remove_file(path).unwrap();
 }
+
+impl EditorSession {
+	/// Save or attach a named project preset. All linked sequences participate
+	/// in one undo group. A locked instance rejects the entire update.
+	pub fn link_caption_style(
+		&self,
+		seq: NodeId,
+		doc: &Captions,
+		ids: &[quercus_captions::Id],
+		name: String,
+		style: Option<quercus_captions::Style>,
+	) -> Result<(), String> {
+		use crate::node::{undo_group_abort, undo_group_begin, undo_group_end};
+		if self.captions(seq)? != *doc {
+			return Err("Sequence changed".into());
+		}
+		let mut value = style;
+		let mut docs = vec![];
+		for item in self.snapshot().sequences {
+			let before = self.captions(item.id)?;
+			if value.is_none() {
+				value = before.tracks.iter().find_map(|t| {
+					t.presets
+						.get(&name)
+						.cloned()
+						.or_else(|| (t.link.as_ref() == Some(&name)).then(|| t.style.clone()))
+				})
+			}
+			docs.push((item.id, before))
+		}
+		let value = value.ok_or("Unknown project style")?;
+		let mut updates = vec![];
+		let next = doc.styled(
+			ids,
+			quercus_captions::StyleEdit::Link(name.clone(), Some(value.clone())),
+		)?;
+		updates.push((seq, doc.clone(), next));
+		for (id, before) in docs {
+			if id == seq {
+				continue;
+			}
+			let mut next = before.clone();
+			for t in &mut next.tracks {
+				if t.link.as_ref() == Some(&name) {
+					t.style = value.clone()
+				}
+				if let Some(s) = t.presets.get_mut(&name) {
+					*s = value.clone()
+				}
+			}
+			if next != before {
+				before.check_edit(&next)?;
+				updates.push((id, before, next))
+			}
+		}
+		if !undo_group_begin("Update caption preset") {
+			return Err("Could not start preset edit".into());
+		}
+		for (id, old, new) in updates {
+			if let Err(e) = self.replace_captions(id, &old, &new) {
+				undo_group_abort();
+				return Err(e);
+			}
+		}
+		undo_group_end()
+			.then_some(())
+			.ok_or_else(|| "Could not commit preset".into())
+	}
+}
+#[test]
+fn project_style_across_sequences() {
+	use quercus_captions::{Cue, Style, Track};
+	let _guard = crate::node::UNDO_SERIAL
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let s = EditorSession::new().unwrap();
+	let mut seqs = vec![];
+	for name in ["A", "B"] {
+		let seq = s.create_sequence(name).unwrap();
+		let mut t = Track::new(name, "en");
+		t.cues.push(Cue::new(0, 20, "Hello"));
+		let d = Captions { tracks: vec![t] };
+		s.replace_captions(seq, &s.captions(seq).unwrap(), &d)
+			.unwrap();
+		s.link_caption_style(
+			seq,
+			&d,
+			&[d.tracks[0].cues[0].id],
+			"News".into(),
+			seqs.is_empty().then(Style::default),
+		)
+		.unwrap();
+		seqs.push(seq);
+	}
+	let b = s.captions(seqs[1]).unwrap();
+	let mut updated = Style::default();
+	updated.weight = 800;
+	s.link_caption_style(
+		seqs[1],
+		&b,
+		&[b.tracks[0].cues[0].id],
+		"News".into(),
+		Some(updated.clone()),
+	)
+	.unwrap();
+	for seq in &seqs {
+		assert_eq!(s.captions(*seq).unwrap().tracks[0].style, updated)
+	}
+	assert!(crate::node::undo());
+	for seq in seqs {
+		assert_eq!(s.captions(seq).unwrap().tracks[0].style, Style::default())
+	}
+}

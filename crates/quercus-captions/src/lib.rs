@@ -337,7 +337,7 @@ impl LegacyText {
 	}
 }
 mod delivery;
-pub use delivery::{Delivery, StagedSidecars};
+pub use delivery::{Delivery, Matroska, StagedSidecars, SubtitleStream};
 mod author;
 pub use author::*;
 
