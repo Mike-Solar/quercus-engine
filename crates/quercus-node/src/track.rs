@@ -63,6 +63,8 @@ impl TrackType {
 /// Track behavior: an ordered block list (C++ `Track`).
 #[derive(Clone)]
 pub struct TrackBehavior {
+	/// Timed text, only present on subtitle lanes. Flags on the node are authoritative.
+	pub captions: Option<quercus_captions::Track>,
 	/// Media type.
 	pub kind: TrackType,
 	/// Block node ids in timeline order.
@@ -145,6 +147,8 @@ impl TrackBehavior {
 			index: 0,
 			track_list: None,
 			audio_effects: Vec::new(),
+			captions: (kind == TrackType::Subtitle)
+				.then(|| quercus_captions::Track::new("Subtitles", "und")),
 		}
 	}
 
@@ -451,6 +455,15 @@ impl NodeBehavior for TrackBehavior {
 			}
 			writer.end_element(); // blocks
 		}
+		if let Some(t) = &self.captions {
+			writer.text_element(
+				"captions_v1",
+				&quercus_captions::Captions {
+					tracks: vec![t.clone()],
+				}
+				.encode(),
+			);
+		}
 		crate::block::save_audio_effects(writer, &self.audio_effects);
 	}
 
@@ -506,11 +519,28 @@ impl NodeBehavior for TrackBehavior {
 						}
 					}
 				}
+				"captions_v1" => {
+					let Ok(mut doc) =
+						quercus_captions::Captions::decode(reader.read_element_text().as_bytes())
+					else {
+						return false;
+					};
+					if self.captions.is_some() || doc.tracks.len() != 1 {
+						return false;
+					}
+					self.captions = doc.tracks.pop();
+				}
 				"audio_effects" => {
 					crate::block::load_audio_effects(reader, &mut self.audio_effects)
 				}
 				_ => reader.skip_current_element(),
 			}
+		}
+		if self.kind == TrackType::Subtitle {
+			self.captions
+				.get_or_insert_with(|| quercus_captions::Track::new("Subtitles", "und"));
+		} else if self.captions.is_some() {
+			return false;
 		}
 		true
 	}

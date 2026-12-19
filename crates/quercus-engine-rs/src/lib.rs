@@ -45,3 +45,4 @@ compile_error!("engine-rlib and engine-cdylib are mutually exclusive");
 
 #[cfg(test)]
 mod test_support;
+pub use quercus_captions as captions;

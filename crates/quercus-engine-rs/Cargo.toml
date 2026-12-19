@@ -30,6 +30,7 @@ engine-rlib = ["dep:quercus-engine", "quercus-engine/native"]
 engine-cdylib = ["dep:quercus-engine", "quercus-engine/native"]
 
 [dependencies]
+quercus-captions = { version = "=0.7.2", path = "../quercus-captions" }
 thiserror = "2"
 # The engine is a cdylib which the SDK links dynamically (`#[link]`) and
 # talks to only through its exported `extern "C"` symbols — no Rust API

@@ -66,6 +66,7 @@ pub fn sequence_length(g: &Graph, seq: NodeId) -> Rational {
 	let Some(s) = sequence_behavior(g, seq) else {
 		return best;
 	};
+	let tb = sequence_time_base(g, seq);
 	for &list_id in &s.track_lists {
 		let Some(list) = track_list_behavior(g, list_id) else {
 			continue;
@@ -74,6 +75,10 @@ pub fn sequence_length(g: &Graph, seq: NodeId) -> Rational {
 			let Some(track) = track_behavior(g, track_id) else {
 				continue;
 			};
+			if let (Some(tb), Some(cue)) = (tb, track.captions.as_ref().and_then(|t| t.cues.last()))
+			{
+				best = best.max(ts_to_rational(cue.end, tb));
+			}
 			for &block_id in &track.blocks {
 				let Some(entry) = g.get(block_id) else {
 					continue;

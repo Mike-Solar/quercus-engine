@@ -795,6 +795,7 @@ mod subtitle_roundtrip_tests {
 			"1\n00:00:00,500 --> 00:00:01,500\nFirst\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond\n",
 		);
 		let count = session.import_subtitles(&input, 0).expect("import");
+		assert!(session.captions(_sequence).unwrap().tracks.is_empty());
 		assert_eq!(count, 2);
 		let output = temp_srt("roundtrip_out", "");
 		let exported = session.export_subtitles(&output).expect("export");
@@ -802,6 +803,21 @@ mod subtitle_roundtrip_tests {
 		let text = std::fs::read_to_string(&output).unwrap();
 		assert!(text.contains("First"));
 		assert!(text.contains("Second"));
+		let xml = session.project().to_xml_bytes().unwrap();
+		let p = crate::node::Project::from_xml_bytes(&xml)
+			.unwrap()
+			.0
+			.unwrap();
+		let seq = p
+			.node_ids()
+			.into_iter()
+			.find(|&id| p.node_kind(id) == Some(crate::node::NodeKind::Sequence))
+			.unwrap();
+		let reopened = EditorSession::from_project(p).unwrap();
+		assert!(reopened.set_current_sequence(seq));
+		assert!(reopened.captions(seq).unwrap().tracks.is_empty());
+		assert_eq!(reopened.export_subtitles(&output).unwrap(), 2);
+		assert_eq!(std::fs::read_to_string(&output).unwrap(), text);
 		let _ = std::fs::remove_file(input);
 		let _ = std::fs::remove_file(output);
 	}

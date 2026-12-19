@@ -1,0 +1,11 @@
+[package]
+name = "quercus-captions"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Sequence subtitle tracks shared by Quercus and its SDK"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = {version="1", features=["float_roundtrip"]}
+uuid = { version = "1", features = ["v4", "serde"] }

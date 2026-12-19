@@ -886,6 +886,7 @@ fn load_project_body(
 	// Rebuild the timeline structure: the custom segments carry packed
 	// references that only resolve now that every node is live.
 	resolve_timeline_refs(&mut project.graph, &id_map);
+	validate_caption_ids(&project.graph)?;
 	// Fold C++ `child_in` connections into the folder children and
 	// reattach each child to its bin folder.
 	resolve_folder_children(&mut project.graph, &id_map);
@@ -1084,7 +1085,12 @@ fn load_node_body(
 			"custom" => {
 				// The reader is positioned at `<custom>`; the behavior
 				// parses its own segment (the default no-op skips it).
-				behavior.load_custom(core, reader);
+				if !behavior.load_custom(core, reader) {
+					return Err(crate::error::Error::Failed(format!(
+						"Invalid custom data for {}",
+						behavior.name()
+					)));
+				}
 			}
 			_ => reader.skip_current_element(),
 		}
@@ -1585,4 +1591,37 @@ mod tests {
 			"the copied document must keep its endpoint pair"
 		);
 	}
+}
+
+fn validate_caption_ids(graph: &Graph) -> crate::error::Result<()> {
+	use crate::track::{TrackBehavior, TrackListBehavior};
+	let behavior = |id| graph.get(id).and_then(|e| e.behavior.as_any());
+	for id in graph.node_ids() {
+		let Some(seq) =
+			behavior(id).and_then(|a| a.downcast_ref::<crate::sequence::SequenceBehavior>())
+		else {
+			continue;
+		};
+		let mut ids = std::collections::HashSet::new();
+		for &list in &seq.track_lists {
+			let Some(list) = behavior(list).and_then(|a| a.downcast_ref::<TrackListBehavior>())
+			else {
+				continue;
+			};
+			for &id in &list.tracks {
+				let Some(t) = behavior(id)
+					.and_then(|a| a.downcast_ref::<TrackBehavior>())
+					.and_then(|t| t.captions.as_ref())
+				else {
+					continue;
+				};
+				if !ids.insert(t.id) || t.cues.iter().any(|c| !ids.insert(c.id)) {
+					return Err(crate::error::Error::Failed(
+						"Duplicate subtitle identity".into(),
+					));
+				}
+			}
+		}
+	}
+	Ok(())
 }

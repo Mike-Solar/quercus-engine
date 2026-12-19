@@ -1,0 +1,208 @@
+// Quercus Video Editor - Non-Linear Video Editor
+// Copyright (C) 2026 Quercus Team
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! Native subtitle lanes. Times are integer ticks of the owning sequence's
+//! rational video time base. Track order is back to front.
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+pub use uuid::Uuid as Id;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+	/// Row-major, top left = 0, bottom right = 8.
+	pub anchor: u8,
+	/// Paragraph alignment (left, center, right).
+	pub align: u8,
+	/// Offsets, width and margins in fractions of the displayed aperture.
+	pub x: f64,
+	pub y: f64,
+	pub width: f64,
+	pub margin_x: f64,
+	pub margin_y: f64,
+}
+impl Default for Layout {
+	fn default() -> Self {
+		Self {
+			anchor: 7,
+			align: 1,
+			x: 0.,
+			y: 0.,
+			width: 0.9,
+			margin_x: 0.05,
+			margin_y: 0.05,
+		}
+	}
+}
+impl Layout {
+	pub fn valid(&self) -> bool {
+		self.anchor < 9
+			&& self.align < 3
+			&& self.x.abs() <= 1.
+			&& self.y.abs() <= 1.
+			&& (0.0..0.5).contains(&self.margin_x)
+			&& (0.0..0.5).contains(&self.margin_y)
+			&& self.width > 0.
+			&& self.width <= 1.
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Style {
+	pub font: String,
+	pub size: f64,
+	pub rgba: [u8; 4],
+}
+impl Default for Style {
+	fn default() -> Self {
+		Self {
+			font: String::new(),
+			size: 0.05,
+			rgba: [255; 4],
+		}
+	}
+}
+impl Style {
+	fn valid(&self) -> bool {
+		self.size > 0. && self.size <= 1. && !self.font.contains('\0')
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cue {
+	pub id: Id,
+	pub start: i64,
+	pub end: i64,
+	pub text: String,
+	pub layout: Option<Layout>,
+	pub style: Option<Style>,
+}
+impl Cue {
+	pub fn new(start: i64, end: i64, text: impl Into<String>) -> Self {
+		Self {
+			id: Id::new_v4(),
+			start,
+			end,
+			text: text.into(),
+			layout: None,
+			style: None,
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+	pub id: Id,
+	pub name: String,
+	pub language: String,
+	pub visible: bool,
+	pub locked: bool,
+	pub layout: Layout,
+	pub style: Style,
+	pub cues: Vec<Cue>,
+}
+impl Track {
+	pub fn new(name: impl Into<String>, language: impl Into<String>) -> Self {
+		Self {
+			id: Id::new_v4(),
+			name: name.into(),
+			language: language.into(),
+			visible: true,
+			locked: false,
+			layout: Layout::default(),
+			style: Style::default(),
+			cues: vec![],
+		}
+	}
+	pub fn active(&self, tick: i64) -> Option<&Cue> {
+		let index = self.cues.partition_point(|c| c.end <= tick);
+		self.cues.get(index).filter(|c| c.start <= tick)
+	}
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Captions {
+	pub tracks: Vec<Track>,
+}
+impl Captions {
+	pub fn end(&self) -> i64 {
+		self.tracks
+			.iter()
+			.filter_map(|t| t.cues.last())
+			.map(|c| c.end)
+			.max()
+			.unwrap_or(0)
+	}
+	pub fn validate(&self) -> Result<(), String> {
+		let mut ids = HashSet::new();
+		for t in &self.tracks {
+			if t.id.is_nil()
+				|| !ids.insert(t.id)
+				|| !t.layout.valid()
+				|| !t.style.valid()
+				|| t.name.trim().is_empty()
+				|| t.name.contains('\0')
+				|| t.language.split('-').any(|s| {
+					s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_alphanumeric())
+				}) {
+				return Err(format!("Invalid subtitle track {}", t.name));
+			}
+			let mut end = 0;
+			for c in &t.cues {
+				if c.start < end {
+					return Err(format!(
+						"{}: cue at {} must start at or after {}",
+						t.name, c.start, end
+					));
+				}
+				if c.end <= c.start
+					|| c.end > i32::MAX as i64
+					|| c.id.is_nil()
+					|| !ids.insert(c.id)
+					|| c.text.contains('\0')
+					|| c.layout.as_ref().is_some_and(|v| !v.valid())
+					|| c.style.as_ref().is_some_and(|v| !v.valid())
+				{
+					return Err(format!("{}: invalid cue at {}", t.name, c.start));
+				}
+				end = c.end;
+			}
+		}
+		Ok(())
+	}
+	pub fn check_edit(&self, next: &Self) -> Result<(), String> {
+		next.validate()?;
+		for t in self.tracks.iter().filter(|t| t.locked) {
+			let mut allowed = t.clone();
+			if let Some(n) = next.tracks.iter().find(|n| n.id == t.id) {
+				allowed.visible = n.visible;
+				allowed.locked = n.locked;
+				if &allowed == n {
+					continue;
+				}
+			}
+			return Err(format!("Unlock {} first", t.name));
+		}
+		Ok(())
+	}
+	pub fn encode(&self) -> String {
+		serde_json::to_string(self).expect("serializable caption fields")
+	}
+	pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+		let v: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+		v.validate()?;
+		Ok(v)
+	}
+}

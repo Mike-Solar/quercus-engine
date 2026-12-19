@@ -2909,6 +2909,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quercus-captions"
+version = "0.7.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "quercus-codec"
 version = "0.7.2"
 dependencies = [
@@ -2948,6 +2957,7 @@ version = "0.7.2"
 dependencies = [
  "libc",
  "quercus-audio",
+ "quercus-captions",
  "quercus-codec",
  "quercus-core",
  "quercus-node",
@@ -2966,6 +2976,7 @@ dependencies = [
 name = "quercus-engine-rs"
 version = "0.7.2"
 dependencies = [
+ "quercus-captions",
  "quercus-engine",
  "thiserror 2.0.21",
 ]
@@ -2978,6 +2989,7 @@ version = "0.7.2"
 name = "quercus-node"
 version = "0.7.2"
 dependencies = [
+ "quercus-captions",
  "quercus-codec",
  "quercus-core",
  "quercus-undo",

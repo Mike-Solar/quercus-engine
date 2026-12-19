@@ -228,3 +228,158 @@ impl EditorSession {
 		(count >= 0).then_some(count as usize).ok_or(count)
 	}
 }
+
+unsafe extern "C" {
+	fn quercus_editor_captions_v1(
+		session: *const c_void,
+		sequence: u64,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_editor_replace_captions_v1(
+		session: *const c_void,
+		sequence: u64,
+		old: *const u8,
+		old_len: usize,
+		new_doc: *const u8,
+		new_len: usize,
+	) -> bool;
+}
+
+use quercus_captions::Captions;
+impl EditorSession {
+	/// Fetch an owned snapshot of a sequence's native caption lanes.
+	pub fn captions(&self, seq: NodeId) -> Result<Captions, String> {
+		let mut buf = Vec::new();
+		loop {
+			let len = unsafe {
+				quercus_editor_captions_v1(self.ptr, seq.raw(), buf.as_mut_ptr(), buf.len())
+			};
+			let n = usize::try_from(len).map_err(|_| "Invalid caption sequence")?;
+			if n < buf.len() {
+				return Captions::decode(&buf[..n]);
+			}
+			buf.resize(n + 1, 0);
+		}
+	}
+	/// Commit a complete, validated transaction. A stale snapshot fails
+	/// instead of overwriting another edit.
+	pub fn replace_captions(
+		&self,
+		seq: NodeId,
+		old: &Captions,
+		new: &Captions,
+	) -> Result<(), String> {
+		old.check_edit(new)?;
+		let a = old.encode();
+		let b = new.encode();
+		unsafe {
+			quercus_editor_replace_captions_v1(
+				self.ptr,
+				seq.raw(),
+				a.as_ptr(),
+				a.len(),
+				b.as_ptr(),
+				b.len(),
+			)
+		}
+		.then_some(())
+		.ok_or_else(|| "Caption edit failed. Refresh the sequence and retry.".into())
+	}
+}
+
+#[test]
+fn native_captions_transaction() {
+	use crate::node::{NodeKind, Project, UNDO_SERIAL, redo, undo};
+	use quercus_captions::{Cue, Track};
+	let _guard = UNDO_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	let session = EditorSession::new().unwrap();
+	let seq = session.create_sequence("captions").unwrap();
+	assert!(
+		session
+			.project()
+			.sequence_set_video_params(seq, 640, 360, 24000, 1001)
+	);
+	let old = session.captions(seq).unwrap();
+	assert!(old.tracks.is_empty());
+	let mut doc = old.clone();
+	for lang in ["zh-Hans", "en", "en"] {
+		let mut t = Track::new("A & B", lang);
+		t.cues.push(Cue::new(7, 24, "<标题>\nline & \"two\""));
+		t.cues.push(Cue::new(24, 48, "next"));
+		assert!(t.active(6).is_none());
+		assert_eq!(t.active(24), t.cues.last());
+		assert!(t.active(48).is_none());
+		doc.tracks.push(t);
+	}
+	doc.tracks[1].locked = true;
+	doc.tracks[1].visible = false;
+	doc.tracks[2].cues[0].layout = Some(Default::default());
+	doc.tracks[0].layout.x = 0.12345678912345678;
+	session.replace_captions(seq, &old, &doc).unwrap();
+	assert!(session.replace_captions(seq, &old, &doc).is_err());
+	let p = session.project();
+	let duration = p.sequence_length(seq);
+	let list = (0..p.sequence_track_list_count(seq))
+		.map(|i| p.sequence_track_list_at(seq, i))
+		.find(|&id| p.tracklist_kind(id) == 2)
+		.unwrap();
+	assert_eq!(p.tracklist_track_count(list), 3);
+	assert!(p.track_muted(p.tracklist_track_at(list, 1)));
+	assert!(
+		session
+			.execute(crate::edit::EditCommand::RemoveTrack {
+				track: p.tracklist_track_at(list, 1)
+			})
+			.is_err()
+	);
+	let repeated = String::from_utf8(p.to_xml_bytes().unwrap())
+		.unwrap()
+		.replace(&doc.tracks[0].id.to_string(), &doc.tracks[1].id.to_string());
+	assert!(matches!(
+		Project::from_xml_bytes(repeated.as_bytes()),
+		Err(_) | Ok((None, _))
+	));
+	let broken = String::from_utf8(p.to_xml_bytes().unwrap())
+		.unwrap()
+		.replace("<captions_v1>", "<captions_v1>!");
+	assert!(matches!(
+		Project::from_xml_bytes(broken.as_bytes()),
+		Err(_) | Ok((None, _))
+	));
+	let rate = p.sequence_frame_rate(seq);
+	assert!(duration.num > 0);
+	assert_eq!(duration.num * rate.num, 48 * rate.den * duration.den);
+	let mut bad = doc.clone();
+	bad.tracks[0].name = "changed".into();
+	bad.tracks[2].cues[1].start = 23;
+	assert!(session.replace_captions(seq, &doc, &bad).is_err());
+	bad.tracks[2].cues[1].start = 48;
+	assert!(session.replace_captions(seq, &doc, &bad).is_err());
+	assert_eq!(session.captions(seq).unwrap(), doc);
+	assert!(undo());
+	assert_eq!(session.captions(seq).unwrap(), old);
+	assert!(redo());
+	let mut next = doc.clone();
+	next.tracks.swap(2, 0);
+	next.tracks.pop();
+	session.replace_captions(seq, &doc, &next).unwrap();
+	assert_eq!(session.captions(seq).unwrap(), next);
+	assert!(undo());
+	let project = Project::from_xml_bytes(&p.to_xml_bytes().unwrap())
+		.unwrap()
+		.0
+		.unwrap();
+	let id = project
+		.node_ids()
+		.into_iter()
+		.find(|&n| project.node_kind(n) == Some(NodeKind::Sequence))
+		.unwrap();
+	assert_eq!(
+		EditorSession::from_project(project)
+			.unwrap()
+			.captions(id)
+			.unwrap(),
+		doc
+	);
+}

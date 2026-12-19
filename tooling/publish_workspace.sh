@@ -52,6 +52,7 @@ publish_one() {
 }
 
 ORDER=(
+    quercus-captions
     quercus-core
     quercus-undo
     quercus-ffmpeg-link

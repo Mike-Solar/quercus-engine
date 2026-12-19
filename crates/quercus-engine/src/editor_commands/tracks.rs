@@ -141,6 +141,11 @@ pub fn add_track(p: &ProjectRef, seq: NodeId, kind: TrackType) -> Result<usize, 
 /// `TimelineRemoveTrackCommand` redo performs the full list+graph
 /// removal, so no live compensation is needed).
 pub fn remove_track(p: &ProjectRef, track: NodeId) -> Result<(), String> {
+	if track_behavior(&lock(p).graph, track)
+		.is_some_and(|t| t.kind == TrackType::Subtitle && t.locked)
+	{
+		return Err("Unlock the subtitle track before deleting it".into());
+	}
 	push(
 		quercus_timeline::undogeneral::TimelineRemoveTrackCommand::new(node_ref(p, track))
 			.to_command(),

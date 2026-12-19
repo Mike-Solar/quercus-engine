@@ -58,6 +58,7 @@ ffmpeg-static = ["quercus-codec/ffmpeg-static"]
 docs-only = []
 
 [dependencies]
+quercus-captions = { version = "=0.7.2", path = "../quercus-captions" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
