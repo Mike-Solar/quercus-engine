@@ -152,6 +152,11 @@ impl Cue {
 			Unit::Word => self
 				.text
 				.unicode_word_indices()
+				.filter(|(pos, _)| {
+					self.actor.is_empty()
+						|| !self.text.starts_with(&format!("{}:", self.actor))
+						|| *pos > self.actor.len()
+				})
 				.map(|(a, g)| (a, a + g.len()))
 				.collect(),
 			Unit::Line => {

@@ -242,7 +242,7 @@ pub(crate) fn raster(
 				.saturating_sub(1);
 			let mut shift = 0.;
 			let mut opacity = 1.;
-			if index >= a.first && index < end {
+			if index >= a.first && index < end && pos >= units[index].0 {
 				let n = if a.reverse {
 					end - 1 - index
 				} else {
