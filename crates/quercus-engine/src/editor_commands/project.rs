@@ -425,52 +425,6 @@ pub fn ensure_sequences_mounted(project: &ProjectRef) {
 	}
 }
 
-/// Apply new display name and video parameters to a sequence (the
-/// sequence-properties dialog's commit; mirrors the CLI's
-/// `set_sequence_video_params`, plus the label). Not undoable, like the
-/// CLI setter.
-pub fn set_sequence_parameters(
-	project: &ProjectRef,
-	seq: NodeId,
-	name: &str,
-	width: i32,
-	height: i32,
-	rate: Rational,
-	interlaced: bool,
-) -> Result<(), String> {
-	let mut guard = lock(project);
-	let entry = guard
-		.graph
-		.get_mut(seq)
-		.ok_or_else(|| "sequence no longer exists".to_string())?;
-	entry.core.label = name.to_string();
-	let Some(s) = entry
-		.behavior
-		.as_any_mut()
-		.and_then(|a| a.downcast_mut::<SequenceBehavior>())
-	else {
-		return Err("entry is not a sequence".to_string());
-	};
-	if s.video_params.is_empty() {
-		s.video_params.push(VideoParams {
-			width,
-			height,
-			frame_rate: rate,
-			pixel_format: 4, // f32
-			channels: 4,
-			interlaced,
-			..Default::default()
-		});
-	} else {
-		let v = &mut s.video_params[0];
-		v.width = width;
-		v.height = height;
-		v.frame_rate = rate;
-		v.interlaced = interlaced;
-	}
-	Ok(())
-}
-
 /// The label of the node behind `id` (empty when the id is stale).
 ///
 /// `g` is the project graph, `id` a node id. The label is `NodeCore::label`, the
