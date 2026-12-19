@@ -1532,6 +1532,8 @@ pub unsafe extern "C" fn quercus_node_color(project: *const ProjectHandle, id: u
 }
 
 /// The footage node connected to a clip block.
+/// Follow the live texture input through unambiguous, linear effects.
+/// Only legacy clips without a texture connection use the stored assignment.
 ///
 /// # Returns
 ///
@@ -1550,12 +1552,34 @@ pub unsafe extern "C" fn quercus_block_footage(project: *const ProjectHandle, id
 		return QUERCUS_NODE_ID_INVALID;
 	};
 	with_project(project, |p| {
-		behavior_as::<ClipBlockBehavior>(p, id)
-			.and_then(|c| c.footage)
-			.map(|f| f.identity())
-			.unwrap_or(QUERCUS_NODE_ID_INVALID)
+		let clip = behavior_as::<ClipBlockBehavior>(p, id)?;
+		let Some(mut node) =
+			p.graph
+				.connected_output(id, quercus_node::block::clip_input::TEXTURE_INPUT, -1)
+		else {
+			return clip
+				.footage
+				.filter(|&f| behavior_as::<FootageBehavior>(p, f).is_some());
+		};
+		let mut seen = std::collections::HashSet::new();
+		while behavior_as::<FootageBehavior>(p, node).is_none() {
+			if !seen.insert(node) || behavior_as::<SequenceBehavior>(p, node).is_some() {
+				return None;
+			}
+			let inputs = p.graph.input_connections(node);
+			let [(upstream, input, -1)] = inputs.as_slice() else {
+				return None;
+			};
+			let primary = &p.graph.get(node)?.core.effect_input;
+			if primary.is_empty() || primary != input {
+				return None;
+			}
+			node = *upstream;
+		}
+		Some(node)
 	})
-	.unwrap_or(QUERCUS_NODE_ID_INVALID)
+	.flatten()
+	.map_or(QUERCUS_NODE_ID_INVALID, |f| f.identity())
 }
 
 /// The multicam node feeding a block's texture input, when there is one.
@@ -3125,6 +3149,88 @@ pub unsafe extern "C" fn quercus_node_disconnect(
 #[cfg(test)]
 mod edit_tests {
 	use super::*;
+
+	#[test]
+	fn block_footage_tracks_live_input() {
+		use quercus_node::block::clip_input::TEXTURE_INPUT;
+		let handle = ProjectHandle {
+			inner: Project::new(),
+		};
+		let (clip, a, b) = {
+			let mut p = handle.inner.lock().unwrap();
+			let (core, behavior) = quercus_node::block::clip_create();
+			let clip = p.graph.add_node(core, behavior);
+			let (core, behavior) = FootageBehavior::create();
+			let a = p.graph.add_node(core, behavior);
+			let (core, behavior) = FootageBehavior::create();
+			let b = p.graph.add_node(core, behavior);
+			(clip, a, b)
+		};
+		let source = |node: NodeId| unsafe { quercus_block_footage(&handle, node.identity()) };
+		assert_eq!(source(a), QUERCUS_NODE_ID_INVALID);
+		for node in [a, b] {
+			assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+			let _ = handle
+				.inner
+				.lock()
+				.unwrap()
+				.graph
+				.connect(node, clip, TEXTURE_INPUT, -1);
+			assert_eq!(source(clip), node.identity());
+			handle
+				.inner
+				.lock()
+				.unwrap()
+				.graph
+				.disconnect_input(clip, TEXTURE_INPUT, -1);
+		}
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+		let (volume, mix) = {
+			let mut p = handle.inner.lock().unwrap();
+			let graph = &mut p.graph;
+			graph
+				.get_mut(clip)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<ClipBlockBehavior>()
+				.unwrap()
+				.footage = Some(a);
+			let factory = quercus_node::factory::Factory::global();
+			let (core, behavior) = factory
+				.create_any("org.olivevideoeditor.Olive.volume")
+				.unwrap();
+			let volume = graph.add_node(core, behavior);
+			let (core, behavior) = factory
+				.create_any("org.olivevideoeditor.Olive.keymix")
+				.unwrap();
+			let mix = graph.add_node(core, behavior);
+			(volume, mix)
+		};
+		assert_eq!(source(clip), a.identity());
+		{
+			let mut p = handle.inner.lock().unwrap();
+			p.graph.connect(b, volume, "samples_in", -1).unwrap();
+			p.graph.connect(volume, clip, TEXTURE_INPUT, -1).unwrap();
+		}
+		assert_eq!(source(clip), b.identity());
+		{
+			let mut p = handle.inner.lock().unwrap();
+			p.graph.disconnect_input(clip, TEXTURE_INPUT, -1);
+			p.graph.connect(a, mix, "mask_in", -1).unwrap();
+			p.graph.connect(mix, clip, TEXTURE_INPUT, -1).unwrap();
+		}
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+		handle
+			.inner
+			.lock()
+			.unwrap()
+			.graph
+			.connect(b, mix, "tex_in", -1)
+			.unwrap();
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+	}
 
 	fn temp_clip(name: &str) -> String {
 		let dir = std::env::temp_dir().join(format!(
