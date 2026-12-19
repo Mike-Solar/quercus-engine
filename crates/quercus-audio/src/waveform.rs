@@ -776,6 +776,20 @@ pub fn extract(
 	stream_index: i32,
 	samples_per_point: i32,
 ) -> Result<ExtractOutcome> {
+	extract_cancellable(filename, stream_index, samples_per_point, || false)
+}
+
+/// Like [`extract`], checking for cancellation between decoder requests.
+/// No partial envelope is returned if the caller withdraws its request.
+pub fn extract_cancellable(
+	filename: &CStr,
+	stream_index: i32,
+	samples_per_point: i32,
+	mut cancelled: impl FnMut() -> bool,
+) -> Result<ExtractOutcome> {
+	if samples_per_point <= 0 || stream_index < 0 {
+		return Err(Box::new(Error::Invalid));
+	}
 	// Probe for the stream's native rate/layout with the in-process decoder
 	// registry (the Rust equivalent of the former quercuscodec decoder probe
 	// C ABI call).
@@ -840,6 +854,12 @@ pub fn extract(
 	let mut result: Result<()> = Ok(());
 	let mut offset = 0i64;
 	while offset < total_frames {
+		if cancelled() {
+			result = Err(Box::new(Error::Failed(
+				"waveform extraction cancelled".into(),
+			)));
+			break;
+		}
 		let frames = (total_frames - offset).min(CHUNK_FRAMES);
 		let range = TimeRange::new(
 			Rational::new(offset, i64::from(sample_rate)),

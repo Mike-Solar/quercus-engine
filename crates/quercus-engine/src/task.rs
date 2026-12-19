@@ -539,11 +539,12 @@ impl TaskBehavior for WaveformExtractBehavior {
 			&self.filename,
 			self.stream_index,
 			self.samples_per_point,
-		)
-		.map_err(error::Error::Failed)?;
+			|| task.is_cancelled(),
+		);
 		if task.is_cancelled() {
 			return Err(error::Error::Cancelled);
 		}
+		let waveform = waveform.map_err(error::Error::Failed)?;
 		*self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(waveform);
 		Ok(())
 	}
@@ -1345,6 +1346,41 @@ pub extern "C" fn quercus_task_take_video(id: u64) -> *const preview_video::Vide
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn cancelled_waveform_never_transfers_a_result() {
+		// Gate entry so even a fast worker cannot finish before cancellation.
+		struct Gated(std::sync::mpsc::Receiver<()>, WaveformExtractBehavior);
+		impl TaskBehavior for Gated {
+			fn run(&mut self, task: &mut Task) -> error::Result<()> {
+				self.0.recv().unwrap();
+				self.1.run(task)
+			}
+		}
+		let (start, gate) = std::sync::mpsc::channel();
+		let slot = Arc::new(Mutex::new(None));
+		let worker = WaveformExtractBehavior {
+			filename: "unused.wav".into(),
+			stream_index: 0,
+			samples_per_point: 256,
+			slot: slot.clone(),
+		};
+		let id = spawn_task(
+			"Cancel waveform".into(),
+			Box::new(Gated(gate, worker)),
+			None,
+			Some(slot),
+			None,
+			None,
+			None,
+		);
+		quercus_task_cancel(id);
+		let _ = start.send(());
+		assert!(!quercus_task_wait(id));
+		assert_eq!(quercus_task_state(id), QUERCUS_TASK_CANCELLED);
+		assert!(quercus_task_take_waveform(id).is_null());
+		quercus_task_release(id);
+	}
 
 	/// Save → load round-trip through the OTIO task path: the produced
 	/// project comes back as an engine handle.
