@@ -357,4 +357,212 @@ mod tests {
 		assert!(r.valid);
 		assert_eq!(r.time, Rational::new(1, 16000));
 	}
+
+	#[test]
+	fn bwf_zero_sample_count_across_sample_rates() {
+		let cases = [
+			("0", 44_100),
+			("0", 48_000),
+			("0", 96_000),
+			(" \t0\r\n ", 44_100),
+			("  0  ", 48_000),
+			("\u{000b}0\u{000c}", 96_000),
+		];
+
+		for (input, sample_rate) in cases {
+			let r = SourceTime::from_bwf_time_reference(input, sample_rate);
+			assert!(
+				r.valid,
+				"expected valid for input={input:?} sr={sample_rate}"
+			);
+			assert_eq!(r.source, "bwf_time_reference");
+			assert_eq!(r.time, Rational::new(0, 1));
+			assert_eq!(r.time.numerator(), 0);
+			assert_eq!(r.time.denominator(), 1);
+			assert!(!r.time.is_nan());
+			assert_eq!(r.time.to_f64(), 0.0);
+		}
+	}
+
+	#[test]
+	fn bwf_standard_sample_rates_exact_table() {
+		let max_i32 = i32::MAX as u64;
+		let cases = [
+			("44100".to_string(), 44_100, 1, 1),
+			("22050".to_string(), 44_100, 1, 2),
+			("44101".to_string(), 44_100, 44_101, 44_100),
+			("48000".to_string(), 48_000, 1, 1),
+			("24000".to_string(), 48_000, 1, 2),
+			("48001".to_string(), 48_000, 48_001, 48_000),
+			("96000".to_string(), 96_000, 1, 1),
+			("48000".to_string(), 96_000, 1, 2),
+			("96001".to_string(), 96_000, 96_001, 96_000),
+			// i32::MAX is prime (2^31 - 1), so it stays coprime at all three rates.
+			(max_i32.to_string(), 44_100, i32::MAX as i64, 44_100),
+			(max_i32.to_string(), 48_000, i32::MAX as i64, 48_000),
+			(max_i32.to_string(), 96_000, i32::MAX as i64, 96_000),
+			// Unreduced sample counts exceed u32::MAX, but reduce cleanly by GCD to i32::MAX/1.
+			((max_i32 * 44_100).to_string(), 44_100, i32::MAX as i64, 1),
+			((max_i32 * 48_000).to_string(), 48_000, i32::MAX as i64, 1),
+			((max_i32 * 96_000).to_string(), 96_000, i32::MAX as i64, 1),
+		];
+
+		for (input, sample_rate, expected_num, expected_den) in cases {
+			let r = SourceTime::from_bwf_time_reference(&input, sample_rate);
+			assert!(
+				r.valid,
+				"expected valid for input={input:?} sr={sample_rate}"
+			);
+			assert_eq!(r.source, "bwf_time_reference");
+			assert_eq!(r.time, Rational::new(expected_num, expected_den));
+			assert!(!r.time.is_nan());
+			assert!(r.time.to_f64().is_finite() && r.time.to_f64() > 0.0);
+		}
+	}
+
+	#[test]
+	fn bwf_reduced_exceeds_i32_approximates_finitely() {
+		// Every entry has reduced numerator > i32::MAX while exact seconds <= i32::MAX,
+		// exercising the continued-fraction approximation fallback.
+		let just_above_i32_coprime = i32::MAX as u64 + 4; // 2_147_483_651 (coprime to 2, 3, 5, 7, and i32::MAX)
+		let hundred_billion_plus_one = 100_000_000_001u64; // coprime to 2, 3, 5, 7
+		let just_below_max_seconds_48k = (i32::MAX as u64) * 48_000 - 1;
+
+		let cases = [
+			(just_above_i32_coprime, 44_100, 1e-2),
+			(just_above_i32_coprime, 48_000, 1e-2),
+			(just_above_i32_coprime, 96_000, 1e-2),
+			// Reduced denominator sits at the i32::MAX ceiling while reduced numerator exceeds it.
+			(just_above_i32_coprime, i32::MAX, 1e-6),
+			(hundred_billion_plus_one, 44_100, 1e-2),
+			(hundred_billion_plus_one, 48_000, 1e-2),
+			(hundred_billion_plus_one, 96_000, 1e-2),
+			(just_below_max_seconds_48k, 48_000, 1e-2),
+		];
+
+		for (samples, sample_rate, max_abs_err) in cases {
+			let reduced_num = samples / gcd_u64(samples, sample_rate as u64);
+			assert!(
+				reduced_num > i32::MAX as u64,
+				"test case must exceed i32::MAX after GCD reduction: samples={samples} sr={sample_rate}"
+			);
+
+			let input = samples.to_string();
+			let r = SourceTime::from_bwf_time_reference(&input, sample_rate);
+			assert!(
+				r.valid,
+				"expected valid for samples={samples} sr={sample_rate}"
+			);
+			assert_eq!(r.source, "bwf_time_reference");
+			assert!(!r.time.is_nan());
+			assert!(
+				r.time.numerator() > 0 && r.time.numerator() <= i32::MAX as i64,
+				"numerator out of positive i32 range: {:?} (samples={samples}, sr={sample_rate})",
+				r.time
+			);
+			assert!(
+				r.time.denominator() > 0 && r.time.denominator() <= i32::MAX as i64,
+				"denominator out of positive i32 range: {:?} (samples={samples}, sr={sample_rate})",
+				r.time
+			);
+
+			let secs = r.time.to_f64();
+			let expected_secs = samples as f64 / sample_rate as f64;
+			assert!(
+				secs.is_finite() && secs > 0.0,
+				"expected finite positive seconds, got {secs} (samples={samples}, sr={sample_rate})"
+			);
+			assert!(
+				(secs - expected_secs).abs() <= max_abs_err,
+				"approximation error too large: got {secs}, expected {expected_secs} (samples={samples}, sr={sample_rate})"
+			);
+		}
+	}
+
+	#[test]
+	fn bwf_large_and_near_u64_max_table() {
+		let max_i32 = i32::MAX as u64;
+		let rational_max = Rational::new(i32::MAX as i64, 1);
+
+		let cases = [
+			// Just above i32::MAX seconds at each standard sample rate.
+			((max_i32 * 44_100 + 1).to_string(), 44_100),
+			((max_i32 * 48_000 + 1).to_string(), 48_000),
+			((max_i32 * 96_000 + 1).to_string(), 96_000),
+			// Signed i64::MAX boundary and i64::MAX + 1 (must not wrap negative).
+			((i64::MAX as u64).to_string(), 44_100),
+			((i64::MAX as u64).to_string(), 48_000),
+			((i64::MAX as u64).to_string(), 96_000),
+			((i64::MAX as u64 + 1).to_string(), 44_100),
+			((i64::MAX as u64 + 1).to_string(), 48_000),
+			((i64::MAX as u64 + 1).to_string(), 96_000),
+			// Values near and at u64::MAX.
+			((u64::MAX - 1).to_string(), 44_100),
+			((u64::MAX - 1).to_string(), 48_000),
+			((u64::MAX - 1).to_string(), 96_000),
+			(u64::MAX.to_string(), 44_100),
+			(u64::MAX.to_string(), 48_000),
+			(u64::MAX.to_string(), 96_000),
+			(u64::MAX.to_string(), i32::MAX),
+			(format!("  {}\t\n", u64::MAX), 48_000),
+		];
+
+		for (input, sample_rate) in cases {
+			let r = SourceTime::from_bwf_time_reference(&input, sample_rate);
+			assert!(
+				r.valid,
+				"expected valid for input={input:?} sr={sample_rate}"
+			);
+			assert_eq!(r.source, "bwf_time_reference");
+			assert!(!r.time.is_nan());
+			assert_eq!(
+				r.time, rational_max,
+				"expected saturation at i32::MAX/1 for input={input:?} sr={sample_rate}, got {:?}",
+				r.time
+			);
+			assert!(r.time.numerator() > 0 && r.time.denominator() > 0);
+			let secs = r.time.to_f64();
+			assert!(secs.is_finite() && secs > 0.0);
+		}
+	}
+
+	#[test]
+	fn bwf_malformed_inputs_table() {
+		let u64_overflow = (u64::MAX as u128 + 1).to_string();
+		let cases = [
+			("", 44_100),
+			("", 48_000),
+			("", 96_000),
+			("   ", 48_000),
+			("\t\n\r", 44_100),
+			("abc", 48_000),
+			("12x", 48_000),
+			("1.5", 48_000),
+			("-5", 48_000),
+			("-0", 48_000),
+			("-1", 96_000),
+			("1 2", 48_000),
+			(u64_overflow.as_str(), 44_100),
+			(u64_overflow.as_str(), 48_000),
+			(u64_overflow.as_str(), 96_000),
+			("99999999999999999999999999999", 48_000),
+			("0", 0),
+			("100", 0),
+			("100", -1),
+			("48000", -48_000),
+			("18446744073709551615", 0),
+			("18446744073709551615", i32::MIN),
+		];
+
+		for (input, sample_rate) in cases {
+			let r = SourceTime::from_bwf_time_reference(input, sample_rate);
+			assert!(
+				!r.valid,
+				"expected invalid for input={input:?} sr={sample_rate}"
+			);
+			assert!(r.time.is_null());
+			assert!(r.time.is_nan());
+			assert!(r.source.is_empty());
+		}
+	}
 }
