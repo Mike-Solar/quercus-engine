@@ -123,6 +123,12 @@ unsafe extern "C" {
 		type_id_len: usize,
 		index: i32,
 	) -> bool;
+	fn quercus_editor_move_clip_audio_effect(
+		session: *const c_void,
+		clip: u64,
+		from: i32,
+		to: i32,
+	) -> bool;
 	fn quercus_editor_remove_clip_audio_effect(
 		session: *const c_void,
 		clip: u64,
@@ -510,6 +516,14 @@ impl EditorSession {
 				index,
 			)
 		}
+	}
+
+	/// Move a complete effect to its final zero-based position as a single undo command.
+	pub fn move_clip_audio_effect(&self, clip: NodeId, from: usize, to: usize) -> bool {
+		let (Ok(from), Ok(to)) = (i32::try_from(from), i32::try_from(to)) else {
+			return false;
+		};
+		unsafe { quercus_editor_move_clip_audio_effect(self.ptr, clip.raw(), from, to) }
 	}
 
 	/// Removes one entry of a clip's audio effect chain.

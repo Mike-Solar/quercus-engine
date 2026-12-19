@@ -234,7 +234,7 @@ pub struct EditorSessionHandle {
 }
 
 impl EditorSessionHandle {
-	fn project(&self) -> Arc<Mutex<Project>> {
+	pub(crate) fn project(&self) -> Arc<Mutex<Project>> {
 		self.inner
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1079,6 +1079,27 @@ pub unsafe extern "C" fn quercus_editor_add_clip_audio_effect(
 		return false;
 	};
 	editor_commands::add_clip_audio_effect(&project, clip, type_id, index).is_ok()
+}
+
+/// Move a complete effect to its final zero-based position as one undo entry.
+/// Invalid indices fail. Moving to the current position is a successful no-op.
+///
+/// # Safety
+/// The session must be null or live throughout the call. Edits use the global undo lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_move_clip_audio_effect(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	from: i32,
+	to: i32,
+) -> bool {
+	let Some((project, clip)) = (unsafe { editor_audio_clip(session, clip) }) else {
+		return false;
+	};
+	let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+		return false;
+	};
+	editor_commands::move_clip_audio_effect(&project, clip, from, to).is_ok()
 }
 
 /// Removes one entry of a clip's audio effect chain as one undo entry.

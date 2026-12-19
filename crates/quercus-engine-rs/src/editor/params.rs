@@ -420,3 +420,46 @@ impl EditorSession {
 		Some(unsafe { ParameterSnapshot::from_handle(ParamsHandle(ptr)) })
 	}
 }
+
+impl EditorSession {
+	/// Read one clip audio effect automation lane, including interpolation and handles.
+	pub fn clip_audio_effect_keys(
+		&self,
+		clip: NodeId,
+		index: usize,
+		input: &str,
+	) -> Option<Vec<ParameterKeyframe>> {
+		let index = i32::try_from(index).ok()?;
+		let read = |buf: &mut [KeyframeRaw]| unsafe {
+			quercus_editor_clip_audio_effect_keys(
+				self.ptr,
+				clip.raw(),
+				index,
+				input.as_ptr(),
+				input.len(),
+				buf.as_mut_ptr(),
+				buf.len(),
+			)
+		};
+		let count = read(&mut []);
+		let mut keys = vec![KeyframeRaw::default(); usize::try_from(count).ok()?];
+		if count > 0 && read(&mut keys) != count {
+			return None;
+		}
+		Some(
+			keys.into_iter()
+				.map(|key| ParameterKeyframe {
+					time: key.time,
+					value: convert_value(key.value, None),
+					interpolation: match key.interpolation {
+						0 => KeyframeInterpolation::Hold,
+						2 => KeyframeInterpolation::Bezier,
+						_ => KeyframeInterpolation::Linear,
+					},
+					bezier_in: (key.bezier_in_x, key.bezier_in_y),
+					bezier_out: (key.bezier_out_x, key.bezier_out_y),
+				})
+				.collect(),
+		)
+	}
+}

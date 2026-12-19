@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `224d6f92c74e1d9aa96ff04d2d06cb7317adc22cc44b2b02b840d987dceda647` |
-| Header lines | 1667 |
-| Functions | 791 |
+| Header SHA-256 | `1e97375a2cefffb7b7b0913a3fa0b6b508cafe5585cd98e6f3f5e1b86a9d263a` |
+| Header lines | 1669 |
+| Functions | 793 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 119 |
+| [`editor`](#module-editor) | 121 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 14 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **791** |
+| **Total** | **793** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (119 functions)
+## Module: `editor` (121 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2083,6 +2083,10 @@ int32_t quercus_editor_captions_v1(const void* session, uint64_t sequence, uint8
 ### `quercus_editor_clip_audio_effect_info` — Read the audio mix state and effect chain of one clip.
 ```c
 bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, int32_t index, QuercusClipAudioEffectInfo* out);
+```
+### `quercus_editor_clip_audio_effect_keys` — Read one clip audio effect automation lane, including interpolation and handles.
+```c
+int32_t quercus_editor_clip_audio_effect_keys(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, KeyframeRaw* out, size_t capacity);
 ```
 ### `quercus_editor_clip_audio_effect_param` — Read the audio mix state and effect chain of one clip.
 ```c
@@ -2223,6 +2227,10 @@ int32_t quercus_editor_marker_name_at(const void* session, int32_t index, uint8_
 ### `quercus_editor_measure_loudness` — Mixes `range` through the normal preview-audio path and measures its approximate integrated LUFS and true peak. Returns `None` when the session has no current sequence or the audio render fails.
 ```c
 bool quercus_editor_measure_loudness(const void* session, const TimeRange* range, QuercusLoudness* out);
+```
+### `quercus_editor_move_clip_audio_effect` — Move a complete effect to its final zero-based position as a single undo command.
+```c
+bool quercus_editor_move_clip_audio_effect(const void* session, uint64_t clip, int32_t from, int32_t to);
 ```
 ### `quercus_editor_multicam_clip_at` — Finds the multicam clip covering `time` on a sequence's video tracks.
 ```c
@@ -4802,6 +4810,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 722 | 791 |
-| Functions (neutral fallback) | 69 | 791 |
+| Functions (Rust SDK summary) | 724 | 793 |
+| Functions (neutral fallback) | 69 | 793 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

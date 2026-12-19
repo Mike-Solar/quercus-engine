@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 791 functions. */
+/* 63 POD structs, 16 enums, 793 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1142,6 +1142,7 @@ bool quercus_editor_caption_bounds(const void* session, uint64_t sequence, size_
 bool quercus_editor_caption_metrics(const void* session, uint64_t sequence, size_t track_index, int64_t tick, double* rect);
 int32_t quercus_editor_captions_v1(const void* session, uint64_t sequence, uint8_t* buf, size_t buf_len);
 bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, int32_t index, QuercusClipAudioEffectInfo* out);
+int32_t quercus_editor_clip_audio_effect_keys(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, KeyframeRaw* out, size_t capacity);
 bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, double* out);
 bool quercus_editor_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t* out_track);
 bool quercus_editor_clip_audio_state(const void* session, uint64_t clip, QuercusClipAudioState* out);
@@ -1177,6 +1178,7 @@ bool quercus_editor_marker_at(const void* session, int32_t index, EditorMarkerRa
 int32_t quercus_editor_marker_count(const void* session);
 int32_t quercus_editor_marker_name_at(const void* session, int32_t index, uint8_t* buf, size_t buf_len);
 bool quercus_editor_measure_loudness(const void* session, const TimeRange* range, QuercusLoudness* out);
+bool quercus_editor_move_clip_audio_effect(const void* session, uint64_t clip, int32_t from, int32_t to);
 uint64_t quercus_editor_multicam_clip_at(const void* session, uint64_t sequence, Rational time);
 uint64_t quercus_editor_multicam_connected_sequence(const void* session, uint64_t clip);
 int32_t quercus_editor_multicam_current_source(const void* session, uint64_t multicam);

@@ -610,6 +610,27 @@ pub fn add_clip_audio_effect(
 	})
 }
 
+/// Move a complete audio effect, preserving automation and sidechain routing.
+pub fn move_clip_audio_effect(
+	project: &ProjectRef,
+	clip: NodeId,
+	from: usize,
+	to: usize,
+) -> Result<(), String> {
+	update_clip_core(project, clip, "Move Clip Audio Effect", |core| {
+		let effects = &mut core.audio_effects;
+		if from >= effects.len() || to >= effects.len() {
+			return Err("audio effect index out of range".into());
+		}
+		if from == to {
+			return Ok(false);
+		}
+		let entry = effects.remove(from);
+		effects.insert(to, entry);
+		Ok(true)
+	})
+}
+
 /// Remove one entry of a clip's audio effect chain as one undoable
 /// command.
 pub fn remove_clip_audio_effect(

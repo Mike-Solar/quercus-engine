@@ -67,6 +67,20 @@ fn value(declared: ValueType, value: &NodeValue) -> ParamValue {
 	}
 }
 
+pub(super) fn capture_key(declared: ValueType, key: &keyframe::Keyframe) -> ParamKeyframe {
+	ParamKeyframe {
+		time: QuercusRational::from_native(&key.time),
+		value: self::value(declared, &key.value),
+		interpolation: match key.interpolation {
+			keyframe::Interpolation::Hold => 0,
+			keyframe::Interpolation::Linear => 1,
+			keyframe::Interpolation::Bezier => 2,
+		},
+		bezier_in: key.bezier_in,
+		bezier_out: key.bezier_out,
+	}
+}
+
 /// Captures visible parameters, excluding stream inputs, hidden inputs and the
 /// structural enabled toggle. Behavior labels and combo strings are preserved;
 /// application language-pack substitution remains an app concern.
@@ -180,17 +194,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 					let keys = track
 						.keys()
 						.iter()
-						.map(|key| ParamKeyframe {
-							time: QuercusRational::from_native(&key.time),
-							value: self::value(input.value_type, &key.value),
-							interpolation: match key.interpolation {
-								keyframe::Interpolation::Hold => 0,
-								keyframe::Interpolation::Linear => 1,
-								keyframe::Interpolation::Bezier => 2,
-							},
-							bezier_in: key.bezier_in,
-							bezier_out: key.bezier_out,
-						})
+						.map(|key| capture_key(input.value_type, key))
 						.collect();
 					(*element, keys)
 				})

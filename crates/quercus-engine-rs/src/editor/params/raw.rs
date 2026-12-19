@@ -123,6 +123,15 @@ unsafe extern "C" {
 		param: i32,
 		element: i32,
 	) -> i32;
+	pub(crate) fn quercus_editor_clip_audio_effect_keys(
+		session: *const c_void,
+		clip: u64,
+		index: i32,
+		input: *const u8,
+		input_len: usize,
+		out: *mut KeyframeRaw,
+		capacity: usize,
+	) -> i32;
 	pub(crate) fn quercus_editor_params_keyframe_at(
 		params: *const c_void,
 		param: i32,
