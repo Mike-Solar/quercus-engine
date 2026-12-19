@@ -2908,6 +2908,39 @@ fn copy_rgba_f32_to_frame(
 // Probe
 // ---------------------------------------------------------------------------
 
+/// Matroska often has no AVStream duration. Prefer the track's DURATION
+/// tag over the full container (a longer audio track must not extend video).
+/// For a single stream the container is also a valid fallback.
+fn video_duration_ticks(
+	duration: i64,
+	tag: Option<&str>,
+	container_us: Option<i64>,
+	tb: FfRational,
+) -> i64 {
+	if duration > 0 || tb.0 <= 0 || tb.1 <= 0 {
+		return duration;
+	}
+	let tagged = tag.and_then(|text| {
+		let mut parts = text.split(':');
+		let hours = parts.next()?.parse::<u32>().ok()?;
+		let minutes = parts.next()?.parse::<u32>().ok()?;
+		let seconds = parts.next()?.parse::<f64>().ok()?;
+		if parts.next().is_some() || minutes >= 60 || !(0.0..60.0).contains(&seconds) {
+			return None;
+		}
+		let total = f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds;
+		let micros = total * FB_TIME_BASE as f64;
+		(micros > 0.0 && micros < i64::MAX as f64).then_some(micros.round() as i64)
+	});
+	let Some(us) = tagged.or(container_us).filter(|&us| us > 0) else {
+		return duration;
+	};
+	// SAFETY: both time bases are positive and av_rescale_q takes values.
+	let ticks =
+		unsafe { sys::av_rescale_q(us, FfRational(1, FB_TIME_BASE as i32).into(), tb.into()) };
+	if ticks > 0 { ticks } else { duration }
+}
+
 /// Probe `filename`, building a [`FootageDescription`].
 ///
 /// # CPP-PARITY
@@ -2999,7 +3032,19 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				vp.set_frame_rate(frame_rate.0, frame_rate.1);
 				vp.start_time = stream.start_time();
 				vp.set_time_base(tb.0, tb.1);
-				vp.duration = stream.duration();
+				vp.duration = if stream
+					.disposition()
+					.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+				{
+					stream.duration()
+				} else {
+					video_duration_ticks(
+						stream.duration(),
+						stream.metadata().get("DURATION"),
+						(stream_count == 1).then_some(footage_duration),
+						tb,
+					)
+				};
 				vp.premultiplied_alpha = false;
 				// Stream colorimetry (drives the input→working transform
 				// and lets the UI show what the footage is).

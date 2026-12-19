@@ -2269,3 +2269,23 @@ fn gbrp10_keeps_all_codes_and_opaque_alpha() {
 		}
 	}
 }
+
+#[test]
+fn missing_video_duration_uses_track_time_before_container() {
+	let tb = FfRational(1, 1000);
+	let tag = Some("00:00:00.100000000");
+	assert_eq!(
+		video_duration_ticks(0, Some("00:00:00.066666667"), None, tb),
+		67
+	);
+	assert_eq!(video_duration_ticks(84, tag, Some(800000), tb), 84);
+	assert_eq!(
+		video_duration_ticks(AV_NOPTS_VALUE, tag, Some(800000), tb),
+		100
+	);
+	assert_eq!(video_duration_ticks(0, None, Some(800000), tb), 800);
+	for bad in ["", "01:60:00", "00:00:NaN", "00:00:60", "00:00:00:00"] {
+		assert_eq!(video_duration_ticks(0, Some(bad), None, tb), 0);
+	}
+	assert_eq!(video_duration_ticks(0, tag, None, FfRational(0, 0)), 0);
+}
