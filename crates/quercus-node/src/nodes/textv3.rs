@@ -1137,7 +1137,12 @@ impl TextGeneratorV3 {
 		if !frame.allocate() {
 			return None;
 		}
+		// Frame::allocate clears every row. Avoid touching transparent
+		// pixels outside the glyphs, even for a large full-screen title.
 		for (pixel, coverage) in frame.data.chunks_exact_mut(16).zip(rgba.chunks_exact(4)) {
+			if coverage == [0; 4] {
+				continue;
+			}
 			// The backend rasterizes in opaque-premultiplied white; tint by
 			// [`COLOR_INPUT`] per channel (the alpha scales too — a
 			// half-transparent font color stays premultiplied).

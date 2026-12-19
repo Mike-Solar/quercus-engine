@@ -372,8 +372,17 @@ impl RenderEvalHooks {
 		let NodeValue::Texture(handle) = payload.params.get(&payload.effect_input)? else {
 			return None;
 		};
-		let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }?.clone();
-		let source = texture.to_frame().ok()?;
+		// The job owns its input for this entire call. Borrow a CPU raster
+		// directly instead of copying the full floating-point frame twice.
+		let texture = unsafe { quercus_node::handle::get_checked::<Texture>(handle) }?;
+		let downloaded;
+		let source = match texture {
+			Texture::Cpu(frame) => frame,
+			_ => {
+				downloaded = texture.to_frame().ok()?;
+				&downloaded
+			}
+		};
 		let (src_w, src_h) = (source.width.max(1), source.height.max(1));
 		let native = self
 			.sequence_size
@@ -433,6 +442,12 @@ impl RenderEvalHooks {
 			if !(0.0..shape_h).contains(&local_y) {
 				continue;
 			}
+			// A cleared destination needs no work where both source rows
+			// contributing to bilinear sampling contain only zero bytes.
+			let src_y = local_y / shape_h * src_h as f64 - 0.5;
+			if blank_text_rows(&source.data, src_stride, src_h, src_y) {
+				continue;
+			}
 			for x in 0..output.0 {
 				let native_x = (x as f64 + 0.5) * native.0 as f64 / output.0 as f64;
 				let local_x = native_x - base_x;
@@ -440,7 +455,7 @@ impl RenderEvalHooks {
 					continue;
 				}
 				let src_x = local_x / shape_w * src_w as f64 - 0.5;
-				let src_y = local_y / shape_h * src_h as f64 - 0.5;
+
 				let pixel = sample(src_x, src_y);
 				let at = y as usize * dst_stride + x as usize * 16;
 				for channel in 0..4 {
@@ -1059,4 +1074,23 @@ impl RenderEvalHooks {
 			}
 		}
 	}
+}
+
+fn blank_text_rows(data: &[u8], stride: usize, height: i32, y: f64) -> bool {
+	let top = y.clamp(0., (height - 1) as f64) as usize;
+	let rows = &data[top * stride..(top + 2).min(height as usize) * stride];
+	let mut chunks = rows.chunks_exact(64);
+	chunks.all(|bytes| bytes == [0; 64]) && chunks.remainder().iter().all(|&v| v == 0)
+}
+
+#[test]
+fn text_row_culling_keeps_both_filter_taps_and_partial_chunks() {
+	let mut data = [0u8; 80 * 4];
+	assert!(blank_text_rows(&data, 80, 4, 2.5));
+	data[159] = 1;
+	assert!(!blank_text_rows(&data, 80, 4, -0.25));
+	assert!(!blank_text_rows(&data, 80, 4, 1.9));
+	assert!(blank_text_rows(&data, 80, 4, 2.0));
+	data[319] = 1;
+	assert!(!blank_text_rows(&data, 80, 4, 3.5));
 }
