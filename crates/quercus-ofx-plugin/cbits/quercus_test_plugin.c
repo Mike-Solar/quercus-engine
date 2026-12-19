@@ -1452,7 +1452,7 @@ static void record_key(const char *action, OfxPropertySetHandle inArgs)
 /* kOfxInteractActionDraw: read inArgs (viewport/pixelScale/time/
  * backgroundImage/drawContext), setColour via the Draw suite + draw a known
  * colour swatch with native GL (rectangle 10..30 canonical). Real drawing on
- * macOS; non-macOS skips GL. Returns OK. */
+ * macOS and Linux. Returns OK. */
 static OfxStatus actionInteractDraw(OfxPropertySetHandle inArgs)
 {
     double vp[2] = { 0.0, 0.0 };
@@ -1487,7 +1487,7 @@ static OfxStatus actionInteractDraw(OfxPropertySetHandle inArgs)
     }
 
     int draw_st = kOfxStatFailed;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     /* Clear to a dark background + Draw suite draws a filled rectangle
      * (canonical coordinates; the host maps them to the viewport via an
      * orthographic projection). */
