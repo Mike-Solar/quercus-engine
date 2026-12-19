@@ -351,6 +351,24 @@ impl RenderEvalHooks {
 	/// the track compositor rejects the raster's different size and the
 	/// text disappears.
 	fn process_text_presentation_job(&mut self, payload: &ShaderJobPayload) -> Option<Texture> {
+		if let (Some(NodeValue::Text(design)), Some(NodeValue::Text(text))) = (
+			payload.params.get("caption_design_v1"),
+			payload.params.get("plain_text_in"),
+		) {
+			if !design.is_empty() {
+				return super::captions::graphic(
+					design,
+					text,
+					payload.time,
+					self.frame_size.or(self.sequence_size)?,
+					self.project,
+				)
+				.unwrap_or_else(|err| {
+					plugin_failure("Caption graphic", err);
+					None
+				});
+			}
+		}
 		let NodeValue::Texture(handle) = payload.params.get(&payload.effect_input)? else {
 			return None;
 		};

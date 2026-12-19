@@ -1,14 +1,12 @@
 //! Sequence-space caption plane. Composited above picture only after all
 //! temporal samples, transitions and adjustment layers have been evaluated.
 use super::{generate_frame, Error, PixelFormat, ProjectMetadata, Rational, Result, Texture};
-use crate::textengine::{measure_aligned, render_aligned};
+use crate::textengine::typography;
 use cosmic_text::Align;
 use quercus_node::{
 	graph::Graph,
 	id::NodeId,
-	nodes::textbackend::{
-		TextLayoutMode, TextLayoutRequest, TextRenderTarget, TextRenderTransform,
-	},
+	nodes::textbackend::{TextLayoutMode, TextLayoutRequest},
 	sequence::SequenceBehavior,
 	track::{TrackBehavior, TrackListBehavior, TrackType},
 };
@@ -33,8 +31,7 @@ pub(super) fn overlay(
 		return Ok(None);
 	}
 	let tick = sequence_tick(time, rate);
-	let (w, h) = size;
-	let mut layer = None;
+
 	let tracks = if let Some(selected) = selection {
 		selected.iter().collect::<Vec<_>>()
 	} else {
@@ -46,14 +43,53 @@ pub(super) fn overlay(
 			.filter_map(|id| get(*id)?.downcast_ref::<TrackBehavior>())
 			.collect::<Vec<_>>()
 	};
+	paint(tracks, time, tick, size, metadata)
+}
+pub(super) fn graphic(
+	json: &str,
+	text: &str,
+	time: Rational,
+	size: (i32, i32),
+	meta: ProjectMetadata,
+) -> Result<Option<Texture>> {
+	let doc = quercus_captions::Captions::decode(json.as_bytes()).map_err(Error::Failed)?;
+	let Some(mut t) = doc.tracks.into_iter().next() else {
+		return Err(Error::Invalid);
+	};
+	let Some(c) = t.cues.first_mut() else {
+		return Err(Error::Invalid);
+	};
+	if c.text != text {
+		c.text = text.into();
+		c.clear_text_metadata();
+	}
+	let tick = (time.to_f64() * meta.frame_rate).round().max(0.) as i64;
+	// The video clip controls visibility. Hold the final animation pose after an extension.
+	let tick = tick.min(c.end - 1);
+	let mut node = TrackBehavior::new(TrackType::Subtitle);
+	node.captions = Some(t);
+	paint(vec![&node], time, tick, size, meta)
+}
+fn paint(
+	tracks: Vec<&TrackBehavior>,
+	time: Rational,
+	tick: i64,
+	size: (i32, i32),
+	metadata: ProjectMetadata,
+) -> Result<Option<Texture>> {
+	let (w, h) = size;
+	let mut layer = None;
 	for node in tracks.into_iter().filter(|t| !t.muted) {
 		let Some(t) = &node.captions else { continue };
 		let Some(c) = t.active(tick) else { continue };
 		let style = c.style.as_ref().unwrap_or(&t.style);
-		if c.text.is_empty() || style.rgba[3] == 0 {
+		if c.suppressed
+			|| c.text.is_empty()
+			|| (style.rgba[3] == 0 && c.spans.is_empty() && style.effects == Default::default())
+		{
 			continue;
 		}
-		let Some((req, align, [left, top, width, height, display_w])) =
+		let Some((req, align, [left, top, width, height, display_w], _)) =
 			measure(node, tick, h, metadata)
 		else {
 			continue;
@@ -65,26 +101,19 @@ pub(super) fn overlay(
 		if mw <= 0 || mh <= 0 {
 			continue;
 		}
-		let mut mask = Vec::new();
-		let len = mw as usize * mh as usize;
-		mask.try_reserve_exact(len).map_err(|_| Error::NoMem)?;
-		mask.resize(len, 0);
-		render_aligned(
+		if mw as i64 * mh as i64 > 64_000_000 {
+			return Err(Error::NoMem);
+		}
+		let pad = typography::extent(style, style.size * h as f64);
+		let pixels = typography::raster(
 			&req,
-			&TextRenderTransform {
-				scale: 1.,
-				draw_offset_x: left - x0 as f64,
-				draw_offset_y: top - y0 as f64,
-				..Default::default()
-			},
-			TextRenderTarget {
-				data: &mut mask,
-				width: mw,
-				height: mh,
-				linesize_bytes: mw,
-				channel_count: 1,
-			},
+			display_w,
 			align,
+			c,
+			style,
+			tick,
+			(mw as usize, mh as usize),
+			(left - x0 as f64 + pad, top - y0 as f64 + pad),
 		);
 		if layer.is_none() {
 			layer = Some(generate_frame(time, size, PixelFormat::F32)?)
@@ -100,8 +129,8 @@ pub(super) fn overlay(
 				if !(0..mw).contains(&mx) {
 					continue;
 				}
-				let a = mask[y as usize * mw as usize + mx as usize] as f32 * style.rgba[3] as f32
-					/ (255. * 255.);
+				let rgba = pixels[y as usize * mw as usize + mx as usize];
+				let a = rgba[3] as f32 / 255.;
 				if a == 0. {
 					continue;
 				}
@@ -110,7 +139,7 @@ pub(super) fn overlay(
 				// composite_tracks consumes straight RGBA.
 				let old = f32::from_le_bytes(px[12..].try_into().unwrap()) * (1. - a);
 				let alpha = a + old;
-				for (channel, &color) in px.chunks_exact_mut(4).take(3).zip(&style.rgba) {
+				for (channel, &color) in px.chunks_exact_mut(4).take(3).zip(&rgba) {
 					let prior = f32::from_le_bytes(channel[..].try_into().unwrap());
 					channel.copy_from_slice(
 						&((prior * old + color as f32 / 255. * a) / alpha).to_le_bytes(),
@@ -150,11 +179,14 @@ fn measure(
 	tick: i64,
 	h: i32,
 	metadata: ProjectMetadata,
-) -> Option<(TextLayoutRequest, Option<Align>, [f64; 5])> {
+) -> Option<(TextLayoutRequest, Option<Align>, [f64; 5], bool)> {
 	let t = node.captions.as_ref()?;
 	let c = t.active(tick)?;
 	let style = c.style.as_ref().unwrap_or(&t.style);
-	if c.text.is_empty() || style.rgba[3] == 0 {
+	if c.suppressed
+		|| c.text.is_empty()
+		|| (style.rgba[3] == 0 && c.spans.is_empty() && style.effects == Default::default())
+	{
 		return None;
 	}
 	let layout = c.layout.as_ref().unwrap_or(&t.layout);
@@ -176,24 +208,68 @@ fn measure(
 		wrap_width: (layout.width.min(1. - 2. * layout.margin_x) * display_w).max(1.),
 		center_horizontally: false,
 	};
-	let measured = measure_aligned(&req, align);
-	let width = measured.width.ceil().max(1.).min(req.wrap_width);
-	req.wrap_width = width;
-	let height = measure_aligned(&req, align).height.ceil();
+	let pad = typography::extent(style, style.size * h as f64);
+	req.wrap_width = (req.wrap_width - 2. * pad).max(1.);
+	let measured = typography::dimensions(&req, align, c, style).0;
+	req.wrap_width = if style.wrap {
+		measured.min(req.wrap_width)
+	} else {
+		measured.min(32768.)
+	};
+	let width = req.wrap_width + 2. * pad;
+	let (_, high, missing) = typography::dimensions(&req, align, c, style);
+	let height = high + 2. * pad;
 	let (left, top) = layout.origin(width / display_w, height / h as f64);
 	let left = left * display_w;
+	let motion = if style.animation.motion == quercus_captions::Motion::Slide {
+		style.animation.distance * display_w * if style.animation.reverse { -1. } else { 1. }
+	} else {
+		0.
+	};
+	let left = left + motion.min(0.);
+	let width = width + motion.abs();
 	let top = top * h as f64;
 
-	Some((req, align, [left, top, width, height, display_w]))
+	Some((req, align, [left, top, width, height, display_w], missing))
 }
 
 /// Normalized display bounds for the active cue, prior to aperture clipping.
 pub fn caption_bounds(seq: &SequenceBehavior, node: &TrackBehavior, tick: i64) -> Option<[f64; 4]> {
+	let [x, y, w, h, _] = caption_metrics(seq, node, tick)?;
+	Some([x, y, w, h])
+}
+pub fn caption_metrics(
+	seq: &SequenceBehavior,
+	node: &TrackBehavior,
+	tick: i64,
+) -> Option<[f64; 5]> {
 	let h = seq.video_params.first()?.height;
 	if h <= 0 || node.muted {
 		return None;
 	}
-	let (_, _, [x, y, w, height, width]) =
+	let (_, _, [x, y, w, height, width], missing) =
 		measure(node, tick, h, ProjectMetadata::for_sequence(seq, true))?;
-	Some([x / width, y / h as f64, w / width, height / h as f64])
+	let t = node.captions.as_ref()?;
+	let cue = t.active(tick)?;
+	let style = cue.resolved(t).0;
+	let a = &style.animation;
+	let (x, w) = if a.motion == quercus_captions::Motion::Slide
+		&& typography::fraction(cue, style, tick) >= 1.
+		&& cue
+			.words
+			.last()
+			.is_none_or(|v| tick - cue.start >= v.end - 1)
+	{
+		let distance = a.distance * width * if a.reverse { -1. } else { 1. };
+		(x - distance.min(0.), w - distance.abs())
+	} else {
+		(x, w)
+	};
+	Some([
+		x / width,
+		y / h as f64,
+		w / width,
+		height / h as f64,
+		missing as u8 as f64,
+	])
 }

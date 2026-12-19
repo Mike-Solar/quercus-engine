@@ -35,6 +35,9 @@ impl Captions {
 				{
 					return Err("Place the caret and playhead inside the cue".into());
 				}
+				if !c.spans.is_empty() || !c.words.is_empty() {
+					return Err("Clear word times or span overrides before splitting".into());
+				}
 				let mut tail = c.clone();
 				tail.id = Id::new_v4();
 				tail.start = frame;
@@ -46,7 +49,14 @@ impl Captions {
 				let (i, j) = single()?;
 				let row = &mut next.tracks[i].cues;
 				let right = row.get(j + 1).ok_or("No next cue")?;
-				if right.style != row[j].style || right.layout != row[j].layout {
+				if !right.words.is_empty()
+					|| !row[j].words.is_empty()
+					|| !right.spans.is_empty()
+					|| !row[j].spans.is_empty()
+					|| right.suppressed != row[j].suppressed
+					|| right.style != row[j].style
+					|| right.layout != row[j].layout
+				{
 					return Err("Resolve different overrides first".into());
 				}
 				let b = row.remove(j + 1);
@@ -90,7 +100,10 @@ impl Captions {
 								}) {
 									return Err("Cannot replace part of a grapheme".into());
 								}
-								c.text = c.text.replace(find, replace);
+								let changed = c.text.replace(find, replace);
+								if c.text != changed {
+									c.revise_text(changed)?;
+								}
 							}
 							_ => return Err("Enter search text".into()),
 						}

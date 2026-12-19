@@ -300,6 +300,43 @@ pub unsafe extern "C" fn quercus_editor_caption_bounds(
 	true
 }
 
+/// Read normalized left, top, width and height and a missing glyph flag before clipping the active cue.
+/// # Safety
+/// Supply a valid session and five writable doubles in rect.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_caption_metrics(
+	session: *const EditorSessionHandle,
+	sequence: u64,
+	track_index: usize,
+	tick: i64,
+	rect: *mut f64,
+) -> bool {
+	let (Some(s), Some(seq)) = (unsafe { session.as_ref() }, NodeId::from_identity(sequence))
+	else {
+		return false;
+	};
+	if rect.is_null() {
+		return false;
+	}
+	let p = s.project();
+	let g = ops::lock(&p);
+	let tracks = ops::track_ids(&g.graph, seq, TrackType::Subtitle);
+	let Some(track) = tracks
+		.get(track_index)
+		.and_then(|id| ops::track_behavior(&g.graph, *id))
+	else {
+		return false;
+	};
+	let Some(sequence) = ops::sequence_behavior(&g.graph, seq) else {
+		return false;
+	};
+	let Some(bounds) = quercus_render::eval::caption_metrics(sequence, track, tick) else {
+		return false;
+	};
+	unsafe { std::ptr::copy_nonoverlapping(bounds.as_ptr(), rect, 5) };
+	true
+}
+
 use quercus_captions::LegacyText;
 fn legacy(g: &Graph, seq: NodeId, clip: u64) -> Option<LegacyText> {
 	let id = NodeId::from_identity(clip)?;
@@ -342,6 +379,10 @@ fn legacy(g: &Graph, seq: NodeId, clip: u64) -> Option<LegacyText> {
 		discarded_inputs.push("HTML".into());
 	}
 	Some(LegacyText {
+		design: match &core.standard_value("caption_design_v1", -1) {
+			quercus_node::value::NodeValue::Text(s) if !s.is_empty() => Some(s.to_string()),
+			_ => None,
+		},
 		discarded_inputs,
 		clip,
 		start: ops::rational_to_ts(a, tb),

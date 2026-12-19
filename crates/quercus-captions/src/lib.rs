@@ -60,7 +60,17 @@ impl Layout {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Style {
+	pub weight: u16,
+	pub italic: bool,
+	pub underline: bool,
+	pub spacing: f64,
+	pub leading: f64,
+	pub padding: f64,
+	pub wrap: bool,
+	pub effects: Appearance,
+	pub animation: Animation,
 	pub font: String,
 	pub size: f64,
 	pub rgba: [u8; 4],
@@ -68,6 +78,15 @@ pub struct Style {
 impl Default for Style {
 	fn default() -> Self {
 		Self {
+			weight: 400,
+			italic: false,
+			underline: false,
+			spacing: 0.,
+			leading: 1.2,
+			padding: 0.,
+			wrap: true,
+			effects: Default::default(),
+			animation: Default::default(),
 			font: String::new(),
 			size: 0.05,
 			rgba: [255; 4],
@@ -76,12 +95,22 @@ impl Default for Style {
 }
 impl Style {
 	fn valid(&self) -> bool {
-		self.size > 0. && self.size <= 1. && !self.font.contains('\0')
+		self.design_valid() && self.size > 0. && self.size <= 1. && !self.font.contains('\0')
 	}
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
+	#[serde(default)]
+	pub spans: Vec<Span>,
+	#[serde(default)]
+	pub words: Vec<WordTime>,
+	#[serde(default)]
+	pub suppressed: bool,
+	#[serde(default)]
+	pub source: Option<SourceLink>,
+	#[serde(default)]
+	pub external_id: String,
 	pub id: Id,
 	pub start: i64,
 	pub end: i64,
@@ -95,6 +124,11 @@ impl Cue {
 			id: Id::new_v4(),
 			start,
 			end,
+			spans: vec![],
+			words: vec![],
+			suppressed: false,
+			source: None,
+			external_id: String::new(),
 			text: text.into(),
 			layout: None,
 			style: None,
@@ -104,6 +138,10 @@ impl Cue {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
+	#[serde(default)]
+	pub link: Option<String>,
+	#[serde(default)]
+	pub presets: std::collections::BTreeMap<String, Style>,
 	pub id: Id,
 	pub name: String,
 	pub language: String,
@@ -119,6 +157,8 @@ impl Track {
 	pub fn new(name: impl Into<String>, language: impl Into<String>) -> Self {
 		Self {
 			id: Id::new_v4(),
+			link: None,
+			presets: Default::default(),
 			name: name.into(),
 			language: language.into(),
 			visible: true,
@@ -155,6 +195,9 @@ impl Captions {
 				|| !ids.insert(t.id)
 				|| !t.layout.valid()
 				|| !t.style.valid()
+				|| t.presets
+					.iter()
+					.any(|(k, v)| k.trim().is_empty() || !v.valid())
 				|| t.name.trim().is_empty()
 				|| t.name.contains('\0')
 				|| t.language.split('-').any(|s| {
@@ -170,7 +213,8 @@ impl Captions {
 						t.name, c.start, end
 					));
 				}
-				if c.end <= c.start
+				if !c.span_valid()
+					|| c.end <= c.start
 					|| c.end > i32::MAX as i64
 					|| c.id.is_nil()
 					|| !ids.insert(c.id)
@@ -255,6 +299,8 @@ pub use srt::parse_srt;
 /// Snapshot of an enabled Text clip. Conversion copies plain text and timing only.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LegacyText {
+	#[serde(default)]
+	pub design: Option<String>,
 	pub discarded_inputs: Vec<String>,
 	pub clip: u64,
 	pub start: i64,
@@ -276,3 +322,8 @@ mod delivery;
 pub use delivery::{Delivery, StagedSidecars};
 mod author;
 pub use author::*;
+
+mod design;
+pub use design::*;
+mod quality;
+pub use quality::*;

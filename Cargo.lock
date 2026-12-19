@@ -3031,6 +3031,7 @@ dependencies = [
  "fontdb",
  "libc",
  "naga",
+ "quercus-captions",
  "quercus-codec",
  "quercus-core",
  "quercus-node",

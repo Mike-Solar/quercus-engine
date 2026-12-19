@@ -404,6 +404,32 @@ impl EditorSession {
 	}
 }
 
+unsafe extern "C" {
+	fn quercus_editor_caption_metrics(
+		session: *const c_void,
+		sequence: u64,
+		track_index: usize,
+		tick: i64,
+		rect: *mut f64,
+	) -> bool;
+}
+impl EditorSession {
+	/// Normalized display bounds and missing glyph indicator of the visible cue at the requested frame.
+	pub fn caption_metrics(&self, seq: NodeId, track_index: usize, tick: i64) -> Option<[f64; 5]> {
+		let mut rect = [0.; 5];
+		unsafe {
+			quercus_editor_caption_metrics(
+				self.ptr,
+				seq.raw(),
+				track_index,
+				tick,
+				rect.as_mut_ptr(),
+			)
+		}
+		.then_some(rect)
+	}
+}
+
 use quercus_captions::LegacyText;
 unsafe extern "C" {
 	fn quercus_editor_legacy_text_v1(
@@ -504,5 +530,221 @@ fn bilingual_srt_project() {
 	assert_eq!(doc, d);
 	assert_eq!(doc.tracks[1].cues[0].start, 86314);
 	assert_eq!(doc.end(), 86350);
+	std::fs::remove_file(path).unwrap();
+}
+
+impl EditorSession {
+	/// Attach an explicit rich design to a direct Text generator. Passing None restores its original presentation.
+	pub fn design_title(
+		&self,
+		seq: NodeId,
+		clip: u64,
+		design: Option<&Captions>,
+	) -> Result<(), String> {
+		let legacy = self
+			.legacy_text(seq, clip)
+			.ok_or("Choose an enabled static Text clip without connected effects")?;
+		let node = NodeId::from_raw(legacy.clip);
+		let graph = self.graph_snapshot(seq, Some(node)).ok_or("No graph")?;
+		let source = graph
+			.edges
+			.iter()
+			.find(|e| e.to == node && !e.synthetic && e.input_id == "tex_in")
+			.ok_or("No text source")?
+			.from;
+		let value = if let Some(d) = design {
+			d.validate()?;
+			if d.tracks.len() != 1 || d.tracks[0].cues.len() != 1 {
+				return Err("Choose one design".into());
+			}
+			if let Some(old) = legacy.design {
+				let mut previous = Captions::decode(old.as_bytes())?;
+				let layer = previous.tracks.first_mut().ok_or("Invalid graphic")?;
+				let c = layer.cues.first_mut().ok_or("Invalid graphic")?;
+				c.style = Some(d.tracks[0].style.clone());
+				previous.encode()
+			} else {
+				d.encode()
+			}
+		} else {
+			String::new()
+		};
+		self.execute(crate::edit::EditCommand::SetNodeTextValue {
+			node: source,
+			input_id: "caption_design_v1".into(),
+			element: -1,
+			value,
+		})?;
+		Ok(())
+	}
+	/// Copy non-overlapping captions to real video Text clips as a single undo transaction.
+	pub fn caption_graphics(
+		&self,
+		seq: NodeId,
+		doc: &Captions,
+		ids: &[quercus_captions::Id],
+		index: usize,
+		suppress: bool,
+	) -> Result<(), String> {
+		use crate::{
+			edit::EditCommand,
+			node::{undo_group_abort, undo_group_begin, undo_group_end},
+		};
+		if self.current_sequence() != Some(seq) || &self.captions(seq)? != doc || ids.is_empty() {
+			return Err("Select captions on the active sequence".into());
+		}
+		let snapshot = self.snapshot();
+		let sequence = snapshot
+			.sequences
+			.iter()
+			.find(|s| s.id == seq)
+			.ok_or("Missing sequence")?;
+		let tracks = sequence
+			.tracks
+			.iter()
+			.filter(|t| t.kind == Some(super::TrackKind::Video))
+			.collect::<Vec<_>>();
+		if index > tracks.len() {
+			return Err("Choose an existing or next video track".into());
+		}
+		let mut next = doc.clone();
+		let mut graphics = vec![];
+		let rate = self.project().sequence_frame_rate(seq);
+		for &id in ids {
+			let (i, j) = doc.locate(id).ok_or("Missing cue")?;
+			let t = &doc.tracks[i];
+			let c = &t.cues[j];
+			if t.locked || c.text.trim().is_empty() {
+				return Err("Locked or empty cue".into());
+			}
+			if let Some(track) = tracks.get(index) {
+				if track.locked
+					|| track.muted
+					|| track.clips.iter().any(|b| {
+						b.kind != Some(crate::node::NodeKind::Gap)
+							&& b.in_time.to_f64() * rate.to_f64() < c.end as f64 - 0.00001
+							&& b.out_time.to_f64() * rate.to_f64() > c.start as f64 + 0.00001
+					}) {
+					return Err("Choose a visible unlocked video track with a free interval".into());
+				}
+			}
+			let mut layer = quercus_captions::Track::new(&t.name, &t.language);
+			layer.layout = t.layout.clone();
+			layer.style = t.style.clone();
+			let mut cue = c.clone();
+			cue.suppressed = false;
+			cue.end -= cue.start;
+			cue.start = 0;
+			layer.cues.push(cue);
+			graphics.push((
+				c,
+				Captions {
+					tracks: vec![layer],
+				}
+				.encode(),
+			));
+			next.tracks[i].cues[j].suppressed = suppress;
+		}
+		graphics.sort_by_key(|g| g.0.start);
+		if graphics.windows(2).any(|g| g[0].0.end > g[1].0.start) {
+			return Err("Overlapping cues need separate video tracks".into());
+		}
+		if !undo_group_begin("Create caption graphics") {
+			return Err("Another transaction is active".into());
+		}
+		let result = (|| -> Result<(), String> {
+			if index == tracks.len() {
+				self.execute(EditCommand::AddTrack {
+					kind: super::TrackKind::Video,
+				})?;
+			}
+			for (c, design) in graphics {
+				let text = self
+					.execute(EditCommand::CreateTextFootage)?
+					.primary
+					.ok_or("Text creation failed")?;
+				for (key, value) in [
+					("plain_text_in", c.text.clone()),
+					("caption_design_v1", design),
+				] {
+					self.execute(EditCommand::SetNodeTextValue {
+						node: text,
+						input_id: key.into(),
+						element: -1,
+						value,
+					})?;
+				}
+				self.execute(EditCommand::PlaceTextClip {
+					text,
+					track_index: index,
+					in_ts: c.start,
+					out_ts: c.end,
+				})?;
+			}
+			self.replace_captions(seq, doc, &next)
+		})();
+		if let Err(e) = result {
+			undo_group_abort();
+			return Err(e);
+		}
+		undo_group_end()
+			.then_some(())
+			.ok_or_else(|| "Could not complete graphics edit".into())
+	}
+}
+
+#[test]
+fn graphics_round_trip() {
+	use quercus_captions::{Cue, Style, StyleEdit};
+	let _lock = crate::node::UNDO_SERIAL
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let s = EditorSession::new().unwrap();
+	let seq = s.create_sequence("Captions").unwrap();
+	let old = s.captions(seq).unwrap();
+	let a = old
+		.imported(vec![Cue::new(0, 30, "Hello")], None, "en")
+		.unwrap();
+	let id = a.tracks[0].cues[0].id;
+	let mut style = Style::default();
+	style.effects.stroke = 0.12;
+	style.animation.motion = quercus_captions::Motion::Reveal;
+	let a = a
+		.styled(&[id], StyleEdit::Link("Interview".into(), Some(style)))
+		.unwrap();
+	s.replace_captions(seq, &old, &a).unwrap();
+	s.caption_graphics(seq, &a, &[id], 0, true).unwrap();
+	let next = s.captions(seq).unwrap();
+	assert!(next.tracks[0].cues[0].suppressed);
+	assert!(
+		next.sidecars(
+			&quercus_captions::Delivery {
+				sidecars: vec![next.tracks[0].id],
+				..Default::default()
+			},
+			std::path::Path::new("x.mkv"),
+			(1, 25),
+			None
+		)
+		.unwrap()[0]
+			.1
+			.contains("Hello")
+	);
+	assert!(crate::node::undo());
+	assert_eq!(s.captions(seq).unwrap(), a);
+	assert!(crate::node::redo());
+	assert_eq!(s.captions(seq).unwrap(), next);
+	let path = std::env::temp_dir()
+		.join(format!("q-graphics-{}.ove", std::process::id()))
+		.to_string_lossy()
+		.into_owned();
+	s.save(&path).unwrap();
+	let reopened = EditorSession::open(&path).unwrap();
+	assert_eq!(
+		reopened
+			.captions(reopened.snapshot().sequences[0].id)
+			.unwrap(),
+		next
+	);
 	std::fs::remove_file(path).unwrap();
 }

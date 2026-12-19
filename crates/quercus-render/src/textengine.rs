@@ -680,3 +680,4 @@ fn html_to_plain(html: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod typography;

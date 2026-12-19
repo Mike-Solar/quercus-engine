@@ -998,6 +998,9 @@ impl TextGeneratorV3 {
 		raster: handle::CHandle,
 	) -> handle::CHandle {
 		let mut params = NodeValueRow::new();
+		for id in ["caption_design_v1", PLAIN_TEXT_INPUT] {
+			params.insert(id.to_string(), Self::input_value(core, inputs, id, time));
+		}
 		params.insert(POST_TEXTURE_INPUT.to_string(), NodeValue::Texture(raster));
 		params.insert(
 			nodes::shapenodebase::POSITION_INPUT.to_string(),
@@ -1440,6 +1443,14 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 	size.properties = vec![("min".to_string(), NodeValue::Vec2([0.0, 0.0]))];
 	core.add_input(size);
 
+	// Optional rich presentation. Empty for all pre-existing Text generators.
+	let mut design = input::Input::new(
+		"caption_design_v1",
+		crate::value::ValueType::Text,
+		NodeValue::Text(String::new()),
+	);
+	design.flags |= STATIC_FLAGS | input::flags::HIDDEN;
+	core.add_input(design);
 	// Own inputs.
 	// REDESIGN: the structured user-facing inputs. `plain_text_in` is the
 	// text laid out when a backend is installed; the legacy `text_in`
