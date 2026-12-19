@@ -211,7 +211,9 @@ fn measure(
 	let pad = typography::extent(style, style.size * h as f64);
 	req.wrap_width = (req.wrap_width - 2. * pad).max(1.);
 	let measured = typography::dimensions(&req, align, c, style).0;
-	req.wrap_width = if style.wrap {
+	req.wrap_width = if c.vtt_box {
+		req.wrap_width
+	} else if style.wrap {
 		measured.min(req.wrap_width)
 	} else {
 		measured.min(32768.)

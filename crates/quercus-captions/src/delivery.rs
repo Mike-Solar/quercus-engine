@@ -136,7 +136,7 @@ impl Captions {
 		Ok(result)
 	}
 }
-fn stamp(t: i64) -> String {
+pub(super) fn stamp(t: i64) -> String {
 	format!(
 		"{:02}:{:02}:{:02},{:03}",
 		t / 3600000,

@@ -1,7 +1,7 @@
 //! Strict SRT interchange. Times are absolute sequence ticks, end exclusive.
 use super::{Captions, Cue, Id, Track};
 
-fn millis(s: &str) -> Option<i128> {
+pub(super) fn millis(s: &str) -> Option<i128> {
 	let (clock, fraction) = s.trim().split_once([',', '.'])?;
 	if clock.matches(':').count() != 2 || clock.split(':').next()?.len() < 2 {
 		return None;
@@ -108,8 +108,13 @@ impl Captions {
 			}
 			lanes.push(index);
 		}
-		cues.sort_by_key(|c| c.start);
+		cues.sort_by_key(|c| (c.ass_layer, c.start));
+		let mut layer = None;
 		for c in cues {
+			if layer.is_some_and(|l| l != c.ass_layer) {
+				lanes.clear()
+			}
+			layer = Some(c.ass_layer);
 			let mut dst = None;
 			for &i in &lanes {
 				let row = &doc.tracks[i].cues;
@@ -118,6 +123,9 @@ impl Captions {
 					dst = Some((i, j));
 					break;
 				}
+			}
+			if dst.is_none() && doc.tracks.len() >= 256 {
+				return Err("Import requires too many overlapping tracks".into());
 			}
 			let (i, j) = dst.unwrap_or_else(|| {
 				let i = doc.tracks.len();

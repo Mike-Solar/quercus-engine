@@ -111,6 +111,18 @@ pub struct Cue {
 	pub source: Option<SourceLink>,
 	#[serde(default)]
 	pub external_id: String,
+	#[serde(default)]
+	pub actor: String,
+	#[serde(default)]
+	pub vtt_box: bool,
+	#[serde(default)]
+	pub note: String,
+	#[serde(default)]
+	pub ass_margins: Option<[f64; 2]>,
+	#[serde(default)]
+	pub ass_layer: i32,
+	#[serde(default)]
+	pub ass_style: String,
 	pub id: Id,
 	pub start: i64,
 	pub end: i64,
@@ -129,6 +141,12 @@ impl Cue {
 			suppressed: false,
 			source: None,
 			external_id: String::new(),
+			actor: String::new(),
+			note: String::new(),
+			vtt_box: false,
+			ass_layer: 0,
+			ass_margins: None,
+			ass_style: String::new(),
 			text: text.into(),
 			layout: None,
 			style: None,
@@ -327,3 +345,5 @@ mod design;
 pub use design::*;
 mod quality;
 pub use quality::*;
+mod interchange;
+pub use interchange::*;
