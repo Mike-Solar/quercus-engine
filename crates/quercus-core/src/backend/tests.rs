@@ -2333,3 +2333,26 @@ fn gpu_planar_matrix_creation_upload_and_pass_validation() {
 		ctx.destroy_texture(token);
 	}
 }
+
+#[test]
+fn shutdown_rejects_lost_device() {
+	// The global retirement decision must not leak into unrelated tests.
+	const CHILD: &str = "QUERCUS_GPU_LOST_SHUTDOWN_CHILD";
+	if std::env::var_os(CHILD).is_none() {
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "backend::tests::shutdown_rejects_lost_device"])
+			.env(CHILD, "1")
+			.status()
+			.unwrap();
+		assert!(status.success());
+		return;
+	}
+	let Some(context) = GpuContext::shared() else {
+		return;
+	};
+	context.mark_device_lost();
+	drop(context);
+	assert!(!GpuContext::shutdown_shared());
+	assert!(!GpuContext::shutdown_shared());
+	assert!(GpuContext::shared().is_none());
+}

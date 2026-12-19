@@ -66,6 +66,7 @@ unsafe extern "C" {
 	fn quercus_render_manager_set_graph_snapshot(project: *const c_void, revision: u64) -> bool;
 	fn quercus_render_manager_resync_graph_snapshot(project: *const c_void, revision: u64) -> bool;
 	fn quercus_render_manager_clear_graph_snapshot();
+	fn quercus_render_gpu_shutdown() -> bool;
 	fn quercus_render_gpu_init(backend_kind: i32) -> bool;
 	fn quercus_render_gpu_install(
 		wgpu_device: *const c_void,
@@ -588,4 +589,10 @@ mod tests {
 				.all(|(display, family)| { !display.is_empty() && !family.is_empty() })
 		);
 	}
+}
+
+/// Permanently release the process GPU slot after stopping all render clients.
+/// Call only at process exit. Repeated calls are safe.
+pub fn gpu_shutdown() -> bool {
+	unsafe { quercus_render_gpu_shutdown() }
 }

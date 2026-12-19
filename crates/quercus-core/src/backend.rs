@@ -3184,6 +3184,35 @@ impl GpuContext {
 		slot.ctx.clone()
 	}
 
+	/// Permanently retire the process GPU after all clients have stopped.
+	/// Release the slot before waiting so completion callbacks can query it.
+	pub fn shutdown_shared() -> bool {
+		// On timeout retain the device until process termination. Dropping a
+		// stalled device can wait indefinitely on outstanding submissions.
+		static RESULT: std::sync::OnceLock<Option<Arc<GpuContext>>> =
+			std::sync::OnceLock::new();
+		RESULT
+			.get_or_init(|| {
+				let context = {
+					let mut slot = lock(shared_slot());
+					slot.decided = true;
+					slot.host_installed = false;
+					slot.ctx.take()
+				};
+				if let Some(context) = context {
+					let idle = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+						!context.device_lost() && context.wait_idle_for(time::Duration::from_secs(5))
+					}))
+					.unwrap_or(false);
+					if !idle || context.device_lost() || Arc::strong_count(&context) != 1 {
+						return Some(context);
+					}
+				}
+				None
+			})
+			.is_none()
+	}
+
 	/// Eagerly create the engine-owned shared context with an explicit
 	/// backend preference, instead of the user config [`GpuContext::shared`]
 	/// would read. This is the entry point for hosts that cannot hand over a

@@ -806,7 +806,6 @@ pub(crate) struct CudaVmmSlot {
 	planes: Vec<CudaVmmPlane>,
 	descriptor: PlanarDescriptor,
 	layouts: Vec<CudaPlaneLayout>,
-	gpu: Arc<GpuContext>,
 	free: std::sync::atomic::AtomicBool,
 }
 #[cfg(target_os = "linux")]
@@ -839,7 +838,8 @@ impl Drop for CudaVmmSlot {
 }
 
 #[cfg(target_os = "linux")]
-struct CudaSlotLease(Arc<CudaVmmSlot>);
+// Only a live import needs the device. Idle VMM slots survive between frames.
+struct CudaSlotLease(Arc<CudaVmmSlot>, Arc<GpuContext>);
 #[cfg(target_os = "linux")]
 impl Drop for CudaSlotLease {
 	fn drop(&mut self) {
@@ -847,7 +847,7 @@ impl Drop for CudaSlotLease {
 			eprintln!("[cuda-import] lease dropped; scheduling slot release");
 		}
 		let slot = self.0.clone();
-		let gpu = slot.gpu.clone();
+		let gpu = self.1.clone();
 		gpu.on_submitted_work_done(move || {
 			slot.free.store(true, std::sync::atomic::Ordering::Release);
 			if std::env::var_os("OAK_DEBUG_HW").is_some() {
@@ -1089,7 +1089,6 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 						planes,
 						descriptor,
 						layouts: layouts.clone(),
-						gpu: ctx.clone(),
 						free: std::sync::atomic::AtomicBool::new(false),
 					});
 					pool.push(slot.clone());
@@ -1172,7 +1171,7 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 	ImportOutcome::Imported {
 		planes,
 		descriptor,
-		keep_alive: Some(Arc::new(CudaSlotLease(slot))),
+		keep_alive: Some(Arc::new(CudaSlotLease(slot, ctx.clone()))),
 		borrowed_planes: false,
 	}
 }

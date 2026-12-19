@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `1e97375a2cefffb7b7b0913a3fa0b6b508cafe5585cd98e6f3f5e1b86a9d263a` |
-| Header lines | 1669 |
-| Functions | 793 |
+| Header SHA-256 | `0bae7c3e9c4271a5fa903095f78dd054dd5316aba9d29aec1af3541abe0b437e` |
+| Header lines | 1670 |
+| Functions | 794 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 35 |
+| [`render`](#module-render) | 36 |
 | [`storage`](#module-storage) | 30 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **793** |
+| **Total** | **794** |
 
 ## Enums (16)
 
@@ -4350,7 +4350,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (35 functions)
+## Module: `render` (36 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4419,6 +4419,10 @@ bool quercus_render_gpu_set_display_lut(uint32_t edge, const float* lo, const fl
 ### `quercus_render_gpu_set_display_transform_required` — Declares whether the host applies a display/output transform on the CPU.
 ```c
 void quercus_render_gpu_set_display_transform_required(bool required);
+```
+### `quercus_render_gpu_shutdown` — Permanently release the process GPU slot after stopping all render clients.
+```c
+bool quercus_render_gpu_shutdown(void);
 ```
 ### `quercus_render_manager_clear_graph_snapshot` — Drops the manager's current snapshot (project close).
 ```c
@@ -4810,6 +4814,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 724 | 793 |
-| Functions (neutral fallback) | 69 | 793 |
+| Functions (Rust SDK summary) | 725 | 794 |
+| Functions (neutral fallback) | 69 | 794 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
