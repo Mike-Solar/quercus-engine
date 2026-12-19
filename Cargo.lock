@@ -3062,6 +3062,7 @@ dependencies = [
 name = "quercus-task"
 version = "0.8.0-beta-rc1"
 dependencies = [
+ "libc",
  "quercus-codec",
  "quercus-core",
  "quercus-node",

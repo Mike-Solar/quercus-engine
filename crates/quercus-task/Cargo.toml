@@ -38,3 +38,6 @@ quercus-otio = { version = "=0.8.0-beta-rc1", path = "../quercus-otio" }
 quercus-render = { version = "=0.8.0-beta-rc1", path = "../quercus-render" }
 # Error trait derive for the crate-internal error enum.
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
