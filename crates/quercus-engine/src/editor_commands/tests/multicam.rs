@@ -884,3 +884,61 @@ fn cut_switch_rewires_only_following_audio_including_on_redo() {
 	}
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn wizard_source_tracks_keep_host_format_and_editable_ownership_after_redo() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let rate = Rational::new(30000, 1001);
+	let host = create_sequence_with_params(&project, "Host", Some((640, 360, rate, false)));
+	let angles = [av_angle(&project), av_angle(&project)];
+	let built = create_multicam_sequence(&project, host, &angles, &[0., 0.], "Source").unwrap();
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::redo().unwrap();
+	let source = built.source_sequence;
+	let pair = {
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		assert_eq!(sequence_video_params(graph, source), Some((640, 360, rate)));
+		[TrackType::Video, TrackType::Audio].map(|kind| {
+			let track = track_ids(graph, source, kind)[0];
+			let row = track_behavior(graph, track).unwrap();
+			assert_eq!(row.kind, kind);
+			assert_eq!(
+				track_list_behavior(graph, row.track_list.unwrap())
+					.unwrap()
+					.sequence,
+				Some(source)
+			);
+			assert_eq!(clip_track(graph, row.blocks[0]), Some(track));
+			row.blocks[0]
+		})
+	};
+	split_clips_preserving_links(&project, &pair, 14).unwrap();
+	let check = |count| {
+		let guard = lock(&project);
+		let g = &guard.graph;
+		let halves = pair.map(|clip| {
+			let blocks = &track_behavior(g, clip_track(g, clip).unwrap())
+				.unwrap()
+				.blocks;
+			assert_eq!(blocks.len(), count);
+			if count == 2 {
+				assert_eq!(
+					clip_range(g, blocks[1]).unwrap().0,
+					Rational::new(14014, 30000)
+				);
+			}
+			blocks[count - 1]
+		});
+		assert!(g.links_of(halves[0]).contains(&halves[1]));
+		assert!(g.links_of(halves[1]).contains(&halves[0]));
+	};
+	check(2);
+	quercus_undo::global::undo().unwrap();
+	check(1);
+	quercus_undo::global::redo().unwrap();
+	check(2);
+	quercus_undo::global::clear().unwrap();
+}
