@@ -110,10 +110,11 @@ pub const AUDIO_DUCKING_RELEASE_INPUT: &str = "release_ms";
 /// render warning. Clip Volume and Pan support keyframes. Other effect
 /// parameters are static. Graph-attached OFX audio effects remain unsupported.
 ///
-/// `Ducking` is a sidechain effect: its detector is the already-mixed
-/// sequence accumulator at this clip's position (clips are mixed in
-/// montage order, so earlier dialogue ducks later music). It never reads
-/// future clips and is bypassed on the master bus, which has no sidechain.
+/// `Ducking` is a sidechain effect: when [`Self::sidechain_track`] is `Some`,
+/// its detector comes from the post-track-FX output of that audio track; when
+/// `None`, its detector falls back to the already-mixed sequence accumulator at
+/// this clip's or track's position (montage order). It is bypassed on the
+/// master bus, which has no sidechain.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipAudioEffect {
 	/// Effect type id (`org.olivevideoeditor.Olive.volume` / `.pan`).
@@ -124,17 +125,19 @@ pub struct ClipAudioEffect {
 	pub params: Vec<(String, NodeValue)>,
 	/// Animated parameter keyframe tracks keyed by the node input id.
 	pub keyframes: Vec<(String, KeyframeTrack)>,
+	/// Optional explicit sidechain source audio track id (used by `Ducking`).
+	/// `None` uses the legacy sequence-accumulator fallback.
+	pub sidechain_track: Option<NodeId>,
 }
 
 impl ClipAudioEffect {
 	/// New enabled effect with no explicit parameters (the node defaults
-	/// apply: Volume 1.0, Pan 0.0).
+	/// apply: Volume 1.0, Pan 0.0), no keyframes, and no explicit sidechain track.
 	pub fn new(type_id: impl Into<String>) -> Self {
 		ClipAudioEffect {
 			type_id: type_id.into(),
 			enabled: true,
-			params: Vec::new(),
-			keyframes: Vec::new(),
+			..Default::default()
 		}
 	}
 
@@ -449,6 +452,9 @@ pub(crate) fn save_audio_effects(
 		writer.start_element("audio_effect");
 		writer.attribute("type_id", &effect.type_id);
 		writer.attribute("enabled", if effect.enabled { "1" } else { "0" });
+		if let Some(track) = effect.sidechain_track.filter(|id| id.valid()) {
+			writer.attribute("sidechain_track", &track.identity().to_string());
+		}
 		for (input, value) in &effect.params {
 			let (kind, text) = audio_param_to_text(value);
 			writer.start_element("param");
@@ -595,6 +601,9 @@ pub(crate) fn load_audio_effects(
 			.attribute("enabled")
 			.map(|v| v != "0")
 			.unwrap_or(true);
+		effect.sidechain_track = reader
+			.attribute("sidechain_track")
+			.and_then(|v| serializer::parse_node_ref(&v));
 		while reader.next_start_element() {
 			match reader.name() {
 				"param" => {

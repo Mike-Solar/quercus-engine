@@ -1866,6 +1866,7 @@ fn build_audio_ticket_spec_carries_montage() {
 					"low_gain_db".into(),
 					quercus_node::value::NodeValue::Float(2.5),
 				)],
+				..Default::default()
 			}],
 		}],
 		unclipped: true,
@@ -2016,6 +2017,7 @@ fn post_refuses_track_audio_effects_when_worker_lacks_cap() {
 					type_id: "org.olivevideoeditor.Olive.limiter".into(),
 					enabled,
 					params: Vec::new(),
+					..Default::default()
 				}],
 			}],
 			..Default::default()
@@ -2093,6 +2095,7 @@ fn pump_fails_enqueued_track_audio_effect_ticket_when_worker_cap_downgrades() {
 				type_id: "org.olivevideoeditor.Olive.limiter".into(),
 				enabled: true,
 				params: Vec::new(),
+				..Default::default()
 			}],
 		}],
 		..Default::default()
@@ -2233,8 +2236,8 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 		.push(crate::ticket::MontageAudioEffect {
 			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
 			enabled: false,
-			params: Vec::new(),
 			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), one_key_track())],
+			..Default::default()
 		});
 	let disabled_audio = make_audio(disabled_clip);
 	assert!(!disabled_audio.has_audio_keyframes());
@@ -2247,8 +2250,8 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 		.push(crate::ticket::MontageAudioEffect {
 			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
 			enabled: true,
-			params: Vec::new(),
 			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), KeyframeTrack::new())],
+			..Default::default()
 		});
 	let empty_track_audio = make_audio(empty_track_clip);
 	assert!(!empty_track_audio.has_audio_keyframes());
@@ -2268,8 +2271,8 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 		.push(crate::ticket::MontageAudioEffect {
 			type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
 			enabled: true,
-			params: Vec::new(),
 			keyframes: vec![(AUDIO_VOLUME_INPUT.to_string(), one_key_track())],
+			..Default::default()
 		});
 	let vol_kf_audio = make_audio(vol_kf_clip);
 	assert!(vol_kf_audio.has_audio_keyframes());
@@ -2281,8 +2284,8 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 		.push(crate::ticket::MontageAudioEffect {
 			type_id: AUDIO_EFFECT_PAN_TYPE_ID.to_string(),
 			enabled: true,
-			params: Vec::new(),
 			keyframes: vec![(AUDIO_PAN_INPUT.to_string(), one_key_track())],
+			..Default::default()
 		});
 	let pan_kf_audio = make_audio(pan_kf_clip);
 	assert!(pan_kf_audio.has_audio_keyframes());
@@ -2348,6 +2351,169 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 	assert!(dispatcher.post(test_job(1, 6, Some(gain_kf_audio), &results)));
 	assert!(dispatcher.post(test_job(1, 7, Some(vol_kf_audio), &results)));
 	assert!(dispatcher.post(test_job(1, 8, Some(pan_kf_audio), &results)));
+}
+
+#[test]
+fn post_refuses_explicit_sidechain_when_worker_lacks_cap() {
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("sidechain-cap"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		// Worker with track_audio_effects=true but without sidechain_ducking.
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true}"#,
+			&mut fired,
+		);
+		assert_eq!(inner.workers[0].state, WorkerState::Alive);
+		assert!(!inner.workers[0].caps.as_ref().unwrap().sidechain_ducking);
+	}
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+	let make_audio = |sidechain: Option<crate::ticket::AudioSidechainSource>| {
+		Arc::new(AudioTicketParams {
+			viewer: 1,
+			range: quercus_core::TimeRange::new(
+				quercus_core::Rational::new(0, 1),
+				quercus_core::Rational::new(1, 100),
+			),
+			sample_rate: 48_000,
+			channel_layout: 0x3,
+			montage: vec![crate::ticket::MontageClip {
+				filename: "clip.wav".into(),
+				stream_index: 0,
+				in_time: quercus_core::Rational::new(0, 1),
+				out_time: quercus_core::Rational::new(1, 100),
+				media_in: quercus_core::Rational::new(0, 1),
+				gain: 1.0,
+				pan: 0.0,
+				fade_in: quercus_core::Rational::new(0, 1),
+				fade_out: quercus_core::Rational::new(0, 1),
+				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
+				effects: Vec::new(),
+				audio_effects: vec![crate::ticket::MontageAudioEffect {
+					type_id: quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID.into(),
+					enabled: true,
+					sidechain,
+					..Default::default()
+				}],
+			}],
+			..Default::default()
+		})
+	};
+
+	// Without sidechain_ducking cap: explicit sidechain is refused (forcing inline fallback),
+	// while legacy ducking (None) is accepted.
+	assert!(!dispatcher.post(test_job(
+		1,
+		0,
+		Some(make_audio(Some(
+			crate::ticket::AudioSidechainSource::Track(1)
+		))),
+		&results
+	)));
+	assert!(dispatcher.post(test_job(1, 1, Some(make_audio(None)), &results)));
+
+	// Upgraded worker advertising `sidechain_ducking: true` accepts explicit sidechain tickets.
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true,"sidechain_ducking":true}"#,
+			&mut fired,
+		);
+		assert!(inner.workers[0].caps.as_ref().unwrap().sidechain_ducking);
+	}
+	assert!(dispatcher.post(test_job(
+		1,
+		2,
+		Some(make_audio(Some(
+			crate::ticket::AudioSidechainSource::Track(1)
+		))),
+		&results
+	)));
+}
+
+#[test]
+fn pump_fails_enqueued_explicit_sidechain_ticket_when_worker_cap_downgrades() {
+	let _lock = pool_test_lock();
+	let dispatcher = ProcessDispatcher::new(test_config(1, 2)).expect("dispatcher");
+	let shm = ShmRegionView::create(&shm_key("sidechain-downgrade"), 2, 4096).expect("shm");
+	{
+		let mut inner = lock(&dispatcher.inner);
+		let mut handle = WorkerHandle::shell(1, shm, 2, 4096);
+		handle.state = WorkerState::Starting;
+		inner.workers.push(handle);
+		let mut fired = Vec::new();
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true,"sidechain_ducking":true}"#,
+			&mut fired,
+		);
+		inner.workers[0].reconfiguring = true;
+	}
+
+	let results: Arc<Mutex<Vec<TicketResult>>> = Arc::new(Mutex::new(Vec::new()));
+	let audio = Arc::new(AudioTicketParams {
+		viewer: 1,
+		range: quercus_core::TimeRange::new(
+			quercus_core::Rational::new(0, 1),
+			quercus_core::Rational::new(1, 100),
+		),
+		sample_rate: 48_000,
+		channel_layout: 0x3,
+		montage: vec![crate::ticket::MontageClip {
+			filename: "clip.wav".into(),
+			stream_index: 0,
+			in_time: quercus_core::Rational::new(0, 1),
+			out_time: quercus_core::Rational::new(1, 100),
+			media_in: quercus_core::Rational::new(0, 1),
+			gain: 1.0,
+			pan: 0.0,
+			fade_in: quercus_core::Rational::new(0, 1),
+			fade_out: quercus_core::Rational::new(0, 1),
+			gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
+			effects: Vec::new(),
+			audio_effects: vec![crate::ticket::MontageAudioEffect {
+				type_id: quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID.into(),
+				enabled: true,
+				sidechain: Some(crate::ticket::AudioSidechainSource::Silent),
+				..Default::default()
+			}],
+		}],
+		..Default::default()
+	});
+	assert!(dispatcher.post(test_job(1, 0, Some(audio), &results)));
+
+	let mut fired = Vec::new();
+	{
+		let mut inner = lock(&dispatcher.inner);
+		dispatcher.on_line(
+			&mut inner,
+			0,
+			r#"{"type":"hello_caps","protocol_version":1,"formats":[4],"max_slot_bytes":4096,"track_audio_effects":true}"#,
+			&mut fired,
+		);
+		dispatcher.pump(&mut inner, &mut fired);
+		assert!(inner.tickets.is_empty());
+		assert_eq!(inner.workers[0].free_slots.len(), 2);
+	}
+	assert_eq!(fired.len(), 1);
+	for (done, res) in fired {
+		done(res);
+	}
+	let got = results.lock().unwrap();
+	assert_eq!(got.len(), 1);
+	assert!(got[0].is_err());
 }
 
 #[test]

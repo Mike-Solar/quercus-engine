@@ -647,12 +647,13 @@ pub fn any_audio_track_solo(graph: &crate::graph::Graph, track_lists: &[NodeId])
 	})
 }
 
-/// Audible tracks in mix order and their common lookback. Ducking uses
-/// earlier tracks as its detector, even when they have no effects themselves.
+/// Audible tracks (with their node IDs) in mix order and their common lookback.
+/// Ducking uses earlier tracks (or explicit sidechain tracks) as its detector,
+/// even when they have no effects themselves.
 pub fn audible_tracks_with_history<'a>(
 	graph: &'a crate::graph::Graph,
 	lists: &[NodeId],
-) -> (Vec<&'a TrackBehavior>, quercus_core::Rational) {
+) -> (Vec<(NodeId, &'a TrackBehavior)>, quercus_core::Rational) {
 	let solo = any_audio_track_solo(graph, lists);
 	let tracks: Vec<_> = lists
 		.iter()
@@ -666,18 +667,19 @@ pub fn audible_tracks_with_history<'a>(
 		.filter(|list| list.kind == TrackType::Audio)
 		.flat_map(|list| &list.tracks)
 		.filter_map(|id| {
-			graph
+			let track = graph
 				.get(*id)?
 				.behavior
 				.as_any()?
-				.downcast_ref::<TrackBehavior>()
+				.downcast_ref::<TrackBehavior>()?;
+			Some((*id, track))
 		})
-		.filter(|track| is_audio_track_audible(track.muted, track.solo, solo))
+		.filter(|(_, track)| is_audio_track_audible(track.muted, track.solo, solo))
 		.collect();
 	let history = crate::block::track_preroll(
 		tracks
 			.iter()
-			.flat_map(|t| &t.audio_effects)
+			.flat_map(|(_, t)| &t.audio_effects)
 			.filter(|e| e.enabled)
 			.map(|e| e.type_id.as_str()),
 	);

@@ -620,6 +620,7 @@ impl WorkerSession {
 			"unclipped_audio": true,
 			"track_audio_effects": true,
 			"clip_audio_keyframes": true,
+			"sidechain_ducking": true,
 		}))
 	}
 

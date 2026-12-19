@@ -117,6 +117,7 @@ pub fn audio_samples_byte_len(params: &crate::ticket::AudioTicketParams) -> Resu
 /// frame window (the previous clips in montage order, interleaved exactly
 /// like `buf`). Ducking effects read it; all other effects ignore it.
 /// Future clips never contribute because they have not been mixed yet.
+#[cfg(test)]
 pub(crate) fn process_clip_audio(
 	buf: &mut [f32],
 	frames: usize,
@@ -125,6 +126,89 @@ pub(crate) fn process_clip_audio(
 	first_sample: i64,
 	rate: i32,
 	sidechain: Option<&[f32]>,
+) {
+	let resolver = SidechainResolver::Legacy(sidechain);
+	process_clip_audio_with_resolver(buf, frames, channels, clip, first_sample, rate, &resolver);
+}
+
+enum SidechainResolver<'a> {
+	Legacy(Option<&'a [f32]>),
+	Explicit {
+		own_bus: Option<usize>,
+		bus_count: usize,
+		acc: &'a [f32],
+		detector_bufs: &'a [Option<Vec<f32>>],
+		evaluated: &'a [bool],
+		start_sample: usize,
+		sample_count: usize,
+	},
+}
+
+impl<'a> SidechainResolver<'a> {
+	fn resolve(&self, effect: &crate::ticket::MontageAudioEffect) -> Option<&'a [f32]> {
+		match self {
+			Self::Legacy(sc) => *sc,
+			Self::Explicit {
+				own_bus,
+				bus_count,
+				acc,
+				detector_bufs,
+				evaluated,
+				start_sample,
+				sample_count,
+			} => match effect.sidechain {
+				None => {
+					let end = start_sample.saturating_add(*sample_count);
+					Some(acc.get(*start_sample..end).unwrap_or(&[]))
+				}
+				Some(crate::ticket::AudioSidechainSource::Silent) => Some(&[]),
+				Some(crate::ticket::AudioSidechainSource::Track(src)) => {
+					if Some(src) == *own_bus {
+						let _ = quercus_core::debug::log(
+							quercus_core::debug::Level::Warning,
+							&format!(
+								"audio ducking sidechain self-reference on track bus {src}; using silent sidechain"
+							),
+						);
+						return Some(&[]);
+					}
+					if src >= *bus_count {
+						let _ = quercus_core::debug::log(
+							quercus_core::debug::Level::Warning,
+							&format!(
+								"audio ducking sidechain track bus {src} out of bounds (bus_count={bus_count}); using silent sidechain"
+							),
+						);
+						return Some(&[]);
+					}
+					if let Some(buf) = detector_bufs.get(src).and_then(|b| b.as_deref()) {
+						let end = start_sample.saturating_add(*sample_count);
+						Some(buf.get(*start_sample..end).unwrap_or(&[]))
+					} else {
+						if !evaluated.get(src).copied().unwrap_or(false) {
+							let _ = quercus_core::debug::log(
+								quercus_core::debug::Level::Warning,
+								&format!(
+									"audio ducking sidechain cycle back-edge from track bus {src} to {own_bus:?}; using silent sidechain"
+								),
+							);
+						}
+						Some(&[])
+					}
+				}
+			},
+		}
+	}
+}
+
+fn process_clip_audio_with_resolver(
+	buf: &mut [f32],
+	frames: usize,
+	channels: usize,
+	clip: &crate::ticket::MontageClip,
+	first_sample: i64,
+	rate: i32,
+	sidechain: &SidechainResolver<'_>,
 ) {
 	let channels = channels.max(1);
 	let rate_u32 = rate.max(1) as u32;
@@ -223,7 +307,12 @@ pub(crate) fn process_clip_audio(
 				continue;
 			}
 		}
-		apply_audio_effect(buf, frames, channels, effect, rate_f64, sidechain);
+		let sc = if effect.type_id == quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID {
+			sidechain.resolve(effect)
+		} else {
+			None
+		};
+		apply_audio_effect(buf, frames, channels, effect, rate_f64, sc);
 	}
 }
 
@@ -595,13 +684,22 @@ fn apply_effect_with_output(
 	}
 }
 
+enum ClipSidechain<'a> {
+	DestAcc,
+	Acc(&'a [f32]),
+	Explicit {
+		own_bus: Option<usize>,
+		bus_count: usize,
+		acc: &'a [f32],
+		detector_bufs: &'a [Option<Vec<f32>>],
+		evaluated: &'a [bool],
+	},
+}
+
 /// Decode, process and accumulate one montage clip into `dest`.
 ///
-/// When `sidechain` is `Some(sc)`, clip-level `Ducking` reads `sc` (the
-/// prior-tracks accumulator when mixing into a per-track buffer); when
-/// `None`, `dest` itself is the accumulator so `dest`'s pre-addition slice
-/// serves as the sidechain. Returns `Ok(true)` when at least one decoded
-/// sample frame was mixed into `dest`.
+/// Returns `Ok(true)` when at least one decoded sample frame was mixed into
+/// `dest`.
 fn mix_clip_into(
 	clip: &crate::ticket::MontageClip,
 	params: &crate::ticket::AudioTicketParams,
@@ -609,7 +707,7 @@ fn mix_clip_into(
 	channels: usize,
 	total_frames: usize,
 	dest: &mut [f32],
-	sidechain: Option<&[f32]>,
+	sidechain: ClipSidechain<'_>,
 ) -> Result<bool> {
 	let rate_u32 = rate.max(1) as u32;
 	let range_start = round_sample(params.range.in_(), rate_u32);
@@ -687,20 +785,44 @@ fn mix_clip_into(
 	};
 	// Gain, stereo balance pan, clip fades and the audio effect chain
 	// all run through the shared per-clip processor anchored at the
-	// absolute sequence sample index `first_sample`. Ducking reads the
-	// accumulator over this clip's window: it holds exactly the clips
-	// already mixed (montage order), never future clips.
+	// absolute sequence sample index `first_sample`. Ducking reads either
+	// the explicit post-track-FX detector buffer or the already-mixed
+	// sequence accumulator over this clip's window.
 	let start_sample = start_frame * channels;
 	let sample_count = written * channels;
-	let sidechain = &sidechain.unwrap_or(dest)[start_sample..start_sample + sample_count];
-	process_clip_audio(
+	let resolver = match sidechain {
+		ClipSidechain::DestAcc => SidechainResolver::Legacy(Some(
+			dest.get(start_sample..start_sample + sample_count)
+				.unwrap_or(&[]),
+		)),
+		ClipSidechain::Acc(sc) => SidechainResolver::Legacy(Some(
+			sc.get(start_sample..start_sample + sample_count)
+				.unwrap_or(&[]),
+		)),
+		ClipSidechain::Explicit {
+			own_bus,
+			bus_count,
+			acc,
+			detector_bufs,
+			evaluated,
+		} => SidechainResolver::Explicit {
+			own_bus,
+			bus_count,
+			acc,
+			detector_bufs,
+			evaluated,
+			start_sample,
+			sample_count,
+		},
+	};
+	process_clip_audio_with_resolver(
 		&mut buf,
 		written,
 		channels,
 		clip,
 		first_sample,
 		rate,
-		Some(sidechain),
+		&resolver,
 	);
 	// Mix into the accumulator.
 	for i in 0..sample_count {
@@ -709,6 +831,251 @@ fn mix_clip_into(
 		);
 	}
 	Ok(true)
+}
+
+/// Evaluate a montage containing explicit sidechain `Ducking` routing using
+/// Kahn topological sort over `params.track_buses` (Post-track-FX detectors).
+fn mix_audio_montage_explicit(
+	params: &crate::ticket::AudioTicketParams,
+	rate: i32,
+	ch: usize,
+	total_frames: usize,
+	acc: &mut [f32],
+) -> Result<()> {
+	use std::cmp::Reverse;
+	use std::collections::{BTreeSet, BinaryHeap};
+
+	let montage_len = params.montage.len();
+	let bus_count = params.track_buses.len();
+
+	// Claim clips per bus in original bus order so malformed overlapping ranges
+	// never double-decode any clip.
+	let mut claimed = vec![false; montage_len];
+	let mut bus_clips: Vec<Vec<usize>> = Vec::with_capacity(bus_count);
+	for bus in &params.track_buses {
+		let start = bus.clip_start.min(montage_len);
+		let end = bus.clip_end.min(montage_len);
+		let mut indices = Vec::new();
+		for ci in start..end {
+			if !claimed[ci] {
+				claimed[ci] = true;
+				indices.push(ci);
+			}
+		}
+		bus_clips.push(indices);
+	}
+	let unclaimed_clips: Vec<usize> = (0..montage_len).filter(|&ci| !claimed[ci]).collect();
+
+	// Build dependency graph and explicit consumer refcounts.
+	let mut adj: Vec<Vec<usize>> = vec![Vec::new(); bus_count];
+	let mut in_degree: Vec<usize> = vec![0; bus_count];
+	let mut explicit_sources_per_bus: Vec<Vec<usize>> = vec![Vec::new(); bus_count];
+	let mut remaining_consumers: Vec<usize> = vec![0; bus_count];
+
+	for dst in 0..bus_count {
+		if bus_clips[dst].is_empty() {
+			continue;
+		}
+		let mut explicit_srcs: BTreeSet<usize> = BTreeSet::new();
+		let mut has_legacy_ducking = false;
+		let mut scan_effect = |effect: &crate::ticket::MontageAudioEffect| {
+			if !effect.enabled
+				|| effect.type_id != quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID
+			{
+				return;
+			}
+			match effect.sidechain {
+				Some(crate::ticket::AudioSidechainSource::Track(src)) => {
+					if src != dst && src < bus_count {
+						explicit_srcs.insert(src);
+					}
+				}
+				Some(crate::ticket::AudioSidechainSource::Silent) => {}
+				None => {
+					has_legacy_ducking = true;
+				}
+			}
+		};
+		for effect in &params.track_buses[dst].effects {
+			scan_effect(effect);
+		}
+		for &ci in &bus_clips[dst] {
+			for effect in &params.montage[ci].audio_effects {
+				scan_effect(effect);
+			}
+		}
+
+		for &src in &explicit_srcs {
+			remaining_consumers[src] += 1;
+		}
+		explicit_sources_per_bus[dst] = explicit_srcs.iter().copied().collect();
+
+		let mut all_deps = explicit_srcs;
+		if has_legacy_ducking {
+			for src in 0..dst {
+				all_deps.insert(src);
+			}
+		}
+		for src in all_deps {
+			adj[src].push(dst);
+			in_degree[dst] += 1;
+		}
+	}
+
+	// Kahn topological sort with min-heap tie-breaking by original track index.
+	let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+	for (idx, &deg) in in_degree.iter().enumerate() {
+		if deg == 0 {
+			ready.push(Reverse(idx));
+		}
+	}
+	let mut order = Vec::with_capacity(bus_count);
+	let mut scheduled = vec![false; bus_count];
+	while let Some(Reverse(u)) = ready.pop() {
+		scheduled[u] = true;
+		order.push(u);
+		for &v in &adj[u] {
+			in_degree[v] -= 1;
+			if in_degree[v] == 0 {
+				ready.push(Reverse(v));
+			}
+		}
+	}
+	// Remaining cycle nodes run deterministically in ascending track index order.
+	for idx in 0..bus_count {
+		if !scheduled[idx] {
+			order.push(idx);
+		}
+	}
+
+	let mut detector_bufs: Vec<Option<Vec<f32>>> = vec![None; bus_count];
+	let mut evaluated = vec![false; bus_count];
+	let mut reusable_buf: Vec<f32> = Vec::new();
+
+	for bus_idx in order {
+		let clip_indices = &bus_clips[bus_idx];
+		let bus = &params.track_buses[bus_idx];
+		if !clip_indices.is_empty() {
+			let mut track_buf = if !reusable_buf.is_empty() {
+				let mut buf = std::mem::take(&mut reusable_buf);
+				buf.fill(0.0);
+				buf
+			} else {
+				vec![0.0f32; acc.len()]
+			};
+			let mut wrote_any = false;
+			for &ci in clip_indices {
+				if mix_clip_into(
+					&params.montage[ci],
+					params,
+					rate,
+					ch,
+					total_frames,
+					&mut track_buf,
+					ClipSidechain::Explicit {
+						own_bus: Some(bus_idx),
+						bus_count,
+						acc,
+						detector_bufs: &detector_bufs,
+						evaluated: &evaluated,
+					},
+				)? {
+					wrote_any = true;
+				}
+			}
+			if wrote_any {
+				let resolver = SidechainResolver::Explicit {
+					own_bus: Some(bus_idx),
+					bus_count,
+					acc,
+					detector_bufs: &detector_bufs,
+					evaluated: &evaluated,
+					start_sample: 0,
+					sample_count: track_buf.len(),
+				};
+				for effect in &bus.effects {
+					let sc = if effect.enabled
+						&& effect.type_id == quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID
+					{
+						resolver.resolve(effect)
+					} else {
+						None
+					};
+					apply_effect_with_output(
+						&mut track_buf,
+						total_frames,
+						ch,
+						effect,
+						rate as f64,
+						sc,
+						|v| {
+							let sample = v as f32;
+							if sample.is_finite() {
+								sample
+							} else {
+								0.
+							}
+						},
+					);
+				}
+				for (dst, src) in acc.iter_mut().zip(track_buf.iter()) {
+					*dst = finite_f32_sample(
+						f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+					);
+				}
+				if remaining_consumers[bus_idx] > 0 {
+					detector_bufs[bus_idx] = Some(track_buf);
+				} else {
+					reusable_buf = track_buf;
+				}
+			} else {
+				reusable_buf = track_buf;
+			}
+		}
+		evaluated[bus_idx] = true;
+		for &src in &explicit_sources_per_bus[bus_idx] {
+			remaining_consumers[src] = remaining_consumers[src].saturating_sub(1);
+			if remaining_consumers[src] == 0 {
+				if let Some(freed) = detector_bufs[src].take() {
+					if reusable_buf.is_empty() {
+						reusable_buf = freed;
+					}
+				}
+			}
+		}
+	}
+
+	// Defensively mix any clips not covered by `track_buses`.
+	for ci in unclaimed_clips {
+		if reusable_buf.is_empty() {
+			reusable_buf.resize(acc.len(), 0.0);
+		} else {
+			reusable_buf.fill(0.0);
+		}
+		if mix_clip_into(
+			&params.montage[ci],
+			params,
+			rate,
+			ch,
+			total_frames,
+			&mut reusable_buf,
+			ClipSidechain::Explicit {
+				own_bus: None,
+				bus_count,
+				acc,
+				detector_bufs: &detector_bufs,
+				evaluated: &evaluated,
+			},
+		)? {
+			for (dst, src) in acc.iter_mut().zip(reusable_buf.iter()) {
+				*dst = finite_f32_sample(
+					f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+				);
+			}
+		}
+	}
+
+	Ok(())
 }
 
 /// Mix the audio montage into `acc` (`total_frames * channels` samples,
@@ -758,14 +1125,22 @@ fn mix_audio_window(
 	let ch = channels.max(1) as usize;
 	let montage_len = params.montage.len();
 
-	// Fast path: when no track bus has an active, in-range clip slice with
-	// at least one enabled effect, mix directly into `acc` with zero extra
-	// buffer allocations.
-	let has_active_bus = params.has_active_track_buses();
-
-	if !has_active_bus {
+	if params.has_explicit_sidechain() {
+		mix_audio_montage_explicit(params, rate, ch, total_frames, acc)?;
+	} else if !params.has_active_track_buses() {
+		// Fast path: when no track bus has an active, in-range clip slice with
+		// at least one enabled effect, mix directly into `acc` with zero extra
+		// buffer allocations.
 		for clip in &params.montage {
-			mix_clip_into(clip, params, rate, ch, total_frames, acc, None)?;
+			mix_clip_into(
+				clip,
+				params,
+				rate,
+				ch,
+				total_frames,
+				acc,
+				ClipSidechain::DestAcc,
+			)?;
 		}
 	} else {
 		// Defensively normalize and sort active buses: clamp bounds to
@@ -797,7 +1172,7 @@ fn mix_audio_window(
 					ch,
 					total_frames,
 					acc,
-					None,
+					ClipSidechain::DestAcc,
 				)?;
 				clip_idx += 1;
 			}
@@ -819,7 +1194,7 @@ fn mix_audio_window(
 					ch,
 					total_frames,
 					&mut track_buf,
-					Some(acc),
+					ClipSidechain::Acc(acc),
 				)? {
 					wrote_any = true;
 				}
@@ -861,7 +1236,7 @@ fn mix_audio_window(
 				ch,
 				total_frames,
 				acc,
-				None,
+				ClipSidechain::DestAcc,
 			)?;
 			clip_idx += 1;
 		}

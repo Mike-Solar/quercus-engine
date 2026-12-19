@@ -2067,6 +2067,10 @@ impl ProcessDispatcher {
 						&& !caps.is_some_and(|c| c.clip_audio_keyframes)
 					{
 						Some("worker does not support clip audio keyframes")
+					} else if audio.has_explicit_sidechain()
+						&& !caps.is_some_and(|c| c.sidechain_ducking)
+					{
+						Some("worker does not support explicit sidechain ducking")
 					} else {
 						None
 					}
@@ -2498,6 +2502,11 @@ impl JobDispatch for ProcessDispatcher {
 				}
 				if audio.has_audio_keyframes()
 					&& !workers_support_clip_audio_keyframes(&inner.workers)
+				{
+					return false;
+				}
+				if audio.has_explicit_sidechain()
+					&& !workers_support_cap(&inner.workers, |c| c.sidechain_ducking)
 				{
 					return false;
 				}

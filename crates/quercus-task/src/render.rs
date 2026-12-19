@@ -74,8 +74,9 @@ use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
 use quercus_render::procpool::{bgra8_to_f32_rgba, ShmFrameRef};
 use quercus_render::ticket::{
-	ticket_kind, AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, MontageEffect,
-	TicketArena, TicketId, TicketPayload, TicketResult, VideoTicketParams,
+	resolve_audio_track_buses, ticket_kind, AudioTicketParams, AudioTrackBus, MontageAudio,
+	MontageClip, MontageEffect, TicketArena, TicketId, TicketPayload, TicketResult,
+	VideoTicketParams,
 };
 use quercus_render::worker::{InlineDispatcher, JobDispatch};
 
@@ -696,8 +697,14 @@ impl RenderTask {
 			quercus_node::track::audible_tracks_with_history(&guard.graph, &seq.track_lists);
 		let decode_start = range_in - history;
 		let mut montage = Vec::new();
-		let mut track_buses = Vec::new();
-		for track in tracks {
+		let mut clip_sidechains: Vec<Vec<Option<id::NodeId>>> = Vec::new();
+		let mut audible_tracks: Vec<(
+			id::NodeId,
+			usize,
+			usize,
+			&[quercus_node::block::ClipAudioEffect],
+		)> = Vec::new();
+		for (track_id, track) in tracks {
 			let clip_start = montage.len();
 			for block_id in &track.blocks {
 				let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
@@ -723,6 +730,12 @@ impl RenderTask {
 					continue;
 				};
 				let audio = MontageAudio::from_block_core(&core);
+				clip_sidechains.push(
+					core.audio_effects
+						.iter()
+						.map(|e| e.sidechain_track)
+						.collect(),
+				);
 				montage.push(MontageClip {
 					filename,
 					stream_index,
@@ -741,12 +754,10 @@ impl RenderTask {
 				});
 			}
 			let clip_end = montage.len();
-			if let Some(bus) =
-				AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
-			{
-				track_buses.push(bus);
-			}
+			audible_tracks.push((track_id, clip_start, clip_end, &track.audio_effects));
 		}
+		let track_buses =
+			resolve_audio_track_buses(&mut montage, &clip_sidechains, &audible_tracks);
 		(montage, track_buses)
 	}
 
@@ -1425,8 +1436,7 @@ impl RenderTask {
 				.finished
 				.lock()
 				.unwrap_or_else(|e| e.into_inner())
-				.is_empty()
-				&& dispatch_ref.running.load(Ordering::SeqCst) == 0
+				.is_empty() && dispatch_ref.running.load(Ordering::SeqCst) == 0
 			{
 				// Every ticket finished and its queue copy was consumed.
 				break;
