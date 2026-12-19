@@ -108,6 +108,8 @@ pub struct Track {
 	pub name: String,
 	pub language: String,
 	pub visible: bool,
+	#[serde(default)]
+	pub restore_visibility: Option<bool>,
 	pub locked: bool,
 	pub layout: Layout,
 	pub style: Style,
@@ -120,6 +122,7 @@ impl Track {
 			name: name.into(),
 			language: language.into(),
 			visible: true,
+			restore_visibility: None,
 			locked: false,
 			layout: Layout::default(),
 			style: Style::default(),
@@ -188,6 +191,7 @@ impl Captions {
 			let mut allowed = t.clone();
 			if let Some(n) = next.tracks.iter().find(|n| n.id == t.id) {
 				allowed.visible = n.visible;
+				allowed.restore_visibility = n.restore_visibility;
 				allowed.locked = n.locked;
 				if &allowed == n {
 					continue;
@@ -206,3 +210,6 @@ impl Captions {
 		Ok(v)
 	}
 }
+
+mod edit;
+pub use edit::Edit;
