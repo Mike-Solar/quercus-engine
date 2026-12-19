@@ -194,3 +194,40 @@ fn captions_in_worker_snapshot() {
 	store.release(&path);
 	store.cleanup();
 }
+
+/// Read normalized left, top, width and height before clipping the active cue.
+/// # Safety
+/// Supply a valid session and four writable doubles in rect.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_caption_bounds(
+	session: *const EditorSessionHandle,
+	sequence: u64,
+	track_index: usize,
+	tick: i64,
+	rect: *mut f64,
+) -> bool {
+	let (Some(s), Some(seq)) = (unsafe { session.as_ref() }, NodeId::from_identity(sequence))
+	else {
+		return false;
+	};
+	if rect.is_null() {
+		return false;
+	}
+	let p = s.project();
+	let g = ops::lock(&p);
+	let tracks = ops::track_ids(&g.graph, seq, TrackType::Subtitle);
+	let Some(track) = tracks
+		.get(track_index)
+		.and_then(|id| ops::track_behavior(&g.graph, *id))
+	else {
+		return false;
+	};
+	let Some(sequence) = ops::sequence_behavior(&g.graph, seq) else {
+		return false;
+	};
+	let Some(bounds) = quercus_render::eval::caption_bounds(sequence, track, tick) else {
+		return false;
+	};
+	unsafe { std::ptr::copy_nonoverlapping(bounds.as_ptr(), rect, 4) };
+	true
+}

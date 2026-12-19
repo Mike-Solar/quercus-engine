@@ -53,32 +53,11 @@ pub(super) fn overlay(
 			if c.text.is_empty() || style.rgba[3] == 0 {
 				continue;
 			}
-			let layout = c.layout.as_ref().unwrap_or(&t.layout);
-			// Shape at the sequence's display aspect, then sample the glyph
-			// coverage back onto the requested (possibly proxy) pixel grid.
-			let aspect = metadata.width / metadata.height;
-			let display_w = (h as f64 * aspect).clamp(1., 32768.);
-			let align = Some(match layout.align {
-				0 => Align::Left,
-				2 => Align::Right,
-				_ => Align::Center,
-			});
-			let mut req = TextLayoutRequest {
-				text: c.text.clone(),
-				mode: TextLayoutMode::PlainText,
-				font_family: style.font.clone(),
-				font_size_pt: style.size * h as f64 * 0.75,
-				dots_per_meter: 3780,
-				wrap_width: (layout.width.min(1. - 2. * layout.margin_x) * display_w).max(1.),
-				center_horizontally: false,
+			let Some((req, align, [left, top, width, height, display_w])) =
+				measure(node, tick, h, metadata)
+			else {
+				continue;
 			};
-			let measured = measure_aligned(&req, align);
-			let width = measured.width.ceil().max(1.).min(req.wrap_width);
-			req.wrap_width = width;
-			let height = measure_aligned(&req, align).height.ceil();
-			let (left, top) = layout.origin(width / display_w, height / h as f64);
-			let left = left * display_w;
-			let top = top * h as f64;
 			let x0 = left.floor().max(0.) as i32;
 			let y0 = top.floor().max(0.) as i32;
 			let mw = ((left + width).ceil().min(display_w.ceil()) as i32) - x0;
@@ -166,4 +145,57 @@ fn fractional_rate_boundaries() {
 		assert_eq!(sequence_tick(Rational::new(tick, 1) / rate, rate), tick);
 	}
 	assert_eq!(sequence_tick(Rational::new(1000, 60000), rate), 0);
+}
+
+fn measure(
+	node: &TrackBehavior,
+	tick: i64,
+	h: i32,
+	metadata: ProjectMetadata,
+) -> Option<(TextLayoutRequest, Option<Align>, [f64; 5])> {
+	let t = node.captions.as_ref()?;
+	let c = t.active(tick)?;
+	let style = c.style.as_ref().unwrap_or(&t.style);
+	if c.text.is_empty() || style.rgba[3] == 0 {
+		return None;
+	}
+	let layout = c.layout.as_ref().unwrap_or(&t.layout);
+	// Shape at the sequence's display aspect, then sample the glyph
+	// coverage back onto the requested (possibly proxy) pixel grid.
+	let aspect = metadata.width / metadata.height;
+	let display_w = (h as f64 * aspect).clamp(1., 32768.);
+	let align = Some(match layout.align {
+		0 => Align::Left,
+		2 => Align::Right,
+		_ => Align::Center,
+	});
+	let mut req = TextLayoutRequest {
+		text: c.text.clone(),
+		mode: TextLayoutMode::PlainText,
+		font_family: style.font.clone(),
+		font_size_pt: style.size * h as f64 * 0.75,
+		dots_per_meter: 3780,
+		wrap_width: (layout.width.min(1. - 2. * layout.margin_x) * display_w).max(1.),
+		center_horizontally: false,
+	};
+	let measured = measure_aligned(&req, align);
+	let width = measured.width.ceil().max(1.).min(req.wrap_width);
+	req.wrap_width = width;
+	let height = measure_aligned(&req, align).height.ceil();
+	let (left, top) = layout.origin(width / display_w, height / h as f64);
+	let left = left * display_w;
+	let top = top * h as f64;
+
+	Some((req, align, [left, top, width, height, display_w]))
+}
+
+/// Normalized display bounds for the active cue, prior to aperture clipping.
+pub fn caption_bounds(seq: &SequenceBehavior, node: &TrackBehavior, tick: i64) -> Option<[f64; 4]> {
+	let h = seq.video_params.first()?.height;
+	if h <= 0 || node.muted {
+		return None;
+	}
+	let (_, _, [x, y, w, height, width]) =
+		measure(node, tick, h, ProjectMetadata::for_sequence(seq, true))?;
+	Some([x / width, y / h as f64, w / width, height / h as f64])
 }

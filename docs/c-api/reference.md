@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `197960154bcb7e51faf91ce017a4c0399cfe1f501c775f246bf59dd0f7c60fca` |
-| Header lines | 1653 |
-| Functions | 777 |
+| Header SHA-256 | `f67027c6d675005fa606d57f86365870e90b2447a7aeaef80ad7269cf5d97ba4` |
+| Header lines | 1654 |
+| Functions | 778 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 110 |
+| [`editor`](#module-editor) | 111 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **777** |
+| **Total** | **778** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (110 functions)
+## Module: `editor` (111 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2067,6 +2067,10 @@ bool quercus_editor_audio_bus_effect_param(const void* session, int32_t index, c
 ### `quercus_editor_bind_project_to_library` — Registers this exact project for write-through persistence in the default library. Later successful undo-path edits can be written back automatically.
 ```c
 bool quercus_editor_bind_project_to_library(void* session);
+```
+### `quercus_editor_caption_bounds` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_caption_bounds(const void* session, uint64_t sequence, size_t track_index, int64_t tick, double* rect);
 ```
 ### `quercus_editor_captions_v1` — Fetch an owned snapshot of a sequence's native caption lanes.
 ```c
@@ -4746,6 +4750,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 710 | 777 |
-| Functions (neutral fallback) | 67 | 777 |
+| Functions (Rust SDK summary) | 710 | 778 |
+| Functions (neutral fallback) | 68 | 778 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

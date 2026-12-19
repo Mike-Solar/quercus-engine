@@ -383,3 +383,23 @@ fn native_captions_transaction() {
 		doc
 	);
 }
+
+unsafe extern "C" {
+	fn quercus_editor_caption_bounds(
+		session: *const c_void,
+		sequence: u64,
+		track_index: usize,
+		tick: i64,
+		rect: *mut f64,
+	) -> bool;
+}
+impl EditorSession {
+	/// Normalized display bounds of the visible cue at the requested frame.
+	pub fn caption_bounds(&self, seq: NodeId, track_index: usize, tick: i64) -> Option<[f64; 4]> {
+		let mut rect = [0.; 4];
+		unsafe {
+			quercus_editor_caption_bounds(self.ptr, seq.raw(), track_index, tick, rect.as_mut_ptr())
+		}
+		.then_some(rect)
+	}
+}

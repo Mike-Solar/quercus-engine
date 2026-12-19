@@ -4170,3 +4170,4 @@ pub(crate) fn working_space_test_lock() -> &'static Mutex<()> {
 mod tests;
 
 mod captions;
+pub use captions::caption_bounds;

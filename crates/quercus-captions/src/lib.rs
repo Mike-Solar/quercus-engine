@@ -229,3 +229,23 @@ impl Layout {
 		)
 	}
 }
+
+impl Captions {
+	/// None clears the override or resets the track to project defaults.
+	pub fn positioned(
+		&self,
+		cue: Id,
+		individual: bool,
+		layout: Option<Layout>,
+	) -> Result<Self, String> {
+		let (i, j) = self.locate(cue).ok_or("Missing caption")?;
+		let mut next = self.clone();
+		if individual {
+			next.tracks[i].cues[j].layout = layout
+		} else {
+			next.tracks[i].layout = layout.unwrap_or_default()
+		}
+		self.check_edit(&next)?;
+		Ok(next)
+	}
+}
