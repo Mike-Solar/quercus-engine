@@ -2503,21 +2503,23 @@ fn render_selected_tracks(
 		return Err(Error::Invalid);
 	}
 	let project_guard = project.lock().unwrap();
-	checked_plugins(false, || {
-		render_graph_stack(
-			&project_guard.graph,
-			time,
-			size,
-			StackSample {
-				captions,
-				only_track,
-				interactive,
-				viewer,
-				stop_before: None,
-				depth: 0,
-				remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
-			},
-		)
+	quercus_node::footage::with_preview_media(interactive, || {
+		checked_plugins(false, || {
+			render_graph_stack(
+				&project_guard.graph,
+				time,
+				size,
+				StackSample {
+					captions,
+					only_track,
+					interactive,
+					viewer,
+					stop_before: None,
+					depth: 0,
+					remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
+				},
+			)
+		})
 	})
 }
 

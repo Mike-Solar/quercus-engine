@@ -3,7 +3,6 @@
 use crate::effect;
 use quercus_codec::proxymanager;
 use quercus_core::Rational;
-use quercus_core::configstore;
 use quercus_node::block::{AdjustmentBlockBehavior, ClipBlockBehavior, clip_input};
 use quercus_node::footage::FootageBehavior;
 use quercus_node::id::NodeId;
@@ -20,25 +19,9 @@ use crate::editor_commands as ops;
 
 /// Returns preview video media after proxy and source-stream selection.
 pub(crate) fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> {
-	let first = footage.streams.iter().find(|stream| stream.is_video);
-	let original = first
-		.map(|stream| (footage.filename.clone(), stream.index))
-		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 0)))?;
-	let use_proxy = configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
-	if !use_proxy || !footage.proxy_enabled || footage.proxy.is_empty() {
-		return Some(original);
-	}
-	if proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
-		!= proxymanager::ProxyState::Ready
-	{
-		return Some(original);
-	}
-	match first {
-		Some(stream) if footage.proxy_video_stream_index == stream.index => {
-			Some((footage.proxy.clone(), 0))
-		}
-		_ => Some(original),
-	}
+	footage
+		.video_media(true)
+		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 0)))
 }
 
 /// Collect the effect descriptors applied to `clip` at `time`.

@@ -17,6 +17,7 @@ pub(crate) use helpers::*;
 mod graph;
 pub(crate) use graph::*;
 mod placement;
+mod proxy_preview;
 mod trim_gaps;
 pub(crate) use placement::*;
 mod editing;

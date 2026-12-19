@@ -408,13 +408,10 @@ fn render_viewer_texture(
 			} else if let Some(footage) = entry.behavior.as_any().and_then(|behavior| {
 				behavior.downcast_ref::<quercus_node::footage::FootageBehavior>()
 			}) {
-				let stream = footage
-					.streams
-					.iter()
-					.find(|stream| stream.is_video)
-					.map(|stream| stream.index)
+				let (path, stream) = footage
+					.video_media(true)
 					.ok_or("footage has no video stream")?;
-				Viewer::Footage(footage.filename.clone(), stream)
+				Viewer::Footage(path, stream)
 			} else {
 				return Err("viewer is neither a sequence nor video footage".into());
 			}

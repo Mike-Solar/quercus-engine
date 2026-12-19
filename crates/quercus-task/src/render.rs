@@ -49,8 +49,6 @@
 //!
 //! CPP-PARITY: src/task/src/render/render.h
 
-use quercus_codec::proxymanager;
-use quercus_core::configstore;
 use quercus_core::PixelFormat;
 use quercus_node::graph;
 use quercus_node::id;
@@ -611,28 +609,14 @@ impl RenderTask {
 		montage
 	}
 
-	/// Pick a footage's audio stream (proxy-aware) for the export montage.
-	/// This mirrors the preview path: the first non-video stream, not
-	/// stream 0 (which is video in most containers).
+	/// Export always reads original audio, even during proxy playback.
 	fn audio_media(footage: &FootageBehavior) -> Option<(String, i32)> {
-		let original = footage
+		footage
 			.streams
 			.iter()
 			.find(|stream| !stream.is_video)
 			.map(|stream| (footage.filename.clone(), stream.index))
-			.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))?;
-		let use_proxy =
-			configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
-		if use_proxy
-			&& footage.proxy_enabled
-			&& proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
-				== proxymanager::ProxyState::Ready
-			&& proxymanager::ProxyManager::proxy_filename_has_audio(&footage.proxy)
-		{
-			Some((footage.proxy.clone(), 1))
-		} else {
-			Some(original)
-		}
+			.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))
 	}
 
 	/// Resolve the audible clips of `sequence` at `time` into montage
@@ -644,9 +628,8 @@ impl RenderTask {
 	/// contribute, so `muted` overrides `solo`), and emits one [`MontageClip`]
 	/// per block whose half-open `[in, out)` range contains `time`. Each clip
 	/// is resolved
-	/// through [`find_input_footage`] and [`RenderTask::audio_media`]: the
-	/// proxy file with stream 1 when proxy media is enabled and ready and
-	/// carries audio, otherwise the original filename with stream 0. Audio
+	/// through [`find_input_footage`] and [`RenderTask::audio_media`] to
+	/// the original file's first audio stream (fallback index 1). Audio
 	/// gain/pan/fades come from [`MontageAudio::from_block_core`] (gain
 	/// clamped to 0..4, pan to -1..1, negative/NaN fades normalised to no
 	/// fade) and the clip's own audio chain is carried in `audio_effects`;
@@ -1772,7 +1755,23 @@ mod audio_export_tests {
 			track,
 			TimeRange::new(Rational::new(0, 1), Rational::new(2, 1)),
 		);
+		let proxy = std::env::temp_dir().join(format!("export-{}.a1.mp4", std::process::id()));
+		std::fs::File::create_new(&proxy).unwrap();
+		{
+			let mut guard = project.lock().unwrap();
+			let source = guard
+				.graph
+				.get_mut(footage)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<FootageBehavior>()
+				.unwrap();
+			source.set_proxy(proxy.to_str().unwrap(), 2, 0, 1, true);
+		}
 		let montage = RenderTask::audio_montage(&project, sequence, Rational::new(1, 1));
+		std::fs::remove_file(proxy).unwrap();
 		assert_eq!(montage.len(), 1);
 		assert_eq!(montage[0].filename, "clip.mp4");
 		assert_eq!(montage[0].stream_index, 2, "stream 0 is video");
