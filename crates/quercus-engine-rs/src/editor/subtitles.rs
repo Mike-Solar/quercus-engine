@@ -432,6 +432,7 @@ impl EditorSession {
 
 use quercus_captions::LegacyText;
 unsafe extern "C" {
+	fn quercus_editor_text_has_caption_design(session: *const c_void, node: u64) -> i32;
 	fn quercus_editor_legacy_text_v1(
 		session: *const c_void,
 		sequence: u64,
@@ -451,6 +452,14 @@ unsafe extern "C" {
 	) -> bool;
 }
 impl EditorSession {
+	/// Check a Text generator for a caption presentation override even behind effects. C returns 1 for rich, 0 for plain, -1 for invalid.
+	pub fn text_has_caption_design(&self, node: NodeId) -> Option<bool> {
+		match unsafe { quercus_editor_text_has_caption_design(self.ptr, node.raw()) } {
+			0 => Some(false),
+			1 => Some(true),
+			_ => None,
+		}
+	}
 	/// Snapshot direct plain text generators only. No automatic project-wide classification.
 	pub fn legacy_text(&self, seq: NodeId, clip: u64) -> Option<LegacyText> {
 		let mut buf = Vec::new();
@@ -746,6 +755,26 @@ fn graphics_round_trip() {
 			.unwrap(),
 		next
 	);
+	let seq = reopened.snapshot().sequences[0].id;
+	let graph = reopened.graph_snapshot(seq, None).unwrap();
+	let node = graph
+		.nodes
+		.iter()
+		.find(|n| n.type_id == "org.olivevideoeditor.Olive.text3")
+		.unwrap()
+		.id;
+	assert_eq!(reopened.text_has_caption_design(node), Some(true));
+	assert_eq!(reopened.text_has_caption_design(seq), None);
+	let clip = graph
+		.edges
+		.iter()
+		.find(|e| e.from == node && !e.synthetic)
+		.unwrap()
+		.to;
+	reopened.design_title(seq, clip.raw(), None).unwrap();
+	assert_eq!(reopened.text_has_caption_design(node), Some(false));
+	assert!(crate::node::undo());
+	assert_eq!(reopened.text_has_caption_design(node), Some(true));
 	std::fs::remove_file(path).unwrap();
 }
 

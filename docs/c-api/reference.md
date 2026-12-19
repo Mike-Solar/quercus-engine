@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `763c5b862345fc525d9a161ae335b28554d52a30b811301766d7da19e287843f` |
-| Header lines | 1672 |
-| Functions | 796 |
+| Header SHA-256 | `f6aca7806f7dfe2812a7d42a18aca345cf10dfeea550eec8021fbb1c4761228b` |
+| Header lines | 1673 |
+| Functions | 797 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 123 |
+| [`editor`](#module-editor) | 124 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 14 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **796** |
+| **Total** | **797** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (123 functions)
+## Module: `editor` (124 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2495,6 +2495,10 @@ bool quercus_editor_subtitle_style(const void* session, uint64_t clip, QuercusSu
 ### `quercus_editor_subtitle_style_default` — The engine's default subtitle style (the text3 defaults).
 ```c
 QuercusSubtitleStyle quercus_editor_subtitle_style_default(void);
+```
+### `quercus_editor_text_has_caption_design` — Check a Text generator for a caption presentation override even behind effects. C returns 1 for rich, 0 for plain, -1 for invalid.
+```c
+int32_t quercus_editor_text_has_caption_design(const void* session, uint64_t node);
 ```
 ### `quercus_editor_track_audio_effect_count` — Read an audio track's effect chain.
 ```c
@@ -4822,6 +4826,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 727 | 796 |
-| Functions (neutral fallback) | 69 | 796 |
+| Functions (Rust SDK summary) | 728 | 797 |
+| Functions (neutral fallback) | 69 | 797 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

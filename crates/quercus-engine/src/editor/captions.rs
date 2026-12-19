@@ -569,3 +569,29 @@ fn subtitle_buffer_contract() {
 	assert_eq!(result.pop(), Some(0));
 	assert!(serde_json::from_slice::<serde_json::Value>(&result).unwrap()["error"].is_string());
 }
+
+/// Read the hidden presentation override directly from the Text generator.
+/// Returns 1 for a nonempty design, 0 for plain text, -1 for invalid nodes.
+/// # Safety
+/// Supply a live editor session or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_text_has_caption_design(
+	session: *const EditorSessionHandle,
+	node: u64,
+) -> i32 {
+	let (Some(s), Some(id)) = (unsafe { session.as_ref() }, NodeId::from_identity(node)) else {
+		return -1;
+	};
+	let project = s.project();
+	let guard = ops::lock(&project);
+	let Some(entry) = guard.graph.get(id) else {
+		return -1;
+	};
+	if entry.behavior.type_id() != ops::TEXT_FOOTAGE_TYPE_ID {
+		return -1;
+	}
+	match &entry.core.standard_value("caption_design_v1", -1) {
+		quercus_node::value::NodeValue::Text(value) => i32::from(!value.is_empty()),
+		_ => -1,
+	}
+}
