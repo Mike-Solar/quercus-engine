@@ -575,6 +575,14 @@ pub fn save_node(
 		writer.end_element(); // input
 	}
 
+	for (context, (x, y), expanded) in &core.context_positions {
+		writer.start_element("context_position");
+		writer.attribute("context", &context.identity().to_string());
+		writer.attribute("x", &x.to_string());
+		writer.attribute("y", &y.to_string());
+		writer.attribute("expanded", &expanded.to_string());
+		writer.end_element();
+	}
 	if !core.links.is_empty() {
 		writer.start_element("links");
 		for link in &core.links {
@@ -852,6 +860,19 @@ fn load_project_body(
 				.ok();
 		}
 	}
+	// Context references, like links, use file identities until all nodes exist.
+	for node in project.graph.node_ids() {
+		if let Some(entry) = project.graph.get_mut(node) {
+			entry.core.context_positions.retain_mut(|(context, _, _)| {
+				if let Some(id) = id_map.get(&context.identity()) {
+					*context = *id;
+					true
+				} else {
+					false
+				}
+			});
+		}
+	}
 	// Resolve links (the writer emits one entry per direction; linking
 	// is symmetric so each pair resolves to the same edge).
 	for (a, b) in links {
@@ -1039,6 +1060,28 @@ fn load_node_body(
 			"input" => {
 				let input_id = reader.attribute("id").unwrap_or_default();
 				load_input_element(reader, core, &input_id);
+			}
+			"context_position" => {
+				let number = |key: &str| {
+					reader
+						.attribute(key)
+						.and_then(|v| v.parse::<f64>().ok())
+						.filter(|v| v.is_finite())
+						.unwrap_or_default()
+				};
+				if let Some(context) = reader
+					.attribute("context")
+					.and_then(|v| v.parse().ok())
+					.and_then(NodeId::from_identity)
+				{
+					core.set_context_position(
+						context,
+						number("x"),
+						number("y"),
+						reader.attribute("expanded").as_deref() == Some("true"),
+					);
+				}
+				reader.skip_current_element();
 			}
 			"links" => {
 				while reader.next_start_element() {

@@ -273,13 +273,19 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 	effect::full_chain(&project.graph, block)
 		.into_iter()
 		.any(|id| {
-			let Some(plugin) = project
-				.graph
-				.get(id)
-				.and_then(|entry| entry.behavior.as_any())
+			let Some(entry) = project.graph.get(id) else {
+				return false;
+			};
+			let Some(plugin) = entry
+				.behavior
+				.as_any()
 				.and_then(|a| a.downcast_ref::<PluginNode>())
 			else {
-				return false;
+				// The montage compositor implements only opacity natively.
+				// Other built-ins require their graph shader, not OFX lookup.
+				return !entry.core.effect_input.is_empty()
+					&& entry.behavior.type_id() != "org.olivevideoeditor.Olive.opacity"
+					&& effect::is_enabled(&project.graph, id);
 			};
 			// Worker-only instances may have no descriptor in this process.
 			effect::is_enabled(&project.graph, id)

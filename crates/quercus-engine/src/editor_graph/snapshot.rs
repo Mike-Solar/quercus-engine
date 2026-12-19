@@ -193,6 +193,26 @@ fn type_id(g: &Graph, id: NodeId) -> String {
 fn clip_context_nodes(g: &Graph, clip: NodeId) -> Vec<NodeId> {
 	let mut nodes = vec![clip];
 	nodes.extend(effect::full_chain(g, clip));
+	let mut seen: std::collections::HashSet<_> = nodes.iter().copied().collect();
+	for id in g.node_ids() {
+		if g.get(id).is_some_and(|e| e.core.context_contains(clip)) && seen.insert(id) {
+			nodes.push(id);
+		}
+	}
+	// Follow every branch, including detached components and secondary inputs.
+	let mut i = 0;
+	while i < nodes.len() {
+		for id in g.upstream(nodes[i]) {
+			let ty = type_id(g, id);
+			if displayed(&ty)
+				&& matches!(role(&ty), GraphRole::Effect | GraphRole::Footage)
+				&& seen.insert(id)
+			{
+				nodes.push(id);
+			}
+		}
+		i += 1;
+	}
 	nodes
 }
 
@@ -311,7 +331,7 @@ pub(crate) fn build(
 	};
 	let nodes: Vec<GraphNode> = ids
 		.iter()
-		.map(|&id| node_snapshot(g, sequence, id))
+		.map(|&id| node_snapshot(g, clip.unwrap_or(sequence), id))
 		.collect();
 	let mut edges = Vec::new();
 	for &from in &ids {
@@ -344,7 +364,7 @@ pub(crate) fn build(
 }
 
 /// Validates a proposed stream connection without changing the graph.
-/// Existing connections, self-links, stale IDs and non-connectable inputs fail.
+/// Duplicate connections, cycles, self-links, stale IDs and non-connectable inputs fail.
 /// Only Texture/Samples inputs are accepted, matching the visible port set.
 /// `element` is checked for occupancy but otherwise left to the write command's
 /// domain validation when a connection is actually executed.
@@ -360,7 +380,11 @@ pub(crate) fn can_connect(
 	}
 	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 	let g = &guard.graph;
-	if !g.is_valid(from) || !g.is_valid(to) || g.is_input_connected(to, input_id, element) {
+	if !g.is_valid(from)
+		|| !g.is_valid(to)
+		|| g.connected_output(to, input_id, element) == Some(from)
+		|| g.reaches(to, from)
+	{
 		return false;
 	}
 	g.get(to)
@@ -369,4 +393,35 @@ pub(crate) fn can_connect(
 			input.is_connectable()
 				&& matches!(input.value_type, ValueType::Texture | ValueType::Samples)
 		})
+}
+
+/// Retain the detached source in every clip canvas that showed this branch.
+pub(crate) fn remember_branch(g: &mut Graph, source: NodeId, to: NodeId) -> Vec<NodeId> {
+	let mut todo = vec![to];
+	let mut seen = std::collections::HashSet::new();
+	let mut added = Vec::new();
+	while let Some(id) = todo.pop() {
+		if !seen.insert(id) {
+			continue;
+		}
+		if type_id(g, id) == TYPE_CLIP {
+			if let Some(entry) = g.get_mut(source) {
+				if !entry.core.context_contains(id) {
+					entry.core.set_context_position(id, 0., 0., false);
+					added.push(id);
+				}
+			}
+		} else if let Some(entry) = g.get(id) {
+			todo.extend(
+				entry
+					.core
+					.context_positions
+					.iter()
+					.map(|c| c.0)
+					.filter(|&c| type_id(g, c) == TYPE_CLIP),
+			);
+			todo.extend(g.downstream(id));
+		}
+	}
+	added
 }

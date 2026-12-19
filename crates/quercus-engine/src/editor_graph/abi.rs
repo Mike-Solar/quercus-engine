@@ -441,7 +441,7 @@ pub unsafe extern "C" fn quercus_editor_graph_edge_input_at(
 }
 
 /// Validates a live connection without mutating the project or undo history.
-/// Returns false for null/invalid arguments, occupied inputs, self-connections,
+/// Returns false for null/invalid arguments, duplicate connections, cycles,
 /// non-connectable inputs and non-stream input types.
 ///
 /// # Safety

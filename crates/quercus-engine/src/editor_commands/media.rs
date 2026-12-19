@@ -609,15 +609,14 @@ pub(crate) fn push_multi(
 ///
 /// Validation runs eagerly so a bad call fails before the undo stack is
 /// touched: both nodes must exist, `input_id` must name an input of `to`, that
-/// input must accept connections, and it must not already be connected
-/// (single-input semantics: the checked slot is `-1`, i.e. the only one). The
-/// returned command's redo connects and its undo disconnects that input; the
+/// input must accept connections, and the edge must not create a cycle.
+/// Redo replaces a different source, and undo restores the old input. The
 /// caller pushes it with [`push_command`] (or as part of a multi command).
 ///
 /// # Errors
 ///
 /// A message string when a node is missing, the input is unknown, not
-/// connectable, or already connected.
+/// connectable, or the new connection duplicates an edge or creates a cycle.
 pub fn connect_command(
 	p: &ProjectRef,
 	from: NodeId,
@@ -644,56 +643,16 @@ pub fn connect_command(
 			{
 				return Err("An OFX mask needs a video or still image from the project bin".into());
 			}
-			let previous = g.graph.connected_output(to, input_id, -1);
-			if previous == Some(from) {
-				return Err("Mask already connected".into());
-			}
-			// Validate the actual graph, including cycle detection, before pushing
-			// one reversible replacement. No observer can see the temporary edge.
-			let mut seen = std::collections::HashSet::new();
-			let mut stack = vec![to];
-			while let Some(id) = stack.pop() {
-				if id == from {
-					return Err("Mask would create a graph cycle".into());
-				}
-				if seen.insert(id) {
-					stack.extend(g.graph.output_connections(id).into_iter().map(|e| e.0));
-				}
-			}
-			let apply = |source: Option<NodeId>| {
-				let p = p.clone();
-				let name = input_id.to_string();
-				move || {
-					let mut g = lock(&p);
-					g.graph.disconnect_input(to, &name, -1);
-					if let Some(id) = source {
-						let _ = g.graph.connect(id, to, &name, -1);
-					}
-				}
-			};
-			return Ok(quercus_undo::undocommand::UndoCommand::from_closures(
-				apply(Some(from)),
-				apply(previous),
-			));
 		}
-		if g.graph.connected_output(to, input_id, -1).is_some() {
-			return Err(format!(
-				"connect: input \"{input_id}\" is already connected"
-			));
+		let previous = g.graph.connected_output(to, input_id, -1);
+		if previous == Some(from) {
+			return Err("Input already connected to this source".into());
 		}
+		if g.graph.reaches(to, from) {
+			return Err("Connection would create a graph cycle".into());
+		}
+		Ok(super::tracks::rewire(p, to, input_id, previous, Some(from)))
 	}
-	let (p1, p2) = (p.clone(), p.clone());
-	let (id1, id2) = (input_id.to_string(), input_id.to_string());
-	Ok(quercus_undo::undocommand::UndoCommand::from_closures(
-		move || {
-			let mut g = lock(&p1);
-			let _ = g.graph.connect(from, to, &id1, -1);
-		},
-		move || {
-			let mut g = lock(&p2);
-			g.graph.disconnect_input(to, &id2, -1);
-		},
-	))
 }
 
 /// Build a command while holding the undo lock, before the first redo.

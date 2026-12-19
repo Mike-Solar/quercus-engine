@@ -698,7 +698,7 @@ impl Graph {
 
 	/// True when `from` can reach `to` through existing edges (DFS on
 	/// the BTreeSet adjacency).
-	fn reaches(&self, from: NodeId, to: NodeId) -> bool {
+	pub fn reaches(&self, from: NodeId, to: NodeId) -> bool {
 		let mut stack = vec![from];
 		let mut seen: HashSet<NodeId> = HashSet::new();
 		while let Some(n) = stack.pop() {

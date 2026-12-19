@@ -368,9 +368,9 @@ impl EditorSession {
 	///
 	/// `from` is the source node, `to` the destination and `input_id` one of
 	/// `to`'s input ports; `element` is the input's array element (`-1` for scalar
-	/// inputs) and is used for the "already connected" check. Returns `false` when
+	/// inputs) and is used for the duplicate connection check. Returns `false` when
 	/// the session is null, either id is unknown, `from == to`, `input_id` is
-	/// empty, that element is already connected, or the input does not accept
+	/// empty, a cycle or duplicate edge would result, or the input does not accept
 	/// stream values (texture or samples).
 	///
 	/// Pure query: it never mutates the project and creates no undo entry.

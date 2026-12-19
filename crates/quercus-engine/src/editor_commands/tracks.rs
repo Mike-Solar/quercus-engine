@@ -48,20 +48,41 @@ pub fn disconnect_command(
 		}
 		g.graph.connected_output(to, input_id, -1)
 	};
-	let (p1, p2) = (p.clone(), p.clone());
-	let (id1, id2) = (input_id.to_string(), input_id.to_string());
-	Ok(quercus_undo::undocommand::UndoCommand::from_closures(
+	Ok(rewire(p, to, input_id, source, None))
+}
+
+pub(super) fn rewire(
+	p: &ProjectRef,
+	to: NodeId,
+	input_id: &str,
+	previous: Option<NodeId>,
+	next: Option<NodeId>,
+) -> quercus_undo::undocommand::UndoCommand {
+	let added = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let apply = |redo: bool| {
+		let p = p.clone();
+		let name = input_id.to_string();
+		let added = added.clone();
 		move || {
-			let mut g = lock(&p1);
-			g.graph.disconnect_input(to, &id1, -1);
-		},
-		move || {
-			if let Some(from) = source {
-				let mut g = lock(&p2);
-				let _ = g.graph.connect(from, to, &id2, -1);
+			let mut g = lock(&p);
+			let graph = &mut g.graph;
+			if let Some(source) = previous {
+				let mut ids = added.lock().unwrap_or_else(|e| e.into_inner());
+				if redo {
+					*ids = crate::editor_graph::snapshot::remember_branch(graph, source, to);
+				} else if let Some(entry) = graph.get_mut(source) {
+					for id in ids.drain(..) {
+						entry.core.remove_from_context(id);
+					}
+				}
 			}
-		},
-	))
+			graph.disconnect_input(to, &name, -1);
+			if let Some(id) = if redo { next } else { previous } {
+				let _ = graph.connect(id, to, &name, -1);
+			}
+		}
+	};
+	quercus_undo::undocommand::UndoCommand::from_closures(apply(true), apply(false))
 }
 
 /// An undoable context-position set (the facade's

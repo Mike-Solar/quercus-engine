@@ -237,6 +237,15 @@ pub(crate) fn connect_and_disconnect_commands_validate_and_undo() {
 		lock(&project).graph.connected_output(clip2, input, -1),
 		None
 	);
+	let view = crate::editor_graph::snapshot::build(&project, seq, Some(clip2)).unwrap();
+	assert!(view.nodes.iter().any(|n| n.id == footage));
+	assert!(view.nodes.iter().any(|n| n.id == clip2));
+	assert!(
+		!view
+			.edges
+			.iter()
+			.any(|e| e.from == footage && e.to == clip2)
+	);
 	cmd.undo_now();
 	assert_eq!(
 		lock(&project).graph.connected_output(clip2, input, -1),
@@ -244,6 +253,32 @@ pub(crate) fn connect_and_disconnect_commands_validate_and_undo() {
 		"the undo restores the captured edge"
 	);
 
+	let mut replace = connect_command(&project, clip, clip2, input).unwrap();
+	replace.redo_now();
+	assert_eq!(
+		lock(&project).graph.connected_output(clip2, input, -1),
+		Some(clip)
+	);
+	assert!(connect_command(&project, clip2, clip, input).is_err());
+	replace.undo_now();
+	assert_eq!(
+		lock(&project).graph.connected_output(clip2, input, -1),
+		Some(footage)
+	);
+
+	let mut split = disconnect_command(&project, clip, input).unwrap();
+	split.redo_now();
+	let xml = quercus_node::serializer::save(&lock(&project)).unwrap();
+	let (loaded, map) = quercus_node::serializer::load_with_id_map(&xml).unwrap();
+	let view = crate::editor_graph::snapshot::build(
+		&loaded,
+		map[&seq.identity()],
+		Some(map[&clip.identity()]),
+	)
+	.unwrap();
+	assert!(view.nodes.iter().any(|n| n.id == map[&footage.identity()]));
+	assert!(!view.edges.iter().any(|e| e.to == map[&clip.identity()]));
+	split.undo_now();
 	// Constructed while nothing is connected: the undo's source is None
 	// and both directions are safe no-ops.
 	lock(&project).graph.disconnect_input(clip2, input, -1);

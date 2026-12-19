@@ -516,3 +516,57 @@ fn pasted_effects_keep_main_and_auxiliary_sources_distinct() {
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(media);
 }
+
+#[test]
+fn native_preview_filters_use_graph_only_while_active() {
+	use crate::preview_video::montage::requires_graph_mode;
+	let _guard = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (p, seq, footage, media) = project_with_footage("native_preview");
+	let host = place_footage_clips_linked(
+		&p,
+		seq,
+		footage,
+		&[(TrackType::Video, 0), (TrackType::Audio, 0)],
+		0,
+		10,
+		0,
+	)
+	.unwrap()[0];
+	let graph = || requires_graph_mode(&lock(&p), seq, Rational::new(0, 1));
+	assert!(!graph());
+	crate::effect::insert_impl(&p, host, 0, "org.olivevideoeditor.Olive.opacity").unwrap();
+	assert!(!graph());
+	for name in ["threewaycolor", "whitebalance", "chromakey", "shape"] {
+		let effect =
+			crate::effect::insert_impl(&p, host, 0, &format!("org.olivevideoeditor.Olive.{name}"))
+				.unwrap();
+		assert!(graph(), "{name}");
+		if name == "whitebalance" {
+			let frame = crate::preview_video::render_video(
+				std::sync::Arc::new(quercus_core::cancelatom::CancelAtom::new()),
+				p.clone(),
+				seq,
+				None,
+				None,
+				Rational::new(1, 5),
+				64,
+				64,
+				crate::preview_video::VideoPixelFormat::Bgra8,
+			)
+			.unwrap();
+			assert!(
+				frame
+					.bytes
+					.chunks_exact(4)
+					.any(|px| px[..3].iter().any(|&v| v > 20)),
+				"native preview must contain visible color"
+			);
+		}
+		assert!(!requires_graph_mode(&lock(&p), seq, Rational::new(30, 1)));
+		crate::effect::set_enabled_impl(&p, effect, false).unwrap();
+		assert!(!graph(), "{name} disabled");
+	}
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
