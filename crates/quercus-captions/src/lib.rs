@@ -274,3 +274,5 @@ impl LegacyText {
 }
 mod delivery;
 pub use delivery::{Delivery, StagedSidecars};
+mod author;
+pub use author::*;

@@ -9,3 +9,4 @@ description = "Sequence subtitle tracks shared by Quercus and its SDK"
 serde = { version = "1", features = ["derive"] }
 serde_json = {version="1", features=["float_roundtrip"]}
 uuid = { version = "1", features = ["v4", "serde"] }
+unicode-segmentation = "1"
