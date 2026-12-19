@@ -106,6 +106,29 @@ pub(crate) fn project_uri(uuid: &str) -> Result<StorageUri, i32> {
 	library_row_uri(&default_library()?, uuid)
 }
 
+/// Checks whether a file has the SQLite project library schema without migrating it.
+///
+/// # Arguments
+///
+/// * `path` - absolute UTF-8 file path, not a storage URI.
+/// * `path_len` - length in bytes.
+///
+/// # Returns
+///
+/// True for a readable library schema. This does not check individual project payloads.
+///
+/// # Safety
+///
+/// `path` must be readable for `path_len` bytes or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_is_sqlite_library(
+	path: *const u8,
+	path_len: usize,
+) -> bool {
+	unsafe { str_arg(path, path_len) }
+		.is_some_and(quercus_storage::backends::database::is_sqlite_library)
+}
+
 /// The configured default library URI, snprintf-style; negative when
 /// write-through storage is disabled or cannot be resolved.
 ///

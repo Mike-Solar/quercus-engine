@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `3bbd53c65407582542920405eabd057d4dbffc6d9c2efda62e5bb2a1678ccdb5` |
-| Header lines | 1662 |
-| Functions | 786 |
+| Header SHA-256 | `6d99707426a33bea6298a5a4471069fb222a25e0848717c6da6cce59022fc5b8` |
+| Header lines | 1663 |
+| Functions | 787 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
-| [`storage`](#module-storage) | 27 |
+| [`storage`](#module-storage) | 28 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **786** |
+| **Total** | **787** |
 
 ## Enums (16)
 
@@ -4477,7 +4477,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (27 functions)
+## Module: `storage` (28 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4502,6 +4502,10 @@ int32_t quercus_storage_default_library_uri(uint8_t* buf, size_t buf_len);
 ### `quercus_storage_flush` — Flushes every binding and stops the snapshot worker.
 ```c
 void quercus_storage_flush(void);
+```
+### `quercus_storage_is_sqlite_library` — Validates an existing SQLite library read-only before constructing its client. Rejects files with unrelated schemas and ambiguous paths.
+```c
+bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
 ```
 ### `quercus_storage_library_clip_count` — Lists the project rows of the library at `uri`.
 ```c
@@ -4782,6 +4786,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 717 | 786 |
-| Functions (neutral fallback) | 69 | 786 |
+| Functions (Rust SDK summary) | 718 | 787 |
+| Functions (neutral fallback) | 69 | 787 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

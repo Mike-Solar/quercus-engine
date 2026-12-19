@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 786 functions. */
+/* 63 POD structs, 16 enums, 787 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1546,6 +1546,7 @@ int32_t quercus_storage_backend_name_at(int32_t index, uint8_t* buf, size_t buf_
 int32_t quercus_storage_backend_scheme_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_storage_default_library_uri(uint8_t* buf, size_t buf_len);
 void quercus_storage_flush(void);
+bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
 int32_t quercus_storage_library_clip_count(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_count(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_library_create(const uint8_t* uri, size_t uri_len, const uint8_t* name, size_t name_len, uint8_t* uuid_buf, size_t uuid_buf_len);

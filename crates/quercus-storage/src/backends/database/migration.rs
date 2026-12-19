@@ -26,7 +26,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 /// SQLite DDL for the four tables (plan §1, SQLite dialect:
 /// `INTEGER PRIMARY KEY AUTOINCREMENT` + `TIMESTAMP`).
-const SQLITE_DDL: &[&str] = &[
+pub(super) const SQLITE_DDL: &[&str] = &[
 	"CREATE TABLE IF NOT EXISTS projects (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,
 		uuid        TEXT NOT NULL UNIQUE,

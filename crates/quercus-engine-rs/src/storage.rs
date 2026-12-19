@@ -76,6 +76,7 @@ unsafe extern "C" {
 		new_name: *const u8,
 		new_name_len: usize,
 	) -> i32;
+	fn quercus_storage_is_sqlite_library(path: *const u8, path_len: usize) -> bool;
 	fn quercus_storage_default_library_uri(buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_storage_library_created_at(uri: *const u8, uri_len: usize, index: i32) -> i64;
 	fn quercus_storage_library_modified_at(uri: *const u8, uri_len: usize, index: i32) -> i64;
@@ -1244,6 +1245,16 @@ pub struct ProjectLibrary {
 }
 
 impl ProjectLibrary {
+	/// Validates an existing SQLite library read-only before constructing
+	/// its client. Rejects files with unrelated schemas and ambiguous paths.
+	pub fn existing_sqlite(path: &std::path::Path) -> Result<Self, StorageError> {
+		let path = path.to_str().ok_or(StorageError(-1))?;
+		if !unsafe { quercus_storage_is_sqlite_library(path.as_ptr(), path.len()) } {
+			return Err(StorageError(-1));
+		}
+		Self::new(format!("quercusdb+sqlite://{path}"))
+	}
+
 	/// Creates a client for `uri` when a registered backend claims it and
 	/// implements the library capability. The backend name is irrelevant:
 	/// any scheme (including a caller-registered transport) is accepted.

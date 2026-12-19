@@ -307,6 +307,24 @@ impl From<ProjectInfo> for LibraryProjectInfo {
 	}
 }
 
+/// A library may be restored or replaced while a different one is active.
+/// POSIX keeps the old inode alive even when the path points elsewhere.
+struct CachedConnection {
+	connection: DatabaseConnection,
+	#[cfg(unix)]
+	identity: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_identity(key: &DbKey) -> Result<Option<(u64, u64)>> {
+	use std::os::unix::fs::MetadataExt;
+	let DbKey::Sqlite(path) = key else {
+		return Ok(None);
+	};
+	let metadata = std::fs::metadata(path).map_err(|e| Error::Io(e.to_string()))?;
+	Ok(Some((metadata.dev(), metadata.ino())))
+}
+
 /// The database backend (schemes `quercusdb+sqlite` / `quercusdb+pg`).
 ///
 /// Connections and the private runtime are created lazily on the first
@@ -321,7 +339,7 @@ pub struct DatabaseBackend {
 	/// Serializes all database operations of this backend.
 	op_lock: Mutex<()>,
 	/// Open connections by database location (path or PG conn string).
-	connections: Mutex<HashMap<DbKey, DatabaseConnection>>,
+	connections: Mutex<HashMap<DbKey, CachedConnection>>,
 }
 
 impl DatabaseBackend {
@@ -388,7 +406,13 @@ impl DatabaseBackend {
 			.unwrap_or_else(|e| e.into_inner())
 			.get(key)
 		{
-			return Ok(conn.clone());
+			#[cfg(unix)]
+			if conn.identity != file_identity(key)? {
+				return Err(Error::Io(
+					"library file was replaced; restart before reopening it".into(),
+				));
+			}
+			return Ok(conn.connection.clone());
 		}
 		let mut attempt = 0;
 		let conn = loop {
@@ -413,7 +437,14 @@ impl DatabaseBackend {
 		self.connections
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
-			.insert(key.clone(), conn.clone());
+			.insert(
+				key.clone(),
+				CachedConnection {
+					connection: conn.clone(),
+					#[cfg(unix)]
+					identity: file_identity(key)?,
+				},
+			);
 		Ok(conn)
 	}
 
@@ -930,6 +961,63 @@ fn project_display_name(p: &Project) -> String {
 		.get("projectname")
 		.cloned()
 		.unwrap_or_else(|| "Untitled Project".to_string())
+}
+
+/// Probe an existing local library without creating a file, enabling WAL or
+/// running migrations. File pickers can receive arbitrary SQLite databases.
+pub fn is_sqlite_library(path: &str) -> bool {
+	use sea_orm::sqlx::{self, sqlite::SqliteConnectOptions, ConnectOptions};
+	if path.trim() != path
+		|| path.contains('?')
+		|| !Path::new(path).is_absolute()
+		|| !Path::new(path).is_file()
+	{
+		return false;
+	}
+	// This synchronous API also has C callers, possibly already inside
+	// a Tokio runtime. Never nest runtimes or unwind across the ABI.
+	std::thread::scope(|scope| {
+		std::thread::Builder::new()
+			.spawn_scoped(scope, || {
+				DatabaseBackend::build_runtime().block_on(async {
+					let Ok(mut connection) = SqliteConnectOptions::new()
+						.filename(path)
+						.read_only(true)
+						.create_if_missing(false)
+						.busy_timeout(Duration::from_secs(1))
+						.connect()
+						.await
+					else {
+						return false;
+					};
+					// Match the actual bootstrap schema, including UUID uniqueness
+					// and foreign keys, without maintaining a second column list.
+					let definitions = sqlx::query_scalar::<_, String>(
+						"SELECT sql FROM sqlite_master WHERE (type='table' AND name IN
+                     ('projects','settings','snapshots','journal')) OR type='trigger'",
+					)
+					.fetch_all(&mut connection)
+					.await;
+					let Ok(definitions) = definitions else {
+						return false;
+					};
+					let normalize = |sql: &str| {
+						sql.split_whitespace()
+							.collect::<Vec<_>>()
+							.join(" ")
+							.to_ascii_lowercase()
+					};
+					definitions.len() == migration::SQLITE_DDL.len()
+						&& migration::SQLITE_DDL.iter().all(|ddl| {
+							let expected = normalize(ddl).replacen(" if not exists", "", 1);
+							definitions.iter().any(|sql| normalize(sql) == expected)
+						})
+				})
+			})
+			.ok()
+			.and_then(|worker| worker.join().ok())
+			.unwrap_or(false)
+	})
 }
 
 /// Open the SQLite database at `path` (WAL + busy timeout + FK

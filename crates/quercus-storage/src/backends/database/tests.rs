@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn probe_rejects_non_libraries_without_modifying_them() {
+	let dir = std::env::temp_dir().join(format!("quercus_probe_{}", std::process::id()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let file = dir.join("other.db");
+	let path = file.to_str().unwrap();
+	assert!(!is_sqlite_library(path));
+	assert!(!file.exists());
+	std::fs::write(path, b"not sqlite").unwrap();
+	assert!(!is_sqlite_library(path));
+	assert_eq!(std::fs::read(path).unwrap(), b"not sqlite");
+	std::fs::remove_file(path).unwrap();
+	DatabaseBackend::build_runtime().block_on(async {
+		use sea_orm::sqlx::{self, sqlite::SqliteConnectOptions, ConnectOptions};
+		let mut db = SqliteConnectOptions::new()
+			.filename(path)
+			.create_if_missing(true)
+			.connect()
+			.await
+			.unwrap();
+		sqlx::query(
+			"CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL,
+            name TEXT NOT NULL, schema_ver INTEGER NOT NULL, created_at TIMESTAMP NOT NULL,
+            modified_at TIMESTAMP NOT NULL, command_seq BIGINT NOT NULL DEFAULT 0)",
+		)
+		.execute(&mut db)
+		.await
+		.unwrap();
+		for &ddl in migration::SQLITE_DDL {
+			sqlx::query(ddl).execute(&mut db).await.unwrap();
+		}
+		for _ in 0..2 {
+			sqlx::query(
+				"INSERT INTO projects(uuid,name,schema_ver,created_at,modified_at)
+                VALUES ('duplicate','test',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+			)
+			.execute(&mut db)
+			.await
+			.unwrap();
+		}
+		assert!(!is_sqlite_library(path));
+		sqlx::Connection::close(db).await.unwrap();
+	});
+	let before = std::fs::read(path).unwrap();
+	assert!(!is_sqlite_library(path));
+	assert_eq!(std::fs::read(path).unwrap(), before);
+	std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn uri(s: &str) -> StorageUri {
 	StorageUri::parse(s).unwrap()
 }
@@ -186,6 +236,7 @@ fn library_trait_methods_delegate_to_the_project_manager() {
 		.expect("save into the shared library");
 	crate::nodeutil::release_project(handle);
 
+	assert!(is_sqlite_library(db.to_str().unwrap()));
 	// The backend-neutral row keeps the manager's fields but replaces
 	// the naive row timestamps with Unix seconds.
 	let rows = backend.list_projects(&uri).expect("raw rows");
@@ -229,4 +280,21 @@ fn library_trait_methods_delegate_to_the_project_manager() {
 		.library_delete(&uri, &infos[0].uuid)
 		.expect("delete");
 	assert!(backend.library_list(&uri).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_library_rejects_replacement_at_same_path() {
+	let dir = std::env::temp_dir().join(format!("quercus_replaced_{}", std::process::id()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let file = dir.join("original.db");
+	let location = uri(&format!("quercusdb+sqlite://{}", file.display()));
+	let backend = DatabaseBackend::new();
+	backend.list_projects(&location).unwrap();
+	std::fs::rename(&file, dir.join("previous.db")).unwrap();
+	std::fs::write(&file, b"replacement").unwrap();
+	assert!(backend.list_projects(&location).is_err());
+	assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
+	drop(backend);
+	std::fs::remove_dir_all(dir).unwrap();
 }
