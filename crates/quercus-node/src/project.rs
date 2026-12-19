@@ -207,6 +207,20 @@ impl Project {
 		);
 	}
 
+	/// Freeze a render graph for callers holding existing viewer IDs.
+	/// Unlike a compact copy this preserves holes, generations and embedded
+	/// references to tracks, clips and other sequences.
+	pub fn render_snapshot(&self) -> crate::error::Result<Arc<Mutex<Project>>> {
+		let copy = Project::new();
+		{
+			let mut guard = copy.lock().map_err(|_| crate::error::Error::State)?;
+			guard.graph.snapshot_from(&self.graph)?;
+			guard.root = self.root;
+			self.copy_settings(&mut guard);
+		}
+		Ok(copy)
+	}
+
 	/// Deep-copy the whole project for background render isolation
 	/// (replaces quercusrender's C++ ProjectCopier: the copy happens here,
 	/// inside the module that owns the data — see M-series note on
@@ -290,14 +304,18 @@ impl Project {
 
 		// Project state.
 		guard.root = id_map.get(&self.root).copied().unwrap_or(NodeId::INVALID);
+		self.copy_settings(&mut guard);
+		drop(guard);
+		Ok(copy)
+	}
+
+	fn copy_settings(&self, guard: &mut Project) {
 		guard.settings = self.settings.clone();
 		guard.filename = self.filename.clone();
 		guard.modified = self.modified;
 		guard.uuid = self.uuid.clone();
 		guard.cache_location_setting = self.cache_location_setting;
 		guard.custom_cache_path = self.custom_cache_path.clone();
-		drop(guard);
-		Ok(copy)
 	}
 
 	/// Incremental sync of a deep copy after edits (C++

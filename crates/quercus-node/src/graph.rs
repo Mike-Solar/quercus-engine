@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::id::NodeId;
 use crate::node::{NodeBehavior, NodeCore};
-use crate::nodes::plugin::PluginInstanceHandle;
+use crate::nodes::plugin::{PluginInstanceHandle, PluginNode};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// One arena slot.
@@ -122,6 +122,64 @@ impl Graph {
 
 	pub(crate) fn set_owner(&mut self, owner: Weak<Mutex<crate::project::Project>>) {
 		self.owner = Some(owner);
+	}
+
+	/// Populate a fresh render graph without compacting the source arena.
+	/// Undo reservations belong to the original editor only.
+	pub(crate) fn snapshot_from(&mut self, source: &Self) -> crate::error::Result<()> {
+		debug_assert!(self.entries.is_empty());
+		self.entries.reserve(source.entries.len());
+		for (index, entry) in source.entries.iter().enumerate() {
+			let (core, behavior) = if entry.vacant {
+				self.free_list.push(index as u32);
+				(
+					NodeCore::empty(),
+					Box::new(crate::nodes::EmptyBehavior) as Box<dyn NodeBehavior>,
+				)
+			} else {
+				let core = entry.core.clone();
+				let behavior = entry
+					.behavior
+					.duplicate(&core)
+					.or_else(|| {
+						// Non-duplicable endpoints can be reconstructed. Never substitute
+						// a fresh instance for a plugin with private state.
+						if entry
+							.behavior
+							.as_any()
+							.is_some_and(|b| b.is::<PluginNode>())
+						{
+							return None;
+						}
+						crate::factory::Factory::global()
+							.create_any(entry.behavior.type_id())
+							.map(|(_, behavior)| behavior)
+					})
+					.ok_or_else(|| {
+						crate::error::Error::Failed(format!(
+							"cannot snapshot {}",
+							entry.behavior.type_id()
+						))
+					})?;
+				(core, behavior)
+			};
+			self.entries.push(NodeEntry {
+				core,
+				behavior,
+				generation: entry.generation,
+				vacant: entry.vacant,
+			});
+		}
+		self.edges.clone_from(&source.edges);
+		self.input_names.clone_from(&source.input_names);
+		for id in self.node_ids() {
+			self.notify_lifecycle(
+				NodeLifecycleKind::Added,
+				id,
+				self.get(id).and_then(plugin_instance),
+			);
+		}
+		Ok(())
 	}
 
 	pub(crate) fn reset(&mut self) -> Vec<NodeEntry> {

@@ -507,3 +507,38 @@ fn video_length_tracks_video_ordinal_not_longest_stream() {
 		quercus_project_release(project);
 	}
 }
+
+#[test]
+fn render_copy_keeps_viewer_ids_after_deletion() {
+	let project = quercus_project_new();
+	assert!(!project.is_null());
+	// SAFETY: both handles stay live until their respective releases.
+	unsafe {
+		let hole = {
+			let mut p = (*project).inner.lock().unwrap();
+			let (core, behavior) = quercus_node::block::clip_create();
+			p.graph.add_node(core, behavior)
+		};
+		let (name, len) = cstr_arg("Export");
+		let viewer = quercus_sequence_create(project, name, len);
+		(*project)
+			.inner
+			.lock()
+			.unwrap()
+			.graph
+			.remove_node(hole)
+			.unwrap();
+		let copy = quercus_project_deep_copy(project);
+		assert!(!copy.is_null());
+		quercus_project_release(project);
+		let (mut width, mut height) = (0, 0);
+		assert!(quercus_sequence_geometry(
+			copy,
+			viewer,
+			&mut width,
+			&mut height
+		));
+		assert!(width > 0 && height > 0);
+		quercus_project_release(copy);
+	}
+}

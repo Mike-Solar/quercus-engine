@@ -3790,7 +3790,8 @@ pub unsafe extern "C" fn quercus_project_set_output_color_spec(
 /// renders from edits made while they run.
 ///
 /// The copy is taken under the project lock and owns its own graph and node
-/// behaviours, so mutating either project does not affect the other. The
+/// behaviours. It preserves live node IDs, including their generations, so
+/// the original viewer ID selects the same sequence in the snapshot. The
 /// returned handle has reference count 1 and must be released with
 /// `quercus_project_release`; it is not installed as the active project (see
 /// `quercus_project_set_active`).
@@ -3816,7 +3817,7 @@ pub unsafe extern "C" fn quercus_project_deep_copy(
 			.inner
 			.lock()
 			.unwrap_or_else(|e| e.into_inner());
-		guard.deep_copy()
+		guard.render_snapshot()
 	};
 	match copy {
 		Ok(inner) => {
