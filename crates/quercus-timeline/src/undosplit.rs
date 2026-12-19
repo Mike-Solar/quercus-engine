@@ -342,6 +342,14 @@ impl BlockSplitPreservingLinksCommand {
 			}
 		}
 
+		self.link_halves();
+	}
+
+	// Graph detachment clears reciprocal links. Restore them only after
+	// every split has reattached both sides of each linked pair.
+	fn link_halves(&self) {
+		let n_blocks = self.blocks.len();
+		let n_times = self.times.len();
 		// Link preservation (C++ `quercusnode_block_are_linked` +
 		// link commands between the halves): every pair of originally
 		// linked blocks that was split at the same time has its new
@@ -381,6 +389,7 @@ impl BlockSplitPreservingLinksCommand {
 		for c in self.commands.iter_mut() {
 			c.redo();
 		}
+		self.link_halves();
 	}
 
 	/// `undo`: undo every child command in reverse.
