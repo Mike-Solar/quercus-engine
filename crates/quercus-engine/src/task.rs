@@ -741,6 +741,59 @@ pub unsafe extern "C" fn quercus_task_export(
 	)
 }
 
+/// Start export with a frozen native caption document. Visible rows burn in.
+/// # Safety
+/// Same requirements as quercus_task_export plus a readable UTF-8 caption JSON buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_task_export_captions_v1(
+	project: *const ProjectHandle,
+	viewer: u64,
+	filename: *const u8,
+	filename_len: usize,
+	params: *const QuercusTaskEncodingParams,
+	captions: *const u8,
+	captions_len: usize,
+) -> u64 {
+	if project.is_null() || params.is_null() {
+		return 0;
+	}
+	let Some(filename) = (unsafe { str_arg(filename, filename_len) }) else {
+		return 0;
+	};
+	let Some(viewer) = NodeId::from_identity(viewer) else {
+		return 0;
+	};
+	let project_ref = unsafe { &*project }.project().clone();
+	let params = unsafe { &*params }.to_native(filename.to_string());
+	let mut export = ExportTask::new((project_ref, viewer), params);
+	let Some(doc) = unsafe { str_arg(captions, captions_len) }
+		.and_then(|s| quercus_captions::Captions::decode(s.as_bytes()).ok())
+	else {
+		return 0;
+	};
+	use quercus_node::track::{TrackBehavior, TrackType};
+	export.render.captions = Some(std::sync::Arc::new(
+		doc.tracks
+			.into_iter()
+			.filter(|t| t.visible)
+			.map(|t| {
+				let mut track = TrackBehavior::new(TrackType::Subtitle);
+				track.captions = Some(t);
+				track
+			})
+			.collect(),
+	));
+	spawn_task(
+		format!("Exporting {filename}"),
+		Box::new(export),
+		None,
+		None,
+		None,
+		None,
+		None,
+	)
+}
+
 /// Starts a project save to an interchange format (`.otio` /
 /// `.fcpxml`, chosen by the filename extension). Returns the task id,
 /// 0 on invalid input.

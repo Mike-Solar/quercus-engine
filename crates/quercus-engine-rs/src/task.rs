@@ -31,6 +31,15 @@ use crate::node::{NodeId, Project};
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_task_export_captions_v1(
+		project: *const c_void,
+		viewer: u64,
+		filename: *const u8,
+		filename_len: usize,
+		params: *const EncodingParams,
+		captions: *const u8,
+		captions_len: usize,
+	) -> u64;
 	fn quercus_task_export(
 		project: *const c_void,
 		viewer: u64,
@@ -571,6 +580,29 @@ pub fn export(
 			filename.as_ptr(),
 			filename.len(),
 			params,
+		)
+	})
+}
+
+/// Freeze an explicit caption plane for this job. Pass an empty document for clean picture.
+pub fn export_captions(
+	project: &Project,
+	viewer: NodeId,
+	filename: &str,
+	params: &EncodingParams,
+	doc: &quercus_captions::Captions,
+) -> Option<Task> {
+	doc.validate().ok()?;
+	let json = doc.encode();
+	Task::new(unsafe {
+		quercus_task_export_captions_v1(
+			project.as_raw(),
+			viewer.raw(),
+			filename.as_ptr(),
+			filename.len(),
+			params,
+			json.as_ptr(),
+			json.len(),
 		)
 	})
 }

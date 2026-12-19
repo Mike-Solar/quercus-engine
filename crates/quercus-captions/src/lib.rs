@@ -272,3 +272,5 @@ impl LegacyText {
 		serde_json::from_str(s).ok()
 	}
 }
+mod delivery;
+pub use delivery::{Delivery, StagedSidecars};

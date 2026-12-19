@@ -2271,6 +2271,7 @@ fn adjustment_chain_head(
 /// All descendants share the sample budget, even across separate traversers.
 #[derive(Clone)]
 struct StackSample {
+	captions: Option<Arc<Vec<quercus_node::track::TrackBehavior>>>,
 	only_track: Option<quercus_node::id::NodeId>,
 	interactive: bool,
 	viewer: quercus_node::id::NodeId,
@@ -2441,7 +2442,7 @@ pub fn render_graph_frame_with_interactive(
 	if format != PixelFormat::F32 {
 		return Err(Error::Invalid);
 	}
-	render_selected_tracks(project, viewer, None, time, size, interactive)
+	render_selected_tracks(project, viewer, None, time, size, interactive, None)
 }
 
 /// Outer errors are failed plug-in actions. Propagate them to the caller
@@ -2475,9 +2476,19 @@ pub fn render_graph_track_frame(
 	time: Rational,
 	size: (i32, i32),
 ) -> Result<Texture> {
-	render_selected_tracks(project, viewer, Some(track), time, size, true)
+	render_selected_tracks(project, viewer, Some(track), time, size, true, None)
 }
 
+/// Render with a task-local, immutable subtitle plane, including a clean empty plane.
+pub fn render_export_frame(
+	project: &Mutex<quercus_node::project::Project>,
+	viewer: quercus_node::id::NodeId,
+	time: Rational,
+	size: (i32, i32),
+	captions: Option<Arc<Vec<quercus_node::track::TrackBehavior>>>,
+) -> Result<Texture> {
+	render_selected_tracks(project, viewer, None, time, size, false, captions)
+}
 fn render_selected_tracks(
 	project: &Mutex<quercus_node::project::Project>,
 	viewer: quercus_node::id::NodeId,
@@ -2485,6 +2496,7 @@ fn render_selected_tracks(
 	time: Rational,
 	size: (i32, i32),
 	interactive: bool,
+	captions: Option<Arc<Vec<quercus_node::track::TrackBehavior>>>,
 ) -> Result<Texture> {
 	let (w, h) = size;
 	if w <= 0 || h <= 0 {
@@ -2497,6 +2509,7 @@ fn render_selected_tracks(
 			time,
 			size,
 			StackSample {
+				captions,
 				only_track,
 				interactive,
 				viewer,
@@ -2919,7 +2932,14 @@ fn render_graph_stack(
 	}
 
 	if stack.only_track.is_none() && stack.stop_before.is_none() {
-		if let Some(layer) = captions::overlay(graph, viewer, time, size, project_metadata)? {
+		if let Some(layer) = captions::overlay(
+			graph,
+			viewer,
+			time,
+			size,
+			project_metadata,
+			stack.captions.as_deref().map(Vec::as_slice),
+		)? {
 			frames.insert(0, layer);
 		}
 	}

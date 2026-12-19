@@ -68,11 +68,7 @@ pub fn parse_srt(bytes: &[u8], (num, den): (i64, i64), offset: i64) -> Result<Ve
 			if line.trim().is_empty() {
 				break;
 			}
-			if line
-				.split_once("-->")
-				.is_some_and(|(a, b)| millis(a).is_some() || millis(b).is_some())
-				|| line.contains('\0')
-			{
+			if range_like(line) || line.contains('\0') {
 				return Err(format!("Line {}: unexpected range or NUL", j + 1));
 			}
 			text.push(line);
@@ -157,4 +153,9 @@ fn strict_srt() {
 	assert_eq!(Captions::decode(b.encode().as_bytes()).unwrap(), b);
 	d.tracks[0].locked = true;
 	assert!(d.imported(parse(src).unwrap(), id, "en").is_err());
+}
+
+pub(super) fn range_like(line: &str) -> bool {
+	line.split_once("-->")
+		.is_some_and(|(a, b)| millis(a).is_some() || millis(b).is_some())
 }

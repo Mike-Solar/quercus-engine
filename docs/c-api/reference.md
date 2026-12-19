@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6330e3201e7197102d0b7b44f66b24fdbc0b5e357fc6d0f0b824dfdf2ad6e333` |
-| Header lines | 1656 |
-| Functions | 780 |
+| Header SHA-256 | `b4392225e650069ec35e7f161dbb2050b5ae250c05d65754d94ab7f7869f098e` |
+| Header lines | 1657 |
+| Functions | 781 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -58,14 +58,14 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
 | [`storage`](#module-storage) | 27 |
-| [`task`](#module-task) | 22 |
+| [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **780** |
+| **Total** | **781** |
 
 ## Enums (16)
 
@@ -4568,7 +4568,7 @@ bool quercus_storage_unregister_transport(int32_t slot);
 bool quercus_storage_uri_is_valid(const uint8_t* uri, size_t uri_len);
 ```
 <a id="module-task"></a>
-## Module: `task` (22 functions)
+## Module: `task` (23 functions)
 
 ### `quercus_task_audio_render` — Starts asynchronous audio mixing for a sequence or footage range.
 ```c
@@ -4585,6 +4585,10 @@ int32_t quercus_task_error(uint64_t id, uint8_t* buf, size_t buf_len);
 ### `quercus_task_export` — Starts an export of the viewer node (a sequence or footage) to `filename` with `params`. None on invalid input.
 ```c
 uint64_t quercus_task_export(const void* project, uint64_t viewer, const uint8_t* filename, size_t filename_len, const EncodingParams* params);
+```
+### `quercus_task_export_captions_v1` — Freeze an explicit caption plane for this job. Pass an empty document for clean picture.
+```c
+uint64_t quercus_task_export_captions_v1(const void* project, uint64_t viewer, const uint8_t* filename, size_t filename_len, const EncodingParams* params, const uint8_t* captions, size_t captions_len);
 ```
 ### `quercus_task_progress` — Returns the worker's most recent progress in `0.0..=1.0` (`0.0` = nothing done yet, `1.0` = complete).
 ```c
@@ -4758,6 +4762,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 712 | 780 |
-| Functions (neutral fallback) | 68 | 780 |
+| Functions (Rust SDK summary) | 713 | 781 |
+| Functions (neutral fallback) | 68 | 781 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -158,6 +158,8 @@ pub trait RenderTaskBehavior {
 /// The abstract render task base. Holds the shared [`Task`], the sequence
 /// output params, the viewer node, and the subclass behavior.
 pub struct RenderTask {
+	/// An explicit delivery snapshot must bypass shared preview tickets.
+	pub captions: Option<std::sync::Arc<Vec<TrackBehavior>>>,
 	/// The shared task base.
 	pub base: Task,
 	/// Output video params (value type; `None` = invalid/unavailable).
@@ -214,6 +216,7 @@ impl RenderTask {
 			video_enabled: true,
 			video_end: None,
 			export_range: TimeRange::new(Rational::new(0, 1), Rational::new(0, 1)),
+			captions: None,
 			native_progress_signalling: true,
 			total_frames: 0,
 			max_inflight: thread::available_parallelism()
@@ -1176,7 +1179,7 @@ impl RenderTask {
 		// Start the initial frame window.
 		if result.is_ok() {
 			while in_flight.len() < window && next_frame_index < live_frames {
-				if ordered.contains(frame_times[next_frame_index]) {
+				if self.captions.is_some() || ordered.contains(frame_times[next_frame_index]) {
 					next_frame_index += 1;
 					continue;
 				}
@@ -1218,21 +1221,27 @@ impl RenderTask {
 			// Deliver contiguous results in the observable (timestamp) order.
 			while next_slot < total_slots {
 				let slot = &slots[next_slot];
-				if slot.kind == TICKET_VIDEO && ordered.contains(slot.time) {
+				if slot.kind == TICKET_VIDEO
+					&& (self.captions.is_some() || ordered.contains(slot.time))
+				{
 					let size = self
 						.force_size()
 						.or_else(|| self.video_params.as_ref().map(|v| (v.width, v.height)))
 						.unwrap_or_default();
-					let frame = ordered.frame(slot.time, || {
-						eval::render_graph_frame_with_interactive(
+					let render = || {
+						eval::render_export_frame(
 							&self.viewer.0,
 							self.viewer.1,
 							slot.time,
 							size,
-							PixelFormat::F32,
-							false,
+							self.captions.clone(),
 						)
-					});
+					};
+					let frame = if ordered.contains(slot.time) {
+						ordered.frame(slot.time, render)
+					} else {
+						render()
+					};
 					match frame {
 						Ok(texture) if !task.is_cancelled() => {
 							if let Err(e) = behavior.frame_downloaded(task, &texture) {
@@ -1374,7 +1383,7 @@ impl RenderTask {
 			while in_flight.len().saturating_sub(consumed) < window
 				&& next_frame_index < live_frames
 			{
-				if ordered.contains(frame_times[next_frame_index]) {
+				if self.captions.is_some() || ordered.contains(frame_times[next_frame_index]) {
 					next_frame_index += 1;
 					continue;
 				}

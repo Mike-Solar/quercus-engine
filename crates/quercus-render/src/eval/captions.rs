@@ -19,6 +19,7 @@ pub(super) fn overlay(
 	time: Rational,
 	size: (i32, i32),
 	metadata: ProjectMetadata,
+	selection: Option<&[TrackBehavior]>,
 ) -> Result<Option<Texture>> {
 	let get = |id| graph.get(id)?.behavior.as_any();
 	let Some(seq) = get(viewer).and_then(|a| a.downcast_ref::<SequenceBehavior>()) else {
@@ -34,91 +35,88 @@ pub(super) fn overlay(
 	let tick = sequence_tick(time, rate);
 	let (w, h) = size;
 	let mut layer = None;
-	for list in seq
-		.track_lists
-		.iter()
-		.filter_map(|id| get(*id)?.downcast_ref::<TrackListBehavior>())
-		.filter(|l| l.kind == TrackType::Subtitle)
-	{
-		for id in &list.tracks {
-			let Some(node) = get(*id)
-				.and_then(|a| a.downcast_ref::<TrackBehavior>())
-				.filter(|t| !t.muted)
-			else {
-				continue;
-			};
-			let Some(t) = &node.captions else { continue };
-			let Some(c) = t.active(tick) else { continue };
-			let style = c.style.as_ref().unwrap_or(&t.style);
-			if c.text.is_empty() || style.rgba[3] == 0 {
-				continue;
-			}
-			let Some((req, align, [left, top, width, height, display_w])) =
-				measure(node, tick, h, metadata)
-			else {
-				continue;
-			};
-			let x0 = left.floor().max(0.) as i32;
-			let y0 = top.floor().max(0.) as i32;
-			let mw = ((left + width).ceil().min(display_w.ceil()) as i32) - x0;
-			let mh = ((top + height).ceil().min(h as f64) as i32) - y0;
-			if mw <= 0 || mh <= 0 {
-				continue;
-			}
-			let mut mask = Vec::new();
-			let len = mw as usize * mh as usize;
-			mask.try_reserve_exact(len).map_err(|_| Error::NoMem)?;
-			mask.resize(len, 0);
-			render_aligned(
-				&req,
-				&TextRenderTransform {
-					scale: 1.,
-					draw_offset_x: left - x0 as f64,
-					draw_offset_y: top - y0 as f64,
-					..Default::default()
-				},
-				TextRenderTarget {
-					data: &mut mask,
-					width: mw,
-					height: mh,
-					linesize_bytes: mw,
-					channel_count: 1,
-				},
-				align,
-			);
-			if layer.is_none() {
-				layer = Some(generate_frame(time, size, PixelFormat::F32)?)
-			}
-			let frame = layer.as_mut().unwrap();
-			let stride = frame.linesize_bytes();
-			let ratio = w as f64 / display_w;
-			for y in 0..mh {
-				for x in (x0 as f64 * ratio).floor() as i32
-					..(((x0 + mw) as f64 * ratio).ceil() as i32).min(w)
-				{
-					let mx = ((x as f64 + 0.5) / ratio).floor() as i32 - x0;
-					if !(0..mw).contains(&mx) {
-						continue;
-					}
-					let a = mask[y as usize * mw as usize + mx as usize] as f32
-						* style.rgba[3] as f32
-						/ (255. * 255.);
-					if a == 0. {
-						continue;
-					}
-					let off = (y0 + y) as usize * stride + x as usize * 16;
-					let px = &mut frame.data[off..off + 16];
-					// composite_tracks consumes straight RGBA.
-					let old = f32::from_le_bytes(px[12..].try_into().unwrap()) * (1. - a);
-					let alpha = a + old;
-					for (channel, &color) in px.chunks_exact_mut(4).take(3).zip(&style.rgba) {
-						let prior = f32::from_le_bytes(channel[..].try_into().unwrap());
-						channel.copy_from_slice(
-							&((prior * old + color as f32 / 255. * a) / alpha).to_le_bytes(),
-						);
-					}
-					px[12..].copy_from_slice(&alpha.to_le_bytes());
+	let tracks = if let Some(selected) = selection {
+		selected.iter().collect::<Vec<_>>()
+	} else {
+		seq.track_lists
+			.iter()
+			.filter_map(|id| get(*id)?.downcast_ref::<TrackListBehavior>())
+			.filter(|l| l.kind == TrackType::Subtitle)
+			.flat_map(|l| &l.tracks)
+			.filter_map(|id| get(*id)?.downcast_ref::<TrackBehavior>())
+			.collect::<Vec<_>>()
+	};
+	for node in tracks.into_iter().filter(|t| !t.muted) {
+		let Some(t) = &node.captions else { continue };
+		let Some(c) = t.active(tick) else { continue };
+		let style = c.style.as_ref().unwrap_or(&t.style);
+		if c.text.is_empty() || style.rgba[3] == 0 {
+			continue;
+		}
+		let Some((req, align, [left, top, width, height, display_w])) =
+			measure(node, tick, h, metadata)
+		else {
+			continue;
+		};
+		let x0 = left.floor().max(0.) as i32;
+		let y0 = top.floor().max(0.) as i32;
+		let mw = ((left + width).ceil().min(display_w.ceil()) as i32) - x0;
+		let mh = ((top + height).ceil().min(h as f64) as i32) - y0;
+		if mw <= 0 || mh <= 0 {
+			continue;
+		}
+		let mut mask = Vec::new();
+		let len = mw as usize * mh as usize;
+		mask.try_reserve_exact(len).map_err(|_| Error::NoMem)?;
+		mask.resize(len, 0);
+		render_aligned(
+			&req,
+			&TextRenderTransform {
+				scale: 1.,
+				draw_offset_x: left - x0 as f64,
+				draw_offset_y: top - y0 as f64,
+				..Default::default()
+			},
+			TextRenderTarget {
+				data: &mut mask,
+				width: mw,
+				height: mh,
+				linesize_bytes: mw,
+				channel_count: 1,
+			},
+			align,
+		);
+		if layer.is_none() {
+			layer = Some(generate_frame(time, size, PixelFormat::F32)?)
+		}
+		let frame = layer.as_mut().unwrap();
+		let stride = frame.linesize_bytes();
+		let ratio = w as f64 / display_w;
+		for y in 0..mh {
+			for x in (x0 as f64 * ratio).floor() as i32
+				..(((x0 + mw) as f64 * ratio).ceil() as i32).min(w)
+			{
+				let mx = ((x as f64 + 0.5) / ratio).floor() as i32 - x0;
+				if !(0..mw).contains(&mx) {
+					continue;
 				}
+				let a = mask[y as usize * mw as usize + mx as usize] as f32 * style.rgba[3] as f32
+					/ (255. * 255.);
+				if a == 0. {
+					continue;
+				}
+				let off = (y0 + y) as usize * stride + x as usize * 16;
+				let px = &mut frame.data[off..off + 16];
+				// composite_tracks consumes straight RGBA.
+				let old = f32::from_le_bytes(px[12..].try_into().unwrap()) * (1. - a);
+				let alpha = a + old;
+				for (channel, &color) in px.chunks_exact_mut(4).take(3).zip(&style.rgba) {
+					let prior = f32::from_le_bytes(channel[..].try_into().unwrap());
+					channel.copy_from_slice(
+						&((prior * old + color as f32 / 255. * a) / alpha).to_le_bytes(),
+					);
+				}
+				px[12..].copy_from_slice(&alpha.to_le_bytes());
 			}
 		}
 	}
