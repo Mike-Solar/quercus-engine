@@ -653,3 +653,165 @@ pub(crate) fn apply_audio_bus_gain_updates_trailing_volume_and_is_undoable() {
 		Some(2.0)
 	);
 }
+
+#[test]
+fn wizard_undo_redo_restores_source_graph_and_host_connection() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let a = footage_with_duration(&project, Rational::new(2, 1));
+	let b = footage_with_duration(&project, Rational::new(2, 1));
+	let before = quercus_undo::global::index().unwrap();
+	let built = create_multicam_sequence(&project, host, &[a, b], &[0., 0.], "Cameras").unwrap();
+	let state = multicam_state(&project, built.host_clip).unwrap();
+	assert_eq!(quercus_undo::global::index().unwrap(), before + 1);
+	for _ in 0..2 {
+		quercus_undo::global::undo().unwrap();
+		assert!(!lock(&project).graph.is_valid(built.source_sequence));
+		assert!(!lock(&project).graph.is_valid(state.multicam));
+		quercus_undo::global::redo().unwrap();
+		assert_eq!(
+			multicam_state(&project, built.host_clip).unwrap().multicam,
+			state.multicam
+		);
+		assert_eq!(
+			track_ids(
+				&lock(&project).graph,
+				built.source_sequence,
+				TrackType::Video
+			)
+			.len(),
+			2
+		);
+	}
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_invalid_angle_rolls_back_partial_source_graph() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let a = footage_with_duration(&project, Rational::new(1, 1));
+	let ids = lock(&project).graph.node_ids();
+	let before = quercus_undo::global::index().unwrap();
+	assert!(create_multicam_sequence(&project, host, &[a, host], &[0., 0.], "Bad").is_err());
+	assert_eq!(lock(&project).graph.node_ids(), ids);
+	assert_eq!(quercus_undo::global::index().unwrap(), before);
+	create_multicam_sequence(&project, host, &[a], &[0.], "Retry").unwrap();
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_restores_existing_host_and_audio_links() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let old = footage_with_duration(&project, Rational::new(2, 1));
+	let clip = place_footage_clip(&project, host, old, TrackType::Video, 0, 0, 30, 0).unwrap();
+	let angle = footage_with_duration(&project, Rational::new(2, 1));
+	lock(&project)
+		.graph
+		.get_mut(angle)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<FootageBehavior>()
+		.unwrap()
+		.streams
+		.push(StreamInfo {
+			index: 1,
+			is_video: false,
+			video: None,
+			audio: None,
+			duration: Rational::new(2, 1),
+		});
+	let before = quercus_undo::global::index().unwrap();
+	let built = create_multicam_sequence(&project, host, &[angle], &[0.], "AV").unwrap();
+	assert_eq!(built.host_clip, clip);
+	let mounted = || {
+		let p = lock(&project);
+		p.graph
+			.get(p.root)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.index_of_child(built.source_sequence)
+			.is_some()
+	};
+	let state = multicam_state(&project, clip).unwrap();
+	let links = lock(&project).graph.links_of(clip).to_vec();
+	assert_eq!(links.len(), 1);
+	assert!(mounted());
+	assert_eq!(quercus_undo::global::index().unwrap(), before + 1);
+	quercus_undo::global::undo().unwrap();
+	assert!(!mounted());
+	assert_eq!(
+		lock(&project).graph.connected_output(
+			clip,
+			quercus_node::block::clip_input::TEXTURE_INPUT,
+			-1
+		),
+		Some(old)
+	);
+	assert!(lock(&project).graph.links_of(clip).is_empty());
+	quercus_undo::global::redo().unwrap();
+	assert!(mounted());
+	assert_eq!(
+		multicam_state(&project, clip).unwrap().multicam,
+		state.multicam
+	);
+	assert_eq!(lock(&project).graph.links_of(clip), links.as_slice());
+	assert!(lock(&project).graph.links_of(links[0]).contains(&clip));
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_rejected_host_rewire_unmounts_source() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Invalid host");
+	let angle = footage_with_duration(&project, Rational::new(2, 1));
+	let track = track_ids(&lock(&project).graph, host, TrackType::Video)[0];
+	// A stale host block fails connection validation after source mounting.
+	lock(&project)
+		.graph
+		.get_mut(track)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<TrackBehavior>()
+		.unwrap()
+		.blocks
+		.push(NodeId::INVALID);
+	let before = quercus_undo::global::index().unwrap();
+	let root_children = || {
+		let p = lock(&project);
+		p.graph
+			.get(p.root)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.children
+			.clone()
+	};
+	let children = root_children();
+	let ids = lock(&project).graph.node_ids();
+	assert!(create_multicam_sequence(&project, host, &[angle], &[0.], "Rejected").is_err());
+	assert_eq!(lock(&project).graph.node_ids(), ids);
+	assert_eq!(root_children(), children);
+	assert_eq!(quercus_undo::global::index().unwrap(), before);
+	quercus_undo::global::clear().unwrap();
+}

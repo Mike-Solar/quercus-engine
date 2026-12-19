@@ -2,6 +2,7 @@
 
 use super::prelude::*;
 use super::{
+	media::{connect_command, push_command},
 	moving::set_clips_linked,
 	project::{lock, sequence_behavior, track_behavior, track_list_behavior},
 	sequence::{
@@ -12,6 +13,10 @@ use super::{
 };
 use quercus_node::block::clip_input;
 use quercus_node::nodes::multicamnode::{SEQUENCE_INPUT, SOURCES_INPUT};
+use quercus_undo::{
+	global,
+	undocommand::{Command, UndoCommand},
+};
 
 /// IDs produced by wizard construction. The host remains on its original
 /// sequence; only its texture source changes to the new multicam node.
@@ -91,8 +96,53 @@ fn build_multicam_sequence(
 	if angles.len() != offsets.len() {
 		return Err("angle/offset count mismatch".into());
 	}
+	// Diff under the same project lock as construction so a concurrent import
+	// cannot accidentally become part of this command.
 	let mut guard = lock(project);
 	let graph = &mut guard.graph;
+	let before: std::collections::HashSet<_> = graph.node_ids().into_iter().collect();
+	let built = build_source_graph(graph, angles, offsets, name, time_base);
+	let mut remove = UndoCommand::multi();
+	for id in graph
+		.node_ids()
+		.into_iter()
+		.filter(|id| !before.contains(id))
+	{
+		remove.multi_add_child(quercus_task::nodeops::remove_node_command(
+			project.clone(),
+			id,
+		));
+	}
+	drop(guard);
+	if built.is_err() {
+		remove.redo_now();
+		return built;
+	}
+	push_command(UndoCommand::new(SourceGraph(remove)), "Add Camera Sources")?;
+	built
+}
+
+// The wizard eagerly built the source nodes. Reverse a batch of removals
+// to reserve their identities and restore the edges and links on redo.
+struct SourceGraph(UndoCommand);
+
+impl Command for SourceGraph {
+	fn redo(&mut self) {
+		self.0.undo_now();
+	}
+
+	fn undo(&mut self) {
+		self.0.redo_now();
+	}
+}
+
+fn build_source_graph(
+	graph: &mut Graph,
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+	time_base: (i64, i64),
+) -> Result<(NodeId, NodeId), String> {
 	let (_core, behavior) = SequenceBehavior::create();
 	let mut core = quercus_node::node::NodeCore::new();
 	core.label = name.to_string();
@@ -351,6 +401,26 @@ pub fn create_multicam_sequence(
 	if sequence_behavior(&lock(project).graph, host_sequence).is_none() {
 		return Err("host sequence is not in the project".into());
 	}
+	global::group_begin("Create Multicam Sequence").map_err(|e| e.to_string())?;
+	match install_multicam(project, host_sequence, angles, offsets, name) {
+		Ok(result) => {
+			global::group_end().map_err(|e| e.to_string())?;
+			Ok(result)
+		}
+		Err(error) => {
+			global::group_abort().map_err(|e| e.to_string())?;
+			Err(error)
+		}
+	}
+}
+
+fn install_multicam(
+	project: &ProjectRef,
+	host_sequence: NodeId,
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+) -> Result<MulticamCreateResult, String> {
 	let name = if name.trim().is_empty() {
 		"Multi-Cam"
 	} else {
@@ -360,11 +430,13 @@ pub fn create_multicam_sequence(
 	let (source_sequence, multicam) =
 		build_multicam_sequence(project, angles, offsets, name, time_base)?;
 	let root = lock(project).root;
-	quercus_task::nodeops::folder_add_child_command(
-		(project.clone(), root),
-		(project.clone(), source_sequence),
-	)
-	.redo_now();
+	push_command(
+		quercus_task::nodeops::folder_add_child_command(
+			(project.clone(), root),
+			(project.clone(), source_sequence),
+		),
+		"Mount Camera Sequence",
+	)?;
 
 	let playhead = sequence_playhead(&lock(project).graph, host_sequence);
 	let existing_host = {
@@ -393,18 +465,10 @@ pub fn create_multicam_sequence(
 			)?
 		}
 	};
-	{
-		let mut guard = lock(project);
-		for (from, input, element) in guard.graph.input_connections(host_clip) {
-			if input == clip_input::TEXTURE_INPUT {
-				guard.graph.disconnect(from, host_clip, &input, element);
-			}
-		}
-		guard
-			.graph
-			.connect(multicam, host_clip, clip_input::TEXTURE_INPUT, -1)
-			.map_err(|e| format!("connect multicam to host clip: {e:?}"))?;
-	}
+	push_command(
+		connect_command(project, multicam, host_clip, clip_input::TEXTURE_INPUT)?,
+		"Connect Camera Sources",
+	)?;
 
 	if project_footage_has_audio(&lock(project).graph, angles[0]) {
 		if track_ids(&lock(project).graph, host_sequence, TrackType::Audio).is_empty() {
