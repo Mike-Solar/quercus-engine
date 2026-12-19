@@ -1311,3 +1311,77 @@ fn single_instance_lease_and_obsolete_enumeration() {
 		))
 	}
 }
+
+#[test]
+fn closed_enum_plugins_receive_an_independent_context_list() {
+	let main = global_ofx_host();
+	let compat = host_for_plugin("net.sf.openfx.Shadertoy");
+	assert_ne!(main, compat);
+	assert_eq!(compat, host_for_plugin("net.sf.cimg.CImgBilateral"));
+	assert_eq!(main, host_for_plugin("org.quercus.test-plugin"));
+	let contexts = |host: *mut OfxHost| {
+		// SAFETY: both fixtures point to process-lifetime hosts with a PropertySet.
+		unsafe { read_contexts(&*(*host).host.cast::<PropertySet>()) }
+	};
+	let mut expected = contexts(main);
+	assert!(expected.iter().any(|s| s == TRACKER));
+	expected.retain(|s| s != TRACKER);
+	assert_eq!(contexts(compat), expected);
+	assert!(contexts(main).iter().any(|s| s == TRACKER));
+}
+
+#[test]
+fn registration_respects_the_contexts_advertised_to_each_plugin() {
+	unsafe extern "C" fn entry(
+		_: *const c_char,
+		handle: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> c_int {
+		if !handle.is_null() {
+			// SAFETY: build_plugin supplies a live descriptor on Describe.
+			let props = unsafe { &*crate::suites::tag::strip(handle as *mut c_void) };
+			props.define(
+				PROP_SUPPORTED_CONTEXTS,
+				vec![
+					Value::String(cs(TRACKER)),
+					Value::String(cs("OfxImageEffectContextFilter")),
+				],
+			);
+			props.set_one(
+				PROP_OVERLAY_INTERACT_V1,
+				Value::Pointer(entry_ok as *const () as *mut c_void),
+			);
+		}
+		status::OK
+	}
+	let cache = test_cache();
+	let api = cs("OfxImageEffectPluginAPI");
+	for (name, tracker) in [
+		("net.sf.openfx.test", false),
+		("net.sf.cimg.test", false),
+		("org.quercus.test", true),
+	] {
+		let identifier = cs(name);
+		let mut ofx = raw_ofx_plugin(
+			Some(&api),
+			1,
+			Some(&identifier),
+			Some(noop_set_host),
+			Some(entry),
+		);
+		let plugin = unsafe {
+			cache.build_plugin(
+				&mut ofx,
+				std::ptr::null_mut(),
+				Path::new("contexts.ofx.bundle"),
+			)
+		}
+		.unwrap();
+		assert!(plugin
+			.contexts
+			.iter()
+			.any(|s| s == "OfxImageEffectContextFilter"));
+		assert_eq!(plugin.contexts.iter().any(|s| s == TRACKER), tracker);
+	}
+}

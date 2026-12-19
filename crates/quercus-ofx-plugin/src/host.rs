@@ -623,6 +623,42 @@ fn global_ofx_host() -> *mut OfxHost {
 	}) as *mut OfxHost
 }
 
+// These openfx-misc and CImg builds parse *every* advertised context
+// with the ofxs closed enum during Load. An unknown extension throws
+// before Describe, leaving the bundle with a partially initialized host.
+// Give them a stable independent view without changing the capabilities
+// advertised to plugins supporting Quercus's tracker context.
+fn props_for_plugin(identifier: &str) -> &'static PropertySet {
+	if !identifier.starts_with("net.sf.openfx.") && !identifier.starts_with("net.sf.cimg.") {
+		return &Host::global().props;
+	}
+	static PROPS: OnceLock<PropertySet> = OnceLock::new();
+	PROPS.get_or_init(|| {
+		let props = Host::global().props.clone();
+		let contexts = read_contexts(&props)
+			.into_iter()
+			.filter(|name| name != TRACKER)
+			.map(|name| Value::String(cs(&name)))
+			.collect();
+		props.define(PROP_SUPPORTED_CONTEXTS, contexts);
+		props
+	})
+}
+
+fn host_for_plugin(identifier: &str) -> *mut OfxHost {
+	let props = props_for_plugin(identifier);
+	if std::ptr::eq(props, &Host::global().props) {
+		return global_ofx_host();
+	}
+	static PTR: OnceLock<usize> = OnceLock::new();
+	*PTR.get_or_init(|| {
+		Box::into_raw(Box::new(OfxHost {
+			host: props as *const PropertySet as *mut c_void,
+			fetch_suite: host_fetch_suite,
+		})) as usize
+	}) as *mut OfxHost
+}
+
 // ---- Action and property constants (ofxCore.h / ofxImageEffect.h) ----
 
 /// kOfxActionLoad.
@@ -1572,7 +1608,7 @@ impl PluginCache {
 		// struct is a process-level static (ofxs only stores the pointer; see
 		// global_ofx_host).
 		if let Some(f) = ofx_ref.set_host {
-			unsafe { f(global_ofx_host()) };
+			unsafe { f(host_for_plugin(&identifier)) };
 		}
 
 		let plugin = Plugin {
@@ -1618,7 +1654,7 @@ impl PluginCache {
 		// Supported contexts (a describe product; HS reads them from props).
 		let contexts = read_contexts(&plugin.descriptor.props);
 		// An interactive-only effect needs a callable overlay before it can be offered.
-		let available = read_contexts(&Host::global().props);
+		let available = read_contexts(props_for_plugin(&plugin.identifier));
 		let mut contexts: Vec<String> = contexts
 			.into_iter()
 			.filter(|c| {
