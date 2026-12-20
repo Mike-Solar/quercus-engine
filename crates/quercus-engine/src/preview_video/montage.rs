@@ -259,6 +259,19 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 			let Some(entry) = project.graph.get(id) else {
 				return false;
 			};
+			if !effect::is_enabled(&project.graph, id) {
+				return false;
+			}
+			// A multi-input source terminates the linear chain. Following a
+			// footage ancestor would silently discard the other branches.
+			if entry.core.inputs.iter().any(|input| {
+				input.value_type == ValueType::Texture
+					&& (entry.core.effect_input.is_empty()
+						|| (input.id != entry.core.effect_input
+							&& project.graph.is_input_connected(id, &input.id, -1)))
+			}) {
+				return true;
+			}
 			let Some(plugin) = entry
 				.behavior
 				.as_any()
@@ -267,31 +280,29 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 				// The montage compositor implements only opacity natively.
 				// Other built-ins require their graph shader, not OFX lookup.
 				return !entry.core.effect_input.is_empty()
-					&& entry.behavior.type_id() != "org.olivevideoeditor.Olive.opacity"
-					&& effect::is_enabled(&project.graph, id);
+					&& entry.behavior.type_id() != "org.olivevideoeditor.Olive.opacity";
 			};
 			// Worker-only instances may have no descriptor in this process.
-			effect::is_enabled(&project.graph, id)
-				&& (node_factory::instance_from_id(plugin.instance_handle().0)
-					.is_none_or(|instance| instance.value.uses_temporal_access())
-					|| project.graph.get(id).is_some_and(|entry| {
-						entry
-							.core
-							.keyframes
-							.iter()
-							.any(|(_, _, track)| !track.keys().is_empty())
-							|| entry.core.inputs.iter().any(|input| {
-								if input
-									.properties
-									.iter()
-									.any(|(key, _)| key == "ofx_native_raster")
-								{
-									return true;
-								}
-								input.properties.iter().any(|(key, _)| key == "ofx_mask")
-									&& project.graph.is_input_connected(id, &input.id, -1)
-							})
-					}))
+			node_factory::instance_from_id(plugin.instance_handle().0)
+				.is_none_or(|instance| instance.value.uses_temporal_access())
+				|| project.graph.get(id).is_some_and(|entry| {
+					entry
+						.core
+						.keyframes
+						.iter()
+						.any(|(_, _, track)| !track.keys().is_empty())
+						|| entry.core.inputs.iter().any(|input| {
+							if input
+								.properties
+								.iter()
+								.any(|(key, _)| key == "ofx_native_raster")
+							{
+								return true;
+							}
+							input.properties.iter().any(|(key, _)| key == "ofx_mask")
+								&& project.graph.is_input_connected(id, &input.id, -1)
+						})
+				})
 		})
 }
 

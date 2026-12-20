@@ -385,7 +385,7 @@ impl Default for Traverser {
 /// `cache`. `Enter` queues the connected upstreams at their adjusted
 /// times, `Exit` builds the row and runs `GenerateRowValue` →
 /// `value()` → [`RenderHooks::resolve`]; a node is entered at most once
-/// per time (`queued` is the DFS gray set, `cache` the black set).
+/// per time (`entered` tracks visited nodes, `cache` the black set).
 ///
 /// Shared by [`Traverser::evaluate`] (whole walk) and
 /// [`Traverser::eval_graph_bfs`] (time-shifted upstream pulls).
@@ -399,9 +399,8 @@ fn walk_dfs(
 	hooks: &mut dyn RenderHooks,
 ) -> crate::error::Result<()> {
 	use crate::error::Error;
-	let mut queued: HashSet<(NodeId, Rational)> = HashSet::new();
+	let mut entered: HashSet<(NodeId, Rational)> = HashSet::new();
 	let mut stack: Vec<Frame> = vec![Frame::Enter(root, time)];
-	queued.insert((root, time));
 
 	while let Some(frame) = stack.pop() {
 		if hooks.is_cancelled() {
@@ -409,7 +408,9 @@ fn walk_dfs(
 		}
 		match frame {
 			Frame::Enter(node, time) => {
-				if cache.tables.contains_key(&(node, time)) {
+				// A pending sibling can itself be an input of this branch.
+				// Mark on entry so it resolves before this branch exits.
+				if cache.tables.contains_key(&(node, time)) || !entered.insert((node, time)) {
 					continue;
 				}
 				let Some(entry) = graph.get(node) else {
@@ -424,7 +425,7 @@ fn walk_dfs(
 						.unwrap_or(from);
 					let adjusted = adjusted_time(entry, &input, element, time);
 					let key = (from, adjusted);
-					if !cache.tables.contains_key(&key) && queued.insert(key) {
+					if !cache.tables.contains_key(&key) && !entered.contains(&key) {
 						stack.push(Frame::Enter(from, adjusted));
 					}
 				}

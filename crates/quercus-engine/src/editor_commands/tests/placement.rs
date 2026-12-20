@@ -537,6 +537,50 @@ fn native_preview_filters_use_graph_only_while_active() {
 	assert!(!graph());
 	crate::effect::insert_impl(&p, host, 0, "org.olivevideoeditor.Olive.opacity").unwrap();
 	assert!(!graph());
+	for name in ["dissolve", "keymix"] {
+		let input = quercus_node::block::clip_input::TEXTURE_INPUT;
+		let (mix, opacity) = {
+			let mut project = lock(&p);
+			let g = &mut project.graph;
+			let opacity = g.connected_output(host, input, -1).unwrap();
+			let (core, behavior) = quercus_node::factory::Factory::global()
+				.create_any(&format!("org.olivevideoeditor.Olive.{name}"))
+				.unwrap();
+			let mix = g.add_node(core, behavior);
+			g.connect(footage, mix, "tex_in", -1).unwrap();
+			g.connect(opacity, mix, "blend_in", -1).unwrap();
+			(mix, opacity)
+		};
+		assert!(!graph(), "detached {name}");
+		let reconnect = |node| {
+			let mut project = lock(&p);
+			project.graph.disconnect_input(host, input, -1);
+			project.graph.connect(node, host, input, -1).unwrap();
+		};
+		reconnect(mix);
+		assert!(graph(), "{name}");
+		if name == "dissolve" {
+			use quercus_node::value::NodeValue;
+			for (node, param) in [(opacity, "opacity_in"), (mix, "mix_in")] {
+				lock(&p)
+					.graph
+					.get_mut(node)
+					.unwrap()
+					.core
+					.set_standard_value(param, -1, NodeValue::Float(0.5));
+			}
+			let frame =
+				crate::render::render_frame_f32_data(p.clone(), seq, Rational::new(1, 5), 64, 64)
+					.unwrap();
+			let alpha = frame[4 * (32 * 64 + 32) + 3];
+			assert!(
+				(alpha - 0.75).abs() < 0.01,
+				"shared source dissolve alpha {alpha}"
+			);
+		}
+		reconnect(opacity);
+		assert!(!graph(), "restored opacity");
+	}
 	for name in ["threewaycolor", "whitebalance", "chromakey", "shape"] {
 		let effect =
 			crate::effect::insert_impl(&p, host, 0, &format!("org.olivevideoeditor.Olive.{name}"))
