@@ -1280,6 +1280,63 @@ fn library_stats(uri: *const u8, uri_len: usize, index: i32) -> Option<LibraryPr
 	library_project_stats(backend.as_ref(), &parsed, &info.uuid)
 }
 
+/// Returns manager details for one listed project as UTF-8 JSON. Performs one
+/// listing and at most one graph replay regardless of the number of fields.
+/// Use a database snapshot if metadata and stats must reflect the same instant.
+/// The object contains Unix seconds `modified_at`, `duration_ms`, `track_count`,
+/// `clip_count` and `footage_count`. Missing rows and failed stats are errors.
+///
+/// # Arguments
+///
+/// * `uri` - UTF-8 library URI of `uri_len` bytes.
+/// * `uuid` - UTF-8 project identifier of `uuid_len` bytes.
+/// * `buf` - optional output of `buf_len` bytes including the trailing NUL.
+///
+/// # Returns
+///
+/// Full size excluding NUL, or a negative storage error. Retry a truncated
+/// result with at least one byte more than the returned length.
+///
+/// # Safety
+///
+/// Input slices must be readable for the supplied lengths. A non-null output
+/// must be writable for the supplied capacity and disjoint from both inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_details_json(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let Some(id) = (unsafe { str_arg(uuid, uuid_len) }).filter(|s| !s.is_empty()) else {
+		return code(Error::Invalid);
+	};
+	let (base, backend) = match library_for(uri, uri_len) {
+		Ok(pair) => pair,
+		Err(e) => return e,
+	};
+	let rows = match backend.library_list(&base) {
+		Ok(rows) => rows,
+		Err(e) => return code(e),
+	};
+	let Some(row) = rows.iter().find(|row| row.uuid == id) else {
+		return code(Error::NotFound);
+	};
+	let Some(stats) = library_project_stats(backend.as_ref(), &base, id) else {
+		return code(Error::Failed("cannot read manager details".into()));
+	};
+	let details = serde_json::json!({
+		"modified_at": row.modified_at,
+		"duration_ms": stats.duration_ms,
+		"track_count": stats.track_count,
+		"clip_count": stats.clip_count,
+		"footage_count": stats.footage_count,
+	});
+	copy_str_out(&details.to_string(), buf, buf_len)
+}
+
 /// Duration of the library row at `index` in milliseconds, derived from the
 /// row's project graph (backend stats query or replay, see `library_stats`).
 ///

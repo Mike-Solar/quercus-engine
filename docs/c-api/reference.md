@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `46596e8342a92860c2eb3b6821dd79c58059e02ec84ff37d581692c4a5093249` |
-| Header lines | 1685 |
-| Functions | 809 |
+| Header SHA-256 | `2b941e58421e7cb67171889a34facf6f5bbcd356e49b72417e5a2cfdd7c85359` |
+| Header lines | 1686 |
+| Functions | 810 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 39 |
-| [`storage`](#module-storage) | 34 |
+| [`storage`](#module-storage) | 35 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **809** |
+| **Total** | **810** |
 
 ## Enums (16)
 
@@ -4526,7 +4526,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (34 functions)
+## Module: `storage` (35 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4583,6 +4583,10 @@ int32_t quercus_storage_library_delete(const uint8_t* uri, size_t uri_len, const
 ### `quercus_storage_library_delete_if_named` — Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
 ```c
 int32_t quercus_storage_library_delete_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len);
+```
+### `quercus_storage_library_details_json` — Fetch one project’s manager statistics and modification time on demand.
+```c
+int32_t quercus_storage_library_details_json(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_storage_library_duplicate` — Copies the library row `uuid` into a new row with a fresh uuid.
 ```c
@@ -4878,6 +4882,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 739 | 809 |
-| Functions (neutral fallback) | 70 | 809 |
+| Functions (Rust SDK summary) | 740 | 810 |
+| Functions (neutral fallback) | 70 | 810 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

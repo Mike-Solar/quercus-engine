@@ -297,6 +297,21 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		assert_eq!(quercus_storage_library_footage_count(u, ul, 0), 0);
 
 		let (id, idl) = arg(&uuid);
+		let details = quercus_storage_library_details_json;
+		assert!(details(u, ul, ptr::null(), 0, ptr::null_mut(), 0) < 0);
+		assert!(details(u, ul, name, name_len, ptr::null_mut(), 0) < 0);
+		let size = details(u, ul, id, idl, ptr::null_mut(), 0);
+		assert!(size > 0);
+		assert_eq!(details(u, ul, id, idl, short.as_mut_ptr(), 2), size);
+		assert_eq!(short, [b'{', 0, 42]);
+		let mut data = vec![42u8; size as usize + 1];
+		assert_eq!(details(u, ul, id, idl, data.as_mut_ptr(), data.len()), size);
+		assert_eq!(data.pop(), Some(0));
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+			serde_json::json!({"modified_at":quercus_storage_library_modified_at(u, ul, 0),
+                "duration_ms":0,"track_count":0,"clip_count":0,"footage_count":0})
+		);
 		let (renamed, renamed_len) = arg("Renamed");
 		assert_eq!(
 			quercus_storage_library_rename(u, ul, id, idl, renamed, renamed_len),

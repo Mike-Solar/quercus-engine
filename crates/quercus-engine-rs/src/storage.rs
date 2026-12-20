@@ -64,6 +64,14 @@ unsafe extern "C" {
 		buf_len: usize,
 	) -> i32;
 	fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_len: usize) -> i32;
+	fn quercus_storage_library_details_json(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
 	fn quercus_storage_library_list_json(
 		uri: *const u8,
 		uri_len: usize,
@@ -1173,6 +1181,34 @@ pub fn close_sqlite_copy(uri: &str) -> Result<(), StorageError> {
 	} else {
 		Err(StorageError(code))
 	}
+}
+
+/// Fetch one project’s manager statistics and modification time on demand.
+/// Use a private copy if opening the library must not migrate its schema.
+///
+/// # Errors
+///
+/// Returns a storage error when the project is missing or cannot be read.
+pub fn library_details_json(uri: &str, uuid: &str) -> Result<String, StorageError> {
+	// Five numeric fields with fixed ASCII keys, including two signed i64s.
+	let mut buf = [0; 512];
+	let len = unsafe {
+		quercus_storage_library_details_json(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			buf.as_mut_ptr(),
+			buf.len(),
+		)
+	};
+	if len < 0 {
+		return Err(StorageError(len));
+	}
+	if len as usize >= buf.len() {
+		return Err(StorageError(-1));
+	}
+	String::from_utf8(buf[..len as usize].to_vec()).map_err(|_| StorageError(-1))
 }
 
 /// List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
