@@ -2084,7 +2084,7 @@ int32_t quercus_editor_captions_v1(const void* session, uint64_t sequence, uint8
 ```c
 bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, int32_t index, QuercusClipAudioEffectInfo* out);
 ```
-### `quercus_editor_clip_audio_effect_keys` — Read one clip audio effect automation lane, including interpolation and handles.
+### `quercus_editor_clip_audio_effect_keys` — Read one clip audio effect automation lane. The C ABI also accepts index -1 and input "audio_gain" for base clip gain.
 ```c
 int32_t quercus_editor_clip_audio_effect_keys(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, KeyframeRaw* out, size_t capacity);
 ```

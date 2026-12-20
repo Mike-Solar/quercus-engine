@@ -2378,6 +2378,56 @@ mod tests {
 		{
 			crate::editor_commands::add_clip_audio_effect(&project, clip, kind, index).unwrap();
 		}
+		let gain = quercus_node::block::AUDIO_GAIN_INPUT;
+		let gain_keys = |index, buf: &mut [QuercusParamKeyframe]| unsafe {
+			read(
+				ptr,
+				id,
+				index,
+				gain.as_ptr(),
+				gain.len(),
+				buf.as_mut_ptr(),
+				buf.len(),
+			)
+		};
+		assert_eq!(gain_keys(-1, &mut []), 0);
+		assert_eq!(gain_keys(-2, &mut []), -1);
+		crate::editor_commands::upsert_clip_audio_keyframe(
+			&project,
+			clip,
+			None,
+			gain,
+			Rational::new(1, 5),
+			0.375,
+			quercus_node::keyframe::Interpolation::Bezier,
+			(-0.01, 0.2),
+			(0.01, 0.3),
+		)
+		.unwrap();
+		assert_eq!(gain_keys(-1, &mut []), 1);
+		// SAFETY: the session and input are live. A null output queries the count.
+		assert_eq!(
+			unsafe {
+				read(
+					ptr,
+					id,
+					-1,
+					gain.as_ptr(),
+					gain.len(),
+					std::ptr::null_mut(),
+					1,
+				)
+			},
+			1
+		);
+		let mut base = [QuercusParamKeyframe::default()];
+		assert_eq!(gain_keys(-1, &mut base), 1);
+		assert_eq!(base[0].value.pod.f[0], 0.375);
+		assert_eq!((base[0].time.num, base[0].time.den), (1, 5));
+		assert_eq!(base[0].bezier_in_y, 0.2);
+		assert_eq!(gain_keys(0, &mut []), 0);
+		global::undo().unwrap();
+		assert_eq!(gain_keys(-1, &mut []), 0);
 		assert_eq!(keys(0, &mut []), 0);
 		assert_eq!(keys(-1, &mut []), -1);
 		assert_eq!(keys(2, &mut []), -1);

@@ -422,7 +422,7 @@ impl EditorSession {
 }
 
 impl EditorSession {
-	/// Read one clip audio effect automation lane, including interpolation and handles.
+	/// Read one clip audio effect automation lane. The C ABI also accepts index -1 and input "audio_gain" for base clip gain.
 	pub fn clip_audio_effect_keys(
 		&self,
 		clip: NodeId,

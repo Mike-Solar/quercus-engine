@@ -85,6 +85,7 @@ pub unsafe extern "C" fn quercus_editor_params_keyframe_text_at(
 }
 
 /// Read a clip effect automation lane by effect position and UTF-8 input name.
+/// As for key insertion/removal, index -1 with "audio_gain" addresses clip gain.
 /// Returns -1 for invalid targets and the required length otherwise. A null
 /// or undersized destination receives no writes. Keys use absolute sequence seconds.
 ///
@@ -103,10 +104,9 @@ pub unsafe extern "C" fn quercus_editor_clip_audio_effect_keys(
 	capacity: usize,
 ) -> i32 {
 	use quercus_node::{block::ClipBlockBehavior, id::NodeId, value::ValueType};
-	let (Some(session), Some(clip), Ok(index), Some(input)) = (
+	let (Some(session), Some(clip), Some(input)) = (
 		unsafe { session.as_ref() },
 		NodeId::from_identity(clip),
-		usize::try_from(index),
 		unsafe { crate::codec::str_arg(input, input_len) },
 	) else {
 		return -1;
@@ -116,17 +116,27 @@ pub unsafe extern "C" fn quercus_editor_clip_audio_effect_keys(
 	}
 	let project = session.project();
 	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-	let Some(effect) = guard
+	let Some(block) = guard
 		.graph
 		.get(clip)
 		.and_then(|entry| entry.behavior.as_any())
 		.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
-		.and_then(|b| b.core.audio_effects.get(index))
 	else {
 		return -1;
 	};
-	let Some(track) = effect.keyframe_track(input) else {
-		return 0;
+	let track = if index == -1 && input == quercus_node::block::AUDIO_GAIN_INPUT {
+		&block.core.audio_gain_keyframes
+	} else {
+		let Some(effect) = usize::try_from(index)
+			.ok()
+			.and_then(|i| block.core.audio_effects.get(i))
+		else {
+			return -1;
+		};
+		let Some(track) = effect.keyframe_track(input) else {
+			return 0;
+		};
+		track
 	};
 	let keys = track.keys();
 	let Ok(n) = i32::try_from(keys.len()) else {
