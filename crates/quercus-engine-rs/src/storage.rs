@@ -1256,7 +1256,7 @@ pub fn library_details_json(uri: &str, uuid: &str) -> Result<String, StorageErro
 	String::from_utf8(buf[..len as usize].to_vec()).map_err(|_| StorageError(-1))
 }
 
-/// List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
+/// List UUIDs, names and `modified_at` timestamps (Unix seconds) as JSON in backend order.
 /// First access can create or migrate a database and cache a connection.
 /// Use a private copy if the original must remain unchanged.
 ///

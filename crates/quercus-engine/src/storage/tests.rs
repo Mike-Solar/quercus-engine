@@ -286,7 +286,10 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		assert_eq!(listing.pop(), Some(0));
 		assert_eq!(
 			serde_json::from_slice::<serde_json::Value>(&listing).unwrap(),
-			serde_json::json!([{"name": "First", "uuid": uuid}])
+			serde_json::json!([{
+				"name": "First", "uuid": uuid,
+				"modified_at": quercus_storage_library_modified_at(u, ul, 0)
+			}])
 		);
 		assert!(quercus_storage_library_created_at(u, ul, 0) >= 0);
 		assert!(quercus_storage_library_modified_at(u, ul, 0) >= 0);

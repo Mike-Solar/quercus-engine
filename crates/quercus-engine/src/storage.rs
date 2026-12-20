@@ -842,7 +842,7 @@ pub unsafe extern "C" fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_l
 }
 
 /// Returns one consistent project listing in backend order, as a UTF-8 JSON
-/// array of objects with string fields `uuid` and `name`. No project content
+/// array with `uuid`, `name` and `modified_at` (Unix seconds). No project content
 /// is opened. Each call performs one listing, including size queries.
 /// A database backend can create, migrate and cache a connection on first
 /// use. Supply a working copy when the original must remain unchanged.
@@ -875,6 +875,7 @@ pub unsafe extern "C" fn quercus_storage_library_list_json(
 	struct Entry {
 		uuid: String,
 		name: String,
+		modified_at: i64,
 	}
 	let projects = match library_projects(uri, uri_len) {
 		Ok(rows) => rows,
@@ -885,6 +886,7 @@ pub unsafe extern "C" fn quercus_storage_library_list_json(
 		.map(|row| Entry {
 			uuid: row.uuid,
 			name: row.name,
+			modified_at: row.modified_at,
 		})
 		.collect();
 	match serde_json::to_string(&entries) {

@@ -4620,7 +4620,7 @@ int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const
 ```c
 int64_t quercus_storage_library_lease(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len, const uint8_t* owner, size_t owner_len, int32_t operation, uint8_t* buf, size_t buf_len);
 ```
-### `quercus_storage_library_list_json` — List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
+### `quercus_storage_library_list_json` — List UUIDs, names and `modified_at` timestamps (Unix seconds) as JSON in backend order.
 ```c
 int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
 ```
