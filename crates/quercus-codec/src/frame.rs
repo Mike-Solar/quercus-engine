@@ -189,6 +189,11 @@ impl Frame {
 		Ok(())
 	}
 
+	/// Parameters can be edited without reallocating the backing store.
+	pub(crate) fn has_current_format(&self) -> bool {
+		self.is_allocated() && self.allocated_format == self.format()
+	}
+
 	/// 1 when the pixel buffer is allocated.
 	pub fn is_allocated(&self) -> bool {
 		!self.data.is_empty()

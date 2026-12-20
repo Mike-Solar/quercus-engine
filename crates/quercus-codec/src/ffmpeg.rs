@@ -3922,16 +3922,11 @@ impl EncoderState {
 		Ok(())
 	}
 
-	/// Encode one F32 RGBA frame into the open output.
+	/// Encode one strided U8, U16 or F32 RGBA frame at the configured size.
 	///
-	/// `frame` must match the size the encoder was opened with
-	/// (`EncodingParams::video_width`/`video_height`); its rows may be
-	/// strided. The float pixels are converted to 8-bit RGBA (swscale cannot
-	/// take float input on every build), scaled into the encoder's pixel
-	/// format with the delivery colorimetry, stamped with a PTS derived from
-	/// its timestamp in the encoder time base, and the packets the encoder
-	/// emits are muxed immediately. `_params` is unused: the delivery
-	/// colorimetry was baked into the scaler at open.
+	/// Float samples are packed at 8 or 16 bits according to the selected
+	/// encoder format. The scaler applies the delivery colorimetry from
+	/// `_params`. Packets use the frame timestamp in the encoder time base.
 	///
 	/// # Errors
 	///
@@ -3951,7 +3946,6 @@ impl EncoderState {
 			.as_mut()
 			.ok_or_else(|| fail("encoder has no video track"))?;
 
-		let data = frame.data().ok_or(error::Error::State)?;
 		let (w, h) = (frame.width() as u32, frame.height() as u32);
 		if w != video.width || h != video.height {
 			return Err(fail(format!(
@@ -3960,104 +3954,7 @@ impl EncoderState {
 			)));
 		}
 
-		// Build the swscale source frame. The GPU export pack pass hands us
-		// delivery-encoded packed RGBA (U8 for 8-bit delivery, U16 for the
-		// 10/12-bit container); the legacy path still gets F32 RGBA from the
-		// render pipeline and converts it here.
-		let linesize = frame.linesize_bytes() as usize;
-		let mut src = match frame.format() {
-			quercus_core::PixelFormat::U8 => {
-				let dst_stride = (w as usize) * 4;
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA, w, h);
-				let out = src.data_mut(0);
-				for y in 0..h as usize {
-					let start = y * linesize;
-					let n = dst_stride.min(data.len().saturating_sub(start));
-					out[y * dst_stride..y * dst_stride + n]
-						.copy_from_slice(&data[start..start + n]);
-				}
-				src
-			}
-			quercus_core::PixelFormat::U16 => {
-				let dst_stride = (w as usize) * 8;
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA64LE, w, h);
-				let out = src.data_mut(0);
-				for y in 0..h as usize {
-					let start = y * linesize;
-					let n = dst_stride.min(data.len().saturating_sub(start));
-					out[y * dst_stride..y * dst_stride + n]
-						.copy_from_slice(&data[start..start + n]);
-				}
-				src
-			}
-			_ if encoder_output_is_high_depth(_params) => {
-				// 10/12-bit delivery: keep the float precision, hand swscale
-				// 16-bit RGBA (RGBA64LE) and let it scale to P010/YUV420P10.
-				let mut rgba = vec![0u8; (w as usize) * (h as usize) * 8];
-				let dst_stride = (w as usize) * 8;
-				cpuparallel::for_each_row(
-					&mut rgba,
-					dst_stride,
-					h as usize,
-					w as usize,
-					|y, dst| {
-						let row =
-							&data[y * linesize..y * linesize + (w as usize) * PIXEL_F32_BYTES];
-						for (out_px, in_px) in dst
-							.chunks_exact_mut(8)
-							.zip(row.chunks_exact(PIXEL_F32_BYTES))
-						{
-							for c in 0..4 {
-								let v = f32::from_le_bytes([
-									in_px[c * 4],
-									in_px[c * 4 + 1],
-									in_px[c * 4 + 2],
-									in_px[c * 4 + 3],
-								]);
-								let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-								out_px[c * 2..c * 2 + 2].copy_from_slice(&q.to_le_bytes());
-							}
-						}
-					},
-				);
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA64LE, w, h);
-				src.data_mut(0).copy_from_slice(&rgba);
-				src
-			}
-			_ => {
-				// Legacy F32 path: convert to 8-bit RGBA (swscale cannot take
-				// float input on every build).
-				let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-				let dst_stride = (w as usize) * 4;
-				cpuparallel::for_each_row(
-					&mut rgba,
-					dst_stride,
-					h as usize,
-					w as usize,
-					|y, dst| {
-						let row =
-							&data[y * linesize..y * linesize + (w as usize) * PIXEL_F32_BYTES];
-						for (out_px, in_px) in dst
-							.chunks_exact_mut(4)
-							.zip(row.chunks_exact(PIXEL_F32_BYTES))
-						{
-							for c in 0..4 {
-								let v = f32::from_le_bytes([
-									in_px[c * 4],
-									in_px[c * 4 + 1],
-									in_px[c * 4 + 2],
-									in_px[c * 4 + 3],
-								]);
-								out_px[c] = (v * 255.0).clamp(0.0, 255.0) as u8;
-							}
-						}
-					},
-				);
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA, w, h);
-				src.data_mut(0).copy_from_slice(&rgba);
-				src
-			}
-		};
+		let mut src = encoder_source(frame, video.pix_fmt)?;
 
 		let mut scaled = ffmpeg::frame::Video::empty();
 		let src_format = src.format();
@@ -4437,6 +4334,77 @@ fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 	}
 }
 
+/// Convert packed render rows directly into the scaler's aligned source.
+/// Use the negotiated destination depth, including codec defaults when no
+/// pixel format was requested explicitly (e.g. ProRes 4:2:2).
+fn encoder_source(frame: &Frame, destination: Pixel) -> error::Result<ffmpeg::frame::Video> {
+	let data = frame.data().ok_or(error::Error::State)?;
+	let width = usize::try_from(frame.width()).map_err(|_| error::Error::Invalid)?;
+	let height = usize::try_from(frame.height()).map_err(|_| error::Error::Invalid)?;
+	let stride = usize::try_from(frame.linesize_bytes()).map_err(|_| error::Error::Invalid)?;
+	let (input_bytes, wide) = match frame.format() {
+		PixelFormat::U8 => (4, false),
+		PixelFormat::U16 => (8, true),
+		PixelFormat::F32 => (PIXEL_F32_BYTES, pix_fmt_depth_and_yuv(destination).0 > 8),
+		_ => return Err(error::Error::Invalid),
+	};
+	if !frame.has_current_format()
+		|| width == 0
+		|| height == 0
+		|| width.checked_mul(input_bytes).is_none_or(|n| n > stride)
+		|| stride.checked_mul(height) != Some(data.len())
+	{
+		return Err(error::Error::Invalid);
+	}
+	let format = if wide { Pixel::RGBA64LE } else { Pixel::RGBA };
+	let mut src = ffmpeg::frame::Video::empty();
+	// SAFETY: src owns a fresh AVFrame. Check initialization and allocation
+	// before requesting a mutable slice from ffmpeg-next.
+	unsafe {
+		if src.as_ptr().is_null() {
+			return Err(error::Error::NoMem);
+		}
+		src.set_format(format);
+		src.set_width(width as u32);
+		src.set_height(height as u32);
+		if sys::av_frame_get_buffer(src.as_mut_ptr(), 32) < 0 {
+			return Err(error::Error::NoMem);
+		}
+	}
+	let pitch = src.stride(0);
+	let output_bytes = if wide { 8 } else { 4 };
+	if pitch < width * output_bytes || pitch > i32::MAX as usize {
+		return Err(error::Error::NoMem);
+	}
+	let len = pitch
+		.checked_mul(height)
+		.filter(|&n| n <= isize::MAX as usize)
+		.ok_or(error::Error::Invalid)?;
+	// SAFETY: av_frame_get_buffer allocated this exclusively owned, packed
+	// plane with pitch bytes per row. Initialize padding as well as samples
+	// before constructing a Rust byte slice over the whole plane.
+	unsafe { (*src.as_mut_ptr()).data[0].write_bytes(0, len) };
+	cpuparallel::for_each_row(src.data_mut(0), pitch, height, width, |y, dst| {
+		let row = &data[y * stride..][..width * input_bytes];
+		let dst = &mut dst[..width * output_bytes];
+		if input_bytes == output_bytes {
+			dst.copy_from_slice(row);
+		} else if wide {
+			for (out, float) in dst.chunks_exact_mut(2).zip(row.chunks_exact(4)) {
+				let v = f32::from_le_bytes(float.try_into().unwrap());
+				let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+				out.copy_from_slice(&q.to_le_bytes());
+			}
+		} else {
+			for (out, float) in dst.iter_mut().zip(row.chunks_exact(4)) {
+				let v = f32::from_le_bytes(float.try_into().unwrap());
+				*out = (v * 255.0).clamp(0.0, 255.0) as u8;
+			}
+		}
+	});
+	Ok(src)
+}
+
 /// Parse a pixel-format name (e.g. `yuv420p`) from a fixed-size,
 /// NUL-terminated C-string buffer.
 ///
@@ -4444,19 +4412,6 @@ fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 /// at the first NUL. Returns `None` when the name is empty, is not valid
 /// UTF-8, or is not a pixel-format name FFmpeg recognizes — the caller then
 /// falls back to [`default_pixel_format_for_codec`].
-/// Whether the encoder's delivery pixel format is deeper than 8 bits, so the
-/// F32 render frames must be handed to swscale as 16-bit RGBA (10/12-bit
-/// delivery) instead of being quantized to 8-bit first.
-fn encoder_output_is_high_depth(params: &EncodingParams) -> bool {
-	let end = params
-		.video_pix_fmt
-		.iter()
-		.position(|&b| b == 0)
-		.unwrap_or(params.video_pix_fmt.len());
-	let name = str::from_utf8(&params.video_pix_fmt[..end]).unwrap_or("");
-	name.contains("10") || name.contains("12") || name.contains("16") || name.starts_with("p010")
-}
-
 fn pixel_format_from_name(buf: &[u8; 64]) -> Option<Pixel> {
 	let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
 	let name = str::from_utf8(&buf[..end]).ok()?;

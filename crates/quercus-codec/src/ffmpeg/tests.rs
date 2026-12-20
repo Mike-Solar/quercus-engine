@@ -2328,3 +2328,84 @@ fn decoded_rgba_rejects_invalid_layouts() {
 		assert!(rgba_f32_frame(w, h, vec![0; size], Rational::new(0, 1)).is_err());
 	}
 }
+
+#[test]
+fn encoder_packs_float_rows_at_negotiated_depth() {
+	let mut frame = f32_frame(514, 2, Rational::new(0, 1));
+	let stride = frame.linesize_bytes() as usize;
+	for y in 0..2 {
+		for x in 0..514 {
+			let code = (y * 514 + x).min(1023);
+			let offset = y * stride + x * 16;
+			frame.data_mut().unwrap()[offset..offset + 4]
+				.copy_from_slice(&(code as f32 / 1023.0).to_le_bytes());
+		}
+	}
+	for id in [
+		ffmpeg::codec::Id::PRORES,
+		ffmpeg::codec::Id::DNXHD,
+		ffmpeg::codec::Id::H264,
+	] {
+		let src = encoder_source(&frame, default_pixel_format_for_codec(id)).unwrap();
+		let wide = id != ffmpeg::codec::Id::H264;
+		assert_eq!(
+			src.format(),
+			if wide { Pixel::RGBA64LE } else { Pixel::RGBA }
+		);
+		for y in 0..2 {
+			let row = &src.data(0)[y * src.stride(0)..];
+			for x in 0..514 {
+				let code = (y * 514 + x).min(1023);
+				if wide {
+					let v = u16::from_le_bytes([row[x * 8], row[x * 8 + 1]]);
+					assert_eq!((usize::from(v) * 1023 + 32767) / 65535, code);
+				} else {
+					assert_eq!(usize::from(row[x * 4]), code * 255 / 1023);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn encoder_respects_both_packed_row_strides() {
+	assert!(encoder_source(&Frame::new(), Pixel::YUV420P).is_err());
+	for (format, bytes) in [(PixelFormat::U8, 4), (PixelFormat::U16, 8)] {
+		let params = VideoParams::new_basic(
+			34,
+			3,
+			QuercusPixelFormat::from_code(format as i32),
+			4,
+			1,
+			1,
+			0,
+			1,
+		);
+		let mut frame = Frame::with_params(params);
+		frame.allocate().unwrap();
+		let stride = frame.linesize_bytes() as usize;
+		for (y, row) in frame
+			.data_mut()
+			.unwrap()
+			.chunks_exact_mut(stride)
+			.enumerate()
+		{
+			row[..34 * bytes].fill(y as u8 + 1);
+		}
+		let src = encoder_source(&frame, Pixel::YUV422P10LE).unwrap();
+		for y in 0..3 {
+			assert!(src.data(0)[y * src.stride(0)..][..34 * bytes]
+				.iter()
+				.all(|&b| b == y as u8 + 1));
+		}
+		for row in src.data(0).chunks_exact(src.stride(0)) {
+			assert!(row[34 * bytes..].iter().all(|b| *b == 0));
+		}
+		frame.params.as_mut().unwrap().format =
+			QuercusPixelFormat::from_code(if bytes == 8 { 0 } else { 2 });
+		assert!(encoder_source(&frame, Pixel::YUV420P).is_err());
+		frame.params.as_mut().unwrap().format = QuercusPixelFormat::from_code(format as i32);
+		frame.params.as_mut().unwrap().height = 4;
+		assert!(encoder_source(&frame, Pixel::YUV420P).is_err());
+	}
+}
