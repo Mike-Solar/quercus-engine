@@ -195,7 +195,7 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				_ => return Err("sequence params must be all present or all absent".into()),
 			};
 			let id = ops::create_sequence_with_params(project, &name, params);
-			session.current_sequence = id;
+			session.select_sequence(id);
 			Ok(EditResult {
 				primary: Some(id.identity()),
 				..EditResult::default()
