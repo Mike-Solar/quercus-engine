@@ -441,13 +441,17 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 	// The compatibility ABI needs one host copy even for a GPU viewer.
 	// Transform before that copy, retaining the source until readback succeeds.
 	if let Some(display) = preview_gpu::display_texture(&texture, working, pq)
-		&& let Ok(mut frame) = display.to_frame()
-		&& let Some(samples) = preview_samples(&mut frame, width, height)
-		&& samples.len() == count
+		&& let quercus_core::texture::Texture::Gpu { ctx, token, .. } = &display
+		&& let Some(gpu) = ctx
+			.as_any()
+			.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 	{
-		// SAFETY: count is checked against the caller's capacity above.
-		unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr(), dst, count) };
-		return i32::from(pq);
+		// SAFETY: caller guarantees writable capacity, checked above. Do not
+		// create a slice of initialized floats over the ABI output buffer.
+		let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+		if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+			return i32::from(pq);
+		}
 	}
 	// Consume the CPU texture instead of cloning a complete frame. The
 	// GPU path still needs one download. Neither buffer escapes this call.

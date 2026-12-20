@@ -359,6 +359,8 @@ pub trait GpuContextLike: Send + Sync {
 /// the whole present path is zero-copy. `_instance`/`_adapter` are then
 /// `None` (the adopter owns them).
 pub struct GpuContext {
+	// One bounded staging slot per device. Never cache a pending or failed map.
+	preview_readback: Mutex<Option<wgpu::Buffer>>,
 	// Kept alive for the whole context: the instance must outlive the
 	// adapter on native backends. `None` for an adopted context.
 	_instance: Option<wgpu::Instance>,
@@ -744,55 +746,24 @@ fn readback_worker() -> &'static std::sync::mpsc::Sender<ReadbackJob> {
 	})
 }
 
-/// Copy a GPU texture back into a CPU [`Frame`] of `PixelFormat::F32`.
-///
-/// `Rgba32Float` is copied as-is and `Rgba16Float` is converted half→f32;
-/// any other format is rejected. The copy goes through a `MAP_READ` staging
-/// buffer whose rows are padded to 256 bytes and then repacked tightly into
-/// `frame.data`. Because this may run on the readback thread, the device is
-/// polled incrementally (never a blocking `PollType::Wait`) with a 30-second
-/// deadline. Counted in [`gpu_transfer_counters`] as a GPU→CPU transfer.
-///
-/// # Errors
-///
-/// `Error::Failed` for an unsupported format, a failed/timed-out map, or a
-/// device lost while polling (a `panic` from `device.poll` counts as lost).
-fn download_texture(
+fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+	device.create_buffer(&wgpu::BufferDescriptor {
+		label: Some("quercusrender-download"),
+		size,
+		usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+		mapped_at_creation: false,
+	})
+}
+
+fn copy_and_map(
 	device: &wgpu::Device,
 	queue: &wgpu::Queue,
 	texture: &wgpu::Texture,
-	format: wgpu::TextureFormat,
-	width: u32,
-	height: u32,
-) -> Result<Frame> {
-	GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
-	// The packed formats are the export boundary's readback: the GPU has
-	// already applied the delivery color transform, so the frame carries
-	// 8-bit or 16-bit (10-bit-capable) RGBA instead of float RGBA.
-	let (bpp, convert_half, frame_format) = match format {
-		TextureFormat::Rgba32Float => (16usize, false, PixelFormat::F32),
-		TextureFormat::Rgba16Float => (8usize, true, PixelFormat::F32),
-		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
-			(4usize, false, PixelFormat::U8)
-		}
-		TextureFormat::Rgba16Unorm => (8usize, false, PixelFormat::U16),
-		other => {
-			return Err(Error::Failed(format!(
-				"texture download: unsupported format {other:?}"
-			)))
-		}
-	};
-	let w = width as usize;
-	let h = height as usize;
-	let linesize = w * bpp;
-	// copy_texture_to_buffer requires a 256-byte-aligned row stride.
-	let padded = (linesize + 255) & !255;
-	let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-		label: Some("quercusrender-download"),
-		size: (padded * h) as u64,
-		usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-		mapped_at_creation: false,
-	});
+	buffer: &wgpu::Buffer,
+	padded: usize,
+	w: usize,
+	h: usize,
+) -> Result<()> {
 	let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
 		label: Some("quercusrender-download"),
 	});
@@ -804,7 +775,7 @@ fn download_texture(
 			aspect: TextureAspect::All,
 		},
 		wgpu::TexelCopyBufferInfo {
-			buffer: &buffer,
+			buffer,
 			layout: wgpu::TexelCopyBufferLayout {
 				offset: 0,
 				bytes_per_row: Some(padded as u32),
@@ -849,6 +820,54 @@ fn download_texture(
 	if !mapped_ok {
 		return Err(Error::Failed("texture download map failed".into()));
 	}
+	Ok(())
+}
+
+/// Copy a GPU texture back into a CPU [`Frame`] of `PixelFormat::F32`.
+///
+/// `Rgba32Float` is copied as-is and `Rgba16Float` is converted half→f32;
+/// any other format is rejected. The copy goes through a `MAP_READ` staging
+/// buffer whose rows are padded to 256 bytes and then repacked tightly into
+/// `frame.data`. Because this may run on the readback thread, the device is
+/// polled incrementally (never a blocking `PollType::Wait`) with a 30-second
+/// deadline. Counted in [`gpu_transfer_counters`] as a GPU→CPU transfer.
+///
+/// # Errors
+///
+/// `Error::Failed` for an unsupported format, a failed/timed-out map, or a
+/// device lost while polling (a `panic` from `device.poll` counts as lost).
+fn download_texture(
+	device: &wgpu::Device,
+	queue: &wgpu::Queue,
+	texture: &wgpu::Texture,
+	format: wgpu::TextureFormat,
+	width: u32,
+	height: u32,
+) -> Result<Frame> {
+	GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+	// The packed formats are the export boundary's readback: the GPU has
+	// already applied the delivery color transform, so the frame carries
+	// 8-bit or 16-bit (10-bit-capable) RGBA instead of float RGBA.
+	let (bpp, convert_half, frame_format) = match format {
+		TextureFormat::Rgba32Float => (16usize, false, PixelFormat::F32),
+		TextureFormat::Rgba16Float => (8usize, true, PixelFormat::F32),
+		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
+			(4usize, false, PixelFormat::U8)
+		}
+		TextureFormat::Rgba16Unorm => (8usize, false, PixelFormat::U16),
+		other => {
+			return Err(Error::Failed(format!(
+				"texture download: unsupported format {other:?}"
+			)));
+		}
+	};
+	let w = width as usize;
+	let h = height as usize;
+	let linesize = w * bpp;
+	// copy_texture_to_buffer requires a 256-byte-aligned row stride.
+	let padded = (linesize + 255) & !255;
+	let buffer = staging_buffer(device, (padded * h) as u64);
+	copy_and_map(device, queue, texture, &buffer, padded, w, h)?;
 	let mapped = buffer.slice(..).get_mapped_range();
 	let mut data = if padded == linesize {
 		// Tight rows: one bulk copy instead of `height` per-row memcpys.
@@ -1025,6 +1044,7 @@ impl GpuContext {
 				used: AtomicBool::new(false),
 				device_lost,
 				external_lock: Arc::new(Mutex::new(())),
+				preview_readback: Mutex::new(None),
 				ofx_zerocopy: zerocopy_requested(),
 			}));
 		}
@@ -1068,6 +1088,7 @@ impl GpuContext {
 			used: AtomicBool::new(false),
 			device_lost: Arc::new(AtomicBool::new(false)),
 			external_lock: Arc::new(Mutex::new(())),
+			preview_readback: Mutex::new(None),
 			ofx_zerocopy: zerocopy_requested(),
 		})
 	}
@@ -2831,6 +2852,65 @@ impl GpuContext {
 			entry.width,
 			entry.height,
 		)
+	}
+
+	/// Copy final RGBA32F display pixels directly into a caller-owned output.
+	/// The destination can be uninitialized. Success fills it exactly, excluding
+	/// WebGPU row padding. A mismatched extent or format leaves it untouched.
+	pub fn read_display_f32(
+		&self,
+		token: u64,
+		size: (i32, i32),
+		dst: &mut [std::mem::MaybeUninit<f32>],
+	) -> Result<()> {
+		let entry = lock(&self.textures)
+			.get(&token)
+			.cloned()
+			.ok_or(Error::NotFound)?;
+		let (w, h) = (entry.width as usize, entry.height as usize);
+		if self.device_lost()
+			|| entry.format != TextureFormat::Rgba32Float
+			|| size != (w as i32, h as i32)
+			|| dst.len() != w * h * 4
+		{
+			return Err(Error::Failed("incompatible display readback".into()));
+		}
+		let _external = self.external_lock.lock().unwrap_or_else(|e| e.into_inner());
+		let stride = w * 16;
+		let padded = (stride + 255) & !255;
+		let bytes = (padded * h) as u64;
+		let mut slot = lock(&self.preview_readback);
+		let buffer = slot
+			.take()
+			.filter(|b| b.size() == bytes)
+			.unwrap_or_else(|| staging_buffer(&self.device, bytes));
+		GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+		copy_and_map(
+			&self.device,
+			&self.queue,
+			&entry.texture,
+			&buffer,
+			padded,
+			w,
+			h,
+		)?;
+		let mapped = buffer.slice(..).get_mapped_range();
+		let chunk = if padded == stride { stride * h } else { padded };
+		let row = if padded == stride { stride * h } else { stride };
+		for (src, out) in mapped
+			.chunks_exact(chunk)
+			.zip(dst.chunks_exact_mut(row / 4))
+		{
+			// SAFETY: mapped storage is disjoint from the caller's exclusive slice.
+			// Each output segment holds row bytes, with row <= chunk.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), row)
+			};
+		}
+		drop(mapped);
+		buffer.unmap();
+		*slot = Some(buffer);
+		Ok(())
 	}
 
 	/// Download a texture this context already owns (not a registry token)

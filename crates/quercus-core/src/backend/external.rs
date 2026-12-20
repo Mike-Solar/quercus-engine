@@ -47,6 +47,21 @@ use std::sync::OnceLock;
 
 use super::*;
 
+// The first compatible type can be system RAM even on a discrete GPU.
+// Keep graph images local or let create_texture_format use wgpu's allocator.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn local_types(
+	props: &ash::vk::PhysicalDeviceMemoryProperties,
+	mask: u32,
+) -> impl Iterator<Item = u32> + '_ {
+	(0..props.memory_type_count).filter(move |&i| {
+		mask & (1 << i) != 0
+			&& props.memory_types[i as usize]
+				.property_flags
+				.contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL)
+	})
+}
+
 /// A DMA-BUF plane of a hardware frame (Linux/Vulkan import).
 ///
 /// The `fd` is borrowed: the import duplicates it before handing it to
@@ -1254,15 +1269,20 @@ impl GpuContext {
 			.map_err(|e| Error::Failed(format!("vkCreateImage(opaque-fd): {e:?}")))?;
 		let req = unsafe { raw.get_image_memory_requirements(image) };
 
-		let mut export = vk::ExportMemoryAllocateInfo::default()
-			.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-		let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+		// SAFETY: both handles come from the same live HAL device guard.
+		let props = unsafe {
+			hal_device
+				.shared_instance()
+				.raw_instance()
+				.get_physical_device_memory_properties(hal_device.raw_physical_device())
+		};
 		let mut memory = None;
 		let mut last_err = None;
-		for type_index in 0..32u32 {
-			if req.memory_type_bits & (1 << type_index) == 0 {
-				continue;
-			}
+		for type_index in local_types(&props, req.memory_type_bits) {
+			// Rebuild the pNext chain on each allocation attempt.
+			let mut export = vk::ExportMemoryAllocateInfo::default()
+				.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+			let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
 			let alloc = vk::MemoryAllocateInfo::default()
 				.allocation_size(req.size)
 				.memory_type_index(type_index)
@@ -1500,15 +1520,20 @@ impl GpuContext {
 			.map_err(|e| Error::Failed(format!("vkCreateImage(opaque-win32): {e:?}")))?;
 		let req = unsafe { raw.get_image_memory_requirements(image) };
 
-		let mut export = vk::ExportMemoryAllocateInfo::default()
-			.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
-		let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+		// SAFETY: both handles come from the same live HAL device guard.
+		let props = unsafe {
+			hal_device
+				.shared_instance()
+				.raw_instance()
+				.get_physical_device_memory_properties(hal_device.raw_physical_device())
+		};
 		let mut memory = None;
 		let mut last_err = None;
-		for type_index in 0..32u32 {
-			if req.memory_type_bits & (1 << type_index) == 0 {
-				continue;
-			}
+		for type_index in local_types(&props, req.memory_type_bits) {
+			// Rebuild the pNext chain on each allocation attempt.
+			let mut export = vk::ExportMemoryAllocateInfo::default()
+				.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+			let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
 			let alloc = vk::MemoryAllocateInfo::default()
 				.allocation_size(req.size)
 				.memory_type_index(type_index)

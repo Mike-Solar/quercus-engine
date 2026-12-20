@@ -138,6 +138,22 @@ mod tests {
 			.chunks_exact(4)
 			.map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
 			.collect();
+		// Exercise both tight and padded row pitches, slot reuse, and failure
+		// before writing any part of the caller's buffer.
+		let mut out = vec![std::mem::MaybeUninit::new(-42.0f32); actual.len() + 1];
+		let size = output.size();
+		assert!(ctx.read_display_f32(dst_token, size, &mut out).is_err());
+		let (pixels_out, sentinel) = out.split_at_mut(actual.len());
+		assert!(ctx.read_display_f32(dst_token, (size.0 + 1, size.1), pixels_out).is_err());
+		for _ in 0..2 {
+			ctx.read_display_f32(dst_token, size, pixels_out).unwrap();
+			for (value, reference) in pixels_out.iter().zip(&actual) {
+				// SAFETY: all entries were initialized before the call.
+				assert_eq!(unsafe { value.assume_init() }, *reference);
+			}
+		}
+		// SAFETY: initialized sentry lies outside the destination slice.
+		assert_eq!(unsafe { sentinel[0].assume_init() }, -42.0);
 		assert_eq!(actual.len(), expected.len());
 		for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
 			assert!(
@@ -209,5 +225,8 @@ mod tests {
 		let src = upload(&ctx, 5, 3, &pixels);
 		assert_display_matches_cpu(&ctx, &src, &pixels, false);
 		assert_display_matches_cpu(&ctx, &src, &pixels, true);
+		let tight = vec![[0.4, 0.5, 0.6, 1.0]; 32];
+		let src = upload(&ctx, 16, 2, &tight);
+		assert_display_matches_cpu(&ctx, &src, &tight, false);
 	}
 }
