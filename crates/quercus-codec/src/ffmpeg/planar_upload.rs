@@ -26,6 +26,9 @@ use quercus_core::texture::{PlanarDescriptor, PlaneStorage, Subsampling};
 /// values, matching the existing `U16` plane normalization and range handling.
 pub(super) fn descriptor(format: Pixel) -> Option<PlanarDescriptor> {
 	Some(match format {
+		Pixel::YUV420P10LE => PlanarDescriptor::yuv_planar(Subsampling::Cs420, PlaneStorage::U16),
+		Pixel::YUV422P10LE => PlanarDescriptor::yuv_planar(Subsampling::Cs422, PlaneStorage::U16),
+		Pixel::YUV444P10LE => PlanarDescriptor::yuv_planar(Subsampling::Cs444, PlaneStorage::U16),
 		Pixel::YUV420P => PlanarDescriptor::yuv_planar(Subsampling::Cs420, PlaneStorage::U8),
 		Pixel::YUV422P => PlanarDescriptor::yuv_planar(Subsampling::Cs422, PlaneStorage::U8),
 		Pixel::YUV444P => PlanarDescriptor::yuv_planar(Subsampling::Cs444, PlaneStorage::U8),
@@ -100,7 +103,7 @@ pub(super) fn upload(
 	force_range: i32,
 ) -> Option<quercus_core::texture::Texture> {
 	use super::sys::AVChromaLocation::*;
-	use quercus_core::backend::{GpuContext, YuvTransform};
+	use quercus_core::backend::GpuContext;
 	use quercus_core::texture::{PlanarTexture, Texture};
 	let ctx = GpuContext::shared()?;
 	let video = f.to_video()?;
@@ -171,17 +174,7 @@ pub(super) fn upload(
 	let data = checked_planes(desc, width, height, &raw)?;
 	let (primaries, trc, space, full) = super::frame_colorimetry(f.as_ptr(), force_range);
 	let matrix = super::yuv_matrix_for(space, f.width(), f.height());
-	let transform = if video.format() == Pixel::P010LE {
-		// P010's largest code is 1023 << 6. R16Unorm samples divide by
-		// 65535. Restore the true 10-bit normalization before the matrix.
-		let mut t = YuvTransform::from_matrix_depth(matrix, full, 10);
-		for coefficient in t.matrix.iter_mut().flatten() {
-			*coefficient *= 65535.0 / 65472.0;
-		}
-		t
-	} else {
-		YuvTransform::from_matrix_depth(matrix, full, desc.storage.bit_depth())
-	};
+	let transform = crate::gpuinterop::decoded_transform(desc, matrix, full);
 	let tokens = ctx
 		.upload_planar_matrix_frame(desc, width, height, &data)
 		.ok()?;
@@ -236,11 +229,11 @@ mod tests {
 	}
 
 	#[test]
-	fn descriptor_rejects_lsb_aligned_ten_bit_and_other_formats() {
+	fn descriptor_rejects_unhandled_formats() {
 		for format in [
-			Pixel::YUV420P10LE,
-			Pixel::YUV422P10LE,
-			Pixel::YUV444P10LE,
+			Pixel::YUV420P16LE,
+			Pixel::YUV422P12LE,
+			Pixel::YUV444P10BE,
 			Pixel::NV16,
 			Pixel::RGBA,
 		] {
@@ -441,13 +434,18 @@ fn software_yuv_to_float_on_gpu() {
 		Pixel::YUV444P,
 		Pixel::NV12,
 		Pixel::P010LE,
+		Pixel::YUV420P10LE,
+		Pixel::YUV422P10LE,
+		Pixel::YUV444P10LE,
 	] {
+		let ten_bit = descriptor(format).unwrap().storage == PlaneStorage::U16;
 		let mut video = ffmpeg_next::frame::Video::new(format, 11, 7);
 		for i in 0..video.planes() {
-			if format == Pixel::P010LE {
+			if ten_bit {
 				for component in video.data_mut(i).chunks_exact_mut(2) {
 					let code: u16 = if i == 0 { 1023 } else { 512 };
-					component.copy_from_slice(&(code << 6).to_le_bytes());
+					let shift = if format == Pixel::P010LE { 6 } else { 0 };
+					component.copy_from_slice(&(code << shift).to_le_bytes());
 				}
 			} else {
 				video.data_mut(i).fill(if i == 0 { 235 } else { 128 });
@@ -456,7 +454,7 @@ fn software_yuv_to_float_on_gpu() {
 		let raw = super::RefFrame::from_video(&video).unwrap();
 		let before = gpu_transfer_counters();
 		let sws = super::DECODE_SWSCALE_CALLS.load(Ordering::Relaxed);
-		let range = if format == Pixel::P010LE {
+		let range = if ten_bit {
 			super::quercus_core_COLOR_RANGE_FULL
 		} else {
 			super::quercus_core_COLOR_RANGE_LIMITED

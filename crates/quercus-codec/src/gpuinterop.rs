@@ -175,7 +175,7 @@ pub struct ImportedHwFrame {
 
 impl ImportedHwFrame {
 	/// The YUV→RGB transform for the planes (the bit depth picks the
-	/// exact limited-range expansion: 8 for NV12, 16 for P010).
+	/// exact limited-range expansion: 8 for NV12, 10 for P010).
 	///
 	/// `matrix` is the conversion matrix resolved from the frame's metadata and
 	/// `full_range` whether the source is full (JPEG) rather than limited (MPEG)
@@ -183,7 +183,50 @@ impl ImportedHwFrame {
 	/// never restate it. Returns a plain value that cannot fail; the planes it
 	/// describes are the ones in `self.planes`.
 	pub fn transform(&self, matrix: YuvMatrix, full_range: bool) -> YuvTransform {
-		YuvTransform::from_matrix_depth(matrix, full_range, self.descriptor.storage.bit_depth())
+		decoded_transform(self.descriptor, matrix, full_range)
+	}
+}
+
+/// The FFmpeg import allowlists below use U16 only for ten-bit YUV.
+/// P010/P210 occupy the high bits, whereas YUVxxxP10LE uses the low bits.
+/// Convert R16Unorm's normalized samples to true ten-bit codes inside the
+/// matrix pass, without touching source pixels or changing the offsets.
+pub(crate) fn decoded_transform(
+	desc: PlanarDescriptor,
+	matrix: YuvMatrix,
+	full: bool,
+) -> YuvTransform {
+	use quercus_core::texture::{ColorModel, PlaneStorage};
+	let shift = match (desc.model, desc.storage) {
+		(ColorModel::YuvSemiPlanar, PlaneStorage::U16) => 6,
+		(ColorModel::YuvPlanar, PlaneStorage::U16) => 0,
+		_ => return YuvTransform::from_matrix_depth(matrix, full, desc.storage.bit_depth()),
+	};
+	let mut transform = YuvTransform::from_matrix_depth(matrix, full, 10);
+	for coefficient in transform.matrix.iter_mut().flatten() {
+		*coefficient *= 65535.0 / ((1023_u32 << shift) as f32);
+	}
+	transform
+}
+
+#[test]
+fn decoded_transform_preserves_both_ten_bit_packings() {
+	use quercus_core::texture::{PlaneStorage, Subsampling};
+	for (desc, shift) in [
+		(PlanarDescriptor::yuv_planar(Subsampling::Cs422, PlaneStorage::U16), 0),
+		(PlanarDescriptor::yuv_semi_planar(Subsampling::Cs420, PlaneStorage::U16), 6),
+	] {
+		for (full, black, white) in [(false, 64, 940), (true, 0, 1023)] {
+			let t = decoded_transform(desc, YuvMatrix::Bt709, full);
+			for code in [black, black + 1, 512, white] {
+				let y = (code << shift) as f32 / 65535.;
+				let c = (512 << shift) as f32 / 65535.;
+				let expected = (code - black) as f32 / (white - black) as f32;
+				for ([l, u, v], offset) in t.matrix.into_iter().zip(t.offset) {
+					assert!((l*y + u*c + v*c + offset - expected).abs() < 1e-6);
+				}
+			}
+		}
 	}
 }
 
