@@ -59,6 +59,7 @@
 //! already covers them, so the head state always stays reconstructible.
 
 pub mod entities;
+pub mod leases;
 pub mod migration;
 
 use std::collections::HashMap;
@@ -515,6 +516,7 @@ impl DatabaseBackend {
 		let uuid = uuid.to_string();
 		self.run(key, move |conn| async move {
 			let tx = conn.begin().await.map_err(db_err)?;
+			leases::guard(&tx, &uuid, None).await?.ok_or(Error::NotFound)?;
 			let query = project::Entity::delete_many().filter(project::Column::Uuid.eq(&uuid));
 			let query = match expected {
 				Some(name) => query.filter(project::Column::Name.eq(name)),
@@ -663,6 +665,7 @@ impl DatabaseBackend {
 		self.run(key, move |conn| async move {
 			let now = chrono::Utc::now().naive_utc();
 			let tx = conn.begin().await.map_err(db_err)?;
+			leases::guard(&tx, &uuid, None).await?.ok_or(Error::NotFound)?;
 			let query = project::Entity::update_many()
 				.col_expr(project::Column::Name, Expr::value(new_name))
 				.col_expr(project::Column::ModifiedAt, Expr::value(now))
@@ -900,7 +903,7 @@ impl DatabaseBackend {
 		uri: &StorageUri,
 		_options: u32,
 	) -> Result<()> {
-		self.save_checked(project, uri, None).map(|_| ())
+		self.save_checked(project, uri, None, None).map(|_| ())
 	}
 
 	fn save_checked(
@@ -908,6 +911,7 @@ impl DatabaseBackend {
 		project: &ProjectArc,
 		uri: &StorageUri,
 		expected: Option<(&str, (i64, i64))>,
+		session: Option<String>,
 	) -> Result<i64> {
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
@@ -932,7 +936,7 @@ impl DatabaseBackend {
 				&nodes,
 				&settings_xml,
 				&settings_map,
-				revision,
+				(revision, session.as_deref()),
 			)
 			.await
 		})
@@ -1035,7 +1039,7 @@ impl StorageBackend for DatabaseBackend {
 		uuid: &str,
 		expected: (i64, i64),
 	) -> Result<i64> {
-		self.save_checked(project, uri, Some((uuid, expected)))
+		self.save_checked(project, uri, Some((uuid, expected)), None)
 	}
 
 	fn library_stats(&self, uri: &StorageUri, uuid: &str) -> Result<LibraryProjectStats> {
@@ -1101,7 +1105,7 @@ pub fn is_sqlite_library(path: &str) -> bool {
 					// and foreign keys, without maintaining a second column list.
 					let definitions = sqlx::query_scalar::<_, String>(
 						"SELECT sql FROM sqlite_master WHERE (type='table' AND name IN
-                     ('projects','settings','snapshots','journal')) OR type='trigger'",
+                     ('projects','settings','snapshots','journal','project_leases')) OR type='trigger'",
 					)
 					.fetch_all(&mut connection)
 					.await;
@@ -1114,8 +1118,12 @@ pub fn is_sqlite_library(path: &str) -> bool {
 							.join(" ")
 							.to_ascii_lowercase()
 					};
-					definitions.len() == migration::SQLITE_DDL.len()
+					// Pre-lease libraries are valid. If the extra table is
+					// present it must have exactly the expected schema.
+					let legacy = definitions.len() + 1 == migration::SQLITE_DDL.len();
+					(legacy || definitions.len() == migration::SQLITE_DDL.len())
 						&& migration::SQLITE_DDL.iter().all(|ddl| {
+							if legacy && ddl.contains("project_leases") { return true; }
 							let expected = normalize(ddl).replacen(" if not exists", "", 1);
 							definitions.iter().any(|sql| normalize(sql) == expected)
 						})
@@ -1537,7 +1545,7 @@ async fn save_tx(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
-	expected: Option<(i64, i64)>,
+	expected: (Option<(i64, i64)>, Option<&str>),
 ) -> Result<i64> {
 	let mut attempt = 0;
 	loop {
@@ -1598,34 +1606,22 @@ async fn save_tx_once(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
-	expected: Option<(i64, i64)>,
+	expected: (Option<(i64, i64)>, Option<&str>),
 ) -> Result<i64> {
 	let now = chrono::Utc::now().naive_utc();
 	let schema_ver = quercus_node::serializer::CURRENT_VERSION.0 as i32;
 
 	let tx = conn.begin().await.map_err(db_err)?;
 
-	// A conditional UPDATE takes the row lock before reading the head.
-	// A second PostgreSQL writer must re-evaluate the revision after waiting.
-	// SQLite acquires its writer lock here rather than upgrading a read.
-	if let Some((row, seq)) = expected {
-		let claimed = project::Entity::update_many()
-			.col_expr(project::Column::CommandSeq, Expr::value(seq))
-			.filter(project::Column::Uuid.eq(uuid))
-			.filter(project::Column::Id.eq(row))
-			.filter(project::Column::CommandSeq.eq(seq))
-			.exec(&tx)
-			.await
-			.map_err(db_err)?;
-		if claimed.rows_affected != 1 {
+	let (expected, session) = expected;
+	// Reuse the locked row. Never re-query after observing an absent row:
+	// a concurrent PostgreSQL insert could have acquired a new lease since.
+	let existing = leases::guard(&tx, uuid, session).await?;
+	if let Some(revision) = expected {
+		if existing.as_ref().map(|row| (row.id, row.command_seq)) != Some(revision) {
 			return Err(Error::State);
 		}
 	}
-	let existing = project::Entity::find()
-		.filter(project::Column::Uuid.eq(uuid))
-		.one(&tx)
-		.await
-		.map_err(db_err)?;
 	// Manager renames are independent of the embedded project title.
 	let name = match (expected, &existing) {
 		(Some(_), Some(row)) => row.name.as_str(),

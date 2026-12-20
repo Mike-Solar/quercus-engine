@@ -17,14 +17,14 @@
 //! Schema bootstrap (plan M13 §1).
 //!
 //! Chosen over the sea-orm-migration crate on purpose: the schema is
-//! four tables, static for the whole D1 surface, and `CREATE TABLE IF
+//! five tables, static for the whole D1 surface, and `CREATE TABLE IF
 //! NOT EXISTS` is idempotent — no versioned migration machinery, no
 //! extra crate in the tree. The DDL runs once at first connection open.
 
 use crate::error;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// SQLite DDL for the four tables (plan §1, SQLite dialect:
+/// SQLite DDL for the five tables (plan §1, SQLite dialect:
 /// `INTEGER PRIMARY KEY AUTOINCREMENT` + `TIMESTAMP`).
 pub(super) const SQLITE_DDL: &[&str] = &[
 	"CREATE TABLE IF NOT EXISTS projects (
@@ -36,6 +36,12 @@ pub(super) const SQLITE_DDL: &[&str] = &[
 		modified_at TIMESTAMP NOT NULL,
 		command_seq BIGINT NOT NULL DEFAULT 0
 	)",
+	"CREATE TABLE IF NOT EXISTS project_leases (
+        project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    )",
 	"CREATE TABLE IF NOT EXISTS settings (
 		project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
 		key         TEXT NOT NULL,
@@ -61,7 +67,7 @@ pub(super) const SQLITE_DDL: &[&str] = &[
 	)",
 ];
 
-/// PostgreSQL DDL for the four tables — the same shape with the PG
+/// PostgreSQL DDL for the five tables — the same shape with the PG
 /// dialect differences (plan D3: BIGSERIAL for the surrogate key,
 /// BIGINT for the FKs; `TEXT` everywhere, matching the SQLite TEXT
 /// decision — no BYTEA). `CREATE TABLE IF NOT EXISTS` makes it
@@ -76,6 +82,12 @@ const POSTGRES_DDL: &[&str] = &[
 		modified_at TIMESTAMP NOT NULL,
 		command_seq BIGINT NOT NULL DEFAULT 0
 	)",
+	"CREATE TABLE IF NOT EXISTS project_leases (
+        project_id BIGINT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    )",
 	"CREATE TABLE IF NOT EXISTS settings (
 		project_id  BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
 		key         TEXT NOT NULL,

@@ -1211,6 +1211,124 @@ pub unsafe extern "C" fn quercus_storage_library_save_at(
 		.unwrap_or_else(|e| code(e).into())
 }
 
+/// Manage a SQLite or PostgreSQL project writer lease. Operation 0 acquires
+/// the specified row and revision for 90 seconds, 1 renews a live lease and
+/// 2 releases it. Generate a fresh 32-hex-digit session ID for each open.
+/// The public owner label is 1 to 256 UTF-8 bytes on acquisition.
+///
+/// # Returns
+///
+/// Zero on success, negative storage error on failure, or positive remaining
+/// seconds on contention. Only on contention, writes the current owner's
+/// display name to the optional output (257 bytes suffice including NUL).
+///
+/// # Safety
+///
+/// All UTF-8 input slices must be readable for their respective lengths.
+/// Non-null output must be writable for its capacity and disjoint from inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_lease(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+	session: *const u8,
+	session_len: usize,
+	owner: *const u8,
+	owner_len: usize,
+	operation: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i64 {
+	use quercus_storage::backends::database::{
+		DatabaseBackend,
+		leases::{Action, Outcome},
+	};
+	let (Some(uri), Some(uuid), Some(session), Some(owner)) = (unsafe {
+		(
+			str_arg(uri, uri_len),
+			str_arg(uuid, uuid_len),
+			str_arg(session, session_len),
+			str_arg(owner, owner_len),
+		)
+	}) else {
+		return code(Error::Invalid).into();
+	};
+	let op = match operation {
+		0 => Action::Acquire,
+		1 => Action::Renew,
+		2 => Action::Release,
+		_ => return code(Error::Invalid).into(),
+	};
+	match StorageUri::parse(uri).and_then(|parsed| {
+		DatabaseBackend::shared().writer_lease(
+			&parsed,
+			uuid,
+			(row_id, expected),
+			session,
+			owner,
+			op,
+		)
+	}) {
+		Ok(Outcome::Granted) => 0,
+		Ok(Outcome::Busy(name, remaining)) => {
+			copy_str_out(&name, buf, buf_len);
+			remaining
+		}
+		Err(e) => code(e).into(),
+	}
+}
+
+/// Save at the specified row and revision only with a matching, unexpired
+/// writer lease. Returns the new journal sequence or a negative storage error.
+/// Never retry with a different session ID or a refreshed revision.
+///
+/// # Safety
+///
+/// The project must be a live handle and each UTF-8 input slice must remain
+/// readable for the supplied length throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_save_leased(
+	project: *const ProjectHandle,
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+	session: *const u8,
+	session_len: usize,
+) -> i64 {
+	use quercus_storage::backends::database::DatabaseBackend;
+	let (Some(project), Some(uri), Some(uuid), Some(session)) = (unsafe {
+		(
+			project.as_ref(),
+			str_arg(uri, uri_len),
+			str_arg(uuid, uuid_len),
+			str_arg(session, session_len),
+		)
+	}) else {
+		return code(Error::Invalid).into();
+	};
+	let inner = project.project().clone();
+	if crate::ofx::host::sync_project_ofx_private_data(&inner).is_err() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_FORMAT.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| {
+			DatabaseBackend::shared().save_leased(
+				&inner,
+				&parsed,
+				uuid,
+				(row_id, expected),
+				session,
+			)
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
 /// Creation time of the library row at `index`, as Unix seconds (UTC); -1 when
 /// the row or its metadata is unavailable.
 ///

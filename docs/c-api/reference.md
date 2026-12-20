@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2b941e58421e7cb67171889a34facf6f5bbcd356e49b72417e5a2cfdd7c85359` |
-| Header lines | 1686 |
-| Functions | 810 |
+| Header SHA-256 | `587573cab6e5eac7eabb9e65c03e14ae71beb765dcb9f792c4a15f1edbf2ded0` |
+| Header lines | 1688 |
+| Functions | 812 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 39 |
-| [`storage`](#module-storage) | 35 |
+| [`storage`](#module-storage) | 37 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **810** |
+| **Total** | **812** |
 
 ## Enums (16)
 
@@ -4526,7 +4526,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (35 functions)
+## Module: `storage` (37 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4608,6 +4608,10 @@ int32_t quercus_storage_library_footage_count(const uint8_t* uri, size_t uri_len
 ```c
 int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const uint8_t* file_uri, size_t file_uri_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
 ```
+### `quercus_storage_library_lease` — Acquire (0), renew (1) or release (2) a 90 second database writer lease.
+```c
+int64_t quercus_storage_library_lease(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len, const uint8_t* owner, size_t owner_len, int32_t operation, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_storage_library_list_json` — List UUIDs and names as JSON in backend order, possibly creating or migrating the database.
 ```c
 int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
@@ -4635,6 +4639,10 @@ int64_t quercus_storage_library_revision(const uint8_t* uri, size_t uri_len, con
 ### `quercus_storage_library_save_at` — Save a matching project at the expected revision, returning the resulting revision or a negative storage error. A stale or deleted row returns E_STATE and must not be retried with a refreshed token.
 ```c
 int64_t quercus_storage_library_save_at(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected);
+```
+### `quercus_storage_library_save_leased` — Save at the specified row and journal revision only if the writer lease is still valid.
+```c
+int64_t quercus_storage_library_save_leased(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len);
 ```
 ### `quercus_storage_library_supported` — Whether the backend claiming `uri` implements the project-library operations (`projects/create/delete/rename/duplicate/import/export`).
 ```c
@@ -4882,6 +4890,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 740 | 810 |
-| Functions (neutral fallback) | 70 | 810 |
+| Functions (Rust SDK summary) | 742 | 812 |
+| Functions (neutral fallback) | 70 | 812 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -44,6 +44,32 @@ unsafe extern "C" {
 		uuid_len: usize,
 		row_id: *mut i64,
 	) -> i64;
+	fn quercus_storage_library_lease(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+		session: *const u8,
+		session_len: usize,
+		owner: *const u8,
+		owner_len: usize,
+		operation: i32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i64;
+	fn quercus_storage_library_save_leased(
+		project: *const c_void,
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+		session: *const u8,
+		session_len: usize,
+	) -> i64;
 	fn quercus_storage_library_save_at(
 		project: *const c_void,
 		uri: *const u8,
@@ -1390,6 +1416,80 @@ pub fn library_save_at(
 			uuid.len(),
 			expected.0,
 			expected.1,
+		)
+	})
+}
+
+/// Writer lease operation on a single SQLite or PostgreSQL library project.
+pub enum WriterAction {
+	Acquire,
+	Renew,
+	Release,
+}
+
+/// Acquire (0), renew (1) or release (2) a 90 second database writer lease.
+/// Returns None on success, or the public owner and remaining seconds on
+/// contention. Each open requires a fresh session ID of 32 hex digits.
+pub fn library_lease(
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+	session: &str,
+	owner: &str,
+	action: WriterAction,
+) -> Result<Option<(String, i64)>, StorageError> {
+	let mut buf = [0u8; 257];
+	let op = match action {
+		WriterAction::Acquire => 0,
+		WriterAction::Renew => 1,
+		WriterAction::Release => 2,
+	};
+	let left = revision_result(unsafe {
+		quercus_storage_library_lease(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			session.as_ptr(),
+			session.len(),
+			owner.as_ptr(),
+			owner.len(),
+			op,
+			buf.as_mut_ptr(),
+			buf.len(),
+		)
+	})?;
+	if left == 0 {
+		return Ok(None);
+	}
+	let len = buf.iter().position(|b| *b == 0).ok_or(StorageError(-1))?;
+	Ok(Some((
+		String::from_utf8_lossy(&buf[..len]).into_owned(),
+		left,
+	)))
+}
+
+/// Save at the specified row and journal revision only if the writer lease is still valid.
+pub fn library_save_leased(
+	project: &Project,
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+	session: &str,
+) -> Result<i64, StorageError> {
+	revision_result(unsafe {
+		quercus_storage_library_save_leased(
+			project.as_raw(),
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			session.as_ptr(),
+			session.len(),
 		)
 	})
 }

@@ -476,6 +476,26 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		assert_eq!(&data[..cache.len()], cache);
 		crate::node::quercus_project_release(reopened);
 		assert_eq!(commit(next), next);
+		let (token, tl) = arg("0123456789abcdef0123456789abcdef");
+		let (owner, ol) = arg("Editor 🎬");
+		let lease = |action, out| {
+			quercus_storage_library_lease(
+				u, ul, id, idl, row, next, token, tl, owner, ol, action, out, 257,
+			)
+		};
+		let leased =
+			|| quercus_storage_library_save_leased(session, u, ul, id, idl, row, next, token, tl);
+		assert!(lease(99, ptr::null_mut()) < 0);
+		assert!(leased() < 0);
+		assert_eq!(lease(0, ptr::null_mut()), 0);
+		let mut holder = [0u8; 257];
+		assert!(lease(0, holder.as_mut_ptr()) > 0);
+		assert_eq!(&holder[..ol], "Editor 🎬".as_bytes());
+		assert_eq!(lease(1, ptr::null_mut()), 0);
+		assert!(commit(next) < 0);
+		assert_eq!(leased(), next);
+		assert_eq!(lease(2, ptr::null_mut()), 0);
+		assert!(leased() < 0);
 		assert_eq!(
 			quercus_storage_library_revision(u, ul, id, idl, &mut 0),
 			next
