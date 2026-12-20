@@ -319,6 +319,7 @@ pub(crate) fn create_folder_and_sequence_mount_under_root() {
 	quercus_undo::global::clear().unwrap();
 	let project = create_project();
 	let folder = create_folder(&project, "Folder 1").expect("create folder");
+	assert_eq!(node_label(&lock(&project).graph, folder), "Folder 1");
 	let seq = create_sequence_with_params(
 		&project,
 		"Seq 4K",

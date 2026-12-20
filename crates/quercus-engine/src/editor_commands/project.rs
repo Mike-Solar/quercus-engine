@@ -279,7 +279,8 @@ pub fn create_folder(project: &ProjectRef, name: &str) -> Result<NodeId, String>
 		}
 		guard.root
 	};
-	let (core, behavior) = quercus_node::folder::create(name);
+	let (mut core, behavior) = quercus_node::folder::create(name);
+	core.label = name.to_owned();
 	let id = {
 		let mut guard = lock(project);
 		guard.graph.add_node(core, behavior)
