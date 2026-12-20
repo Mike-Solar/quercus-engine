@@ -89,6 +89,8 @@ pub struct DmaBufPlane {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) struct ExternalTexture {
 	#[cfg(target_os = "linux")]
+	memory_type: u32,
+	#[cfg(target_os = "linux")]
 	fd: OwnedFd,
 	#[cfg(target_os = "windows")]
 	handle: isize,
@@ -1290,13 +1292,13 @@ impl GpuContext {
 				.push_next(&mut export);
 			match unsafe { raw.allocate_memory(&alloc, None) } {
 				Ok(m) => {
-					memory = Some(m);
+					memory = Some((m, type_index));
 					break;
 				}
 				Err(e) => last_err = Some((type_index, e)),
 			}
 		}
-		let Some(memory) = memory else {
+		let Some((memory, memory_type)) = memory else {
 			unsafe { raw.destroy_image(image, None) };
 			return Err(Error::Failed(format!(
 				"vkAllocateMemory(opaque-fd) failed for every compatible type: {last_err:?}"
@@ -1398,6 +1400,7 @@ impl GpuContext {
 				layer: None,
 				external: Some(Arc::new(ExternalTexture {
 					fd,
+					memory_type,
 					size: req.size,
 					width: width as u32,
 					height: height as u32,
@@ -1684,3 +1687,122 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "linux")]
+impl GpuContext {
+	/// Make a one-use, dedicated RGBA32F image available to a matching Vulkan
+	/// device. The first 32 bytes identify device and driver, followed by
+	/// allocation size and memory type. The consumer acquires GENERAL from EXTERNAL.
+	///
+	/// # Safety
+	/// Only for a newly rendered final display image. No other user may access
+	/// the token during or after this call, even on failure. Drop it afterwards.
+	pub unsafe fn release_display_fd(&self, token: u64) -> Result<(OwnedFd, [u64; 6])> {
+		use ash::vk;
+		use wgpu::hal::api::Vulkan;
+		let export = self.export_gl_memory(token)?;
+		let fd = export
+			.external
+			.fd
+			.try_clone()
+			.map_err(|e| Error::Failed(e.to_string()))?;
+		let mut metadata = [0u64; 6];
+		let (device, family, image) = {
+			let guard = unsafe { self.device.as_hal::<Vulkan>() }.ok_or(Error::State)?;
+			let mut ids = vk::PhysicalDeviceIDProperties::default();
+			let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+			unsafe {
+				guard
+					.shared_instance()
+					.raw_instance()
+					.get_physical_device_properties2(guard.raw_physical_device(), &mut props)
+			};
+			for (dst, src) in metadata[..4].iter_mut().zip(
+				ids.device_uuid
+					.chunks_exact(8)
+					.chain(ids.driver_uuid.chunks_exact(8)),
+			) {
+				*dst = u64::from_ne_bytes(src.try_into().unwrap());
+			}
+			metadata[4] = export.size();
+			metadata[5] = export.external.memory_type as u64;
+			let tex = unsafe { export._texture.as_hal::<Vulkan>() }.ok_or(Error::State)?;
+			(
+				guard.raw_device().clone(),
+				guard.queue_family_index(),
+				unsafe { tex.raw_handle() },
+			)
+		};
+		let mut encoder = self
+			.device
+			.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+				label: Some("display handoff"),
+			});
+		encoder.transition_resources(
+			std::iter::empty(),
+			std::iter::once(wgpu::TextureTransition {
+				texture: export._texture.as_ref(),
+				selector: None,
+				state: wgpu::TextureUses::COPY_SRC,
+			}),
+		);
+		let transition = encoder.finish();
+		// A raw encoder may not contain any wgpu API commands.
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		// Let wgpu establish a known layout first. There is deliberately no
+		// subsequent wgpu use: the registry lease only keeps the allocation alive.
+		unsafe {
+			encoder.as_hal_mut::<Vulkan, _, _>(|cmd| {
+				let cmd = cmd.ok_or(Error::State)?.raw_handle();
+				let barrier = vk::ImageMemoryBarrier::default()
+					.image(image)
+					.subresource_range(
+						vk::ImageSubresourceRange::default()
+							.aspect_mask(vk::ImageAspectFlags::COLOR)
+							.level_count(1)
+							.layer_count(1),
+					)
+					.src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+					.dst_access_mask(vk::AccessFlags::MEMORY_READ)
+					.old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+					.new_layout(vk::ImageLayout::GENERAL)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+				let all = vk::PipelineStageFlags::ALL_COMMANDS;
+				device.cmd_pipeline_barrier(
+					cmd,
+					all,
+					all,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[],
+					&[barrier],
+				);
+				let release = barrier
+					.old_layout(vk::ImageLayout::GENERAL)
+					.src_queue_family_index(family)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+					.dst_access_mask(vk::AccessFlags::empty());
+				device.cmd_pipeline_barrier(
+					cmd,
+					all,
+					all,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[],
+					&[release],
+				);
+				Ok::<(), Error>(())
+			})
+		}?;
+		let index = self.queue.submit([transition, encoder.finish()]);
+		// Synchronous one-way delivery. Never expose a pending allocation.
+		self.device
+			.poll(PollType::Wait {
+				submission_index: Some(index),
+				timeout: Some(time::Duration::from_secs(3)),
+			})
+			.map_err(|e| Error::Failed(format!("display handoff: {e:?}")))?;
+		Ok((fd, metadata))
+	}
+}

@@ -1192,6 +1192,51 @@ pub unsafe extern "C" fn quercus_storage_library_rename_if_named(
 	}
 }
 
+/// Rename library metadata only while the supplied writer lease, row, revision and name match.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_rename_leased(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	new_name: *const u8,
+	new_name_len: usize,
+	row: i64,
+	sequence: i64,
+	session: *const u8,
+	session_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected), Some(new_name), Some(session)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+		unsafe { str_arg(new_name, new_name_len) },
+		unsafe { str_arg(session, session_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	use quercus_storage::backends::database::DatabaseBackend;
+	match DatabaseBackend::shared().rename_leased(
+		&parsed,
+		uuid,
+		expected,
+		new_name,
+		(row, sequence),
+		session,
+	) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
 /// Open a historical project state if its row identity and head revision match.
 /// Returns a new owned project handle, or null when the revision is stale,
 /// unavailable, or its journal cannot be replayed completely.

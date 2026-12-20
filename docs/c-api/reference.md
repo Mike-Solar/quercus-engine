@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `7c262063251b27d3c88ddd85c86509fe7167eccd7ead524cfa862ce2f79f13a5` |
-| Header lines | 1691 |
-| Functions | 815 |
+| Header SHA-256 | `08bb0675459f13d18dc2562dbeec12c96a3001f8d5edc34d6b1bb35d7f75e848` |
+| Header lines | 1693 |
+| Functions | 817 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,8 +56,8 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 39 |
-| [`storage`](#module-storage) | 39 |
+| [`render`](#module-render) | 40 |
+| [`storage`](#module-storage) | 40 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **815** |
+| **Total** | **817** |
 
 ## Enums (16)
 
@@ -4371,7 +4371,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (39 functions)
+## Module: `render` (40 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4489,6 +4489,10 @@ void quercus_render_manager_shutdown(void);
 ```c
 int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
 ```
+### `quercus_render_preview_f32_or_fd` — Render display-referred RGBA32F, optionally exporting Linux Vulkan OPAQUE_FD.
+```c
+int32_t quercus_render_preview_f32_or_fd(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity, uint64_t* info);
+```
 ### `quercus_render_release_cached_decoders` — Releases cached inline decoders and decoded frames across the process. Active renders retain their own references. Stop scheduling and drain outstanding work first when replacing source files on platforms with mandatory file locks.
 ```c
 void quercus_render_release_cached_decoders(void);
@@ -4530,7 +4534,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (39 functions)
+## Module: `storage` (40 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4643,6 +4647,10 @@ int32_t quercus_storage_library_rename(const uint8_t* uri, size_t uri_len, const
 ### `quercus_storage_library_rename_if_named` — Rename only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
 ```c
 int32_t quercus_storage_library_rename_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len);
+```
+### `quercus_storage_library_rename_leased` — Rename the current library row without releasing its writer lease or changing its journal revision.
+```c
+int32_t quercus_storage_library_rename_leased(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len, int64_t row, int64_t sequence, const uint8_t* session, size_t session_len);
 ```
 ### `quercus_storage_library_revision` — Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.
 ```c
@@ -4902,6 +4910,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 745 | 815 |
-| Functions (neutral fallback) | 70 | 815 |
+| Functions (Rust SDK summary) | 747 | 817 |
+| Functions (neutral fallback) | 70 | 817 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -488,9 +488,35 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		};
 		let leased =
 			|| quercus_storage_library_save_leased(session, u, ul, id, idl, row, next, token, tl);
+		let rename = |r, seq, from: &str, to: &str, writer| {
+			quercus_storage_library_rename_leased(
+				u,
+				ul,
+				id,
+				idl,
+				from.as_ptr(),
+				from.len(),
+				to.as_ptr(),
+				to.len(),
+				r,
+				seq,
+				writer,
+				tl,
+			)
+		};
+		assert!(rename(row, next, "Renamed", "Live", token) < 0);
 		assert!(lease(99, ptr::null_mut()) < 0);
 		assert!(leased() < 0);
 		assert_eq!(lease(0, ptr::null_mut()), 0);
+		let other = b"fedcba9876543210fedcba9876543210";
+		assert!(rename(row, next, "Renamed", "Live", other.as_ptr()) < 0);
+		assert!(rename(row + 1, next, "Renamed", "Live", token) < 0);
+		assert!(rename(row, next + 1, "Renamed", "Live", token) < 0);
+		assert!(rename(row, next, "Renamed", " ", token) < 0);
+		assert_eq!(rename(row, next, "Renamed", "Live", token), 0);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Live"));
+		assert!(rename(row, next, "Renamed", "Stale", token) < 0);
+		assert_eq!(rename(row, next, "Live", "Renamed", token), 0);
 		let mut holder = [0u8; 257];
 		assert!(lease(0, holder.as_mut_ptr()) > 0);
 		assert_eq!(&holder[..ol], "Editor 🎬".as_bytes());

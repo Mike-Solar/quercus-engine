@@ -4338,12 +4338,9 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    let p = pos[vi];
+    // Generate the oversized triangle without a function-local array
+    // (some SPIR-V writers decorate that array with an invalid ArrayStride).
+    let p = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 4.0 - vec2<f32>(1.0);
     return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(0.5 + 0.5 * p.x, 0.5 - 0.5 * p.y));
 }
 "#;
@@ -4390,12 +4387,10 @@ const BLIT_WGSL: &str = r#"
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    return vec4<f32>(pos[vi], 0.0, 1.0);
+    // Generate the oversized triangle without a function-local array
+    // (some SPIR-V writers decorate that array with an invalid ArrayStride).
+    let p = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 4.0 - vec2<f32>(1.0);
+    return vec4<f32>(p, 0.0, 1.0);
 }
 
 @fragment

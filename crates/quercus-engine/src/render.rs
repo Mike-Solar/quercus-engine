@@ -403,6 +403,47 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 	dst: *mut f32,
 	dst_capacity: usize,
 ) -> i32 {
+	unsafe {
+		quercus_render_preview_f32_or_fd(
+			project,
+			viewer,
+			track,
+			time,
+			width,
+			height,
+			force_pq,
+			dst,
+			dst_capacity,
+			std::ptr::null_mut(),
+		)
+	}
+}
+
+/// Like quercus_render_preview_f32, optionally transferring a one-use Linux
+/// Vulkan RGBA32F OPAQUE_FD image in GENERAL layout from EXTERNAL. On success
+/// info[6] is fd + 1 (caller owns fd, dst untouched), or zero (dst filled).
+/// First 32 bytes are device and driver UUIDs, info[4] is dedicated allocation
+/// size and info[5] is the memory type. Same device and driver only.
+///
+/// # Safety
+/// Same requirements as quercus_render_preview_f32. info must be null or
+/// writable for seven u64 values without aliasing dst.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_preview_f32_or_fd(
+	project: *const ProjectHandle,
+	viewer: u64,
+	track: u64,
+	time: QuercusRational,
+	width: i32,
+	height: i32,
+	force_pq: bool,
+	dst: *mut f32,
+	dst_capacity: usize,
+	info: *mut u64,
+) -> i32 {
+	if !info.is_null() {
+		unsafe { info.write_bytes(0, 7) };
+	}
 	use quercus_core::colormath::{OutputColorSpec, WorkingColorSpace, working_to_display_target};
 	use quercus_render::eval;
 	let (Some(handle), Some(viewer)) = (unsafe { project.as_ref() }, NodeId::from_identity(viewer))
@@ -446,11 +487,35 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 			.as_any()
 			.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 	{
-		// SAFETY: caller guarantees writable capacity, checked above. Do not
-		// create a slice of initialized floats over the ABI output buffer.
-		let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
-		if gpu.read_display_f32(*token, (width, height), out).is_ok() {
-			return i32::from(pq);
+		#[cfg(target_os = "linux")]
+		if !info.is_null()
+			&& display.size() == (width, height)
+			&& gpu.export_gl_memory(*token).is_ok()
+		{
+			use std::os::fd::IntoRawFd;
+			// SAFETY: display is a fresh, unshared transform destination. It
+			// must never be used again after initiating ownership transfer.
+			if let Ok((fd, metadata)) = unsafe { gpu.release_display_fd(*token) } {
+				unsafe {
+					info.copy_from_nonoverlapping(metadata.as_ptr(), 6);
+					info.add(6).write(fd.into_raw_fd() as u64 + 1);
+				}
+				return i32::from(pq);
+			}
+			// A failed handoff may have released display. Convert the retained
+			// working texture instead, without re-running any plugin.
+		} else {
+			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+				return i32::from(pq);
+			}
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+				return i32::from(pq);
+			}
 		}
 	}
 	// Consume the CPU texture instead of cloning a complete frame. The
@@ -578,8 +643,11 @@ fn preview_samples(
 	width: i32,
 	height: i32,
 ) -> Option<&mut [f32]> {
-	if frame.width != width || frame.height != height || frame.format != PixelFormat::F32
-		|| frame.channels != 4 || frame.data.len() != frame.allocated_size()
+	if frame.width != width
+		|| frame.height != height
+		|| frame.format != PixelFormat::F32
+		|| frame.channels != 4
+		|| frame.data.len() != frame.allocated_size()
 	{
 		return None;
 	}
@@ -598,7 +666,9 @@ fn frame_to_f32_samples(
 	height: i32,
 ) -> Result<Vec<f32>, String> {
 	let params = frame.video_params();
-	if params.width != width || params.height != height || params.format != PixelFormat::F32 as i32
+	if params.width != width
+		|| params.height != height
+		|| params.format != PixelFormat::F32 as i32
 		|| frame.channels != 4
 	{
 		return Err("render returned an unexpected pixel format".into());

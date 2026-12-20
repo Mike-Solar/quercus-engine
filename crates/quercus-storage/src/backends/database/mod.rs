@@ -667,7 +667,29 @@ impl DatabaseBackend {
 	/// A rename is library metadata (the manager's list name); the
 	/// in-app project name (`settings["projectname"]`) is untouched.
 	pub fn rename_project(&self, uri: &StorageUri, uuid: &str, new_name: &str) -> Result<()> {
-		self.rename_matching(uri, uuid, None, new_name)
+		self.rename_matching(uri, uuid, None, new_name, None)
+	}
+
+	/// Rename metadata without releasing a live writer lease or advancing the journal.
+	pub fn rename_leased(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		new_name: &str,
+		revision: (i64, i64),
+		session: &str,
+	) -> Result<()> {
+		if session.is_empty() || new_name.trim().is_empty() || new_name.contains('\0') {
+			return Err(Error::Invalid);
+		}
+		self.rename_matching(
+			uri,
+			uuid,
+			Some(expected),
+			new_name,
+			Some((revision, session.to_owned())),
+		)
 	}
 
 	fn rename_matching(
@@ -676,6 +698,7 @@ impl DatabaseBackend {
 		uuid: &str,
 		expected: Option<&str>,
 		new_name: &str,
+		lease: Option<((i64, i64), String)>,
 	) -> Result<()> {
 		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
@@ -685,7 +708,15 @@ impl DatabaseBackend {
 		self.run(key, move |conn| async move {
 			let now = chrono::Utc::now().naive_utc();
 			let tx = conn.begin().await.map_err(db_err)?;
-			leases::guard(&tx, &uuid, None).await?.ok_or(Error::NotFound)?;
+			let token = lease.as_ref().map(|(_, session)| session.as_str());
+			let row = leases::guard(&tx, &uuid, token)
+				.await?
+				.ok_or(Error::NotFound)?;
+			if let Some((revision, _)) = lease {
+				if (row.id, row.command_seq) != revision {
+					return Err(Error::State);
+				}
+			}
 			let query = project::Entity::update_many()
 				.col_expr(project::Column::Name, Expr::value(new_name))
 				.col_expr(project::Column::ModifiedAt, Expr::value(now))
@@ -1042,7 +1073,7 @@ impl StorageBackend for DatabaseBackend {
 		expected: &str,
 		new_name: &str,
 	) -> Result<()> {
-		self.rename_matching(uri, uuid, Some(expected), new_name)
+		self.rename_matching(uri, uuid, Some(expected), new_name, None)
 	}
 
 	fn library_revision(&self, uri: &StorageUri, uuid: &str) -> Result<(i64, i64)> {

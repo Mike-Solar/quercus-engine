@@ -170,6 +170,20 @@ unsafe extern "C" {
 		new_name: *const u8,
 		new_name_len: usize,
 	) -> i32;
+	fn quercus_storage_library_rename_leased(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		new_name: *const u8,
+		new_name_len: usize,
+		row: i64,
+		sequence: i64,
+		session: *const u8,
+		session_len: usize,
+	) -> i32;
 	fn quercus_storage_is_sqlite_library(path: *const u8, path_len: usize) -> bool;
 	fn quercus_storage_default_library_uri(buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_storage_library_created_at(uri: *const u8, uri_len: usize, index: i32) -> i64;
@@ -1414,6 +1428,33 @@ pub fn library_rename_if_named(
 			expected.len(),
 			new_name.as_ptr(),
 			new_name.len(),
+		)
+	})
+}
+
+/// Rename the current library row without releasing its writer lease or changing its journal revision.
+pub fn library_rename_leased(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	new_name: &str,
+	revision: (i64, i64),
+	session: &str,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_rename_leased(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+			new_name.as_ptr(),
+			new_name.len(),
+			revision.0,
+			revision.1,
+			session.as_ptr(),
+			session.len(),
 		)
 	})
 }

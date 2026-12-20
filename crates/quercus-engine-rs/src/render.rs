@@ -28,6 +28,18 @@ use crate::types::Rational;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_render_preview_f32_or_fd(
+		project: *const c_void,
+		viewer: u64,
+		track: u64,
+		time: Rational,
+		width: i32,
+		height: i32,
+		force_pq: bool,
+		dst: *mut f32,
+		dst_capacity: usize,
+		info: *mut u64,
+	) -> i32;
 	fn quercus_render_preview_f32(
 		project: *const c_void,
 		viewer: u64,
@@ -152,6 +164,80 @@ pub fn render_preview_f32(
 		)
 	};
 	(signal >= 0).then_some((dst, signal == 1))
+}
+
+/// A completed preview. CPU pixels are written into the caller's scratch
+/// buffer only when no Vulkan allocation was exported.
+#[cfg(target_os = "linux")]
+pub struct DisplayAllocation {
+	/// File descriptor owned until successful import or drop.
+	pub fd: std::os::fd::OwnedFd,
+	/// Vulkan physical device UUID of the producer.
+	pub device_uuid: [u8; 16],
+	/// Vulkan driver UUID of the producer.
+	pub driver_uuid: [u8; 16],
+	/// Dedicated allocation size in bytes.
+	pub size: u64,
+	/// Device-local memory type index used by the producer.
+	pub memory_type: u32,
+}
+
+/// Render display-referred RGBA32F, optionally exporting Linux Vulkan OPAQUE_FD.
+/// The C caller supplies a valid fallback buffer and either NULL or seven u64s
+/// for info. On success `info[6]` is zero for CPU output, otherwise fd + 1
+/// (caller owns the fd and the pixels buffer is untouched). The first 32 bytes
+/// hold device and driver UUIDs, `info[4]` holds allocation bytes and `info[5]` the
+/// memory type index. Import only on a matching device and driver, acquire from
+/// EXTERNAL in GENERAL layout. Signal 0 is sRGB, 1 is BT.2020 PQ, -1 is failure.
+#[cfg(target_os = "linux")]
+pub fn render_preview_f32_or_fd(
+	project: &Project,
+	viewer: NodeId,
+	track: Option<NodeId>,
+	time: Rational,
+	size: (u32, u32),
+	force_pq: bool,
+	pixels: &mut [f32],
+) -> Option<(Option<DisplayAllocation>, bool)> {
+	use std::os::fd::{FromRawFd, OwnedFd};
+	let mut info = [0_u64; 7];
+	let signal = unsafe {
+		quercus_render_preview_f32_or_fd(
+			project.as_raw(),
+			viewer.raw(),
+			track.unwrap_or(NodeId::INVALID).raw(),
+			time,
+			size.0.try_into().ok()?,
+			size.1.try_into().ok()?,
+			force_pq,
+			pixels.as_mut_ptr(),
+			pixels.len(),
+			info.as_mut_ptr(),
+		)
+	};
+	if signal < 0 {
+		return None;
+	}
+	let allocation = if info[6] == 0 {
+		None
+	} else {
+		// SAFETY: the ABI transfers a fresh, completed allocation to the caller.
+		let fd = unsafe { OwnedFd::from_raw_fd((info[6] - 1).try_into().ok()?) };
+		let uuid = |i: usize| {
+			let mut bytes = [0; 16];
+			bytes[..8].copy_from_slice(&info[i].to_ne_bytes());
+			bytes[8..].copy_from_slice(&info[i + 1].to_ne_bytes());
+			bytes
+		};
+		Some(DisplayAllocation {
+			fd,
+			device_uuid: uuid(0),
+			driver_uuid: uuid(2),
+			size: info[4],
+			memory_type: info[5].try_into().ok()?,
+		})
+	};
+	Some((allocation, signal == 1))
 }
 
 /// Renders a sequence or video-footage viewer at `time`, returning tight

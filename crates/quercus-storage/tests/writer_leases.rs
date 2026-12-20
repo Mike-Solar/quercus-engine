@@ -103,8 +103,21 @@ fn exercise(uri: &str, expire: impl FnOnce(i64)) {
 		Outcome::Granted
 	);
 	assert!(delete("Allowed", confirmed).is_err());
+	// Lease ownership, row identity, journal sequence and display name are
+	// checked in the same transaction for both SQLite and PostgreSQL.
+	let rename = |revision, writer| {
+		db.rename_leased(&base, &uuid, "Allowed", "Edited 🎬", revision, writer)
+	};
+	assert!(rename(confirmed, b).is_err());
+	assert!(rename((confirmed.0 + 1, confirmed.1), a).is_err());
+	assert!(rename((confirmed.0, confirmed.1 + 1), a).is_err());
+	rename(confirmed, a).unwrap();
+	assert!(rename(confirmed, a).is_err());
+	db.rename_leased(&base, &uuid, "Edited 🎬", "Allowed", confirmed, a)
+		.unwrap();
 	db.writer_lease(&base, &uuid, confirmed, a, "A", Release)
 		.unwrap();
+	assert!(rename(confirmed, a).is_err());
 	assert_eq!(db.library_revision(&base, &uuid).unwrap(), confirmed);
 	delete("Allowed", confirmed).unwrap();
 	assert!(db.library_revision(&base, &uuid).is_err());
