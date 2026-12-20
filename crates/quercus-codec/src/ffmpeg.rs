@@ -62,6 +62,8 @@ use std::str;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time;
 
+mod planar_upload;
+
 use ffmpeg::ffi as sys;
 use ffmpeg::format::sample::Type as SampleType;
 use ffmpeg::format::{Pixel, Sample};
@@ -552,9 +554,11 @@ impl Decoder for FFmpegDecoder {
 		{
 			state.pin_software_session()?;
 		}
-		// Only hardware sessions can produce importable surfaces, and the
-		// whole path is switch-gated (`QUERCUS_GPU_IMPORT=0` / config).
-		if state.hw_device.is_none() || !gpuinterop::gpu_import_enabled() {
+		// Software decode can upload native planes without expanding a
+		// full RGBA frame on the CPU. With no consumer, skip the attempt.
+		if !gpuinterop::gpu_import_enabled()
+			|| quercus_core::backend::GpuContext::shared().is_none()
+		{
 			return Ok(None);
 		}
 
@@ -574,7 +578,7 @@ impl Decoder for FFmpegDecoder {
 		// SAFETY: plain read of the frame's format field.
 		let format = unsafe { mem::transmute::<i32, sys::AVPixelFormat>((*f.as_ptr()).format) };
 		if !crate::hwdecode::is_hw_format(format) {
-			return Ok(None);
+			return Ok(planar_upload::upload(&f, p.force_range));
 		}
 		// The planar import has no field-order metadata and scales across lines.
 		if f.to_video().is_some_and(|v| v.is_interlaced()) {
