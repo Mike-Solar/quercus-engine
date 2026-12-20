@@ -68,6 +68,7 @@
 //! batch of frames for the same instance with [`begin_sequence`] first and
 //! [`end_sequence`] last, calling [`render_frame`] once per frame in between.
 
+mod colour;
 pub(crate) mod fields;
 use crate::image::Image;
 use crate::instance::{Instance, OfxRangeD, OfxRectD, RenderScale};
@@ -879,6 +880,7 @@ fn render_pixels_locked(
 	}
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
+	let output_space = colour::negotiate(inst)?;
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 		eprintln!(
 			"[ofx] clip prefs: components={} (inst {})",
@@ -1037,9 +1039,13 @@ fn render_pixels_locked(
 	// 8. Output clip format (pluginrenderer.cpp:1686-1697; depth per negotiation).
 	output_clip.set_video_params(depth_format, components.channel_count() as i32);
 
+	let finish = |mut texture: Texture| -> crate::error::Result<_> {
+		colour::restore(&mut texture, &output_space, requested, colour::alpha(inst)?)?;
+		Ok((texture, zip_rois(inst, &rois)))
+	};
 	if fielded {
 		fields::render(inst, job, depth, components, par, full, &mut dst)?;
-		return Ok((dst, zip_rois(inst, &rois)));
+		return finish(dst);
 	}
 	// Ordered effects need every action, and spatial requests need the requested window.
 	if !spatial && !inst.ordered_sequence() && !inst.requires_order() {
@@ -1087,7 +1093,7 @@ fn render_pixels_locked(
 							&f32_output
 						};
 						write_output_frame(&mut dst, output_f32)?;
-						return Ok((dst, zip_rois(inst, &rois)));
+						return finish(dst);
 					}
 					Err(err)
 						if is_recoverable_cuda_error(&err)
@@ -1158,7 +1164,7 @@ fn render_pixels_locked(
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			{
 				match try_render_gl_zerocopy(inst, job, scale, render_window, w, h, &dst_params) {
-					Ok(true) => return Ok((dst, zip_rois(inst, &rois))),
+					Ok(true) => return finish(dst),
 					Ok(false) => {}
 					Err(err) => {
 						if inst.ordered_sequence() {
@@ -1212,7 +1218,7 @@ fn render_pixels_locked(
 			}
 		}
 
-		Ok((dst, zip_rois(inst, &rois)))
+		finish(dst)
 	})();
 	match (fallback_result, cuda_error) {
 		(Err(fallback_error), Some(original)) => {

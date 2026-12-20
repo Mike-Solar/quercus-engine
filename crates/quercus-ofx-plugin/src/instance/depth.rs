@@ -34,9 +34,17 @@ pub(crate) fn requested(
 	let Some(Value::String(s)) = out.get(name, 0) else {
 		return Ok(fallback);
 	};
-	BitDepth::from_ofx(&s.to_string_lossy())
+	let request = BitDepth::from_ofx(&s.to_string_lossy())
 		.filter(|d| supported(props, *d))
-		.ok_or_else(|| Error::Failed(format!("unsupported depth {s:?} for {name}")))
+		.ok_or_else(|| Error::Failed(format!("unsupported depth {s:?} for {name}")))?;
+	// With no descriptor list the plugin's preference is our only evidence
+	// of support. Otherwise keep the highest common precision regardless
+	// of declaration order or a lower optional preference.
+	if props.dimension(SUPPORTED) == 0 {
+		Ok(request)
+	} else {
+		preferred(props).ok_or(Error::Invalid)
+	}
 }
 
 #[cfg(test)]
@@ -129,6 +137,24 @@ mod tests {
 	}
 
 	#[test]
+	fn lower_preference_cannot_reduce_available_precision() {
+		use BitDepth::{Byte, Float, Half, Short};
+		let out = output_preference(Byte.to_ofx());
+		for depths in [
+			&[Byte, Short, Float, Half][..],
+			&[Byte, Half, Short],
+			&[Byte, Short],
+			&[Byte],
+		] {
+			let props = declared(depths);
+			assert_eq!(
+				requested(&props, &out, OUTPUT_DEPTH, Byte).unwrap(),
+				preferred(&props).unwrap()
+			);
+		}
+	}
+
+	#[test]
 	fn requested_validates_preferences_and_uses_fallback_when_omitted() {
 		let props = declared(&[BitDepth::Byte, BitDepth::Half]);
 		let supported_preference = output_preference("OfxBitDepthHalf");
@@ -136,32 +162,15 @@ mod tests {
 		let omitted_preference = PropertySet::new();
 
 		assert_eq!(
-			requested(
-				&props,
-				&supported_preference,
-				OUTPUT_DEPTH,
-				BitDepth::Byte
-			)
-			.unwrap(),
+			requested(&props, &supported_preference, OUTPUT_DEPTH, BitDepth::Byte).unwrap(),
 			BitDepth::Half
 		);
 		assert!(matches!(
-			requested(
-				&props,
-				&undeclared_preference,
-				OUTPUT_DEPTH,
-				BitDepth::Byte
-			),
+			requested(&props, &undeclared_preference, OUTPUT_DEPTH, BitDepth::Byte),
 			Err(Error::Failed(_))
 		));
 		assert_eq!(
-			requested(
-				&props,
-				&omitted_preference,
-				OUTPUT_DEPTH,
-				BitDepth::Byte
-			)
-			.unwrap(),
+			requested(&props, &omitted_preference, OUTPUT_DEPTH, BitDepth::Byte).unwrap(),
 			BitDepth::Byte
 		);
 	}
