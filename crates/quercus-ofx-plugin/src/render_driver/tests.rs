@@ -2392,7 +2392,10 @@ fn explicit_gl_depth_is_independent_of_cpu_depth() {
 	for (depth, expected) in [
 		(None, true),
 		(Some("OfxBitDepthFloat"), true),
-		(Some("OfxBitDepthByte"), false),
+		(Some("OfxBitDepthHalf"), true),
+		(Some("OfxBitDepthShort"), true),
+		(Some("OfxBitDepthByte"), true),
+		(Some("OfxBitDepthUnknown"), false),
 	] {
 		let mut props = vec![(
 			crate::host::PROP_GL_RENDER_SUPPORTED,

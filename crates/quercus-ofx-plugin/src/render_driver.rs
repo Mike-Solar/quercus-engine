@@ -933,14 +933,14 @@ fn render_pixels_locked(
 			use_opengl = false;
 		}
 	}
-	// Bit-depth negotiation (design constraint: pipeline is ACEScg + F32 end-to-end;
-	// when the plugin does not support F32, render at the depth the plugin negotiated — inputs
-	// converted down, outputs converted back to F32, instead of failing outright). GL path forces
-	// F32: GL textures are created in the pipeline format, depth is negotiated separately via
-	// kOfxOpenGLPropPixelDepth, and clip props must match the images the plugin actually sees.
-	// Olive pixel format numbers: 0=u8, 2=u16, 3=f16, 4=f32.
+	// A GL-only plugin can have a different precision list from its
+	// CPU implementation. Convert only at the plugin texture boundary.
+	let gl_format = || {
+		let name = pick_gl_pixel_depth(&inst.plugin.descriptor.props).ok_or(Error::Invalid)?;
+		cpu_depth_format(name)
+	};
 	let (mut depth, mut depth_format) = if use_opengl {
-		(crate::image::BitDepth::Float, 4)
+		gl_format()?
 	} else {
 		cpu_depth_format(&prefs.output_bit_depth)?
 	};
@@ -1024,7 +1024,7 @@ fn render_pixels_locked(
 			);
 		}
 		clip.set_video_params(
-			if use_opengl { 4 } else { *fmt },
+			if use_opengl { depth_format } else { *fmt },
 			clip.negotiated_channels(),
 		);
 	}
@@ -1129,8 +1129,7 @@ fn render_pixels_locked(
 				gl_available_for_fallback
 			};
 			if use_opengl {
-				depth = crate::image::BitDepth::Float;
-				depth_format = 4;
+				(depth, depth_format) = gl_format()?;
 				set_backend_formats(inst, depth_format, components, None);
 			}
 		}
@@ -1498,9 +1497,14 @@ fn render_gl_frame(
 	// Offscreen context (process-wide shared; current on this thread until guard drop).
 	let _guard = acquire_gl()?;
 	let (wpx, hpx) = (w as i32, h as i32);
-	// Output GL texture + FBO attachment (GL_RGBA32F/GL_RGBA8 per destination frame format).
-	let gl_tex = crate::gl_bridge::create_output_texture(wpx, hpx, dst_params)?;
-	let fbo = crate::gl_bridge::create_fbo(gl_tex, wpx, hpx)?;
+	// Let GL quantize at the texture boundary. The graph destination
+	// and the readback buffer remain full precision for every depth.
+	let depth = pick_gl_pixel_depth(&inst.plugin.descriptor.props)
+		.and_then(crate::image::BitDepth::from_ofx).ok_or(Error::Invalid)?;
+	let gl_tex = crate::gl_bridge::create_output_texture_depth(wpx, hpx, depth)?;
+	let fbo = crate::gl_bridge::create_fbo(gl_tex, wpx, hpx).inspect_err(|_| {
+		crate::gl_bridge::delete_gl_texture(gl_tex);
+	})?;
 	crate::gl_bridge::bind_fbo(fbo);
 	crate::gl_bridge::set_viewport(wpx, hpx);
 
@@ -1551,6 +1555,12 @@ fn try_render_gl_zerocopy(
 ) -> crate::error::Result<bool> {
 	use crate::error::Error;
 	use quercus_core::backend::{GlMemoryExport, GpuContext};
+
+	// Shared images expose the original RGBA32F storage. Lower-depth
+	// effects require a dedicated, correctly typed GL texture.
+	if pick_gl_pixel_depth(&inst.plugin.descriptor.props) != Some("OfxBitDepthFloat") {
+		return Ok(false);
+	}
 
 	fn export_for(texture: &Texture) -> Option<GlMemoryExport> {
 		let Texture::Gpu { token, ctx, .. } = texture else {

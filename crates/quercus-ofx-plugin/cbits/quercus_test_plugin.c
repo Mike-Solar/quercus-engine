@@ -981,16 +981,33 @@ static OfxStatus actionRenderGL(OfxImageEffectHandle inst, OfxPropertySetHandle 
     double time = 0.0;
     propGetDouble(inArgs, kOfxPropTime, 0, &time);
 
-    /* Input clip: clipLoadTexture (request Float). */
+    /* Request the negotiated storage and verify the returned handle. */
     OfxImageClipHandle clip = NULL;
     OfxPropertySetHandle clipProps = NULL;
     OfxStatus st = g_imageEffectSuite->clipGetHandle(inst, "Source", &clip, &clipProps);
     if (st != kOfxStatOK)
         return st;
     OfxPropertySetHandle tex = NULL;
-    st = g_glSuite->clipLoadTexture(clip, time, kOfxBitDepthFloat, NULL, &tex);
+    char *depth = NULL;
+    if (g_propSuite->propGetString(clipProps, kOfxImageEffectPropPixelDepth, 0, &depth) || !depth)
+        return kOfxStatFailed;
+    /* Plugin pixel-store state must neither offset uploads nor leak into readback. */
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    st = g_glSuite->clipLoadTexture(clip, time, depth, NULL, &tex);
+    GLint skip = 0;
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    if (skip != 1)
+        return kOfxStatFailed;
     if (st != kOfxStatOK)
         return st;
+    char *actual = NULL;
+    if (g_propSuite->propGetString(tex, kOfxImageEffectPropPixelDepth, 0, &actual)
+            || !actual || strcmp(actual, depth)) {
+        g_glSuite->clipFreeTexture(tex);
+        return kOfxStatFailed;
+    }
     int src_index = 0;
     g_propSuite->propGetInt(tex, kOfxImageEffectPropOpenGLTextureIndex, 0, &src_index);
     if (g_messageSuite) {
