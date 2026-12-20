@@ -4662,38 +4662,48 @@ fn resolve_planar_footage_rejects_non_wgpu_contexts() {
 
 #[test]
 fn decoded_frame_cache_dedups_breaks_and_prunes_planar() {
-	let key =
-		|n: i32| -> DecodedFrameKey { (format!("frame{n}.mp4"), 0, (n as i64, 1), 2, 2, false) };
+	let key = |n: i32| -> DecodedFrameKey {
+		(
+			format!("frame{n}.mp4"),
+			0,
+			(n as i64, 1),
+			2,
+			2,
+			false,
+			false,
+			false,
+		)
+	};
 
 	// A duplicate key is a no-op.
 	let mut cache = std::collections::HashMap::new();
-	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 1);
-	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 2);
+	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 1, 0);
+	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 2, 0);
 	assert_eq!(cache.len(), 1);
 	let mut import_key = key(0);
 	import_key.5 = true;
-	insert_cached_frame(&mut cache, import_key, Texture::dummy(), 2);
+	insert_cached_frame(&mut cache, import_key, Texture::dummy(), 2, 0);
 	assert_eq!(cache.len(), 2, "CPU and import requests stay isolated");
 	// Planar insertions take the planar-pruning path.
-	insert_cached_frame(&mut cache, key(1), planar_texture((2, 2)), 3);
+	insert_cached_frame(&mut cache, key(1), planar_texture((2, 2)), 3, 0);
 	assert_eq!(cache.len(), 3);
 
 	// A cache full of tick-0 entries has no victim: the loop breaks.
 	let mut cache = std::collections::HashMap::new();
 	for i in 0..MAX_CACHED_FRAMES {
-		cache.insert(key(i as i32), (Texture::dummy(), 0));
+		cache.insert(key(i as i32), (Texture::dummy(), 0, 0));
 	}
-	insert_cached_frame(&mut cache, key(100), Texture::dummy(), 7);
+	insert_cached_frame(&mut cache, key(100), Texture::dummy(), 7, 0);
 	assert_eq!(cache.len(), MAX_CACHED_FRAMES + 1);
 
 	// Planar entries are pruned to the keep budget, LRU first.
 	let mut cache = std::collections::HashMap::new();
 	for i in 0..(MAX_CACHED_PLANAR_FRAMES + 3) {
-		cache.insert(key(i as i32), (planar_texture((2, 2)), i as u64 + 1));
+		cache.insert(key(i as i32), (planar_texture((2, 2)), i as u64 + 1, 0));
 	}
 	prune_planar_frames(&mut cache, 2);
 	assert_eq!(
-		cache.values().filter(|(t, _)| t.is_planar()).count(),
+		cache.values().filter(|(t, _, _)| t.is_planar()).count(),
 		2,
 		"planar entries pruned to the budget"
 	);
@@ -4701,7 +4711,7 @@ fn decoded_frame_cache_dedups_breaks_and_prunes_planar() {
 	assert!(cache.contains_key(&key(MAX_CACHED_PLANAR_FRAMES as i32 + 2)));
 	// At or under the budget: a no-op.
 	prune_planar_frames(&mut cache, 99);
-	assert_eq!(cache.values().filter(|(t, _)| t.is_planar()).count(), 2);
+	assert_eq!(cache.values().filter(|(t, _, _)| t.is_planar()).count(), 2);
 }
 
 #[test]
@@ -5123,6 +5133,23 @@ fn build_three_step_project(path: &str) -> (Arc<Mutex<Project>>, quercus_node::i
 			.unwrap()
 			.track_lists
 			.push(tl);
+		// A temporal sample below the isolated adjustment has no layers,
+		// but the requested track is still a valid member of this sequence.
+		assert!(render_graph_stack(
+			graph,
+			Rational::new(1, 30),
+			(2, 2),
+			StackSample {
+				viewer: seq,
+				only_track: Some(v2),
+				stop_before: Some(v2),
+				depth: 1,
+				interactive: true,
+				captions: None,
+				remaining: Arc::new(Mutex::new(3)),
+			}
+		)
+		.is_ok());
 	}
 	(project, seq)
 }
@@ -7418,4 +7445,21 @@ fn explicit_sidechain_preserves_legacy_prefix_and_cycle_outputs() {
 		bus(2, vec![duck(Some(Track(1)))]),
 	];
 	assert!(run(&p) < 0.1);
+}
+
+#[test]
+fn preview_light_scopes_relative_white_and_preserves_outer_state() {
+	assert_eq!(preview_scale(16), 1.0);
+	let ((), hdr) = preview_light(|| {
+		assert_eq!(preview_scale(1), 1.0);
+		assert_eq!(preview_light(|| preview_scale(2)), (1.0, false));
+		assert_eq!(
+			preview_light(|| preview_scale(16)),
+			(1.0 / PREVIEW_WHITE, true)
+		);
+		assert_eq!(PREVIEW_HDR.get(), Some(false));
+		assert!((preview_scale(18) * quercus_core::colormath::hlg_eotf(0.75) - 1.0).abs() < 1e-6);
+	});
+	assert!(hdr);
+	assert_eq!(preview_scale(16), 1.0);
 }

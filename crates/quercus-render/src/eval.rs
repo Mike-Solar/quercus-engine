@@ -901,6 +901,43 @@ static DECODERS: std::sync::OnceLock<
 	>,
 > = std::sync::OnceLock::new();
 
+// Scoped to synchronous graph traversal, including nested effect samples.
+// None keeps existing exports and non-preview callers byte-compatible.
+thread_local! {
+	static PREVIEW_HDR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Render with SDR-relative linear light. Report whether any evaluated source
+/// was HDR, including cache hits and inputs underneath transparent overlays.
+pub fn preview_light<T>(render: impl FnOnce() -> T) -> (T, bool) {
+	struct Restore(Option<bool>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			PREVIEW_HDR.set(self.0);
+		}
+	}
+	let _restore = Restore(PREVIEW_HDR.replace(Some(false)));
+	let result = render();
+	(result, PREVIEW_HDR.get() == Some(true))
+}
+
+/// SDR diffuse white relative to ST 2084's 10,000 nit peak.
+pub const PREVIEW_WHITE: f32 = 203.0 / 10000.0;
+
+fn preview_scale(trc: i32) -> f32 {
+	if PREVIEW_HDR.get().is_none() {
+		return 1.0;
+	}
+	let gain = match trc {
+		16 => 1.0 / PREVIEW_WHITE,
+		// HLG scene reference white at 75% signal.
+		18 => 1.0 / quercus_core::colormath::hlg_eotf(0.75),
+		_ => return 1.0,
+	};
+	PREVIEW_HDR.set(Some(true));
+	gain
+}
+
 /// Cap on cached decoder sessions per process (LRU beyond this). 16
 /// covers heavy multi-clip montages without reopen thrash; eviction only
 /// drops the map entry — an in-flight render keeps its Arc alive and the
@@ -956,14 +993,14 @@ const MAX_CACHED_PLANAR_FRAMES: usize = 4;
 /// part of the key: the same media at a different target resolution is a
 /// different frame (an interleaved source-monitor/proxy request must not
 /// reuse a wrongly-sized pixel buffer).
-type DecodedFrameKey = (String, i32, (i64, i64), i32, i32, bool);
+type DecodedFrameKey = (String, i32, (i64, i64), i32, i32, bool, bool, bool);
 
 /// Decoded-frame LRU map. Values are decoded textures (CPU frame, or the
 /// M5 imported planar texture when the hardware import took the frame)
 /// plus their LRU tick. Frame data is the expensive part (a 1080p F32
 /// frame ≈ 31 MB); the decoder session cache alone still re-decodes every
 /// `render_footage_frame`.
-type DecodedFrameCache = std::collections::HashMap<DecodedFrameKey, (Texture, u64)>;
+type DecodedFrameCache = std::collections::HashMap<DecodedFrameKey, (Texture, u64, i32)>;
 
 static DECODED_FRAMES: std::sync::OnceLock<std::sync::Mutex<DecodedFrameCache>> =
 	std::sync::OnceLock::new();
@@ -990,6 +1027,7 @@ fn insert_cached_frame(
 	key: DecodedFrameKey,
 	texture: Texture,
 	tick: u64,
+	trc: i32,
 ) {
 	if cache.contains_key(&key) {
 		return;
@@ -997,8 +1035,8 @@ fn insert_cached_frame(
 	while cache.len() >= MAX_CACHED_FRAMES {
 		let Some(victim) = cache
 			.iter()
-			.filter(|(_, (_, t))| *t > 0)
-			.min_by_key(|(_, (_, t))| *t)
+			.filter(|(_, (_, t, _))| *t > 0)
+			.min_by_key(|(_, (_, t, _))| *t)
 			.map(|(k, _)| k.clone())
 		else {
 			break;
@@ -1008,7 +1046,7 @@ fn insert_cached_frame(
 	if texture.is_planar() {
 		prune_planar_frames(cache, MAX_CACHED_PLANAR_FRAMES.saturating_sub(1));
 	}
-	cache.insert(key, (texture, tick));
+	cache.insert(key, (texture, tick, trc));
 }
 
 /// Evict the least-recently-used planar entries until at most `keep`
@@ -1016,8 +1054,8 @@ fn insert_cached_frame(
 fn prune_planar_frames(cache: &mut DecodedFrameCache, keep: usize) {
 	let mut planar: Vec<(DecodedFrameKey, u64)> = cache
 		.iter()
-		.filter(|(_, (t, _))| t.is_planar())
-		.map(|(k, (_, tick))| (k.clone(), *tick))
+		.filter(|(_, (t, _, _))| t.is_planar())
+		.map(|(k, (_, tick, _))| (k.clone(), *tick))
 		.collect();
 	if planar.len() <= keep {
 		return;
@@ -1152,6 +1190,17 @@ pub fn render_footage_frame(
 ) -> Result<Texture> {
 	let started = std::time::Instant::now();
 	let decode = |allow_import: bool| -> Result<Texture> {
+		// Keep preview provenance on this traversal, not a shared decode worker.
+		if PREVIEW_HDR.get().is_some() {
+			return render_footage_frame_inner_opts(
+				filename,
+				stream_index,
+				time,
+				size,
+				format,
+				allow_import,
+			);
+		}
 		match crate::pipeline::decode_service() {
 			Some(service) => {
 				let request = crate::pipeline::DecodeRequest {
@@ -1318,17 +1367,21 @@ pub(crate) fn render_footage_frame_inner_opts(
 		cache_size.0,
 		cache_size.1,
 		allow_import,
+		PREVIEW_HDR.get().is_some(),
+		quercus_core::color::pipeline_working_space()
+			== quercus_core::colormath::WorkingColorSpace::SrgbLegacy,
 	);
 	{
 		let mut cache = decoded_frames();
 		let tick = DECODER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let texture = cache.get(&cache_key).map(|(f, _)| f.clone());
-		if let Some(texture) = texture {
+		let texture = cache.get(&cache_key).map(|(f, _, trc)| (f.clone(), *trc));
+		if let Some((texture, trc)) = texture {
 			// A planar entry cannot satisfy a staging request (the resolve
 			// step failed and asked for CPU pixels): treat it as a miss and
 			// decode through the scaler instead.
 			if allow_import || !texture.is_planar() {
-				cache.insert(cache_key.clone(), (texture.clone(), tick));
+				preview_scale(trc);
+				cache.insert(cache_key.clone(), (texture.clone(), tick, trc));
 				return Ok(texture);
 			}
 			cache.remove(&cache_key);
@@ -1439,7 +1492,13 @@ pub(crate) fn render_footage_frame_inner_opts(
 	{
 		let mut cache = decoded_frames();
 		let tick = DECODER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		insert_cached_frame(&mut cache, cache_key, texture.clone(), tick);
+		insert_cached_frame(
+			&mut cache,
+			cache_key,
+			texture.clone(),
+			tick,
+			decoded.params.as_ref().map_or(0, |p| p.color_transfer),
+		);
 	}
 	Ok(texture)
 }
@@ -1550,7 +1609,8 @@ fn footage_working_lut(
 	if quercus_core::color::pipeline_working_space() == WorkingColorSpace::SrgbLegacy {
 		return None;
 	}
-	let key = format!("footage/{color_primaries}/{color_trc}");
+	let gain = preview_scale(color_trc);
+	let key = format!("footage/{color_primaries}/{color_trc}/{}", gain.to_bits());
 	type Cache = std::sync::Mutex<
 		std::collections::HashMap<String, std::sync::Arc<quercus_core::lut::Lut3d>>,
 	>;
@@ -1562,7 +1622,12 @@ fn footage_working_lut(
 	if let Some(lut) = cache.get(&key) {
 		return Some((key, lut.clone()));
 	}
-	let lut = build_footage_working_lut(color_primaries, color_trc)?;
+	let mut lut = build_footage_working_lut(color_primaries, color_trc)?;
+	if gain != 1.0 {
+		for value in &mut std::sync::Arc::get_mut(&mut lut)?.data {
+			*value *= gain;
+		}
+	}
 	if cache.len() >= 16 {
 		cache.clear();
 	}
@@ -1646,6 +1711,7 @@ fn convert_decoded_to_working(dst: &mut Frame, decoded: &quercus_codec::frame::F
 			(source_primaries_from_av(2), source_transfer_from_av(2))
 		}
 	};
+	let gain = preview_scale(decoded.params.as_ref().map_or(0, |p| p.color_transfer));
 	let w = dst.width.max(0) as usize;
 	let h = dst.height.max(0) as usize;
 	if w == 0 || h == 0 {
@@ -1661,6 +1727,14 @@ fn convert_decoded_to_working(dst: &mut Frame, decoded: &quercus_codec::frame::F
 				primaries,
 				transfer,
 			);
+			if gain != 1.0 {
+				for px in row[..row_bytes].chunks_exact_mut(16) {
+					for c in px[..12].chunks_exact_mut(4) {
+						let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+						c.copy_from_slice(&(v * gain).to_ne_bytes());
+					}
+				}
+			}
 		}
 	});
 }
@@ -2588,6 +2662,7 @@ fn render_graph_stack(
 			.and_then(|a| a.downcast_ref::<quercus_node::sequence::SequenceBehavior>())
 			.ok_or(Error::NotFound)?;
 
+		let mut requested_track_found = stack.only_track.is_none();
 		let mut steps: Vec<TrackRenderStep> = Vec::new();
 		'lists: for tl_id in &sequence.track_lists {
 			let Some(tl) = graph.get(*tl_id) else {
@@ -2607,9 +2682,6 @@ fn render_graph_stack(
 				if stack.only_track.is_some_and(|id| id != *track_id) {
 					continue;
 				}
-				if stack.stop_before == Some(*track_id) {
-					break 'lists;
-				}
 				let Some(track) = graph.get(*track_id) else {
 					continue;
 				};
@@ -2620,6 +2692,10 @@ fn render_graph_stack(
 				else {
 					continue;
 				};
+				requested_track_found = true;
+				if stack.stop_before == Some(*track_id) {
+					break 'lists;
+				}
 				if track.muted {
 					continue;
 				}
@@ -2746,6 +2822,9 @@ fn render_graph_stack(
 				}
 				steps.push(step.unwrap());
 			}
+		}
+		if !requested_track_found {
+			return Err(Error::NotFound);
 		}
 		let sequence_size = sequence
 			.video_params

@@ -28,6 +28,17 @@ use crate::types::Rational;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_render_preview_f32(
+		project: *const c_void,
+		viewer: u64,
+		track: u64,
+		time: Rational,
+		width: i32,
+		height: i32,
+		force_pq: bool,
+		dst: *mut f32,
+		dst_capacity: usize,
+	) -> i32;
 	fn quercus_render_frame_f32(
 		project: *const c_void,
 		viewer: u64,
@@ -106,6 +117,40 @@ unsafe extern "C" {
 		dst: *mut u8,
 		pixel_count: usize,
 	) -> bool;
+}
+
+/// Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
+///
+/// SDR is sRGB. HDR uses BT.2020 PQ with 203 nit reference white. Pass
+/// `None` for the entire viewer or a video track for an isolated angle.
+/// `force_pq` unifies mixed angles in a linear working space.
+pub fn render_preview_f32(
+	project: &Project,
+	viewer: NodeId,
+	track: Option<NodeId>,
+	time: Rational,
+	size: (u32, u32),
+	force_pq: bool,
+) -> Option<(Vec<f32>, bool)> {
+	let count = size.0.checked_mul(size.1)?.checked_mul(4)?;
+	if count == 0 || count > i32::MAX as u32 / 4 {
+		return None;
+	}
+	let mut dst = vec![0.0; count as usize];
+	let signal = unsafe {
+		quercus_render_preview_f32(
+			project.as_raw(),
+			viewer.raw(),
+			track.unwrap_or(NodeId::INVALID).raw(),
+			time,
+			size.0 as i32,
+			size.1 as i32,
+			force_pq,
+			dst.as_mut_ptr(),
+			dst.len(),
+		)
+	};
+	(signal >= 0).then_some((dst, signal == 1))
 }
 
 /// Renders a sequence or video-footage viewer at `time`, returning tight

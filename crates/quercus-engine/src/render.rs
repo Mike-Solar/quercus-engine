@@ -375,6 +375,85 @@ pub unsafe extern "C" fn quercus_render_frame_f32(
 	needed as i32
 }
 
+/// Render a display-ready preview. Returns 0 for sRGB, 1 for BT.2020 PQ
+/// and -1 on error. Use the invalid node id for the complete viewer.
+/// force_pq requests a shared HDR target for a mixed camera wall.
+///
+/// # Safety
+///
+/// project must be null or a live handle. dst must be null or writable
+/// for dst_capacity f32 values for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_preview_f32(
+	project: *const ProjectHandle,
+	viewer: u64,
+	track: u64,
+	time: QuercusRational,
+	width: i32,
+	height: i32,
+	force_pq: bool,
+	dst: *mut f32,
+	dst_capacity: usize,
+) -> i32 {
+	use quercus_core::colormath::{OutputColorSpec, WorkingColorSpace, working_to_display_target};
+	use quercus_render::eval;
+	let (Some(handle), Some(viewer)) = (unsafe { project.as_ref() }, NodeId::from_identity(viewer))
+	else {
+		return -1;
+	};
+	if dst.is_null() || width <= 0 || height <= 0 || time.den <= 0 || time.num < 0 {
+		return -1;
+	}
+	let Some(count) = (width as usize)
+		.checked_mul(height as usize)
+		.and_then(|v| v.checked_mul(4))
+	else {
+		return -1;
+	};
+	if count > dst_capacity || count > (i32::MAX as usize) / 4 {
+		return -1;
+	}
+	let project = handle.project();
+	let time = time.to_native();
+	let working = quercus_core::color::pipeline_working_space();
+	let render = || {
+		if track == crate::node::quercus_node_id_invalid() {
+			render_viewer_texture(project, viewer, time, width, height)
+		} else {
+			let track = NodeId::from_identity(track).ok_or("invalid track")?;
+			eval::render_graph_track_frame(project, viewer, track, time, (width, height))
+				.map_err(|e| e.to_string())
+		}
+	};
+	let (texture, hdr) = eval::preview_light(render);
+	let Ok(texture) = texture else {
+		return -1;
+	};
+	let Ok(frame) = texture.to_frame() else {
+		return -1;
+	};
+	let Ok(mut pixels) = frame_to_f32_samples(&frame, width, height) else {
+		return -1;
+	};
+	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
+	let target = if pq {
+		for pixel in pixels.chunks_exact_mut(4) {
+			for c in &mut pixel[..3] {
+				*c *= eval::PREVIEW_WHITE;
+			}
+		}
+		OutputColorSpec::from_settings("bt2020", "pq")
+	} else {
+		OutputColorSpec::from_settings("srgb", "srgb")
+	};
+	working_to_display_target(&mut pixels, working, target);
+	if pixels.len() != count {
+		return -1;
+	}
+	unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, count) };
+	i32::from(pq)
+}
+
 /// Render a sequence or video-footage viewer to an F32 RGBA texture.
 ///
 /// Shared by the F32 frame grab and the GPU display-transform frame grab.

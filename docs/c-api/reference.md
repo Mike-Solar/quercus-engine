@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `3dd44281c821c474af93704cf49bb304e69fbe7e59dfc092d0e2f7647fffc8aa` |
-| Header lines | 1674 |
-| Functions | 798 |
+| Header SHA-256 | `e1d5a1b8eee2e8fe74fb1ea83479a4479dcec77bb9c7d06c4c270e81701c0b34` |
+| Header lines | 1675 |
+| Functions | 799 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 37 |
+| [`render`](#module-render) | 38 |
 | [`storage`](#module-storage) | 30 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **798** |
+| **Total** | **799** |
 
 ## Enums (16)
 
@@ -4362,7 +4362,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (37 functions)
+## Module: `render` (38 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4475,6 +4475,10 @@ void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, ui
 ### `quercus_render_manager_shutdown` — Shuts the render manager down (drains pending work).
 ```c
 void quercus_render_manager_shutdown(void);
+```
+### `quercus_render_preview_f32` — Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
+```c
+int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
 ```
 ### `quercus_render_swizzle_bgra8_to_rgba8` — Swizzles BGRA8 pixels to RGBA8 (B/G/R/A -> R/G/B/A; alpha passes through).
 ```c
@@ -4830,6 +4834,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 729 | 798 |
-| Functions (neutral fallback) | 69 | 798 |
+| Functions (Rust SDK summary) | 730 | 799 |
+| Functions (neutral fallback) | 69 | 799 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
