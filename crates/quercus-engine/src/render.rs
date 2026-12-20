@@ -143,6 +143,12 @@ pub extern "C" fn quercus_render_manager_resync_graph_snapshot(
 	manager.resync_graph_snapshot(&project, revision).is_ok()
 }
 
+/// Release the process-wide inline decoder cache without cancelling active renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_render_release_cached_decoders() {
+	quercus_render::eval::release_cached_decoders();
+}
+
 /// Drops the manager's current snapshot (project close).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_render_manager_clear_graph_snapshot() {

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `e1d5a1b8eee2e8fe74fb1ea83479a4479dcec77bb9c7d06c4c270e81701c0b34` |
-| Header lines | 1675 |
-| Functions | 799 |
+| Header SHA-256 | `44cdb1dab1979331020ab877c125fb0dd055c0da2eb35a5642aa8d519a644384` |
+| Header lines | 1676 |
+| Functions | 800 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 38 |
+| [`render`](#module-render) | 39 |
 | [`storage`](#module-storage) | 30 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **799** |
+| **Total** | **800** |
 
 ## Enums (16)
 
@@ -4362,7 +4362,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (38 functions)
+## Module: `render` (39 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4479,6 +4479,10 @@ void quercus_render_manager_shutdown(void);
 ### `quercus_render_preview_f32` — Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
 ```c
 int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
+```
+### `quercus_render_release_cached_decoders` — Releases cached inline decoders and decoded frames across the process. Active renders retain their own references. Stop scheduling and drain outstanding work first when replacing source files on platforms with mandatory file locks.
+```c
+void quercus_render_release_cached_decoders(void);
 ```
 ### `quercus_render_swizzle_bgra8_to_rgba8` — Swizzles BGRA8 pixels to RGBA8 (B/G/R/A -> R/G/B/A; alpha passes through).
 ```c
@@ -4834,6 +4838,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 730 | 799 |
-| Functions (neutral fallback) | 69 | 799 |
+| Functions (Rust SDK summary) | 731 | 800 |
+| Functions (neutral fallback) | 69 | 800 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

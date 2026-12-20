@@ -1087,6 +1087,17 @@ fn decoders() -> std::sync::MutexGuard<
 		.unwrap_or_else(|e| e.into_inner())
 }
 
+/// Release process-wide inline decoder cache references. In-flight renders
+/// keep their own Arc. Stop new renders and wait for outstanding work before
+/// calling this to unlock media files for replacement on Windows.
+pub fn release_cached_decoders() {
+	// Close FFmpeg handles outside the cache mutex.
+	let frames = std::mem::take(&mut *decoded_frames());
+	let retired = std::mem::take(&mut *decoders());
+	drop(frames);
+	drop(retired);
+}
+
 /// Pick the victim to evict under the LRU cap: the least-recently-used
 /// HARDWARE session when one exists (freeing GPU video memory first,
 /// which is the scarce resource), otherwise the least-recently-used

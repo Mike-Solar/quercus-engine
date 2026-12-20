@@ -76,6 +76,7 @@ unsafe extern "C" {
 	fn quercus_render_manager_set_inline_project(project: *const c_void) -> bool;
 	fn quercus_render_manager_set_graph_snapshot(project: *const c_void, revision: u64) -> bool;
 	fn quercus_render_manager_resync_graph_snapshot(project: *const c_void, revision: u64) -> bool;
+	fn quercus_render_release_cached_decoders();
 	fn quercus_render_manager_clear_graph_snapshot();
 	fn quercus_render_gpu_shutdown() -> bool;
 	fn quercus_render_gpu_init(backend_kind: i32) -> bool;
@@ -353,6 +354,13 @@ pub fn manager_set_graph_snapshot(project: &Project, revision: u64) -> bool {
 /// Re-uploads the snapshot although the undo revision did not change.
 pub fn manager_resync_graph_snapshot(project: &Project, revision: u64) -> bool {
 	unsafe { quercus_render_manager_resync_graph_snapshot(project.as_raw(), revision) }
+}
+
+/// Releases cached inline decoders and decoded frames across the process. Active renders retain
+/// their own references. Stop scheduling and drain outstanding work first
+/// when replacing source files on platforms with mandatory file locks.
+pub fn release_cached_decoders() {
+	unsafe { quercus_render_release_cached_decoders() }
 }
 
 /// Drops the manager's current snapshot (project close).

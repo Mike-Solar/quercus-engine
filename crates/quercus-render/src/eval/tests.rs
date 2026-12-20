@@ -5427,6 +5427,41 @@ fn quercus_perf_footage_decode_logs_and_reuses_sessions() {
 }
 
 #[test]
+fn release_cached_decoders_reopens_media_and_preserves_active_references() {
+	let _guard = ENV_TEST_LOCK.lock().unwrap();
+	let path = std::env::temp_dir().join(format!("quercus_release_{}.mp4", std::process::id()));
+	let name = path.to_string_lossy().into_owned();
+	let read = || {
+		let texture =
+			render_footage_frame(&name, 0, Rational::new(0, 1), (64, 64), PixelFormat::F32)
+				.unwrap();
+		pixel_at(&texture.to_frame().unwrap(), 32, 32)
+	};
+	quercus_codec::testmedia::write_test_clip_solid(&path, 64, 64, 10, 10, [0.9, 0.1, 0.1, 1.0])
+		.unwrap();
+	assert!(read()[0] > 0.3);
+	let first = open_decoder(&name, 0).unwrap();
+	assert!(Arc::ptr_eq(&first, &open_decoder(&name, 0).unwrap()));
+	release_cached_decoders();
+	let second = open_decoder(&name, 0).unwrap();
+	assert!(!Arc::ptr_eq(&first, &second));
+	drop(first);
+	drop(second);
+	release_cached_decoders();
+	release_cached_decoders();
+	std::fs::remove_file(&path).expect("cached decoder must not lock the clip");
+	quercus_codec::testmedia::write_test_clip_solid(&path, 64, 64, 10, 10, [0.1, 0.1, 0.9, 1.0])
+		.unwrap();
+	let pixel = read();
+	assert!(
+		pixel[2] > 4.0 * pixel[0],
+		"stale frame after replacement: {pixel:?}"
+	);
+	release_cached_decoders();
+	std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn shut_down_decode_service_falls_back_to_inline_decode() {
 	let _guard = ENV_TEST_LOCK.lock().unwrap();
 	let path = std::env::temp_dir().join(format!(
