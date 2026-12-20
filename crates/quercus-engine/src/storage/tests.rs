@@ -649,3 +649,16 @@ fn register_and_unregister_slots() {
 		assert!(!quercus_storage_unregister_transport(9999));
 	}
 }
+
+#[test]
+fn pg_row_preserves_connection_query() {
+	let plain = StorageUri::parse("quercusdb+pg://user@host/db").unwrap();
+	for id in ["", "a&sslmode=disable", "a?project=b", "bad#row", "a\0b"] {
+		assert!(library_row_uri(&plain, id).is_err());
+	}
+	let base = StorageUri::parse("quercusdb+pg://user@host/db?sslmode=require").unwrap();
+	assert_eq!(
+		library_row_uri(&base, "uuid").unwrap().body,
+		"user@host/db?sslmode=require&project=uuid"
+	);
+}

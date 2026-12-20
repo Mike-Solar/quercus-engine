@@ -298,3 +298,23 @@ fn cached_library_rejects_replacement_at_same_path() {
 	drop(backend);
 	std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn pg_project_selector_preserves_connection_options() {
+	for query in [
+		"sslmode=require&project=abc&application_name=oak",
+		"sslmode=require&application_name=oak&project=abc",
+	] {
+		let parsed = parse_target(&uri(&format!("quercusdb+pg://user@host/db?{query}"))).unwrap();
+		assert_eq!(
+			parsed,
+			DbTarget::Pg {
+				conn: "user@host/db?sslmode=require&application_name=oak".to_string(),
+				project: Some("abc".into()),
+			}
+		);
+	}
+	for query in ["project=", "project=a&project=b"] {
+		assert!(parse_target(&uri(&format!("quercusdb+pg://user@host/db?{query}"))).is_err());
+	}
+}

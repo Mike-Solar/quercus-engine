@@ -97,7 +97,16 @@ pub(crate) fn default_library() -> Result<StorageUri, i32> {
 /// (`<base>?project=<uuid>`). Backends read the `project` query parameter
 /// in `load`/`save`; `library_list` keeps receiving the bare root.
 pub(crate) fn library_row_uri(base: &StorageUri, uuid: &str) -> Result<StorageUri, i32> {
-	StorageUri::parse(&format!("{}?project={uuid}", base.to_uri_string()))
+	// A row identifier must never inject PostgreSQL connection options.
+	if uuid.is_empty() || uuid.contains(['&', '?', '#', '\0']) {
+		return Err(quercus_storage::error::QUERCUSSTORAGE_E_INVALID);
+	}
+	let separator = if base.scheme == "quercusdb+pg" && base.body.contains('?') {
+		'&'
+	} else {
+		'?'
+	};
+	StorageUri::parse(&format!("{}{separator}project={uuid}", base.to_uri_string()))
 		.map_err(|_| quercus_storage::error::QUERCUSSTORAGE_E_INVALID)
 }
 

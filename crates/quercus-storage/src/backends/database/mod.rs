@@ -165,19 +165,25 @@ pub(crate) fn parse_target(uri: &StorageUri) -> Result<DbTarget> {
 		}
 		"quercusdb+pg" => {
 			let (base, query) = split_query(&uri.body);
-			// A `?…` part is the `?project=` selector only when it carries
-			// a `project=` key; otherwise (e.g. `?sslmode=disable`) it
-			// belongs to the connection string and the whole body passes
-			// through.
-			let project = match query {
-				Some(q) if query_param(Some(q), "project").is_some() => {
-					query_param(Some(q), "project")
+			// Strip only the project selector. Dropping other options can
+			// change the server, socket or TLS policy when opening a row.
+			let mut project = None;
+			let mut options = Vec::new();
+			if let Some(query) = query {
+				for part in query.split('&') {
+					if let Some(id) = part.strip_prefix("project=") {
+						if id.is_empty() || project.replace(id.to_owned()).is_some() {
+							return Err(Error::Invalid);
+						}
+					} else {
+						options.push(part);
+					}
 				}
-				_ => None,
-			};
-			let conn = match &project {
-				Some(_) => base.to_string(),
-				None => uri.body.clone(),
+			}
+			let conn = if options.is_empty() {
+				base.to_string()
+			} else {
+				format!("{base}?{}", options.join("&"))
 			};
 			if conn.is_empty() || !valid_pg_conn(&conn) {
 				return Err(Error::Invalid);

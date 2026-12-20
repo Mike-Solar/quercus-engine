@@ -387,8 +387,7 @@ pub(crate) fn library() -> Result<quercus_storage::uri::StorageUri, String> {
 /// The library URI selecting one row (`…?project=<uuid>`).
 pub(crate) fn project_uri(uuid: &str) -> Result<quercus_storage::uri::StorageUri, String> {
 	let uri = library()?;
-	quercus_storage::uri::StorageUri::parse(&format!("{}?project={uuid}", uri.to_uri_string()))
-		.map_err(|e| e.to_string())
+	crate::storage::library_row_uri(&uri, uuid).map_err(|_| "invalid project selector".to_string())
 }
 
 /// Creates the legacy project-library client used by the domain facade.
