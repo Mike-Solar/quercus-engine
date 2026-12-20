@@ -90,7 +90,24 @@ fn exercise(uri: &str, expire: impl FnOnce(i64)) {
 	call(b, Release).unwrap();
 	assert!(db.save_leased(&project, &base, &uuid, current, b).is_err());
 	db.rename_project(&base, &uuid, "Allowed").unwrap();
-	db.delete_project(&base, &uuid).unwrap();
+	// Confirmation refers to the original name, physical row and version.
+	// An otherwise matching delete must also lose to a newly acquired lease.
+	let confirmed = db.library_revision(&base, &uuid).unwrap();
+	let delete = |name: &str, revision| db.library_delete_at(&base, &uuid, name, revision);
+	assert!(delete("Stale name", confirmed).is_err());
+	assert!(delete("Allowed", (confirmed.0 + 1, confirmed.1)).is_err());
+	assert!(delete("Allowed", (confirmed.0, confirmed.1 + 1)).is_err());
+	assert_eq!(
+		db.writer_lease(&base, &uuid, confirmed, a, "A", Acquire)
+			.unwrap(),
+		Outcome::Granted
+	);
+	assert!(delete("Allowed", confirmed).is_err());
+	db.writer_lease(&base, &uuid, confirmed, a, "A", Release)
+		.unwrap();
+	assert_eq!(db.library_revision(&base, &uuid).unwrap(), confirmed);
+	delete("Allowed", confirmed).unwrap();
+	assert!(db.library_revision(&base, &uuid).is_err());
 }
 
 #[test]

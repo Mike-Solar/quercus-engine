@@ -139,10 +139,10 @@ jobs:
             bash tooling/ocio-env.sh >> "$GITHUB_ENV"
           fi
 
-      - name: Install ffmpeg CLI (Linux)
+      - name: Install FFmpeg and PostgreSQL (Linux)
         if: github.event_name != 'schedule' && matrix.platform == 'linux'
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg postgresql-16
 
       - name: Install ffmpeg CLI (macOS)
         if: github.event_name != 'schedule' && matrix.platform == 'macos'
@@ -163,6 +163,12 @@ jobs:
         if: github.event_name != 'schedule' && matrix.platform == 'linux'
         shell: bash
         run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test --workspace -- --test-threads=1
+
+      - name: Exercise PostgreSQL storage and writer leases (Linux)
+        if: github.event_name != 'schedule' && matrix.platform == 'linux'
+        env:
+          PG_BINDIR: /usr/lib/postgresql/16/bin
+        run: bash tooling/test-pg-storage.sh
 
       - name: Test (macOS)
         if: github.event_name != 'schedule' && matrix.platform == 'macos'

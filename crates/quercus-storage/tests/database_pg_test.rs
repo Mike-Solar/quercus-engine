@@ -70,11 +70,11 @@ fn pg_body(url: &str) -> &str {
 		.unwrap_or(url)
 }
 
-/// Reset the four schema tables (the migration recreates them on the
+/// Reset the schema tables (the migration recreates them on the
 /// next connection). Serialized with the other PG tests.
 fn reset_tables(url: &str) {
 	inspect_pg(url, |conn| async move {
-		for table in ["journal", "snapshots", "settings", "projects"] {
+		for table in ["project_leases", "journal", "snapshots", "settings", "projects"] {
 			conn.execute_raw(sea_orm::Statement::from_string(
 				sea_orm::DatabaseBackend::Postgres,
 				format!("DROP TABLE IF EXISTS {table} CASCADE"),
@@ -349,8 +349,8 @@ fn pg_no_op_save_is_a_touch_only() {
 			(proj.command_seq, n)
 		});
 		assert_eq!(head, 1, "no-op save keeps the head seq");
-		// The import wrote 12 nodes + 1 settings row; the no-op added none.
-		assert_eq!(count, 13, "only the import rows remain");
+		// The import wrote 12 content nodes + 2 endpoints + 1 settings row; the no-op added none.
+		assert_eq!(count, 15, "only the import rows remain");
 	});
 }
 
@@ -536,7 +536,7 @@ fn pg_undo_to_any_point() {
 		let at1 = load_at(&session, uri, &uuid, 1);
 		{
 			let l = at1.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 12, "fixture node count");
+			assert_eq!(l.graph.node_count(), 14, "fixture node count");
 			let id = l
 				.graph
 				.node_ids()
@@ -558,7 +558,9 @@ fn pg_undo_to_any_point() {
 		let at0 = load_at(&session, uri, &uuid, 0);
 		{
 			let l = at0.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 0, "empty project at seq 0");
+			// Loading recreates the two graph endpoints even before the import.
+			assert!(l.graph.endpoints().is_some());
+			assert!(l.graph.node_ids().into_iter().all(|id| l.graph.is_endpoint(id)));
 		}
 
 		// Out of range -> E_INVALID.
@@ -723,7 +725,7 @@ fn pg_journal_retention_truncation() {
 					.standard_value("param_a_in", -1),
 				NodeValue::Float(4.5)
 			);
-			assert_eq!(l.graph.node_count(), 12);
+			assert_eq!(l.graph.node_count(), 14);
 		}
 	});
 }
@@ -987,7 +989,7 @@ fn pg_export_and_import_round_trip() {
 		assert_eq!(imported_uuid, imported);
 		{
 			let l = imported_proj.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 12);
+			assert_eq!(l.graph.node_count(), 14);
 			assert_eq!(
 				l.settings.get("projectname").cloned(),
 				Some("full-fixture".to_string())
