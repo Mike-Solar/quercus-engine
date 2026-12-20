@@ -942,8 +942,8 @@ impl Instance {
 					_ => "OfxImageComponentRGBA".to_string(),
 				})
 				.unwrap_or_else(|| "OfxImageComponentRGBA".to_string());
-			let depth = if multiple {
-				depth::requested(&self.props, &out, &depth_name, default_depth)?
+			let depth = if multiple && clip.name != "Output" {
+				depth::clip_request(&self.props, &out, &depth_name)?.unwrap_or(default_depth)
 			} else {
 				output_depth
 			};

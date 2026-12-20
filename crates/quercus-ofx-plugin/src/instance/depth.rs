@@ -31,12 +31,9 @@ pub(crate) fn requested(
 	name: &str,
 	fallback: BitDepth,
 ) -> Result<BitDepth, Error> {
-	let Some(Value::String(s)) = out.get(name, 0) else {
+	let Some(request) = clip_request(props, out, name)? else {
 		return Ok(fallback);
 	};
-	let request = BitDepth::from_ofx(&s.to_string_lossy())
-		.filter(|d| supported(props, *d))
-		.ok_or_else(|| Error::Failed(format!("unsupported depth {s:?} for {name}")))?;
 	// With no descriptor list the plugin's preference is our only evidence
 	// of support. Otherwise keep the highest common precision regardless
 	// of declaration order or a lower optional preference.
@@ -45,6 +42,22 @@ pub(crate) fn requested(
 	} else {
 		preferred(props).ok_or(Error::Invalid)
 	}
+}
+
+// A mixed-depth effect's descriptor lists the union of its clip formats.
+// The output's highest supported depth may be invalid for a particular input.
+pub(super) fn clip_request(
+	props: &PropertySet,
+	out: &PropertySet,
+	name: &str,
+) -> Result<Option<BitDepth>, Error> {
+	let Some(Value::String(s)) = out.get(name, 0) else {
+		return Ok(None);
+	};
+	BitDepth::from_ofx(&s.to_string_lossy())
+		.filter(|d| supported(props, *d))
+		.map(Some)
+		.ok_or_else(|| Error::Failed(format!("unsupported depth {s:?} for {name}")))
 }
 
 #[cfg(test)]
@@ -134,6 +147,16 @@ mod tests {
 
 		assert!(DEPTHS.into_iter().all(|depth| supported(&props, depth)));
 		assert_eq!(preferred(&props), Some(BitDepth::Float));
+	}
+
+	#[test]
+	fn mixed_input_is_constrained_by_clip_even_when_output_supports_float() {
+		let props = declared(&[BitDepth::Byte, BitDepth::Float]);
+		let out = output_preference(BitDepth::Byte.to_ofx());
+		assert_eq!(clip_request(&props, &out, OUTPUT_DEPTH).unwrap(), Some(BitDepth::Byte));
+		assert_eq!(clip_request(&props, &out, "absent").unwrap(), None);
+		let invalid = output_preference(BitDepth::Half.to_ofx());
+		assert!(clip_request(&props, &invalid, OUTPUT_DEPTH).is_err());
 	}
 
 	#[test]
