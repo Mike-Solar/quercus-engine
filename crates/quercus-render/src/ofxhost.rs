@@ -1034,10 +1034,7 @@ mod tests {
 	#[test]
 	fn early_handshake_failure_reaps_each_child() {
 		for _ in 0..2 {
-			let child = Command::new("/bin/false")
-				.stdin(Stdio::piped())
-				.spawn()
-				.unwrap();
+			let child = Command::new("false").stdin(Stdio::piped()).spawn().unwrap();
 			let pid = child.id() as libc::pid_t;
 			let mut guard = StartingChild(Some(child));
 			let mut stdin = guard.0.as_mut().unwrap().stdin.take().unwrap();
@@ -1061,7 +1058,7 @@ mod tests {
 	#[cfg(unix)]
 	fn submit_exhausts_the_crash_budget() {
 		let host = OfxHost::new(OfxHostConfig {
-			host_bin: Some(PathBuf::from("/bin/false")),
+			host_bin: Some(PathBuf::from("false")),
 			max_failures: 3,
 			..Default::default()
 		})
@@ -1084,7 +1081,7 @@ mod tests {
 	#[cfg(unix)]
 	fn shutdown_is_idempotent_and_marks_dead() {
 		let host = OfxHost::new(OfxHostConfig {
-			host_bin: Some(PathBuf::from("/bin/false")),
+			host_bin: Some(PathBuf::from("false")),
 			..Default::default()
 		})
 		.unwrap();

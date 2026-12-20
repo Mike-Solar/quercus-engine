@@ -344,7 +344,7 @@ fn plugin_job_host_failure_yields_purple_frame() {
 		))
 	})));
 	let host = crate::ofxhost::OfxHost::new(crate::ofxhost::OfxHostConfig {
-		host_bin: Some(std::path::PathBuf::from("/bin/false")),
+		host_bin: Some(std::path::PathBuf::from("false")),
 		max_failures: 1,
 		..Default::default()
 	})
@@ -5686,7 +5686,7 @@ fn montage_rejects_planar_textures_from_clip_effects() {
 fn montage_effect_uses_the_installed_ofx_host() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	let host = crate::ofxhost::OfxHost::new(crate::ofxhost::OfxHostConfig {
-		host_bin: Some(std::path::PathBuf::from("/bin/false")),
+		host_bin: Some(std::path::PathBuf::from("false")),
 		max_failures: 1,
 		..Default::default()
 	})
