@@ -2289,3 +2289,42 @@ fn missing_video_duration_uses_track_time_before_container() {
 	}
 	assert_eq!(video_duration_ticks(0, tag, None, FfRational(0, 0)), 0);
 }
+
+#[test]
+fn decoded_rgba_uses_owned_storage_or_zero_padded_rows() {
+	let time = Rational::new(7, 60);
+	for width in [1usize, 31, 32, 33, 64] {
+		let row = width * PIXEL_F32_BYTES;
+		let bytes: Vec<_> = (0..row * 2).map(|i| (i % 251) as u8).collect();
+		let expected = bytes.clone();
+		let ptr = bytes.as_ptr();
+		let mut frame = rgba_f32_frame(width as u32, 2, bytes, time).unwrap();
+		assert_eq!(frame.timestamp, time);
+		assert_eq!((frame.width(), frame.height()), (width as i32, 2));
+		frame.convert().unwrap();
+		let stride = width.next_multiple_of(32) * PIXEL_F32_BYTES;
+		assert_eq!(frame.linesize_bytes() as usize, stride);
+		let data = frame.data().unwrap();
+		if stride == row {
+			assert_eq!(data.as_ptr(), ptr);
+		}
+		assert_eq!(data.len(), stride * 2);
+		for (src, dst) in expected.chunks_exact(row).zip(data.chunks_exact(stride)) {
+			assert_eq!(&dst[..row], src);
+			assert!(dst[row..].iter().all(|b| *b == 0));
+		}
+	}
+}
+
+#[test]
+fn decoded_rgba_rejects_invalid_layouts() {
+	for (w, h, size) in [
+		(0, 1, 0),
+		(1, 0, 0),
+		(1, 1, 15),
+		(32, 1, 513),
+		(u32::MAX, u32::MAX, 0),
+	] {
+		assert!(rgba_f32_frame(w, h, vec![0; size], Rational::new(0, 1)).is_err());
+	}
+}

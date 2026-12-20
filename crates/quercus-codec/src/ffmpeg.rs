@@ -516,7 +516,7 @@ impl Decoder for FFmpegDecoder {
 				h = th;
 			}
 		}
-		let mut frame = copy_rgba_f32_to_frame(w, h, &bytes, p.time)?;
+		let mut frame = rgba_f32_frame(w, h, bytes, p.time)?;
 		// Carry the source colorimetry on the frame params: the render
 		// layer maps it to its input transform (source → working space).
 		if let Some(params) = frame.params.as_mut() {
@@ -2863,18 +2863,24 @@ fn convert_yuv444p16_to_rgba_f32(
 	bytes
 }
 
-/// Build an allocated [`Frame`] (F32, RGBA) from raw pixel bytes.
-///
-/// # CPP-PARITY
-/// `copy_packed_av_frame_to_frame` (ffmpegdecoder.cpp:116): params are built
-/// from the decoded dimensions, the buffer is allocated and each row is
-/// copied with the destination linesize.
-fn copy_rgba_f32_to_frame(
+/// Keep tightly packed RGBA pixels in place whenever the frame stride permits it.
+/// Otherwise copy into the padded rows required by the frame ABI.
+fn rgba_f32_frame(
 	width: u32,
 	height: u32,
-	bytes: &[u8],
+	bytes: Vec<u8>,
 	timestamp: Rational,
 ) -> error::Result<Frame> {
+	let row_bytes = (width as usize)
+		.checked_mul(PIXEL_F32_BYTES)
+		.ok_or(error::Error::Invalid)?;
+	if width == 0
+		|| height == 0
+		|| height > i32::MAX as u32
+		|| row_bytes.checked_mul(height as usize) != Some(bytes.len())
+	{
+		return Err(error::Error::Invalid);
+	}
 	let mut params = VideoParams::new_basic(
 		width as i32,
 		height as i32,
@@ -2889,14 +2895,16 @@ fn copy_rgba_f32_to_frame(
 	params.channel_count = VIDEO_CHANNELS;
 	let mut frame = Frame::with_params(params);
 	frame.timestamp = timestamp;
-	frame.allocate()?;
-
-	let row_bytes = (width as usize) * PIXEL_F32_BYTES;
-	let linesize = frame.linesize_bytes() as usize;
-	let out = frame.data_mut().ok_or(error::Error::State)?;
-	if out.len() < linesize * (height as usize) {
-		return Err(error::Error::State);
+	let linesize = usize::try_from(frame.linesize_bytes()).map_err(|_| error::Error::Invalid)?;
+	if linesize < row_bytes || linesize.checked_mul(height as usize).is_none() {
+		return Err(error::Error::Invalid);
 	}
+	if linesize == row_bytes {
+		frame.adopt_pixels(bytes)?;
+		return Ok(frame);
+	}
+	frame.allocate()?;
+	let out = frame.data_mut().ok_or(error::Error::State)?;
 	cpuparallel::for_each_row(out, linesize, height as usize, width as usize, |y, dst| {
 		let src = &bytes[y * row_bytes..y * row_bytes + row_bytes];
 		dst[..row_bytes].copy_from_slice(src);
@@ -2938,7 +2946,11 @@ fn video_duration_ticks(
 	// SAFETY: both time bases are positive and av_rescale_q takes values.
 	let ticks =
 		unsafe { sys::av_rescale_q(us, FfRational(1, FB_TIME_BASE as i32).into(), tb.into()) };
-	if ticks > 0 { ticks } else { duration }
+	if ticks > 0 {
+		ticks
+	} else {
+		duration
+	}
 }
 
 /// Probe `filename`, building a [`FootageDescription`].

@@ -140,6 +140,25 @@ impl Frame {
 		};
 	}
 
+	/// Take ownership of a decoder buffer already in the frame's exact row layout.
+	pub(crate) fn adopt_pixels(&mut self, data: Vec<u8>) -> error::Result<()> {
+		let params = self.params.as_ref().ok_or(error::Error::State)?;
+		let format = pixel_format_from_i32(params.format.code());
+		let stride = self.linesize_bytes;
+		if self.is_allocated()
+			|| !params.is_valid()
+			|| stride <= 0
+			|| i64::from(stride)
+				< i64::from(params.width) * i64::from(bytes_per_pixel(format, VIDEO_CHANNELS))
+			|| (stride as usize).checked_mul(params.height as usize) != Some(data.len())
+		{
+			return Err(error::Error::Invalid);
+		}
+		self.data = data;
+		self.allocated_format = format;
+		Ok(())
+	}
+
 	/// Allocate the pixel buffer from the current params.
 	pub fn allocate(&mut self) -> error::Result<()> {
 		let params = match &self.params {
@@ -342,6 +361,20 @@ mod tests {
 	fn frame(w: i32, h: i32) -> Frame {
 		let params = VideoParams::new_basic(w, h, QuercusPixelFormat::from_code(0), 4, 1, 1, 0, 1);
 		Frame::with_params(params)
+	}
+
+	#[test]
+	fn adopting_pixels_validates_layout_before_replacing_storage() {
+		assert!(Frame::new().adopt_pixels(vec![1]).is_err());
+		let mut f = frame(33, 2);
+		let size = f.linesize_bytes() as usize * 2;
+		for invalid in [0, size - 1, size + 1] {
+			assert!(f.adopt_pixels(vec![0; invalid]).is_err());
+			assert!(!f.is_allocated());
+		}
+		f.adopt_pixels(vec![9; size]).unwrap();
+		assert!(f.adopt_pixels(vec![0; size]).is_err());
+		assert_eq!(f.data().unwrap(), vec![9; size]);
 	}
 
 	#[test]
