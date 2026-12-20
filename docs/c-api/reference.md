@@ -5,10 +5,10 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `ef841adc4b96436071c626484622bfb21a59fe44b6630fcd41044206fbd41366` |
-| Header lines | 1677 |
-| Functions | 801 |
-| Modules | 26 |
+| Header SHA-256 | `ad626f7b91a147bd62716971d77f16d43f08c4feea5a81bfa1714381c6547541` |
+| Header lines | 1681 |
+| Functions | 805 |
+| Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
@@ -63,9 +63,10 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
+| [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **801** |
+| **Total** | **805** |
 
 ## Enums (16)
 
@@ -4798,6 +4799,25 @@ int32_t quercus_worker_run(const uint8_t* backend, size_t backend_len);
 ```c
 uint64_t quercus_generator_create(const void* project, const uint8_t* type_id, size_t type_id_len);
 ```
+<a id="module-capture"></a>
+## Module: `capture` (4 functions)
+
+### `quercus_capture_open` — Pass the exact device name, or an empty string for the default input. The C API returns null on failure. Read, stop and release the handle on the opening thread. Release exactly once.
+```c
+void* quercus_capture_open(const uint8_t* name, size_t len, int32_t* rate);
+```
+### `quercus_capture_read` — Read up to 1048576 mono samples. Zero means no data is queued. The C API returns -1 on failure (None in Rust).
+```c
+int32_t quercus_capture_read(void* handle, float* samples, size_t capacity);
+```
+### `quercus_capture_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_capture_release(void* handle);
+```
+### `quercus_capture_stop` — Stop recording. Drain pending samples until a read returns zero before releasing.
+```c
+void quercus_capture_stop(void* handle);
+```
 <a id="module-folder"></a>
 ## Module: `folder` (3 functions)
 
@@ -4842,6 +4862,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 732 | 801 |
-| Functions (neutral fallback) | 69 | 801 |
+| Functions (Rust SDK summary) | 735 | 805 |
+| Functions (neutral fallback) | 70 | 805 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

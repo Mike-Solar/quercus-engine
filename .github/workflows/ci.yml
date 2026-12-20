@@ -183,6 +183,10 @@ jobs:
           python3 tooling/gen_c_header.py --check
           python3 tooling/gen_c_api_docs.py --check
           cc -std=c11 -Wall -Wextra -Werror -I crates/quercus-engine/include -fsyntax-only examples/c/hello.c
+          cargo build -p quercus-engine
+          lib="${CARGO_TARGET_DIR:-target}/debug"
+          cc -std=c11 -Wall -Wextra -Werror -I crates/quercus-engine/include crates/quercus-engine/tests/capture.c -L"$lib" -lquercus_engine -o "$RUNNER_TEMP/testcapture"
+          LD_LIBRARY_PATH="$lib:${LD_LIBRARY_PATH:-}" "$RUNNER_TEMP/testcapture"
           c++ -std=c++17 -Wall -Wextra -Werror -I crates/quercus-engine/include -fsyntax-only -x c++ examples/c/hello.c
           DOCS_RS=1 cargo doc -p quercus-engine-rs --no-default-features --no-deps
           DOCS_RS=1 cargo doc -p quercus-engine --no-default-features --features docs-only --no-deps
