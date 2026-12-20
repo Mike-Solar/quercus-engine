@@ -190,7 +190,7 @@ impl ClipAudioEffect {
 }
 
 /// Block core data (C++ `Block` members): timeline span + media range.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockCore {
 	/// Position and length on the timeline.
 	pub range: TimeRange,

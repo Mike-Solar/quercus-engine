@@ -322,6 +322,10 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// re-place it on a timeline is here; effect snapshots stay in the session.
 #[derive(Clone, Debug)]
 pub struct ClipboardClip {
+	pub(crate) state: quercus_node::block::BlockCore,
+	pub(crate) time_base: (i64, i64),
+	pub(crate) label: String,
+	pub(crate) color: i32,
 	pub(crate) original: NodeId,
 	pub(crate) links: Vec<NodeId>,
 	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
@@ -388,10 +392,19 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 				.checked_div(r.denominator() * tb_num)
 				.unwrap_or(0)
 		};
-		let speed = clip_behavior(&g.graph, clip)
-			.map(|c| c.core.speed)
-			.unwrap_or(1.0);
+		let Some(source) = clip_behavior(&g.graph, clip) else {
+			continue;
+		};
+		let mut state = source.core.clone();
+		state.track = None;
+		state.links.clear();
+		let speed = state.speed;
+		let node = &g.graph.get(clip).unwrap().core;
 		out.push(ClipboardClip {
+			state,
+			time_base: (tb_num, tb_den),
+			label: node.label.clone(),
+			color: node.override_color,
 			original: clip,
 			links: g.graph.links_of(clip),
 			effects: crate::effect::snapshot_chain(&g.graph, clip),

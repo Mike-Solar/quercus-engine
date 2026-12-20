@@ -12,6 +12,48 @@ use super::{
 	transitions::*,
 };
 
+fn shift_audio(state: &mut BlockCore, delta: Rational) {
+	let shift = |track: &mut quercus_node::keyframe::KeyframeTrack| {
+		let old = std::mem::take(track);
+		track.behavior = old.behavior.clone();
+		for mut key in old.keys().iter().cloned() {
+			key.time = key.time + delta;
+			track.set_key(key);
+		}
+	};
+	shift(&mut state.audio_gain_keyframes);
+	for effect in &mut state.audio_effects {
+		for (_, keys) in &mut effect.keyframes {
+			shift(keys);
+		}
+	}
+}
+
+fn move_with_audio(block: &NodeRef, position: Rational) {
+	{
+		let mut g = lock(&block.project);
+		if let Some(clip) = g
+			.graph
+			.get_mut(block.id)
+			.and_then(|entry| entry.behavior.as_any_mut())
+			.and_then(|behavior| behavior.downcast_mut::<ClipBlockBehavior>())
+		{
+			let delta = position - clip.core.in_();
+			shift_audio(&mut clip.core, delta);
+			clip.core.set_in(position);
+			return;
+		}
+	}
+	block_set_in(block, position);
+}
+
+fn has_sidechain(item: &ClipboardClip) -> bool {
+	item.state
+		.audio_effects
+		.iter()
+		.any(|effect| effect.sidechain_track.is_some())
+}
+
 /// Duplicate `clips` right after the selection's end (undoable
 /// "Duplicate"): clipboard copy + paste anchored at the latest out point
 /// (the C++ Edit > Duplicate semantics).
@@ -92,8 +134,8 @@ pub(crate) fn shift_blocks_at_or_after_commands(
 		let (r1, r2) = (node_ref(p, b), node_ref(p, b));
 		let old_in = block_in(&r1);
 		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-			move || block_set_in(&r1, old_in + delta),
-			move || block_set_in(&r2, old_in),
+			move || move_with_audio(&r1, old_in + delta),
+			move || move_with_audio(&r2, old_in),
 		));
 	}
 	Ok(children)
@@ -158,6 +200,32 @@ pub(crate) fn paste_clips_commands(
 		sequence_time_base(&g.graph, seq)
 			.ok_or_else(|| "sequence has no valid frame rate".to_string())?
 	};
+	// Never reinterpret a source frame as a different duration.
+	if items.iter().any(|item| {
+		let (n, d) = item.time_base;
+		i128::from(n) * i128::from(tb.1) != i128::from(d) * i128::from(tb.0)
+	}) {
+		return Err("Clipboard and destination frame rates differ".into());
+	}
+	{
+		let g = lock(p);
+		let audio = track_list_of(&g.graph, seq, TrackType::Audio)
+			.and_then(|id| track_list_behavior(&g.graph, id));
+		for item in items.iter().filter(|item| has_sidechain(item)) {
+			let tracks = &audio.ok_or("Missing sidechain track list")?.tracks;
+			let target = tracks.get(item.track_index).ok_or("Missing target track")?;
+			for source in item
+				.state
+				.audio_effects
+				.iter()
+				.filter_map(|effect| effect.sidechain_track)
+			{
+				if source != NodeId::INVALID && (source == *target || !tracks.contains(&source)) {
+					return Err("The copied sidechain requires its original sequence".into());
+				}
+			}
+		}
+	}
 	let track_count_of = |kind: TrackType| -> usize {
 		let g = lock(p);
 		track_list_of(&g.graph, seq, kind)
@@ -191,19 +259,29 @@ pub(crate) fn paste_clips_commands(
 		}
 		let track_index = item.track_index.min(count - 1);
 		let in_r = ts_to_rational(start, tb);
-		let media_r = ts_to_rational(item.media_in_ts, tb);
+		let media_r = item.state.media_in;
 		let length_r = ts_to_rational(out, tb) - in_r;
 
 		let clip = {
 			let mut g = lock(p);
 			let id = create_footage_clip(&mut g.graph, item.footage, media_r, length_r);
-			if let Some(c) = g
-				.graph
-				.get_mut(id)
-				.and_then(|e| e.behavior.as_any_mut())
+			let entry = g.graph.get_mut(id).expect("newly allocated clip");
+			entry.core.label.clone_from(&item.label);
+			entry.core.override_color = item.color;
+			if let Some(c) = entry
+				.behavior
+				.as_any_mut()
 				.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
 			{
-				c.core.speed = item.speed;
+				// Keep the new placement and media window. Automation is
+				// expressed in sequence seconds, so move it with the clip.
+				let mut state = item.state.clone();
+				let delta = in_r - state.range.in_();
+				shift_audio(&mut state, delta);
+				state.range = c.core.range;
+				state.media_in = c.core.media_in;
+				state.speed = item.speed;
+				c.core = state;
 			}
 			id
 		};
@@ -337,8 +415,8 @@ pub fn delete_area(
 			let (r1, r2) = (node_ref(p, b), node_ref(p, b));
 			let old_in = block_in(&r1);
 			children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-				move || block_set_in(&r1, old_in - span),
-				move || block_set_in(&r2, old_in),
+				move || move_with_audio(&r1, old_in - span),
+				move || move_with_audio(&r2, old_in),
 			));
 		}
 	}
@@ -423,7 +501,28 @@ pub fn nest_clips(p: &ProjectRef, seq: NodeId, clips: &[NodeId]) -> Result<NodeI
 		.map(|c| c.start_ts + c.length_ts)
 		.max()
 		.unwrap_or(0);
-	let track_index = items[0].track_index;
+	let track_index = items
+		.iter()
+		.find(|item| item.kind == TrackType::Video)
+		.ok_or("Nesting requires a video clip")?
+		.track_index;
+	{
+		let g = lock(p);
+		let host = track_ids(&g.graph, seq, TrackType::Video);
+		let track = host
+			.get(track_index)
+			.and_then(|id| track_behavior(&g.graph, *id))
+			.ok_or("Missing nesting track")?;
+		let tb = sequence_time_base(&g.graph, seq).ok_or("Invalid sequence time base")?;
+		if track.blocks.iter().any(|id| {
+			!clips.contains(id)
+				&& block_core_of(&g.graph, *id).is_some_and(|c| {
+					c.in_() < ts_to_rational(end, tb) && c.out() > ts_to_rational(start, tb)
+				})
+		}) {
+			return Err("Nesting would overwrite an unselected block".into());
+		}
+	}
 	let label = {
 		let g = lock(p);
 		g.graph
@@ -432,7 +531,35 @@ pub fn nest_clips(p: &ProjectRef, seq: NodeId, clips: &[NodeId]) -> Result<NodeI
 			.filter(|s| !s.is_empty())
 			.unwrap_or_else(|| "Nested Sequence".to_string())
 	};
-	let nested_seq = create_sequence(p, &label);
+	if items.len() != clips.len() || items.iter().any(has_sidechain) {
+		return Err("Cannot nest unsupported sources or sidechain references".into());
+	}
+	let params = {
+		let g = lock(p);
+		let v = sequence_behavior(&g.graph, seq)
+			.and_then(|s| s.video_params.first())
+			.ok_or("Missing sequence video parameters")?;
+		(v.width, v.height, v.frame_rate, v.interlaced)
+	};
+	let nested_seq = create_sequence_with_params(p, &label, Some(params));
+	// The default two tracks must not collapse overlapping higher layers.
+	for kind in [TrackType::Video, TrackType::Audio] {
+		let needed = items
+			.iter()
+			.filter(|c| c.kind == kind)
+			.map(|c| c.track_index + 1)
+			.max()
+			.unwrap_or(0);
+		let count = track_ids(&lock(p).graph, nested_seq, kind).len();
+		if needed > count {
+			let list = find_or_create_track_list(p, nested_seq, kind)
+				.ok_or("Missing nested track list")?;
+			for _ in count..needed {
+				quercus_timeline::undogeneral::TimelineAddTrackCommand::new(node_ref(p, list))
+					.redo();
+			}
+		}
+	}
 	// Repack the clips at their relative offsets starting at 0.
 	let mut rel = items.clone();
 	for item in &mut rel {

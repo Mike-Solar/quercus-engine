@@ -123,7 +123,6 @@ pub fn place_nested_sequence_clip(
 
 	let in_r = ts_to_rational(in_ts, tb);
 	let out_r = ts_to_rational(out_ts, tb);
-	let length = out_r - in_r;
 
 	let clip = {
 		let mut g = lock(p);
@@ -142,7 +141,7 @@ pub fn place_nested_sequence_clip(
 		else {
 			return Err("clip node is not a clip".to_string());
 		};
-		clip_behavior.core.range = quercus_core::TimeRange::new(in_r, length);
+		clip_behavior.core.range = quercus_core::TimeRange::new(in_r, out_r);
 	}
 
 	let place = quercus_timeline::undopointer::TrackPlaceBlockCommand::new(
