@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `e38af1b0986a168f2199758b32c3109bcf25b5ebe4d785c66fd053215f8bcdfd` |
-| Header lines | 1690 |
-| Functions | 814 |
+| Header SHA-256 | `7c262063251b27d3c88ddd85c86509fe7167eccd7ead524cfa862ce2f79f13a5` |
+| Header lines | 1691 |
+| Functions | 815 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -47,7 +47,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
 | [`block`](#module-block) | 21 |
-| [`effect`](#module-effect) | 18 |
+| [`effect`](#module-effect) | 19 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
 | [`node`](#module-node) | 13 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **814** |
+| **Total** | **815** |
 
 ## Enums (16)
 
@@ -2932,7 +2932,7 @@ uint64_t quercus_block_track(const void* project, uint64_t id);
 Rational quercus_block_transition_width(const void* project, uint64_t id, bool start_edge);
 ```
 <a id="module-effect"></a>
-## Module: `effect` (18 functions)
+## Module: `effect` (19 functions)
 
 ### `quercus_effect_chain_at` — The effect chain of `host`, closest-to-source first (signal order).
 ```c
@@ -2965,6 +2965,10 @@ int32_t quercus_effect_factory_count(void);
 ### `quercus_effect_factory_dynamic_count` — The runtime-registered (OpenFX plugin) factory table, in registration order. Empty until `crate::ofx::scan` + `register_plugin_nodes` ran.
 ```c
 int32_t quercus_effect_factory_dynamic_count(void);
+```
+### `quercus_effect_factory_dynamic_grouping_at` — Read the plugin-authored grouping path at a registration-order index in `dynamic_factory_entries`. An empty path denotes an ungrouped plugin.
+```c
+int32_t quercus_effect_factory_dynamic_grouping_at(int32_t index, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_effect_factory_dynamic_name_at` — The runtime-registered (OpenFX plugin) factory table, in registration order. Empty until `crate::ofx::scan` + `register_plugin_nodes` ran.
 ```c
@@ -4898,6 +4902,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 744 | 814 |
-| Functions (neutral fallback) | 70 | 814 |
+| Functions (Rust SDK summary) | 745 | 815 |
+| Functions (neutral fallback) | 70 | 815 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
