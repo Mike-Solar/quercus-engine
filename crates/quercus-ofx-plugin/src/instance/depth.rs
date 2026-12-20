@@ -38,3 +38,131 @@ pub(crate) fn requested(
 		.filter(|d| supported(props, *d))
 		.ok_or_else(|| Error::Failed(format!("unsupported depth {s:?} for {name}")))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::ffi::CString;
+
+	const OUTPUT_DEPTH: &str = "OfxImageClipPropDepth";
+
+	fn string(value: &str) -> Value {
+		Value::String(CString::new(value).unwrap())
+	}
+
+	fn declared(depths: &[BitDepth]) -> PropertySet {
+		let props = PropertySet::new();
+		props.define(
+			SUPPORTED,
+			depths.iter().map(|depth| string(depth.to_ofx())).collect(),
+		);
+		props
+	}
+
+	fn output_preference(depth: &str) -> PropertySet {
+		let out = PropertySet::new();
+		out.set_one(OUTPUT_DEPTH, string(depth));
+		out
+	}
+
+	/// Standard OFX pixel depths in decreasing precision: F32 (`Float`),
+	/// F16 (`Half`), U16 (`Short`), then U8 (`Byte`).
+	#[test]
+	fn preferred_uses_precision_order_for_every_scrambled_combination() {
+		use BitDepth::{Byte, Float, Half, Short};
+
+		let scrambled = [Short, Float, Byte, Half];
+		let precision_order = [Float, Half, Short, Byte];
+		for mask in 1..1 << scrambled.len() {
+			let declared_depths: Vec<_> = scrambled
+				.iter()
+				.enumerate()
+				.filter(|(index, _)| mask & (1 << index) != 0)
+				.map(|(_, depth)| *depth)
+				.collect();
+			let expected = precision_order
+				.into_iter()
+				.find(|depth| declared_depths.contains(depth));
+			assert_eq!(
+				preferred(&declared(&declared_depths)),
+				expected,
+				"declared depths: {declared_depths:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn non_empty_list_without_supported_depth_has_no_preference() {
+		let props = PropertySet::new();
+		props.define(
+			SUPPORTED,
+			vec![string("OfxBitDepthNone"), string("VendorBitDepth")],
+		);
+
+		assert_eq!(preferred(&props), None);
+		assert!(DEPTHS.into_iter().all(|depth| !supported(&props, depth)));
+	}
+
+	/// OFX defines no standard U10 pixel-depth tag; an unknown tag is rejected.
+	#[test]
+	fn unknown_u10_tag_is_not_accepted_as_short() {
+		let props = PropertySet::new();
+		props.define(
+			SUPPORTED,
+			vec![string("OfxBitDepthU10"), string("OfxBitDepthShort")],
+		);
+		let out = output_preference("OfxBitDepthU10");
+
+		assert_eq!(preferred(&props), Some(BitDepth::Short));
+		assert!(matches!(
+			requested(&props, &out, OUTPUT_DEPTH, BitDepth::Float),
+			Err(Error::Failed(_))
+		));
+	}
+
+	#[test]
+	fn omitted_list_allows_all_depths_and_prefers_float() {
+		let props = PropertySet::new();
+
+		assert!(DEPTHS.into_iter().all(|depth| supported(&props, depth)));
+		assert_eq!(preferred(&props), Some(BitDepth::Float));
+	}
+
+	#[test]
+	fn requested_validates_preferences_and_uses_fallback_when_omitted() {
+		let props = declared(&[BitDepth::Byte, BitDepth::Half]);
+		let supported_preference = output_preference("OfxBitDepthHalf");
+		let undeclared_preference = output_preference("OfxBitDepthFloat");
+		let omitted_preference = PropertySet::new();
+
+		assert_eq!(
+			requested(
+				&props,
+				&supported_preference,
+				OUTPUT_DEPTH,
+				BitDepth::Byte
+			)
+			.unwrap(),
+			BitDepth::Half
+		);
+		assert!(matches!(
+			requested(
+				&props,
+				&undeclared_preference,
+				OUTPUT_DEPTH,
+				BitDepth::Byte
+			),
+			Err(Error::Failed(_))
+		));
+		assert_eq!(
+			requested(
+				&props,
+				&omitted_preference,
+				OUTPUT_DEPTH,
+				BitDepth::Byte
+			)
+			.unwrap(),
+			BitDepth::Byte
+		);
+	}
+}
