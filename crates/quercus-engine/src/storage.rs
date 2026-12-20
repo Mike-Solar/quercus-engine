@@ -1190,6 +1190,52 @@ pub unsafe extern "C" fn quercus_storage_library_rename_if_named(
 	}
 }
 
+/// Open a historical project state if its row identity and head revision match.
+/// Returns a new owned project handle, or null when the revision is stale,
+/// unavailable, or its journal cannot be replayed completely.
+///
+/// # Safety
+/// Both strings must be readable for their declared UTF-8 lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_open_at(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected_head: i64,
+	seq: i64,
+) -> *mut ProjectHandle {
+	let Some(uuid) = (unsafe { str_arg(uuid, uuid_len) }) else {
+		return ptr::null_mut();
+	};
+	if uuid.is_empty()
+		|| row_id <= 0
+		|| expected_head < 0
+		|| seq < 0
+		|| seq > expected_head
+	{
+		return ptr::null_mut();
+	}
+	let (parsed, backend) = match library_for(uri, uri_len) {
+		Ok(resolved) => resolved,
+		Err(_) => return ptr::null_mut(),
+	};
+	let handle = match backend.library_open_at(&parsed, uuid, (row_id, expected_head), seq) {
+		Ok(handle) => handle,
+		Err(_) => return ptr::null_mut(),
+	};
+	let arc = unsafe { nodeutil::project_arc(&handle) }.ok();
+	nodeutil::release_project(handle);
+	let Some(inner) = arc else {
+		return ptr::null_mut();
+	};
+	match quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(inner.clone()) {
+		Ok(_) => ProjectHandle::from_arc(inner),
+		Err(_) => ptr::null_mut(),
+	}
+}
+
 /// Read the journal head from a consistent library snapshot.
 ///
 /// # Safety

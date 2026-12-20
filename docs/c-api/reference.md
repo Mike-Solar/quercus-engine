@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `548dcdfebe51f621e9870615f8e4305542552c13e4aea67a1815cd63033fda4a` |
-| Header lines | 1689 |
-| Functions | 813 |
+| Header SHA-256 | `e38af1b0986a168f2199758b32c3109bcf25b5ebe4d785c66fd053215f8bcdfd` |
+| Header lines | 1690 |
+| Functions | 814 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 39 |
-| [`storage`](#module-storage) | 38 |
+| [`storage`](#module-storage) | 39 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **813** |
+| **Total** | **814** |
 
 ## Enums (16)
 
@@ -4526,7 +4526,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (38 functions)
+## Module: `storage` (39 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4627,6 +4627,10 @@ int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, 
 ### `quercus_storage_library_name_at` — Lists the project rows of the library at `uri`.
 ```c
 int32_t quercus_storage_library_name_at(const uint8_t* uri, size_t uri_len, int32_t index, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_library_open_at` — Read a retained library revision only if the row and head still match.
+```c
+void* quercus_storage_library_open_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected_head, int64_t seq);
 ```
 ### `quercus_storage_library_rename` — Renames the library row `uuid` at `uri` to `new_name`.
 ```c
@@ -4894,6 +4898,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 743 | 813 |
-| Functions (neutral fallback) | 70 | 813 |
+| Functions (Rust SDK summary) | 744 | 814 |
+| Functions (neutral fallback) | 70 | 814 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

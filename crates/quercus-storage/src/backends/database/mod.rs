@@ -1062,6 +1062,56 @@ impl StorageBackend for DatabaseBackend {
 		})
 	}
 
+	fn library_open_at(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: (i64, i64),
+		seq: i64,
+	) -> Result<CHandle> {
+		let (row_id, expected_head) = expected;
+		if uuid.is_empty()
+			|| row_id <= 0
+			|| expected_head < 0
+			|| seq < 0
+			|| seq > expected_head
+		{
+			return Err(Error::Invalid);
+		}
+		let target = parse_target(uri)?;
+		let key = db_key_of(&target);
+		let uuid = uuid.to_owned();
+		let project = self.run(key, move |conn| async move {
+			let tx = conn.begin().await.map_err(db_err)?;
+			let model = project::Entity::find()
+				.filter(project::Column::Uuid.eq(&uuid))
+				.one(&tx)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::NotFound)?;
+			if (model.id, model.command_seq) != expected {
+				return Err(Error::State);
+			}
+			let (nodes, settings) = replay_state_impl(&tx, model.id, seq, Some(&model.uuid)).await?;
+			let current = project::Entity::find_by_id(model.id)
+				.one(&tx)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::State)?;
+			if current.uuid != model.uuid
+				|| current.command_seq != expected_head
+				|| current.schema_ver != model.schema_ver
+			{
+				return Err(Error::State);
+			}
+			let xml = assemble_xml(&model.uuid, &nodes, &settings);
+			let loaded = crate::nodeutil::serializer_load(&xml)?;
+			tx.commit().await.map_err(db_err)?;
+			Ok(loaded)
+		})?;
+		Ok(crate::nodeutil::make_project_owned(project))
+	}
+
 	fn library_save_at(
 		&self,
 		project: &ProjectArc,
@@ -1434,6 +1484,17 @@ async fn replay_state<C: ConnectionTrait>(
 	project_id: i64,
 	target_seq: i64,
 ) -> Result<(HashMap<u64, String>, String)> {
+	replay_state_impl(conn, project_id, target_seq, None).await
+}
+
+/// Replay a historical state only when every command after its snapshot base
+/// is present. Unlike head replay, an incomplete history is an error.
+async fn replay_state_impl<C: ConnectionTrait>(
+	conn: &C,
+	project_id: i64,
+	target_seq: i64,
+	checked_uuid: Option<&str>,
+) -> Result<(HashMap<u64, String>, String)> {
 	let snap = snapshot::Entity::find()
 		.filter(snapshot::Column::ProjectId.eq(project_id))
 		.filter(snapshot::Column::CommandSeq.lte(target_seq))
@@ -1458,6 +1519,39 @@ async fn replay_state<C: ConnectionTrait>(
 		.all(conn)
 		.await
 		.map_err(db_err)?;
+	if checked_uuid.is_some() {
+		// Snapshot extraction tolerates partial XML for legacy head loads.
+		// Never turn lossy extraction into an undoable replacement project.
+		// Duplicates inherit snapshots containing the original UUID. Validate
+		// the serialized snapshot with its own identity, then let the caller
+		// materialize the current row under its independently checked UUID.
+		if let Some(s) = &snap {
+			let (id, _) = s.payload.strip_prefix("<project version=\"1\"><uuid>")
+				.and_then(|xml| xml.split_once("</uuid>"))
+				.ok_or(Error::State)?;
+			if id.is_empty() || assemble_xml(id, &nodes, &settings) != s.payload {
+				return Err(Error::State);
+			}
+		}
+		if base_seq < 0 {
+			return Err(Error::State);
+		}
+		let mut reached = base_seq;
+		for row in &rows {
+			if row.node_identity < 0 {
+				return Err(Error::State);
+			}
+			if row.seq != reached {
+				reached = reached.checked_add(1).ok_or(Error::State)?;
+				if row.seq != reached {
+					return Err(Error::State);
+				}
+			}
+		}
+		if reached != target_seq {
+			return Err(Error::State);
+		}
+	}
 	for r in rows {
 		if r.node_identity == SETTINGS_NODE {
 			settings = r

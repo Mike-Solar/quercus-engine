@@ -37,6 +37,15 @@ unsafe extern "C" {
 		uri_len: usize,
 		options: u32,
 	) -> i32;
+	fn quercus_storage_library_open_at(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected_head: i64,
+		seq: i64,
+	) -> *mut c_void;
 	fn quercus_storage_library_revision(
 		uri: *const u8,
 		uri_len: usize,
@@ -1415,6 +1424,23 @@ fn revision_result(value: i64) -> Result<i64, StorageError> {
 	} else {
 		Ok(value)
 	}
+}
+
+/// Read a retained library revision only if the row and head still match.
+/// Returns None if the journal is incomplete or the read fails.
+pub fn library_open_at(uri: &str, uuid: &str, expected: (i64, i64), seq: i64) -> Option<Project> {
+	let ptr = unsafe {
+		quercus_storage_library_open_at(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			seq,
+		)
+	};
+	(!ptr.is_null()).then(|| Project::from_raw(ptr))
 }
 
 /// Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.

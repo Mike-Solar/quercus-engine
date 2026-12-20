@@ -306,6 +306,18 @@ pub trait StorageBackend: Send + Sync {
 		Err(crate::error::Error::Unsupported)
 	}
 
+	/// Open a historical state only if the row identity and head revision still
+	/// match. The returned handle is owned and independent of the live row.
+	fn library_open_at(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: (i64, i64),
+		_seq: i64,
+	) -> crate::error::Result<crate::handle::CHandle> {
+		Err(crate::error::Error::Unsupported)
+	}
+
 	/// Save only the specified existing row at its expected revision. Never
 	/// degrade to an unconditional save for an unsupported backend.
 	fn library_save_at(
