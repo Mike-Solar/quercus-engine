@@ -1454,8 +1454,11 @@ pub fn library_save_at(
 
 /// Writer lease operation on a single SQLite or PostgreSQL library project.
 pub enum WriterAction {
+	/// Claim an available project for the supplied editing session.
 	Acquire,
+	/// Extend the current session's unexpired lease.
 	Renew,
+	/// Give up this session's lease so another editor can write immediately.
 	Release,
 }
 

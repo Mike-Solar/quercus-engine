@@ -23,15 +23,20 @@ use sea_orm::{DatabaseBackend as Dialect, DatabaseTransaction, Statement};
 /// Session IDs are freshly generated for every open, never derived from a name.
 #[derive(Clone, Copy)]
 pub enum Action {
+	/// Claim an available project for the supplied editing session.
 	Acquire,
+	/// Extend the current session's unexpired lease.
 	Renew,
+	/// Give up this session's lease so another editor can write immediately.
 	Release,
 }
 
 /// An unavailable lease exposes the display name, never a reusable session ID.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
+	/// The requested lease operation succeeded.
 	Granted,
+	/// The project is already leased. Includes the owner's display name and seconds left.
 	Busy(String, i64),
 }
 
