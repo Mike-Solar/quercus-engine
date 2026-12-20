@@ -51,6 +51,7 @@ use std::thread;
 use quercus_core::PixelFormat;
 use quercus_core::frame::VideoParamsPod;
 use quercus_core::texture::{Frame, Texture};
+use quercus_render::ofxhost::{ofx_f32_rgba_layout, validate_ofx_frame};
 use quercus_render::eval::{self, JobSpec, PluginJobRequest};
 use quercus_render::ipc::{
 	FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg, PluginProgressMsg, SharedMemoryRegion,
@@ -259,15 +260,16 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 ///
 /// `pool` is the input pool and `slot` the slot index the job announced. The slot
 /// must be at the head of the ready ring: a mismatch releases the popped slot and
-/// fails. The metadata is validated (positive width/height, non-negative data
-/// size), the pixels are copied out as F32 RGBA, the shm slot is released and a
-/// [`Frame`] carrying those params and bytes is returned.
+/// fails. The metadata must describe tightly packed F32 RGBA with positive
+/// dimensions and an exact payload length no larger than the slot. The pixels are
+/// copied out, the shm slot is released and a [`Frame`] carrying those params and
+/// bytes is returned.
 ///
 /// # Errors
 ///
 /// `"input slot missing"` when nothing is ready, an error naming both slot indices
-/// on a mismatch, and an invalid-metadata error for a bad geometry; the consumed
-/// slot is released on the error paths.
+/// on a mismatch, and an invalid-metadata or oversized-frame error for a bad
+/// layout; the consumed slot is released on the error paths.
 fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	let mut consumed = 0u32;
 	// SAFETY: consumer side of the SPSC protocol, single-threaded host.
@@ -285,14 +287,32 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	// SAFETY: `slot` was just consumed; the meta POD is initialized by the
 	// producer before publish.
 	let meta = unsafe { *pool.meta_const(slot) };
-	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
+	let len = match ofx_f32_rgba_layout(
+		meta.width,
+		meta.height,
+		meta.format,
+		meta.channel_count,
+		meta.linesize,
+		meta.data_size,
+	) {
+		Ok(len) => len,
+		Err(err) => {
+			unsafe {
+				pool.release(slot);
+			}
+			return Err(format!("input frame has invalid metadata: {err}"));
+		}
+	};
+	if len > pool.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);
 		}
-		return Err("input frame has invalid metadata".to_string());
+		return Err(format!(
+			"input frame is {len} bytes, larger than the input slot ({})",
+			pool.slot_data_bytes()
+		));
 	}
-	let len = (meta.data_size as usize).min(pool.slot_data_bytes());
-	// SAFETY: `len` is within the slot block.
+	// SAFETY: the validated `len` is within the slot block.
 	let data = unsafe { slice::from_raw_parts(pool.slot_data_const(slot), len).to_vec() };
 	unsafe {
 		pool.release(slot);
@@ -323,12 +343,12 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 /// the ring rejects the publish; the acquired slot is released on every one of
 /// those paths.
 fn write_output_frame(pool: &FrameSlotPool, frame: &Frame) -> Result<i32, String> {
+	let bytes = validate_ofx_frame(frame)?;
 	let mut slot = 0u32;
 	// SAFETY: producer side of the SPSC protocol, single-threaded host.
 	if !unsafe { pool.acquire(&mut slot) } {
 		return Err("output pool is full".to_string());
 	}
-	let bytes = frame.data.len();
 	if bytes > pool.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);

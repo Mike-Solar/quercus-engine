@@ -101,6 +101,8 @@ unsafe fn publish_input(
 		meta.width = width;
 		meta.height = height;
 		meta.format = PixelFormat::F32 as i32;
+		meta.channel_count = 4;
+		meta.linesize = width * 16;
 		meta.data_size = data_size;
 		std::ptr::write_bytes(pool.slot_data(slot), 0x5A, pool.slot_data_bytes());
 		for other in skipped {
@@ -375,20 +377,24 @@ fn read_input_frame_reports_missing_mismatch_and_invalid_meta() {
 	// rejected and released.
 	unsafe { publish_input(&in_region, 0, 0, 4, 64) };
 	let err = read_input_frame(&pools.input, 0).expect_err("zero width");
-	assert_eq!(err, "input frame has invalid metadata");
+	assert!(err.starts_with("input frame has invalid metadata:"));
 
 	// A negative data size is equally invalid.
 	unsafe { publish_input(&in_region, 0, 4, 4, -1) };
 	let err = read_input_frame(&pools.input, 0).expect_err("negative size");
-	assert_eq!(err, "input frame has invalid metadata");
+	assert!(err.starts_with("input frame has invalid metadata:"));
 
-	// A valid frame is copied out; an oversized `data_size` is clamped
-	// to the slot capacity.
-	unsafe { publish_input(&in_region, 0, 2, 2, 9999) };
+	// Never clamp a larger or smaller payload into a nominal F32 frame.
+	// A valid frame can reuse the slot immediately after rejection.
+	for size in [9999, 63] {
+		unsafe { publish_input(&in_region, 0, 2, 2, size) };
+		assert!(read_input_frame(&pools.input, 0).unwrap_err().contains("payload length"));
+	}
+	unsafe { publish_input(&in_region, 0, 2, 2, 64) };
 	let frame = read_input_frame(&pools.input, 0).expect("valid input frame");
 	assert_eq!((frame.width, frame.height), (2, 2));
 	assert_eq!(frame.format, PixelFormat::F32);
-	assert_eq!(frame.data.len(), 64, "clamped to the slot block");
+	assert_eq!(frame.data.len(), 64, "exact F32 RGBA payload");
 	assert!(frame.data.iter().all(|&b| b == 0x5A));
 }
 

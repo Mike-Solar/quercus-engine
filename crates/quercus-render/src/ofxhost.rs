@@ -281,6 +281,72 @@ pub(crate) fn texture_bytes(texture: &Texture) -> usize {
 		.saturating_mul(16)
 }
 
+/// The OFX process boundary transports only tightly packed F32 RGBA.
+/// Validate both producer and consumer metadata before touching slot data.
+#[doc(hidden)]
+pub fn ofx_f32_rgba_layout(
+	width: i32,
+	height: i32,
+	format: i32,
+	channels: i32,
+	linesize: i32,
+	data_size: i32,
+) -> result::Result<usize, &'static str> {
+	if format != PixelFormat::F32 as i32 || channels != 4 {
+		return Err("expected F32 RGBA");
+	}
+	if width <= 0 || height <= 0 {
+		return Err("width and height must be positive");
+	}
+	let expected_stride = (width as usize)
+		.checked_mul(16)
+		.ok_or("frame stride overflow")?;
+	if linesize <= 0 || linesize as usize != expected_stride {
+		return Err("stride is not tightly packed F32 RGBA");
+	}
+	let expected_len = expected_stride
+		.checked_mul(height as usize)
+		.ok_or("frame length overflow")?;
+	if data_size < 0 || data_size as usize != expected_len {
+		return Err("payload length does not match the frame geometry");
+	}
+	Ok(expected_len)
+}
+
+/// Reject graph frames which would be reinterpreted by the OFX worker.
+#[doc(hidden)]
+pub fn validate_ofx_frame(frame: &Frame) -> result::Result<usize, String> {
+	let linesize = i32::try_from(frame.linesize_bytes())
+		.map_err(|_| "invalid OFX frame: stride exceeds the metadata range".to_string())?;
+	let data_size = i32::try_from(frame.data.len())
+		.map_err(|_| "invalid OFX frame: payload exceeds the metadata range".to_string())?;
+	ofx_f32_rgba_layout(
+		frame.width,
+		frame.height,
+		frame.format as i32,
+		frame.channels,
+		linesize,
+		data_size,
+	)
+	.map_err(|err| format!("invalid OFX frame: {err}"))
+}
+
+fn read_ofx_frame(texture: &Texture) -> Result<Frame> {
+	if texture.format() != PixelFormat::F32 {
+		return Err(Error::Failed("OFX input must be F32".into()));
+	}
+	if let Texture::Gpu {ctx, token, ..} = texture {
+		if let Some(gpu) = ctx.as_any().and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>()) {
+			if !gpu.is_working_texture(*token) {
+				return Err(Error::Failed("OFX input must use RGBA32F storage".into()));
+			}
+		}
+	}
+	let frame = texture.to_frame()?;
+	validate_ofx_frame(&frame).map_err(Error::Failed)?;
+	Ok(frame)
+}
+
 // A spawned child must be reaped even if stdio setup, handshake or
 // reader thread creation fails before HostInner takes ownership.
 struct StartingChild(Option<Child>);
@@ -612,14 +678,14 @@ impl OfxHost {
 					.iter()
 					.map(|(name, time, texture)| (name, Some(*time), texture)),
 			)
-			.map(|(name, time, texture)| Ok((name.clone(), time, texture.to_frame()?)))
+			.map(|(name, time, texture)| Ok((name.clone(), time, read_ofx_frame(texture)?)))
 			.collect::<Result<Vec<_>>>()?;
 		// A dummy source mirrors the in-process executor's rejection (the
 		// host receives no src and fails the job the same way).
 		let src = if src.is_dummy() {
 			None
 		} else {
-			Some(src.to_frame()?)
+			Some(read_ofx_frame(src)?)
 		};
 		let values = values
 			.iter()
@@ -835,21 +901,22 @@ fn resolve_host_bin(config: &OfxHostConfig) -> Result<PathBuf> {
 /// Writes one input frame into the host's input pool and returns its slot.
 ///
 /// `region` is the shared input region; `frame` supplies the pixel bytes,
-/// dimensions, linesize, format (always F32 with four channels) and timestamp,
-/// which are copied into the slot's data and metadata before publishing.
+/// dimensions, linesize, F32 RGBA format and timestamp, which are copied into
+/// the slot's data and metadata before publishing. The frame must have positive
+/// dimensions, a tight stride and an exact payload length.
 ///
 /// # Errors
 ///
-/// Returns a message when the pool has no free slot, the frame payload is
-/// larger than one slot, or publishing fails; the slot is released in every
-/// error path.
+/// Returns a message when the frame layout is invalid, the pool has no free
+/// slot, the frame payload is larger than one slot, or publishing fails; an
+/// acquired slot is released in every error path.
 fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u32, String> {
 	let pool = region.pool();
+	let bytes = validate_ofx_frame(frame)?;
 	let mut slot = 0u32;
 	if !unsafe { pool.acquire(&mut slot) } {
 		return Err("OFX host input pool is full".to_string());
 	}
-	let bytes = frame.data.len();
 	if bytes > region.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);
@@ -893,8 +960,8 @@ fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u3
 /// # Errors
 ///
 /// Returns a message when the slot is missing or arrives out of order, the
-/// metadata is invalid, or the announced size exceeds the region's slot (the
-/// copy is then truncated to the slot size).
+/// metadata is invalid, or the announced size exceeds the region's slot.
+/// No partial frame is returned.
 fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame, String> {
 	let pool = region.pool();
 	let mut consumed = 0u32;
@@ -912,13 +979,31 @@ fn read_output_frame(region: &ShmRegionView, slot: u32) -> result::Result<Frame,
 	}
 	// SAFETY: the consumed slot is owned until release below.
 	let meta = unsafe { *pool.meta_const(slot) };
-	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
+	let len = match ofx_f32_rgba_layout(
+		meta.width,
+		meta.height,
+		meta.format,
+		meta.channel_count,
+		meta.linesize,
+		meta.data_size,
+	) {
+		Ok(len) => len,
+		Err(err) => {
+			unsafe {
+				pool.release(slot);
+			}
+			return Err(format!("OFX host returned invalid frame metadata: {err}"));
+		}
+	};
+	if len > region.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);
 		}
-		return Err("OFX host returned invalid frame metadata".to_string());
+		return Err(format!(
+			"OFX host output frame is {len} bytes, larger than the slot ({})",
+			region.slot_data_bytes()
+		));
 	}
-	let len = (meta.data_size as usize).min(region.slot_data_bytes());
 	let data = region.slot_bytes(slot)[..len].to_vec();
 	unsafe {
 		pool.release(slot);
@@ -1009,6 +1094,26 @@ mod tests {
 	use crate::eval::generate_frame;
 	use crate::eval::ProjectMetadata;
 	use quercus_core::Rational;
+
+	#[test]
+	fn worker_accepts_only_complete_tight_float_frames() {
+		let f = PixelFormat::F32 as i32;
+		assert_eq!(ofx_f32_rgba_layout(3, 2, f, 4, 48, 96), Ok(96));
+		for (w, h, fmt, channels, pitch, bytes) in [
+			(0, 2, f, 4, 48, 96),
+			(3, -1, f, 4, 48, 96),
+			(3, 2, PixelFormat::F16 as i32, 4, 48, 96),
+			(3, 2, PixelFormat::U8 as i32, 4, 48, 96),
+			(3, 2, f, 3, 48, 96),
+			(3, 2, f, 4, 64, 128),
+			(3, 2, f, 4, 48, 95),
+			(3, 2, f, 4, 48, 97),
+			(3, 2, f, 4, 48, -1),
+			(i32::MAX, i32::MAX, f, 4, 48, 96),
+		] {
+			assert!(ofx_f32_rgba_layout(w, h, fmt, channels, pitch, bytes).is_err());
+		}
+	}
 
 	fn plugin_spec(type_id: &str) -> JobSpec {
 		JobSpec::Plugin {
