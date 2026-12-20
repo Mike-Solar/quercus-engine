@@ -190,11 +190,9 @@ impl ExportTask {
 
 	/// Build the codec `EncodingParams` POD for the encoder from the Rust
 	/// mirror (zeroed fields = disabled/defaults).
-	fn build_codec_params(&self) -> CodecEncodingParams {
+	fn build_codec_params(&self) -> Result<CodecEncodingParams> {
 		let mut params = CodecEncodingParams::default();
-		let bytes = self.encoding_params.filename.as_bytes();
-		let n = bytes.len().min(1023);
-		params.filename[..n].copy_from_slice(&bytes[..n]);
+		set_export_filename(&mut params, &self.encoding_params.filename)?;
 		params.format = self.encoding_params.format;
 		params.video_enabled = self.encoding_params.video_enabled as i32;
 		params.video_codec = self.encoding_params.video_codec;
@@ -251,7 +249,7 @@ impl ExportTask {
 			params.color_space = spec.gamut.av_color_space();
 			params.color_range = 1; // AVCOL_RANGE_MPEG (limited)
 		}
-		params
+		Ok(params)
 	}
 
 	/// Resolve the export range: the custom range when set, otherwise the
@@ -450,18 +448,23 @@ impl ExportTask {
 	}
 }
 
+/// A truncated output path can resolve to an unrelated existing file.
+fn set_export_filename(params: &mut CodecEncodingParams, filename: &str) -> Result<()> {
+	let bytes = filename.as_bytes();
+	if bytes.is_empty() || bytes.len() >= params.filename.len() || bytes.contains(&0) {
+		return Err(Error::Failed("Invalid export filename".into()));
+	}
+	params.filename[..bytes.len()].copy_from_slice(bytes);
+	params.filename[bytes.len()] = 0;
+	Ok(())
+}
+
 impl TaskBehavior for ExportTask {
 	fn run(&mut self, task: &mut Task) -> Result<()> {
 		// Share the caller's cancellation atom with the inner render base.
 		self.render.base.cancel_atom = task.cancel_atom.clone();
 
-		if self.encoding_params.format == 5
-			&& (self.encoding_params.filename.len() >= 1024
-				|| self.encoding_params.filename.contains('\0'))
-		{
-			return Err(Error::Failed("Invalid PNG sequence filename".into()));
-		}
-		let mut codec_params = self.build_codec_params();
+		let mut codec_params = self.build_codec_params()?;
 		if codec_params.video_enabled != 0 {
 			codec_params.video_interlacing = self.render.export_field_order(self.export_range())?;
 		}
@@ -680,5 +683,26 @@ impl RenderTaskBehavior for ExportTask {
 			return Err(Error::Failed("Failed to write subtitle".to_string()));
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod filename_tests {
+	use super::*;
+
+	#[test]
+	fn requires_complete_utf8_filename_and_terminator() {
+		let mut params = CodecEncodingParams::default();
+		let path = "字".repeat(341);
+		set_export_filename(&mut params, &path).unwrap();
+		assert_eq!(&params.filename[..1023], path.as_bytes());
+		assert_eq!(params.filename[1023], 0);
+		let saved = params.filename;
+		for invalid in ["", "one\0two", &format!("{path}x"), &"字".repeat(342)] {
+			assert!(set_export_filename(&mut params, invalid).is_err());
+			assert_eq!(params.filename, saved);
+		}
+		set_export_filename(&mut params, "a").unwrap();
+		assert_eq!(&params.filename[..2], b"a\0");
 	}
 }
