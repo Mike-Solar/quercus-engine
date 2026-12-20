@@ -277,6 +277,18 @@ pub trait StorageBackend: Send + Sync {
 		Err(crate::error::Error::Unsupported)
 	}
 
+	/// Delete only if the UUID, displayed name and backed-up row revision still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_delete_at(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+		_revision: (i64, i64),
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
 	/// Rename only if the UUID and displayed name still match atomically.
 	/// Backends without conditional writes must fail closed.
 	fn library_rename_if_named(

@@ -501,10 +501,12 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 			next
 		);
 		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Renamed"));
-		assert_eq!(
-			quercus_storage_library_delete_if_named(u, ul, id, idl, renamed, renamed_len),
-			quercus_storage::error::QUERCUSSTORAGE_OK
-		);
+		let delete = |r, seq| {
+			quercus_storage_library_delete_at(u, ul, id, idl, renamed, renamed_len, r, seq)
+		};
+		assert!(delete(row + 1, next) < 0);
+		assert!(delete(row, next + 1) < 0);
+		assert_eq!(delete(row, next), quercus_storage::error::QUERCUSSTORAGE_OK);
 		assert_eq!(
 			commit(next),
 			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)

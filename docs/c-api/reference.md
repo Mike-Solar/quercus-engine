@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `587573cab6e5eac7eabb9e65c03e14ae71beb765dcb9f792c4a15f1edbf2ded0` |
-| Header lines | 1688 |
-| Functions | 812 |
+| Header SHA-256 | `548dcdfebe51f621e9870615f8e4305542552c13e4aea67a1815cd63033fda4a` |
+| Header lines | 1689 |
+| Functions | 813 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 39 |
-| [`storage`](#module-storage) | 37 |
+| [`storage`](#module-storage) | 38 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **812** |
+| **Total** | **813** |
 
 ## Enums (16)
 
@@ -4526,7 +4526,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (37 functions)
+## Module: `storage` (38 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4579,6 +4579,10 @@ int64_t quercus_storage_library_created_at(const uint8_t* uri, size_t uri_len, i
 ### `quercus_storage_library_delete` — Deletes the library row `uuid` from the library at `uri`.
 ```c
 int32_t quercus_storage_library_delete(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len);
+```
+### `quercus_storage_library_delete_at` — Delete the backed-up row only while its identity, name and revision still match.
+```c
+int32_t quercus_storage_library_delete_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, int64_t row, int64_t sequence);
 ```
 ### `quercus_storage_library_delete_if_named` — Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
 ```c
@@ -4890,6 +4894,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 742 | 812 |
-| Functions (neutral fallback) | 70 | 812 |
+| Functions (Rust SDK summary) | 743 | 813 |
+| Functions (neutral fallback) | 70 | 813 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -512,20 +512,34 @@ impl DatabaseBackend {
 	/// Delete a library row by uuid (cascades settings/snapshots/journal;
 	/// the project's data is gone — the manager confirms before calling).
 	pub fn delete_project(&self, uri: &StorageUri, uuid: &str) -> Result<()> {
-		self.delete_matching(uri, uuid, None)
+		self.delete_matching(uri, uuid, None, None)
 	}
 
-	fn delete_matching(&self, uri: &StorageUri, uuid: &str, expected: Option<&str>) -> Result<()> {
+	fn delete_matching(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: Option<&str>,
+		revision: Option<(i64, i64)>,
+	) -> Result<()> {
 		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		let uuid = uuid.to_string();
 		self.run(key, move |conn| async move {
 			let tx = conn.begin().await.map_err(db_err)?;
-			leases::guard(&tx, &uuid, None).await?.ok_or(Error::NotFound)?;
+			leases::guard(&tx, &uuid, None)
+				.await?
+				.ok_or(Error::NotFound)?;
 			let query = project::Entity::delete_many().filter(project::Column::Uuid.eq(&uuid));
 			let query = match expected {
 				Some(name) => query.filter(project::Column::Name.eq(name)),
+				None => query,
+			};
+			let query = match revision {
+				Some((row, seq)) => query
+					.filter(project::Column::Id.eq(row))
+					.filter(project::Column::CommandSeq.eq(seq)),
 				None => query,
 			};
 			let res = query.exec(&tx).await.map_err(db_err)?;
@@ -1008,7 +1022,17 @@ impl StorageBackend for DatabaseBackend {
 	}
 
 	fn library_delete_if_named(&self, uri: &StorageUri, uuid: &str, expected: &str) -> Result<()> {
-		self.delete_matching(uri, uuid, Some(expected))
+		self.delete_matching(uri, uuid, Some(expected), None)
+	}
+
+	fn library_delete_at(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		revision: (i64, i64),
+	) -> Result<()> {
+		self.delete_matching(uri, uuid, Some(expected), Some(revision))
 	}
 
 	fn library_rename_if_named(

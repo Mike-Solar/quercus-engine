@@ -106,8 +106,11 @@ pub(crate) fn library_row_uri(base: &StorageUri, uuid: &str) -> Result<StorageUr
 	} else {
 		'?'
 	};
-	StorageUri::parse(&format!("{}{separator}project={uuid}", base.to_uri_string()))
-		.map_err(|_| quercus_storage::error::QUERCUSSTORAGE_E_INVALID)
+	StorageUri::parse(&format!(
+		"{}{separator}project={uuid}",
+		base.to_uri_string()
+	))
+	.map_err(|_| quercus_storage::error::QUERCUSSTORAGE_E_INVALID)
 }
 
 /// A default-library URI selecting one project row.
@@ -1111,6 +1114,41 @@ pub unsafe extern "C" fn quercus_storage_library_delete_if_named(
 		Err(e) => return code(e),
 	};
 	match backend.library_delete_if_named(&parsed, uuid, expected) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Delete only the backed-up version. Reject renamed, modified, replaced or leased rows.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_delete_at(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	row: i64,
+	sequence: i64,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_delete_at(&parsed, uuid, expected, (row, sequence)) {
 		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
 		Err(e) => code(e),
 	}

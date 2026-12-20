@@ -141,6 +141,16 @@ unsafe extern "C" {
 		expected: *const u8,
 		expected_len: usize,
 	) -> i32;
+	fn quercus_storage_library_delete_at(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		row: i64,
+		sequence: i64,
+	) -> i32;
 	fn quercus_storage_library_rename_if_named(
 		uri: *const u8,
 		uri_len: usize,
@@ -1352,6 +1362,28 @@ pub fn library_delete_if_named(uri: &str, uuid: &str, expected: &str) -> Result<
 			uuid.len(),
 			expected.as_ptr(),
 			expected.len(),
+		)
+	})
+}
+
+/// Delete the backed-up row only while its identity, name and revision still match.
+pub fn library_delete_at(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	row: i64,
+	sequence: i64,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_delete_at(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+			row,
+			sequence,
 		)
 	})
 }
