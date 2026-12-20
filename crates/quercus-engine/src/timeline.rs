@@ -124,7 +124,8 @@ pub unsafe extern "C" fn quercus_timeline_split_preserving_links(
 		};
 		refs.push(r);
 	}
-	let times = vec![point; refs.len()];
+	// The command applies each cut time to every block.
+	let times = vec![point];
 	push(
 		quercus_timeline::undosplit::BlockSplitPreservingLinksCommand::new(refs, times)
 			.to_command(),

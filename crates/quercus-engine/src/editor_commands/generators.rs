@@ -432,7 +432,8 @@ pub fn split_clips_preserving_links(
 	let mut refs = Vec::with_capacity(blocks.len());
 	refs.push(node_ref(p, first));
 	refs.extend(rest.iter().map(|&b| node_ref(p, b)));
-	let times = vec![point; refs.len()];
+	// The command applies each cut time to every block.
+	let times = vec![point];
 	push(
 		quercus_timeline::undosplit::BlockSplitPreservingLinksCommand::new(refs, times)
 			.to_command(),
