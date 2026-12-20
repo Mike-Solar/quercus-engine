@@ -281,7 +281,18 @@ pub(crate) fn move_trim_delete_split_cycles_converge() {
 	quercus_undo::global::clear().unwrap();
 
 	// --- ripple delete (on a fresh project, then check) ---
-	let (project, seq, _footage) = project_with_two_clips(&media);
+	let (project, seq, footage) = project_with_two_clips(&media);
+	let follower = place_footage_clips_linked(
+		&project,
+		seq,
+		footage,
+		&[(TrackType::Video, 0), (TrackType::Audio, 0)],
+		10,
+		20,
+		0,
+	)
+	.expect("following pair");
+	let before = snapshot(&project, seq);
 	let clip = {
 		let g = lock(&project);
 		track_ids(&g.graph, seq, TrackType::Video)
@@ -291,6 +302,16 @@ pub(crate) fn move_trim_delete_split_cycles_converge() {
 	};
 	ripple_delete_clip(&project, clip).expect("ripple delete");
 	let post = snapshot(&project, seq);
+	{
+		let g = lock(&project);
+		let (start, end, _) = clip_range(&g.graph, follower[0]).unwrap();
+		let (audio_start, _, _) = clip_range(&g.graph, follower[1]).unwrap();
+		assert!(start.is_null());
+		assert_eq!(end, audio_start, "only video should move");
+	}
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(snapshot(&project, seq), before);
+	quercus_undo::global::redo().unwrap();
 	cycle_assert(&project, seq, &post, "ripple delete");
 	quercus_undo::global::clear().unwrap();
 

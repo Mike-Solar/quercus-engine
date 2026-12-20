@@ -205,24 +205,44 @@ pub fn delete_clip(p: &ProjectRef, clip: NodeId) -> Result<(), String> {
 
 /// Removes one tracked clip and ripples its owning track over the clip range.
 ///
-/// This delegates trimming, removal and tail movement to
-/// `TrackRippleRemoveAreaCommand`, wrapped as one "Ripple Delete Clip" undo
-/// entry. Other tracks are not visited. The clip must have both an owning
-/// track and a readable clip range; otherwise an error is returned.
+/// Removing a block from the track list leaves the absolute in-points of
+/// subsequent blocks intact. Shift those blocks by the exact duration, keeping
+/// intervening gaps and source offsets. Undo restores their original times.
 pub fn ripple_delete_clip(p: &ProjectRef, clip: NodeId) -> Result<(), String> {
-	let (track, range) = {
+	let (track, range, tail) = {
 		let g = lock(p);
 		let track =
 			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?;
 		let (in_r, out_r, _) =
 			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
-		(track, TimeRange::new(in_r, out_r))
+		let blocks = &track_behavior(&g.graph, track)
+			.ok_or("missing track")?
+			.blocks;
+		let index = blocks
+			.iter()
+			.position(|&id| id == clip)
+			.ok_or("missing clip")?;
+		(
+			track,
+			TimeRange::new(in_r, out_r),
+			blocks[index + 1..].to_vec(),
+		)
 	};
-	push(
+	let mut commands = vec![
 		quercus_timeline::undoripple::TrackRippleRemoveAreaCommand::new(node_ref(p, track), range)
 			.to_command(),
-		"Ripple Delete Clip",
-	)
+	];
+	for id in tail {
+		let block = node_ref(p, id);
+		let old = block_in(&block);
+		let new = old - range.length();
+		let restore = block.clone();
+		commands.push(quercus_undo::undocommand::UndoCommand::from_closures(
+			move || block_set_in(&block, new),
+			move || block_set_in(&restore, old),
+		));
+	}
+	push_multi(commands, "Ripple Delete Clip")
 }
 
 /// Adds a zero-length marker at `time` as one undoable "Add Marker" entry.
