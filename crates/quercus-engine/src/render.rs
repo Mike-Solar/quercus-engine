@@ -435,11 +435,24 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 	let Ok(texture) = texture else {
 		return -1;
 	};
-	let Ok(frame) = texture.to_frame() else {
-		return -1;
+	// Consume the CPU texture instead of cloning a complete frame. The
+	// GPU path still needs one download. Neither buffer escapes this call.
+	let mut frame = match texture {
+		quercus_core::texture::Texture::Cpu(frame) => frame,
+		other => match other.to_frame() {
+			Ok(frame) => frame,
+			Err(_) => return -1,
+		},
 	};
-	let Ok(mut pixels) = frame_to_f32_samples(&frame, width, height) else {
-		return -1;
+	let mut scratch;
+	let pixels = if let Some(samples) = preview_samples(&mut frame, width, height) {
+		samples
+	} else {
+		let Ok(packed) = frame_to_f32_samples(&frame, width, height) else {
+			return -1;
+		};
+		scratch = packed;
+		scratch.as_mut_slice()
 	};
 	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
 	let target = if pq {
@@ -452,7 +465,7 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 	} else {
 		OutputColorSpec::from_settings("srgb", "srgb")
 	};
-	working_to_display_target(&mut pixels, working, target);
+	working_to_display_target(pixels, working, target);
 	if pixels.len() != count {
 		return -1;
 	}
@@ -541,6 +554,26 @@ pub(crate) fn render_frame_f32_data(
 	frame_to_f32_samples(&frame, width, height)
 }
 
+/// Borrow a tightly packed, aligned RGBA frame for the display transform.
+/// Other layouts keep the existing row-copy path.
+fn preview_samples(
+	frame: &mut quercus_core::texture::Frame,
+	width: i32,
+	height: i32,
+) -> Option<&mut [f32]> {
+	if frame.width != width || frame.height != height || frame.format != PixelFormat::F32
+		|| frame.channels != 4 || frame.data.len() != frame.allocated_size()
+	{
+		return None;
+	}
+	// SAFETY: all bit patterns are valid f32, and the exclusive frame borrow
+	// covers the entire slice. Reject a non-aligned allocation or trailing bytes.
+	let ([], values, []) = (unsafe { frame.data.align_to_mut::<f32>() }) else {
+		return None;
+	};
+	Some(values)
+}
+
 /// Copy a core CPU frame into tight F32 RGBA samples.
 fn frame_to_f32_samples(
 	frame: &quercus_core::texture::Frame,
@@ -549,6 +582,7 @@ fn frame_to_f32_samples(
 ) -> Result<Vec<f32>, String> {
 	let params = frame.video_params();
 	if params.width != width || params.height != height || params.format != PixelFormat::F32 as i32
+		|| frame.channels != 4
 	{
 		return Err("render returned an unexpected pixel format".into());
 	}
@@ -782,6 +816,30 @@ pub extern "C" fn quercus_render_disk_cache_prune() -> i64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn preview_transform_borrows_only_matching_tight_rgba() {
+		let mut frame = quercus_core::texture::Frame::dummy();
+		frame.width = 3;
+		frame.height = 2;
+		frame.channels = 4;
+		assert!(frame.allocate());
+		let addr = frame.data.as_ptr();
+		let values = preview_samples(&mut frame, 3, 2).unwrap();
+		assert_eq!(values.as_ptr().cast::<u8>(), addr);
+		assert_eq!(values.len(), 24);
+		values[23] = 0.75;
+		assert_eq!(frame_to_f32_samples(&frame, 3, 2).unwrap()[23], 0.75);
+		assert!(preview_samples(&mut frame, 2, 3).is_none());
+		frame.data.pop();
+		assert!(preview_samples(&mut frame, 3, 2).is_none());
+		for channels in [3, 5] {
+			frame.channels = channels;
+			assert!(frame.allocate());
+			assert!(preview_samples(&mut frame, 3, 2).is_none());
+			assert!(frame_to_f32_samples(&frame, 3, 2).is_err());
+		}
+	}
 
 	#[test]
 	fn disk_cache_clear_purges_live_ofx_instances() {
