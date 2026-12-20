@@ -1901,6 +1901,7 @@ impl DecoderState {
 		}
 		let mut out = ffmpeg::frame::Video::empty();
 		ctx.run(&f, &mut out).map_err(ffmpeg_err)?;
+		DECODE_SWSCALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let bytes = if f32_ok {
 			let stride = out.stride(0);
 			convert_rgba_f32_le(out.data(0), w, h, stride)
@@ -2493,6 +2494,19 @@ fn flush_resampler_interleaved_f32(
 		Ok(Some(out))
 	}
 }
+
+/// Successful decode-side swscale runs (process-wide, relaxed atomic).
+///
+/// Incremented only after `scaling::Context::run` returns successfully;
+/// context creation, hardware downloads, and GPU scaling are excluded.
+pub static DECODE_SWSCALE_CALLS: std::sync::atomic::AtomicU64 =
+	std::sync::atomic::AtomicU64::new(0);
+
+/// Successful encode-side swscale runs (process-wide, relaxed atomic).
+///
+/// Incremented only after `scaling::Context::run` returns successfully.
+pub static ENCODE_SWSCALE_CALLS: std::sync::atomic::AtomicU64 =
+	std::sync::atomic::AtomicU64::new(0);
 
 /// Get the cached scaler for a (src → dst) pair, recreating it when the
 /// parameters change.
@@ -4000,6 +4014,7 @@ impl EncoderState {
 		// decode with the matrix/range the container declares.
 		apply_sws_output_colorspace(scaler, _params);
 		scaler.run(&src, &mut scaled).map_err(ffmpeg_err)?;
+		ENCODE_SWSCALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
 		// # CPP-PARITY
 		// `FFmpegEncoder::write_frame` passes the frame time in seconds; the
