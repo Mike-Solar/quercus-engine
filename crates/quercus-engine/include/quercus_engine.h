@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 800 functions. */
+/* 63 POD structs, 16 enums, 801 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1214,6 +1214,7 @@ bool quercus_editor_params_value_at(const void* params, int32_t param, int32_t e
 int32_t quercus_editor_params_value_element_at(const void* params, int32_t param, int32_t index);
 int32_t quercus_editor_params_value_text_at(const void* params, int32_t param, int32_t element, uint8_t* buf, size_t len);
 int32_t quercus_editor_preview_subtitles_v1(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint8_t* buf, size_t buf_len);
+int32_t quercus_editor_preview_subtitles_v2(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, int32_t track_index, const uint8_t* language, size_t language_len, int64_t offset, uint8_t* buf, size_t buf_len);
 void* quercus_editor_project(const void* session);
 bool quercus_editor_proxy_complete(const void* session, uint64_t footage, uint64_t task_id, bool succeeded);
 uint64_t quercus_editor_proxy_generate(const void* session, uint64_t footage, const uint8_t* cache_path, size_t cache_path_len, uint8_t* error, size_t error_len);

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `44cdb1dab1979331020ab877c125fb0dd055c0da2eb35a5642aa8d519a644384` |
-| Header lines | 1676 |
-| Functions | 800 |
+| Header SHA-256 | `ef841adc4b96436071c626484622bfb21a59fe44b6630fcd41044206fbd41366` |
+| Header lines | 1677 |
+| Functions | 801 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 124 |
+| [`editor`](#module-editor) | 125 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 14 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **800** |
+| **Total** | **801** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (124 functions)
+## Module: `editor` (125 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2371,6 +2371,10 @@ int32_t quercus_editor_params_value_text_at(const void* params, int32_t param, i
 ### `quercus_editor_preview_subtitles_v1` — Preview UTF-8 srt, vtt or ass (no dot, seconds per frame) on new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
 ```c
 int32_t quercus_editor_preview_subtitles_v1(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint8_t* buf, size_t buf_len);
+```
+### `quercus_editor_preview_subtitles_v2` — Preview UTF-8 srt, vtt or ass (seconds per frame) shifted by a nonnegative frame offset. Use zero-based track index or -1 for new tracks. Existing targets supply their language. Overlaps and ASS layers spill to new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_preview_subtitles_v2(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, int32_t track_index, const uint8_t* language, size_t language_len, int64_t offset, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_editor_project` — A new safe handle to the same live project used by storage binding.
 ```c
@@ -4838,6 +4842,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 731 | 800 |
-| Functions (neutral fallback) | 69 | 800 |
+| Functions (Rust SDK summary) | 732 | 801 |
+| Functions (neutral fallback) | 69 | 801 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

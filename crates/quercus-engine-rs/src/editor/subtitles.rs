@@ -904,6 +904,22 @@ unsafe extern "C" {
 		buf: *mut u8,
 		buf_len: usize,
 	) -> i32;
+	fn quercus_editor_preview_subtitles_v2(
+		doc: *const u8,
+		doc_len: usize,
+		data: *const u8,
+		data_len: usize,
+		ext: *const u8,
+		ext_len: usize,
+		tb_num: i32,
+		tb_den: i32,
+		track_index: i32,
+		language: *const u8,
+		language_len: usize,
+		offset: i64,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
 	fn quercus_editor_serialize_subtitles_v1(
 		doc: *const u8,
 		doc_len: usize,
@@ -965,6 +981,40 @@ impl EditorSession {
 		Ok((doc, warnings))
 	}
 
+	/// Preview UTF-8 srt, vtt or ass (seconds per frame) shifted by a nonnegative frame offset. Use zero-based track index or -1 for new tracks. Existing targets supply their language. Overlaps and ASS layers spill to new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+	pub fn preview_subtitles_at(
+		doc: &Captions,
+		bytes: &[u8],
+		ext: &str,
+		tb: (i32, i32),
+		track_index: i32,
+		language: &str,
+		offset: i64,
+	) -> Result<(Captions, Vec<String>), String> {
+		let doc = doc.encode();
+		let mut out = subtitle_result(|buf, n| unsafe {
+			quercus_editor_preview_subtitles_v2(
+				doc.as_ptr(),
+				doc.len(),
+				bytes.as_ptr(),
+				bytes.len(),
+				ext.as_ptr(),
+				ext.len(),
+				tb.0,
+				tb.1,
+				track_index,
+				language.as_ptr(),
+				language.len(),
+				offset,
+				buf,
+				n,
+			)
+		})?;
+		let doc = serde_json::from_value(out["document"].take()).map_err(|e| e.to_string())?;
+		let warnings = serde_json::from_value(out["warnings"].take()).map_err(|e| e.to_string())?;
+		Ok((doc, warnings))
+	}
+
 	/// Format one zero-based track as srt, vtt or ass (no dot, seconds per frame). C output is UTF-8 JSON {text} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
 	pub fn serialize_subtitles(
 		doc: &Captions,
@@ -1007,6 +1057,23 @@ fn subtitle_interchange_abi() {
 		EditorSession::preview_subtitles(&empty, src.as_bytes(), "SRT", tb).unwrap();
 	assert!(warnings.is_empty());
 	assert_eq!(doc.tracks.len(), 2);
+	let preview = |target, tag: &str, offset| {
+		EditorSession::preview_subtitles_at(&doc, src.as_bytes(), "srt", tb, target, tag, offset)
+	};
+	let (merged, _) = preview(0, "fr", 30).unwrap();
+	assert_eq!(merged.tracks.len(), 3);
+	assert_eq!(merged.tracks[0].cues[1].start, 60);
+	assert_eq!(merged.tracks[2].language, "und");
+	assert_eq!(preview(-1, "fr", 0).unwrap().0.tracks[2].language, "fr");
+	for (target, tag, offset) in [
+		(-2, "en", 0),
+		(2, "en", 0),
+		(-1, "bad_tag", 0),
+		(0, "en", -1),
+		(0, "en", i64::MAX),
+	] {
+		assert!(preview(target, tag, offset).is_err());
+	}
 	for ext in ["srt", "vtt", "ass"] {
 		let text = EditorSession::serialize_subtitles(&doc, 0, ext, tb, size).unwrap();
 		assert!(!text.contains("second"));

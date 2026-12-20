@@ -471,6 +471,46 @@ pub unsafe extern "C" fn quercus_editor_preview_subtitles_v1(
 	buf: *mut u8,
 	buf_len: usize,
 ) -> i32 {
+	unsafe {
+		quercus_editor_preview_subtitles_v2(
+			doc,
+			doc_len,
+			data,
+			data_len,
+			ext,
+			ext_len,
+			tb_num,
+			tb_den,
+			-1,
+			b"und".as_ptr(),
+			3,
+			0,
+			buf,
+			buf_len,
+		)
+	}
+}
+
+/// Preview import into an existing zero-based track or -1 for new tracks.
+/// # Safety
+/// As for v1, with an additional readable UTF-8 language slice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_preview_subtitles_v2(
+	doc: *const u8,
+	doc_len: usize,
+	data: *const u8,
+	data_len: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	track_index: i32,
+	language: *const u8,
+	language_len: usize,
+	offset: i64,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
 	let result = (|| -> Result<_, String> {
 		if data_len > 16 * 1024 * 1024 {
 			return Err("16 MiB maximum".into());
@@ -482,12 +522,32 @@ pub unsafe extern "C" fn quercus_editor_preview_subtitles_v1(
 				.ok_or("Invalid document")?
 				.as_bytes(),
 		)?;
-		let import = quercus_captions::parse_subtitles(
+		let mut import = quercus_captions::parse_subtitles(
 			data.as_bytes(),
 			ext,
 			(tb_num.into(), tb_den.into()),
 		)?;
-		let after = before.imported(import.cues, None, "und")?;
+		if offset < 0 {
+			return Err("Negative subtitle offset".into());
+		}
+		let (destination, language) = if track_index == -1 {
+			(
+				None,
+				unsafe { str_arg(language, language_len) }.ok_or("Expected UTF-8 language")?,
+			)
+		} else {
+			let index = usize::try_from(track_index).map_err(|_| "Invalid destination")?;
+			let track = before.tracks.get(index).ok_or("Missing destination")?;
+			(Some(track.id), track.language.as_str())
+		};
+		for cue in &mut import.cues {
+			cue.start = cue
+				.start
+				.checked_add(offset)
+				.ok_or("Subtitle start overflow")?;
+			cue.end = cue.end.checked_add(offset).ok_or("Subtitle end overflow")?;
+		}
+		let after = before.imported(import.cues, destination, language)?;
 		Ok(serde_json::json!({"document":after,"warnings":import.warnings}))
 	})();
 	interchange_result(result, buf, buf_len)
