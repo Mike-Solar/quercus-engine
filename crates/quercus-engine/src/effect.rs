@@ -544,7 +544,10 @@ pub(crate) fn create_impl(
 	x: f64,
 	y: f64,
 ) -> Result<NodeId, String> {
-	let Some((core, behavior)) = Factory::global().create_any(type_id) else {
+	if !lock(p).graph.is_valid(context) {
+		return Err("set position: node not found".to_string());
+	}
+	let Some((mut core, behavior)) = Factory::global().create_any(type_id) else {
 		if Factory::global().find_dynamic(type_id).is_some() {
 			return Err(format!(
 				"Plugin {type_id} refused creation. Check its instance limit or configuration."
@@ -552,26 +555,23 @@ pub(crate) fn create_impl(
 		}
 		return Err(format!("unknown node type id \"{type_id}\""));
 	};
+	// The new entry owns its initial position. Taking the entry out on
+	// undo also removes that position, so this is one command even when
+	// the caller groups node creation with timeline placement.
+	core.set_context_position(context, x, y, false);
 	let entry = quercus_node::graph::NodeEntry {
 		core,
 		behavior,
 		generation: 0,
 		vacant: false,
 	};
-	grouped("Add Node", || {
-		let (add, state) = add_node_command(p, entry);
-		push(add, "Add Node")?;
-		let fresh = state
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.1
-			.ok_or_else(|| "the add-node command produced no id".to_string())?;
-		push(
-			editor_commands::set_context_position_command(p, fresh, context, x, y)?,
-			"Add Node",
-		)?;
-		Ok(fresh)
-	})
+	let (add, state) = add_node_command(p, entry);
+	push(add, "Add Node")?;
+	state
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.1
+		.ok_or_else(|| "the add-node command produced no id".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,6 +1285,46 @@ mod tests {
 			quercus_effect_factory_dynamic_type_id_at(0, buf.as_mut_ptr(), buf.len()),
 			-1 * (dyn_count == 0) as i32
 		);
+	}
+
+	#[test]
+	fn positioned_node_joins_caller_group_and_preserves_position() {
+		let _guard = undo_lock();
+		global::clear().unwrap();
+		let (project, host) = project_with_clip();
+		let p = unsafe { &*project }.project().clone();
+		let context = NodeId::from_identity(host).unwrap();
+		let ty = some_effect_type();
+		let baseline = global::count().unwrap();
+		global::group_begin("Place generator").unwrap();
+		let first = create_impl(&p, context, &ty, 2., -3.).unwrap();
+		let second = create_impl(&p, context, &ty, 4., 0.).unwrap();
+		global::group_end().unwrap();
+		assert_eq!(global::count().unwrap(), baseline + 1);
+		global::undo().unwrap();
+		assert!(!lock(&p).graph.is_valid(first));
+		assert!(!lock(&p).graph.is_valid(second));
+		assert!(create_impl(&p, first, &ty, 0., 0.).is_err());
+		global::redo().unwrap();
+		assert!(
+			lock(&p)
+				.graph
+				.get(first)
+				.unwrap()
+				.core
+				.context_positions
+				.contains(&(context, (2., -3.), false))
+		);
+		global::group_begin("Cancel").unwrap();
+		let cancelled = create_impl(&p, context, &ty, 0., 0.).unwrap();
+		global::group_abort().unwrap();
+		assert!(!lock(&p).graph.is_valid(cancelled));
+		let standalone = create_impl(&p, context, &ty, 0., 0.).unwrap();
+		assert_eq!(global::count().unwrap(), baseline + 2);
+		global::undo().unwrap();
+		assert!(!lock(&p).graph.is_valid(standalone));
+		global::clear().unwrap();
+		unsafe { crate::node::quercus_project_release(project) };
 	}
 
 	/// The chain walk, insert (with clamping), remove, move and enable
