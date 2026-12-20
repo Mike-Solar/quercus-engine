@@ -1074,6 +1074,75 @@ pub unsafe extern "C" fn quercus_storage_library_rename(
 	}
 }
 
+/// Delete the named row atomically, rejecting stale library selections.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_delete_if_named(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_delete_if_named(&parsed, uuid, expected) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Rename the named row atomically, rejecting stale library selections.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_rename_if_named(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	new_name: *const u8,
+	new_name_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected), Some(new_name)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+		unsafe { str_arg(new_name, new_name_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_rename_if_named(&parsed, uuid, expected, new_name) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
 /// Creation time of the library row at `index`, as Unix seconds (UTC); -1 when
 /// the row or its metadata is unavailable.
 ///

@@ -505,16 +505,22 @@ impl DatabaseBackend {
 	/// Delete a library row by uuid (cascades settings/snapshots/journal;
 	/// the project's data is gone — the manager confirms before calling).
 	pub fn delete_project(&self, uri: &StorageUri, uuid: &str) -> Result<()> {
+		self.delete_matching(uri, uuid, None)
+	}
+
+	fn delete_matching(&self, uri: &StorageUri, uuid: &str, expected: Option<&str>) -> Result<()> {
+		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		let uuid = uuid.to_string();
 		self.run(key, move |conn| async move {
 			let tx = conn.begin().await.map_err(db_err)?;
-			let res = project::Entity::delete_many()
-				.filter(project::Column::Uuid.eq(&uuid))
-				.exec(&tx)
-				.await
-				.map_err(db_err)?;
+			let query = project::Entity::delete_many().filter(project::Column::Uuid.eq(&uuid));
+			let query = match expected {
+				Some(name) => query.filter(project::Column::Name.eq(name)),
+				None => query,
+			};
+			let res = query.exec(&tx).await.map_err(db_err)?;
 			tx.commit().await.map_err(db_err)?;
 			if res.rows_affected == 0 {
 				return Err(Error::NotFound);
@@ -639,6 +645,17 @@ impl DatabaseBackend {
 	/// A rename is library metadata (the manager's list name); the
 	/// in-app project name (`settings["projectname"]`) is untouched.
 	pub fn rename_project(&self, uri: &StorageUri, uuid: &str, new_name: &str) -> Result<()> {
+		self.rename_matching(uri, uuid, None, new_name)
+	}
+
+	fn rename_matching(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: Option<&str>,
+		new_name: &str,
+	) -> Result<()> {
+		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		let uuid = uuid.to_string();
@@ -646,13 +663,15 @@ impl DatabaseBackend {
 		self.run(key, move |conn| async move {
 			let now = chrono::Utc::now().naive_utc();
 			let tx = conn.begin().await.map_err(db_err)?;
-			let res = project::Entity::update_many()
+			let query = project::Entity::update_many()
 				.col_expr(project::Column::Name, Expr::value(new_name))
 				.col_expr(project::Column::ModifiedAt, Expr::value(now))
-				.filter(project::Column::Uuid.eq(&uuid))
-				.exec(&tx)
-				.await
-				.map_err(db_err)?;
+				.filter(project::Column::Uuid.eq(&uuid));
+			let query = match expected {
+				Some(name) => query.filter(project::Column::Name.eq(name)),
+				None => query,
+			};
+			let res = query.exec(&tx).await.map_err(db_err)?;
 			tx.commit().await.map_err(db_err)?;
 			if res.rows_affected == 0 {
 				return Err(Error::NotFound);
@@ -955,6 +974,20 @@ impl StorageBackend for DatabaseBackend {
 
 	fn library_rename(&self, uri: &StorageUri, uuid: &str, name: &str) -> Result<()> {
 		self.rename_project(uri, uuid, name)
+	}
+
+	fn library_delete_if_named(&self, uri: &StorageUri, uuid: &str, expected: &str) -> Result<()> {
+		self.delete_matching(uri, uuid, Some(expected))
+	}
+
+	fn library_rename_if_named(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		new_name: &str,
+	) -> Result<()> {
+		self.rename_matching(uri, uuid, Some(expected), new_name)
 	}
 
 	fn library_stats(&self, uri: &StorageUri, uuid: &str) -> Result<LibraryProjectStats> {

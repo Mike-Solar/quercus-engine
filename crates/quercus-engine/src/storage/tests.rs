@@ -304,6 +304,43 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		);
 		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Renamed"));
 
+		let (old, old_len) = arg("First");
+		assert_eq!(
+			quercus_storage_library_delete_if_named(u, ul, id, idl, old, old_len),
+			quercus_storage::error::QUERCUSSTORAGE_E_NOT_FOUND
+		);
+		assert_eq!(
+			quercus_storage_library_rename_if_named(u, ul, id, idl, old, old_len, old, old_len),
+			quercus_storage::error::QUERCUSSTORAGE_E_NOT_FOUND
+		);
+		assert_eq!(
+			quercus_storage_library_rename_if_named(
+				u,
+				ul,
+				id,
+				idl,
+				renamed,
+				renamed_len,
+				old,
+				old_len
+			),
+			0
+		);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("First"));
+		assert_eq!(
+			quercus_storage_library_rename_if_named(
+				u,
+				ul,
+				id,
+				idl,
+				old,
+				old_len,
+				renamed,
+				renamed_len
+			),
+			0
+		);
+
 		// Duplicate: fresh uuid, `<name> (copy)` default name.
 		let mut copy_buf = [0u8; 128];
 		let copy_len = quercus_storage_library_duplicate(
@@ -364,7 +401,7 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		);
 
 		assert_eq!(
-			quercus_storage_library_delete(u, ul, id, idl),
+			quercus_storage_library_delete_if_named(u, ul, id, idl, renamed, renamed_len),
 			quercus_storage::error::QUERCUSSTORAGE_OK
 		);
 		assert_eq!(quercus_storage_library_count(u, ul), 2);

@@ -266,6 +266,29 @@ pub trait StorageBackend: Send + Sync {
 		Err(crate::error::Error::Unsupported)
 	}
 
+	/// Delete only if the UUID and displayed name still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_delete_if_named(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Rename only if the UUID and displayed name still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_rename_if_named(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+		_new_name: &str,
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
 	/// Derived statistics for the row `uuid` in the library at `uri`.
 	///
 	/// Backends that store the graph in a queryable form implement this; the

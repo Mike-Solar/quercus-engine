@@ -83,6 +83,24 @@ unsafe extern "C" {
 		new_name: *const u8,
 		new_name_len: usize,
 	) -> i32;
+	fn quercus_storage_library_delete_if_named(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+	) -> i32;
+	fn quercus_storage_library_rename_if_named(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		new_name: *const u8,
+		new_name_len: usize,
+	) -> i32;
 	fn quercus_storage_is_sqlite_library(path: *const u8, path_len: usize) -> bool;
 	fn quercus_storage_default_library_uri(buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_storage_library_created_at(uri: *const u8, uri_len: usize, index: i32) -> i64;
@@ -1240,6 +1258,41 @@ pub fn library_rename(uri: &str, uuid: &str, new_name: &str) -> Result<(), Stora
 			uri.len(),
 			uuid.as_ptr(),
 			uuid.len(),
+			new_name.as_ptr(),
+			new_name.len(),
+		)
+	})
+}
+
+/// Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+pub fn library_delete_if_named(uri: &str, uuid: &str, expected: &str) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_delete_if_named(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+		)
+	})
+}
+
+/// Rename only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+pub fn library_rename_if_named(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	new_name: &str,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_rename_if_named(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
 			new_name.as_ptr(),
 			new_name.len(),
 		)
