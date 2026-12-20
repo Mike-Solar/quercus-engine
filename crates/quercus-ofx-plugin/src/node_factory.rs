@@ -1240,6 +1240,22 @@ fn explicit_contexts() -> [(&'static str, &'static str); 3] {
 	]
 }
 
+/// Return the plug-in's authored menu hierarchy without conflating it
+/// with the render context. Explicit context aliases use the same descriptor.
+pub fn plugin_grouping(type_id: &str) -> String {
+	let identifier = explicit_contexts()
+		.into_iter()
+		.find_map(|(prefix, _)| type_id.strip_prefix(prefix))
+		.unwrap_or(type_id);
+	let Some(plugin) = Host::global().cache.find(identifier) else {
+		return String::new();
+	};
+	match plugin.descriptor.props.get("OfxImageEffectPluginPropGrouping", 0) {
+		Some(PropValue::String(text)) => text.to_string_lossy().into_owned(),
+		_ => String::new(),
+	}
+}
+
 /// Maps an OFX image-effect context to the factory's display sub-category.
 ///
 /// `OfxImageEffectContextFilter/Generator/Transition` map to

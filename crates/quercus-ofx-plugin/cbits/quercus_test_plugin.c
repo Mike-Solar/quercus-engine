@@ -307,6 +307,7 @@ static OfxStatus describeFilter(const void *handle, int is_gl, int temporal)
     const char *comps[] = { kOfxImageComponentRGBA, kOfxImageComponentRGB, kOfxImageComponentAlpha };
 
     propSetString(handle, kOfxPropLabel, 0, "Quercus Test Plugin");
+    propSetString(handle, kOfxImageEffectPluginPropGrouping, 0, "Quercus/测试");
     propSetStringN(handle, kOfxImageEffectPropSupportedContexts, 1,
                    &(const char *){ kOfxImageEffectContextFilter });
 

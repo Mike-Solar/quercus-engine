@@ -966,6 +966,23 @@ pub extern "C" fn quercus_effect_factory_dynamic_name_at(
 	copy_str_out(&entries[index as usize].name, buf, buf_len)
 }
 
+/// Copy the OpenFX descriptor grouping path at a dynamic factory index.
+/// Returns the full UTF-8 byte count, zero for ungrouped, or -1 for an
+/// invalid index. A null buffer queries the required length.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_effect_factory_dynamic_grouping_at(
+	index: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let entries = Factory::global().dynamic_entries();
+	let Some(entry) = entries.get(index as usize) else {
+		return -1;
+	};
+	let path = quercus_ofx_plugin::node_factory::plugin_grouping(&entry.type_id);
+	copy_str_out(&path, buf, buf_len)
+}
+
 /// The sub-category (the OFX context display name, e.g. "Filter") of the
 /// dynamic entry at `index`, snprintf-style; -1 when out of range.
 #[unsafe(no_mangle)]
@@ -1281,6 +1298,9 @@ mod tests {
 		// accessors must answer cleanly.
 		let dyn_count = quercus_effect_factory_dynamic_count();
 		assert!(dyn_count >= 0);
+		for index in [-1, dyn_count] {
+			assert_eq!(quercus_effect_factory_dynamic_grouping_at(index, buf.as_mut_ptr(), buf.len()), -1);
+		}
 		assert_eq!(
 			quercus_effect_factory_dynamic_type_id_at(0, buf.as_mut_ptr(), buf.len()),
 			-1 * (dyn_count == 0) as i32

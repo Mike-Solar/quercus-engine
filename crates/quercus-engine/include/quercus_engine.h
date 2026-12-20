@@ -1266,6 +1266,7 @@ bool quercus_effect_chain_remove(const void* project, uint64_t host, uint64_t ef
 int32_t quercus_effect_factory_category_at(int32_t index);
 int32_t quercus_effect_factory_count(void);
 int32_t quercus_effect_factory_dynamic_count(void);
+int32_t quercus_effect_factory_dynamic_grouping_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_effect_factory_dynamic_name_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_effect_factory_dynamic_sub_category_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_effect_factory_dynamic_type_id_at(int32_t index, uint8_t* buf, size_t buf_len);
