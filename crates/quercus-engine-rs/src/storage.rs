@@ -37,6 +37,22 @@ unsafe extern "C" {
 		uri_len: usize,
 		options: u32,
 	) -> i32;
+	fn quercus_storage_library_revision(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: *mut i64,
+	) -> i64;
+	fn quercus_storage_library_save_at(
+		project: *const c_void,
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+	) -> i64;
 	fn quercus_storage_uri_is_valid(uri: *const u8, uri_len: usize) -> bool;
 	fn quercus_storage_backend_count() -> i32;
 	fn quercus_storage_backend_name_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
@@ -1295,6 +1311,49 @@ pub fn library_rename_if_named(
 			expected.len(),
 			new_name.as_ptr(),
 			new_name.len(),
+		)
+	})
+}
+
+fn revision_result(value: i64) -> Result<i64, StorageError> {
+	if value < 0 {
+		Err(StorageError(value as i32))
+	} else {
+		Ok(value)
+	}
+}
+
+/// Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.
+pub fn library_revision(uri: &str, uuid: &str) -> Result<(i64, i64), StorageError> {
+	let mut row = 0;
+	revision_result(unsafe {
+		quercus_storage_library_revision(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			&mut row,
+		)
+	})
+	.map(|seq| (row, seq))
+}
+
+/// Save a matching project at the expected revision, returning the resulting revision or a negative storage error. A stale or deleted row returns E_STATE and must not be retried with a refreshed token.
+pub fn library_save_at(
+	project: &Project,
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+) -> Result<i64, StorageError> {
+	revision_result(unsafe {
+		quercus_storage_library_save_at(
+			project.as_raw(),
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
 		)
 	})
 }

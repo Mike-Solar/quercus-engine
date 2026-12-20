@@ -900,6 +900,15 @@ impl DatabaseBackend {
 		uri: &StorageUri,
 		_options: u32,
 	) -> Result<()> {
+		self.save_checked(project, uri, None).map(|_| ())
+	}
+
+	fn save_checked(
+		&self,
+		project: &ProjectArc,
+		uri: &StorageUri,
+		expected: Option<(&str, (i64, i64))>,
+	) -> Result<i64> {
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		// Serialize under the project lock (the same per-node writer the
@@ -911,10 +920,22 @@ impl DatabaseBackend {
 			let (nodes, settings_xml, settings_map) = serialize_project_state(&guard)?;
 			(uuid, name, nodes, settings_xml, settings_map)
 		};
+		if expected.is_some_and(|(id, (row, seq))| id != uuid || row <= 0 || seq < 0) {
+			return Err(Error::Invalid);
+		}
+		let revision = expected.map(|(_, seq)| seq);
 		self.run(key, move |conn| async move {
-			save_tx(&conn, &uuid, &name, &nodes, &settings_xml, &settings_map).await
-		})?;
-		Ok(())
+			save_tx(
+				&conn,
+				&uuid,
+				&name,
+				&nodes,
+				&settings_xml,
+				&settings_map,
+				revision,
+			)
+			.await
+		})
 	}
 }
 
@@ -988,6 +1009,33 @@ impl StorageBackend for DatabaseBackend {
 		new_name: &str,
 	) -> Result<()> {
 		self.rename_matching(uri, uuid, Some(expected), new_name)
+	}
+
+	fn library_revision(&self, uri: &StorageUri, uuid: &str) -> Result<(i64, i64)> {
+		let key = db_key_of(&parse_target(uri)?);
+		let uuid = uuid.to_owned();
+		self.run(key, move |conn| async move {
+			let row = project::Entity::find()
+				.filter(project::Column::Uuid.eq(uuid))
+				.one(&conn)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::NotFound)?;
+			if row.command_seq < 0 || row.id <= 0 {
+				return Err(Error::State);
+			}
+			Ok((row.id, row.command_seq))
+		})
+	}
+
+	fn library_save_at(
+		&self,
+		project: &ProjectArc,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: (i64, i64),
+	) -> Result<i64> {
+		self.save_checked(project, uri, Some((uuid, expected)))
 	}
 
 	fn library_stats(&self, uri: &StorageUri, uuid: &str) -> Result<LibraryProjectStats> {
@@ -1207,7 +1255,21 @@ fn serialize_project_state(
 	for id in p.graph.node_ids() {
 		nodes.insert(id.identity(), serialize_node_xml(p, id)?);
 	}
-	let settings_map = p.settings.clone();
+	// As in the OVE serializer, live cache fields supersede stale keys
+	// retained in the settings map after loading an existing project.
+	use quercus_node::project::{SETTING_CACHE_LOCATION, SETTING_CACHE_PATH};
+	let mut settings_map = p.settings.clone();
+	settings_map.remove(SETTING_CACHE_LOCATION);
+	settings_map.remove(SETTING_CACHE_PATH);
+	if p.cache_location_setting != 0 {
+		settings_map.insert(
+			SETTING_CACHE_LOCATION.to_owned(),
+			p.cache_location_setting.to_string(),
+		);
+	}
+	if !p.custom_cache_path.is_empty() {
+		settings_map.insert(SETTING_CACHE_PATH.to_owned(), p.custom_cache_path.clone());
+	}
 	let settings = settings_xml_from_map(&settings_map);
 	Ok((nodes, settings, settings_map))
 }
@@ -1475,10 +1537,21 @@ async fn save_tx(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
+	expected: Option<(i64, i64)>,
 ) -> Result<i64> {
 	let mut attempt = 0;
 	loop {
-		match save_tx_once(conn, uuid, name, nodes, settings_xml, settings_map).await {
+		match save_tx_once(
+			conn,
+			uuid,
+			name,
+			nodes,
+			settings_xml,
+			settings_map,
+			expected,
+		)
+		.await
+		{
 			Ok(seq) => return Ok(seq),
 			Err(e) if retryable(&e) && attempt < 3 => {
 				attempt += 1;
@@ -1525,18 +1598,41 @@ async fn save_tx_once(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
+	expected: Option<(i64, i64)>,
 ) -> Result<i64> {
 	let now = chrono::Utc::now().naive_utc();
 	let schema_ver = quercus_node::serializer::CURRENT_VERSION.0 as i32;
 
 	let tx = conn.begin().await.map_err(db_err)?;
 
+	// A conditional UPDATE takes the row lock before reading the head.
+	// A second PostgreSQL writer must re-evaluate the revision after waiting.
+	// SQLite acquires its writer lock here rather than upgrading a read.
+	if let Some((row, seq)) = expected {
+		let claimed = project::Entity::update_many()
+			.col_expr(project::Column::CommandSeq, Expr::value(seq))
+			.filter(project::Column::Uuid.eq(uuid))
+			.filter(project::Column::Id.eq(row))
+			.filter(project::Column::CommandSeq.eq(seq))
+			.exec(&tx)
+			.await
+			.map_err(db_err)?;
+		if claimed.rows_affected != 1 {
+			return Err(Error::State);
+		}
+	}
 	let existing = project::Entity::find()
 		.filter(project::Column::Uuid.eq(uuid))
 		.one(&tx)
 		.await
 		.map_err(db_err)?;
-	let (project_id, head_seq) = match existing {
+	// Manager renames are independent of the embedded project title.
+	let name = match (expected, &existing) {
+		(Some(_), Some(row)) => row.name.as_str(),
+		(Some(_), None) => return Err(Error::State),
+		_ => name,
+	};
+	let (project_id, head_seq) = match &existing {
 		Some(m) => (m.id, m.command_seq),
 		None => {
 			let res = project::Entity::insert(project::ActiveModel {
@@ -1592,7 +1688,7 @@ async fn save_tx_once(
 			tx.commit().await.map_err(db_err)?;
 			return Ok(head_seq);
 		}
-		seq = head_seq + 1;
+		seq = head_seq.checked_add(1).ok_or(Error::State)?;
 		write_journal_rows(&tx, project_id, seq, KIND_REDO, &rows, now).await?;
 	}
 

@@ -1143,6 +1143,74 @@ pub unsafe extern "C" fn quercus_storage_library_rename_if_named(
 	}
 }
 
+/// Read the journal head from a consistent library snapshot.
+///
+/// # Safety
+/// Both strings must be readable for their declared UTF-8 lengths. row_id must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_revision(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: *mut i64,
+) -> i64 {
+	let (Some(uri), Some(uuid)) = (unsafe { str_arg(uri, uri_len) }, unsafe {
+		str_arg(uuid, uuid_len)
+	}) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	};
+	if row_id.is_null() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| writethrough::library_backend(&parsed)?.library_revision(&parsed, uuid))
+		.map(|(row, seq)| {
+			unsafe {
+				*row_id = row;
+			}
+			seq
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
+/// Commit a matching project without creating missing rows or overwriting newer edits.
+///
+/// # Safety
+/// The project must be live, with exclusive access. Strings must be readable
+/// for their declared UTF-8 lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_save_at(
+	project: *const ProjectHandle,
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+) -> i64 {
+	let (Some(project), Some(uri), Some(uuid)) = (
+		unsafe { project.as_ref() },
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	};
+	if expected < 0 {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	}
+	let inner = project.project().clone();
+	if crate::ofx::host::sync_project_ofx_private_data(&inner).is_err() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_FORMAT.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| {
+			let backend = writethrough::library_backend(&parsed)?;
+			backend.library_save_at(&inner, &parsed, uuid, (row_id, expected))
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
 /// Creation time of the library row at `index`, as Unix seconds (UTC); -1 when
 /// the row or its metadata is unavailable.
 ///

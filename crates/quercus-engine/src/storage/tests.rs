@@ -400,10 +400,90 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 			Some("First")
 		);
 
+		let mut row = 0;
+		let head = quercus_storage_library_revision(u, ul, id, idl, &mut row);
+		assert!(head >= 0);
+		let selected = format!(
+			"{}?project={uuid}",
+			String::from_utf8_lossy(std::slice::from_raw_parts(u, ul))
+		);
+		let session = quercus_storage_open(selected.as_ptr(), selected.len(), std::ptr::null_mut());
+		assert!(!session.is_null());
+		let (key, kl) = arg("projectname");
+		let (title, tl) = arg("Edited");
+		assert!(crate::node::quercus_project_set_setting(
+			session, key, kl, title, tl
+		));
+		let commit =
+			|expected| quercus_storage_library_save_at(session, u, ul, id, idl, row, expected);
+		assert!(commit(-1) < 0);
+		assert!(
+			quercus_storage_library_save_at(
+				session,
+				u,
+				ul,
+				copy_uuid.as_ptr(),
+				copy_uuid.len(),
+				row,
+				head
+			) < 0
+		);
+		let next = commit(head);
+		assert_eq!(next, head + 1);
+		assert_eq!(
+			commit(head),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		let cache = b"custom-cache";
+		assert!(crate::node::quercus_project_set_cache_location(
+			session,
+			2,
+			cache.as_ptr(),
+			cache.len()
+		));
+		let next = next + 1;
+		assert_eq!(commit(next - 1), next);
+		let reopened =
+			quercus_storage_open(selected.as_ptr(), selected.len(), std::ptr::null_mut());
+		assert!(!reopened.is_null());
+		let mut mode = 0;
+		let mut data = [0u8; 64];
+		assert_eq!(
+			crate::node::quercus_project_cache_location(
+				reopened,
+				&mut mode,
+				data.as_mut_ptr(),
+				data.len()
+			),
+			cache.len() as i32
+		);
+		assert_eq!(mode, 2);
+		assert_eq!(&data[..cache.len()], cache);
+		crate::node::quercus_project_release(reopened);
+		assert_eq!(commit(next), next);
+		assert_eq!(
+			quercus_storage_library_revision(u, ul, id, idl, &mut 0),
+			next
+		);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Renamed"));
 		assert_eq!(
 			quercus_storage_library_delete_if_named(u, ul, id, idl, renamed, renamed_len),
 			quercus_storage::error::QUERCUSSTORAGE_OK
 		);
+		assert_eq!(
+			commit(next),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		assert_eq!(quercus_storage_save(session, u, ul, 0), 0);
+		let mut new_row = 0;
+		let new_seq = quercus_storage_library_revision(u, ul, id, idl, &mut new_row);
+		assert!(new_seq >= 0 && new_row != row);
+		assert_eq!(
+			commit(new_seq),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		assert_eq!(quercus_storage_library_delete(u, ul, id, idl), 0);
+		crate::node::quercus_project_release(session);
 		assert_eq!(quercus_storage_library_count(u, ul), 2);
 		assert!(
 			quercus_storage_library_delete(u, ul, id, idl) < 0,
