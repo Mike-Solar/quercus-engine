@@ -2259,6 +2259,13 @@ fn gbrp10_keeps_all_codes_and_opaque_alpha() {
 		let mut out = ffmpeg::frame::Video::empty();
 		ctx.run(&frame, &mut out).unwrap();
 		let bytes = convert_gbr_to_rgba_f32(&out);
+		assert_eq!(
+			can_convert_native_gbr(&frame, 1024, 2, true),
+			format == Pixel::GBRP10LE
+		);
+		if format == Pixel::GBRP10LE {
+			assert_eq!(convert_gbr_to_rgba_f32(&frame), bytes);
+		}
 		assert_eq!(bytes.len(), 1024 * 2 * 16);
 		for (i, pixel) in bytes.chunks_exact(16).enumerate() {
 			let i = if i < 1024 { i } else { 2047 - i };
@@ -2407,5 +2414,68 @@ fn encoder_respects_both_packed_row_strides() {
 		frame.params.as_mut().unwrap().format = QuercusPixelFormat::from_code(format as i32);
 		frame.params.as_mut().unwrap().height = 4;
 		assert!(encoder_source(&frame, Pixel::YUV420P).is_err());
+	}
+}
+
+#[test]
+fn native_gbr_requires_packed_unscaled_full_range_planes() {
+	let mut frame = ffmpeg::frame::Video::new(Pixel::GBRAP16LE, 256, 2);
+	assert!(can_convert_native_gbr(&frame, 256, 2, true));
+	assert!(!can_convert_native_gbr(&frame, 256, 2, false));
+	assert!(!can_convert_native_gbr(&frame, 128, 2, true));
+	assert!(!can_convert_native_gbr(&frame, 256, 4, true));
+	// SAFETY: modify only the stride metadata of this private frame.
+	// No plane slices are formed while the stride is invalid.
+	unsafe {
+		(*frame.as_mut_ptr()).linesize[3] = -512;
+	}
+	assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+	unsafe {
+		(*frame.as_mut_ptr()).linesize[3] = 512;
+	}
+	for format in [Pixel::YUV444P10LE, Pixel::GBRP10BE, Pixel::RGBA] {
+		let other = ffmpeg::frame::Video::new(format, 256, 2);
+		assert!(!can_convert_native_gbr(&other, 256, 2, true));
+	}
+	let padded = ffmpeg::frame::Video::new(Pixel::GBRP10LE, 3, 2);
+	assert!(!can_convert_native_gbr(&padded, 3, 2, true));
+}
+
+#[test]
+fn native_gbrap14_matches_scaler_including_alpha() {
+	let format = Pixel::GBRAP14LE;
+	let mut frame = ffmpeg::frame::Video::new(format, 256, 2);
+	for plane in 0..4 {
+		for (i, sample) in frame.data_mut(plane).chunks_exact_mut(2).enumerate() {
+			let code = (plane * 2048 + i + 1) as u16;
+			sample.copy_from_slice(&code.to_le_bytes());
+		}
+	}
+	assert!(can_convert_native_gbr(&frame, 256, 2, true));
+	let mut cache = None;
+	let ctx = get_or_create_scaler(&mut cache, format, 256, 2, format, 256, 2).unwrap();
+	let mut out = ffmpeg::frame::Video::empty();
+	ctx.run(&frame, &mut out).unwrap();
+	let direct = convert_gbr_to_rgba_f32(&frame);
+	assert_eq!(direct, convert_gbr_to_rgba_f32(&out));
+	for (i, pixel) in direct.chunks_exact(16).enumerate() {
+		for (plane, sample) in [2, 0, 1, 3].into_iter().zip(pixel.chunks_exact(4)) {
+			assert_eq!(
+				f32::from_le_bytes(sample.try_into().unwrap()),
+				(plane * 2048 + i + 1) as f32 / 16383.0
+			);
+		}
+	}
+	// SAFETY: restore the private header before freeing the frame. The
+	// eligibility check must not create slices from these invalid planes.
+	unsafe {
+		let raw = frame.as_mut_ptr();
+		let alpha = (*raw).data[3];
+		(*raw).data[3] = std::ptr::null_mut();
+		assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+		(*raw).data[3] = alpha;
+		(*raw).linesize[3] = 0;
+		assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+		(*raw).linesize[3] = 512;
 	}
 }

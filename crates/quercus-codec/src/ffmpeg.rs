@@ -1849,6 +1849,14 @@ impl DecoderState {
 		// Keep planar integer RGB at source precision: expanding 10-bit
 		// samples to 16 bits in swscale can map white to 65473, not 65535.
 		let planar_rgb = planar_rgb_output(src_format);
+		let meta = crate::decoder::DecodedColorMeta {
+			color_primaries: raw_primaries,
+			color_trc: raw_trc,
+			full_range,
+		};
+		if can_convert_native_gbr(&f, w, h, full_range) {
+			return Ok((w, h, convert_gbr_to_rgba_f32(&f), meta));
+		}
 		let (out_fmt, f32_ok) = if let Some(format) = planar_rgb {
 			(format, false)
 		} else if supported {
@@ -1909,11 +1917,6 @@ impl DecoderState {
 		} else {
 			let stride = out.stride(0);
 			convert_rgba8_to_f32(out.data(0), w, h, stride)
-		};
-		let meta = crate::decoder::DecodedColorMeta {
-			color_primaries: raw_primaries,
-			color_trc: raw_trc,
-			full_range,
 		};
 		Ok((w, h, bytes, meta))
 	}
@@ -2771,6 +2774,39 @@ fn planar_rgb_output(format: Pixel) -> Option<Pixel> {
 		Pixel::GBRAP16LE | Pixel::GBRAP16BE => Pixel::GBRAP16LE,
 		_ => return None,
 	})
+}
+
+/// Skip an identity swscale pass only for tightly packed little-endian
+/// planes. Negative strides, padded rows, range conversion and resize all
+/// stay on the scaler path. No decoder-owned plane padding is read.
+fn can_convert_native_gbr(frame: &ffmpeg::frame::Video, w: u32, h: u32, full_range: bool) -> bool {
+	if !full_range
+		|| w == 0
+		|| h == 0
+		|| (frame.width(), frame.height()) != (w, h)
+		|| planar_rgb_output(frame.format()) != Some(frame.format())
+	{
+		return false;
+	}
+	// Each accepted planar RGB(A) format has one plane per component.
+	let Some(desc) = frame.format().descriptor() else {
+		return false;
+	};
+	let planes = usize::from(desc.nb_components());
+	if !matches!(planes, 3 | 4) {
+		return false;
+	}
+	frame.planes() == planes
+		&& (w as usize).checked_mul(2).is_some_and(|bytes| {
+			bytes <= i32::MAX as usize
+				&& bytes
+					.checked_mul(h as usize)
+					.is_some_and(|len| len <= isize::MAX as usize)
+				&& (0..planes).all(|i| {
+					// SAFETY: frame owns a live AVFrame, and i is in 0..4.
+					frame.stride(i) == bytes && unsafe { !(*frame.as_ptr()).data[i].is_null() }
+				})
+		})
 }
 
 /// Swscale stores planar GBR(A) in green, blue, red, alpha order.
