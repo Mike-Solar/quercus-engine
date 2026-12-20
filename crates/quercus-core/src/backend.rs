@@ -3609,10 +3609,29 @@ impl GpuContext {
 	/// ACEScg: this is the export boundary's GPU packing step, replacing the
 	/// CPU row-wise color transform plus the F32→u8 conversion.
 	pub fn pack_output(&self, src: u64, dst: u64, params: &PackParams) -> Result<()> {
+		self.pack_display_pass(src, dst, params, false)
+	}
+
+	/// A graph texture must contain full precision samples before display.
+	pub fn is_working_texture(&self, token: u64) -> bool {
+		self.texture_format(token) == Some(TextureFormat::Rgba32Float)
+	}
+
+	/// Apply the display transform to a floating-point preview texture.
+	/// Match the CPU display transform, which only touches RGB. The export
+	/// pass deliberately clamps alpha to its output range.
+	pub fn pack_preview(&self, src: u64, dst: u64, params: &PackParams) -> Result<()> {
+		self.pack_display_pass(src, dst, params, true)
+	}
+
+	fn pack_display_pass(&self, src: u64, dst: u64, params: &PackParams, preview: bool) -> Result<()> {
 		let format = {
 			let reg = lock(&self.textures);
 			reg.get(&dst).ok_or(Error::NotFound)?.format
 		};
+		if preview && (!self.is_working_texture(src) || format != TextureFormat::Rgba32Float) {
+			return Err(Error::Invalid);
+		}
 		if format != TextureFormat::Rgba8Unorm
 			&& format != TextureFormat::Rgba16Unorm
 			&& format != TextureFormat::Rgba16Float
@@ -3639,7 +3658,8 @@ impl GpuContext {
 			uniforms.extend_from_slice(&0.0f32.to_le_bytes());
 		}
 		uniforms.extend_from_slice(&(params.transfer as f32).to_le_bytes());
-		uniforms.extend_from_slice(&[0u8; 12]);
+		uniforms.extend_from_slice(&(u8::from(preview) as f32).to_le_bytes());
+		uniforms.extend_from_slice(&[0u8; 8]);
 		self.run_shader_pass(&program, &uniforms, &[src], dst)
 	}
 
@@ -3767,7 +3787,7 @@ fn main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         encode(lin.r, id),
         encode(lin.g, id),
         encode(lin.b, id),
-        clamp(c.a, 0.0, 1.0)
+        select(clamp(c.a, 0.0, 1.0), c.a, u.info.y > 0.5)
     );
 }
 "#;

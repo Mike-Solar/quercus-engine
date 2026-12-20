@@ -11,6 +11,8 @@
 //! infrastructure and intentionally not exported; cancellation uses
 //! the existing `quercus_core_cancelatom_*` surface.
 
+mod preview_gpu;
+
 use quercus_core::PixelFormat;
 use std::sync::{Arc, Mutex};
 
@@ -435,6 +437,18 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 	let Ok(texture) = texture else {
 		return -1;
 	};
+	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
+	// The compatibility ABI needs one host copy even for a GPU viewer.
+	// Transform before that copy, retaining the source until readback succeeds.
+	if let Some(display) = preview_gpu::display_texture(&texture, working, pq)
+		&& let Ok(mut frame) = display.to_frame()
+		&& let Some(samples) = preview_samples(&mut frame, width, height)
+		&& samples.len() == count
+	{
+		// SAFETY: count is checked against the caller's capacity above.
+		unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr(), dst, count) };
+		return i32::from(pq);
+	}
 	// Consume the CPU texture instead of cloning a complete frame. The
 	// GPU path still needs one download. Neither buffer escapes this call.
 	let mut frame = match texture {
@@ -454,7 +468,6 @@ pub unsafe extern "C" fn quercus_render_preview_f32(
 		scratch = packed;
 		scratch.as_mut_slice()
 	};
-	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
 	let target = if pq {
 		for pixel in pixels.chunks_exact_mut(4) {
 			for c in &mut pixel[..3] {
