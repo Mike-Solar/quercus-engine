@@ -456,7 +456,15 @@ impl RenderEvalHooks {
 				}
 				let src_x = local_x / shape_w * src_w as f64 - 0.5;
 
-				let pixel = sample(src_x, src_y);
+				// Filter glyph edges in premultiplied space. The track compositor
+				// expects straight RGB and applies alpha itself, including fades.
+				let mut pixel = sample(src_x, src_y);
+				let alpha = pixel[3];
+				if alpha > 0.0 && alpha < 1.0 {
+					for channel in &mut pixel[..3] {
+						*channel /= alpha;
+					}
+				}
 				let at = y as usize * dst_stride + x as usize * 16;
 				for channel in 0..4 {
 					let value = if channel == 3 {

@@ -92,6 +92,8 @@ pub const PLAIN_TEXT_INPUT: &str = "plain_text_in";
 /// so this node has no [`TextGeneratorV3::input_combo_strings`] entry
 /// for it; free-form entry is allowed.
 pub const FONT_FAMILY_INPUT: &str = "font_family_in";
+const MOTION_INPUT: &str = "caption_motion_in";
+const DURATION_INPUT: &str = "caption_duration_in";
 
 /// Font size input id (REDESIGN addition, no C++ counterpart). Type:
 /// float; default `72.0`; properties: `min = 1.0`.
@@ -485,6 +487,8 @@ impl NodeBehavior for TextGeneratorV3 {
 		match id {
 			TEXT_INPUT | PLAIN_TEXT_INPUT => "Text",
 			FONT_FAMILY_INPUT => "Font Family",
+			MOTION_INPUT => "Caption Motion",
+			DURATION_INPUT => "Animation Duration (s)",
 			FONT_SIZE_INPUT => "Font Size",
 			OUTLINE_ENABLED_INPUT => "Outline",
 			OUTLINE_COLOR_INPUT => "Outline Color",
@@ -508,6 +512,7 @@ impl NodeBehavior for TextGeneratorV3 {
 	fn input_combo_strings(&self, id: &str) -> Vec<&'static str> {
 		match id {
 			VERTICAL_ALIGNMENT_INPUT => vec!["Top", "Middle", "Bottom"],
+			MOTION_INPUT => vec!["Still", "Fade", "Slide", "Reveal", "Highlight"],
 			_ => Vec::new(),
 		}
 	}
@@ -593,7 +598,14 @@ impl NodeBehavior for TextGeneratorV3 {
 					let size = Self::raster_size(core, inputs, time);
 					let align = Self::alignment_arg(core, inputs);
 					let font_color = Self::color_arg(core, inputs, COLOR_INPUT, time);
-					match Self::rasterize_text(inputs, &text, size, align, font_color) {
+					match Self::rasterize_text(
+						inputs,
+						&text,
+						size,
+						align,
+						font_color,
+						Self::title_animation(core, inputs, time),
+					) {
 						// The addref runs while the value owns its handle
 						// reference (NodeValue::drop releases it) — taking
 						// the bare handle out first would dangle it.
@@ -1074,6 +1086,26 @@ impl TextGeneratorV3 {
 		Self::shader_job(time, type_id, "mrg", nodes::merge::BASE_INPUT, 1, params)
 	}
 
+	fn title_animation(
+		core: &NodeCore,
+		inputs: &NodeValueRow,
+		time: Rational,
+	) -> super::textbackend::TitleAnimation {
+		use quercus_captions::Motion;
+		let motion = match Self::input_value(core, inputs, MOTION_INPUT, time) {
+			NodeValue::Combo(1) | NodeValue::Int(1) => Motion::Fade,
+			NodeValue::Combo(2) | NodeValue::Int(2) => Motion::Slide,
+			NodeValue::Combo(3) | NodeValue::Int(3) => Motion::Reveal,
+			NodeValue::Combo(4) | NodeValue::Int(4) => Motion::Highlight,
+			_ => Motion::Still,
+		};
+		let duration = Self::float_arg(core, inputs, DURATION_INPUT, time).max(0.01);
+		super::textbackend::TitleAnimation {
+			motion,
+			progress: (time.to_f64() / duration).clamp(0., 1.),
+		}
+	}
+
 	/// Rasterize the evaluated `text` into an RGBA premultiplied F32
 	/// coverage texture (REDESIGN, no C++ counterpart — the C++ renders
 	/// straight into the output frame instead): layout the plain-text
@@ -1091,6 +1123,7 @@ impl TextGeneratorV3 {
 		size: (i32, i32),
 		align: VerticalAlignment,
 		color: [f64; 4],
+		animation: super::textbackend::TitleAnimation,
 	) -> Option<NodeValue> {
 		let render = super::textbackend::text_render_backend()?;
 		let (width, height) = size;
@@ -1125,7 +1158,12 @@ impl TextGeneratorV3 {
 				Self::draw_offset(align, (0.0, 0.0), [width as f64, height as f64], doc.height);
 			let transform =
 				Self::render_transform(1.0, draw, (0.0, 0.0), [width as f64, height as f64]);
-			render(&req, &transform, target);
+			match super::textbackend::animated_backend() {
+				Some(animated) if animation.motion != quercus_captions::Motion::Still => {
+					animated(&req, &transform, target, animation)
+				}
+				_ => render(&req, &transform, target),
+			}
 		}
 
 		let mut frame = Frame::new();
@@ -1147,7 +1185,12 @@ impl TextGeneratorV3 {
 			// [`COLOR_INPUT`] per channel (the alpha scales too — a
 			// half-transparent font color stays premultiplied).
 			for (c, (channel, byte)) in pixel.chunks_exact_mut(4).zip(coverage).enumerate() {
-				let v = f32::from(*byte) / 255.0 * color[c] as f32;
+				let tint = if c == 3 {
+					color[c]
+				} else {
+					color[c] * color[3]
+				};
+				let v = f32::from(*byte) / 255.0 * tint as f32;
 				channel.copy_from_slice(&v.to_le_bytes());
 			}
 		}
@@ -1183,7 +1226,14 @@ impl TextGeneratorV3 {
 		let size = Self::raster_size(core, inputs, time);
 		let align = Self::alignment_arg(core, inputs);
 		let font_color = Self::color_arg(core, inputs, COLOR_INPUT, time);
-		let text_tex = Self::rasterize_text(inputs, text, size, align, font_color)?;
+		let text_tex = Self::rasterize_text(
+			inputs,
+			text,
+			size,
+			align,
+			font_color,
+			Self::title_animation(core, inputs, time),
+		)?;
 		let resolution = NodeValue::Vec2([size.0 as f64, size.1 as f64]);
 
 		let mut result = text_tex.clone();
@@ -1556,6 +1606,23 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 	args.flags |= input::flags::ARRAY;
 	args.properties = vec![("arraystart".to_string(), NodeValue::Int(1))];
 	core.add_input(args);
+
+	// Append to preserve legacy input indices.
+	let mut motion = input::Input::new(
+		MOTION_INPUT,
+		crate::value::ValueType::Combo,
+		NodeValue::Combo(0),
+	);
+	motion.flags |= STATIC_FLAGS;
+	core.add_input(motion);
+	let mut duration = input::Input::new(
+		DURATION_INPUT,
+		crate::value::ValueType::Float,
+		NodeValue::Float(0.5),
+	);
+	duration.flags |= STATIC_FLAGS;
+	duration.properties = vec![("min".to_string(), NodeValue::Float(0.01))];
+	core.add_input(duration);
 
 	// C++ set_standard_value override.
 	core.set_standard_value(
