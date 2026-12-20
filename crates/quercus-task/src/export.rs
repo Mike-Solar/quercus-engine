@@ -73,6 +73,7 @@ pub struct ExportTask {
 	/// Frames packed on the GPU so far (diagnostics: logs the active path
 	/// once per export under `QUERCUS_PERF`).
 	pack_frames: u64,
+	output_origin: Rational,
 }
 
 /// The export boundary's GPU packing configuration: the working→delivery
@@ -185,6 +186,7 @@ impl ExportTask {
 			encoder: None,
 			output_pack: None,
 			pack_frames: 0,
+			output_origin: Rational::new(0, 1),
 		}
 	}
 
@@ -485,6 +487,7 @@ impl TaskBehavior for ExportTask {
 		}
 
 		let export_range = self.export_range();
+		self.output_origin = export_range.in_();
 		// Decided once per export: the GPU pack pass replaces the CPU color
 		// transform (and the F32→u8 conversion) at the encoder boundary.
 		self.output_pack = self.build_output_pack();
@@ -630,6 +633,9 @@ impl RenderTaskBehavior for ExportTask {
 				cpu_frame
 			}
 		};
+		// Render and caption lookup use sequence time. The audio encoder starts
+		// counting samples at zero, so rebase video only at the mux boundary.
+		codec_frame.timestamp = output_time(codec_frame.timestamp, self.output_origin);
 		if let Err(error) = encoder.write_video(&codec_frame) {
 			let detail = encoder.get_error();
 			let message = if detail.is_empty() {
@@ -686,9 +692,22 @@ impl RenderTaskBehavior for ExportTask {
 	}
 }
 
+fn output_time(timestamp: Rational, origin: Rational) -> Rational {
+	timestamp - origin
+}
+
 #[cfg(test)]
-mod filename_tests {
+mod export_tests {
 	use super::*;
+
+	#[test]
+	fn rebases_video_without_rounding_fractional_frames() {
+		let origin = Rational::new(1, 5);
+		let step = Rational::new(1001, 30000);
+		assert_eq!(output_time(origin, origin), Rational::new(0, 1));
+		assert_eq!(output_time(origin + step, origin), step);
+		assert_eq!(output_time(step, Rational::new(0, 1)), step);
+	}
 
 	#[test]
 	fn requires_complete_utf8_filename_and_terminator() {
