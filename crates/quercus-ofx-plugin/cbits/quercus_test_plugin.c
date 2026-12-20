@@ -2325,7 +2325,7 @@ OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 19 : 0;
+    return g_binary_host_seen ? 20 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2361,5 +2361,6 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
     if (nth == 16) return (OfxPlugin *)&shortfx;
     if (nth == 17) return (OfxPlugin *)&halffx;
     if (nth == 18) return (OfxPlugin *)&mixedfx;
+    if (nth == 19) return (OfxPlugin *)&reversefx;
     return NULL;
 }

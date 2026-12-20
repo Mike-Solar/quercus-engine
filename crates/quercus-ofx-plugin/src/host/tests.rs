@@ -749,7 +749,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 18 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 19 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
@@ -802,7 +802,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 18 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 19 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.
