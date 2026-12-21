@@ -540,3 +540,38 @@ fn rename_history_leaves_independent_video_changes_alone() {
 		quercus_undo::global::clear().unwrap();
 	}
 }
+
+/// Undo an explicit creation without removing the existing sequence or
+/// leaking its sibling's default tracks. Redo must restore stable track ids.
+#[test]
+fn sequence_creation_undo_restores_owned_layout() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let original = create_sequence(&project, "Existing");
+	let before = lock(&project).graph.node_ids();
+	let seq = create_sequence_edit(&project, || Ok(create_sequence(&project, "New"))).unwrap();
+	let after = lock(&project).graph.node_ids();
+	let tracks = track_ids(&lock(&project).graph, seq, TrackType::Video);
+	assert_eq!(tracks.len(), 2);
+	for _ in 0..2 {
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(lock(&project).graph.node_ids(), before);
+		assert!(!root_children(&project).contains(&seq));
+		assert!(root_children(&project).contains(&original));
+		quercus_undo::global::redo().unwrap();
+		assert_eq!(lock(&project).graph.node_ids(), after);
+		assert_eq!(
+			root_children(&project)
+				.iter()
+				.filter(|&&id| id == seq)
+				.count(),
+			1
+		);
+		assert_eq!(
+			track_ids(&lock(&project).graph, seq, TrackType::Video),
+			tracks
+		);
+	}
+	quercus_undo::global::clear().unwrap();
+}

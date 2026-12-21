@@ -194,7 +194,9 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				(None, None, None, None) => None,
 				_ => return Err("sequence params must be all present or all absent".into()),
 			};
-			let id = ops::create_sequence_with_params(project, &name, params);
+			let id = ops::create_sequence_edit(project, || {
+				Ok(ops::create_sequence_with_params(project, &name, params))
+			})?;
 			session.select_sequence(id);
 			Ok(EditResult {
 				primary: Some(id.identity()),
@@ -740,9 +742,11 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 		EditCommand::ClearFootageProxyParams { footage } => {
 			empty(ops::set_footage_proxy_params(project, id(footage)?, None))
 		}
-		EditCommand::CreateSequenceFromFootage { footage, name } => primary(
-			ops::create_sequence_from_footage(project, id(footage)?, &name),
-		),
+		EditCommand::CreateSequenceFromFootage { footage, name } => {
+			primary(ops::create_sequence_edit(project, || {
+				ops::create_sequence_from_footage(project, id(footage)?, &name)
+			}))
+		}
 		EditCommand::DeleteProxy { footage } => {
 			if session.proxy_tasks.contains_key(&footage) {
 				return Err("cannot delete a proxy while it is generating".into());

@@ -268,6 +268,79 @@ pub fn create_sequence_with_params(
 	seq
 }
 
+/// Record explicit editor creation as one edit. The low-level factory is
+/// also used for initial project setup where no history entry is wanted.
+/// Creation runs under the editor session lock. Capture just the new graph
+/// slots before the caller can place any clips or create additional tracks.
+pub fn create_sequence_edit(
+	project: &ProjectRef,
+	create: impl FnOnce() -> Result<NodeId, String>,
+) -> Result<NodeId, String> {
+	let before: std::collections::HashSet<_> = lock(project).graph.node_ids().into_iter().collect();
+	let id = create()?;
+	let guard = lock(project);
+	let root = guard.root;
+	let nodes: Vec<_> = guard
+		.graph
+		.node_ids()
+		.into_iter()
+		.filter(|n| !before.contains(n))
+		.collect();
+	let edges: Vec<_> = nodes
+		.iter()
+		.flat_map(|&to| {
+			guard
+				.graph
+				.input_connections(to)
+				.into_iter()
+				.map(move |(from, key, index)| (from, to, key, index))
+		})
+		.collect();
+	drop(guard);
+	let parked = Arc::new(Mutex::new(Vec::<(NodeId, NodeEntry)>::new()));
+	let reservation = Arc::new(());
+	let saved = parked.clone();
+	let p = project.clone();
+	let undo = move || {
+		let mut guard = lock(&p);
+		if let Some(folder) = guard
+			.graph
+			.get_mut(root)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<FolderBehavior>())
+		{
+			folder.remove_child(id);
+		}
+		let mut entries = saved.lock().unwrap_or_else(|e| e.into_inner());
+		for &node in &nodes {
+			if let Some(entry) = guard.graph.take_for_undo(node, &reservation) {
+				entries.push((node, entry));
+			}
+		}
+	};
+	let p = project.clone();
+	let redo = move || {
+		let mut guard = lock(&p);
+		for (node, entry) in parked.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+			guard.graph.add_entry(entry, node);
+		}
+		for (from, to, key, index) in &edges {
+			let _ = guard.graph.connect(*from, *to, key, *index);
+		}
+		if let Some(folder) = guard
+			.graph
+			.get_mut(root)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<FolderBehavior>())
+		{
+			folder.add_child(id);
+		}
+	};
+	let command = quercus_undo::undocommand::UndoCommand::from_closures(redo, undo);
+	quercus_undo::global::push_pre_executed(command, "New Sequence").map_err(|e| e.to_string())?;
+	Ok(id)
+}
+
 /// Create a folder under the project's root (the C++ File > New Folder
 /// action). The "New Folder" command is pushed to the undo stack — an
 /// explicit user action, unlike sequence creation.
