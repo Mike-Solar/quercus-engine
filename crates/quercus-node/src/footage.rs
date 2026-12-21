@@ -61,6 +61,8 @@ pub struct StreamInfo {
 /// Footage behavior.
 #[derive(Clone)]
 pub struct FootageBehavior {
+	/// Signed output rows by native input channel, before any decoder downmix.
+	pub routing: Option<(u64, Vec<f32>)>,
 	/// Absolute file path.
 	pub filename: String,
 	/// Probed streams (empty until [`FootageBehavior::probe`]).
@@ -125,6 +127,7 @@ impl FootageBehavior {
 	/// [`Self::probe`] to fill in the stream inventory.
 	pub fn new(filename: &str) -> Self {
 		FootageBehavior {
+			routing: None,
 			filename: filename.to_string(),
 			streams: Vec::new(),
 			proxy: String::new(),
@@ -407,6 +410,7 @@ impl NodeBehavior for FootageBehavior {
 
 	fn duplicate(&self, _core: &NodeCore) -> Option<Box<dyn NodeBehavior>> {
 		Some(Box::new(FootageBehavior {
+			routing: self.routing.clone(),
 			filename: self.filename.clone(),
 			streams: self.streams.clone(),
 			proxy: self.proxy.clone(),
@@ -461,6 +465,20 @@ impl NodeBehavior for FootageBehavior {
 		let _ = core;
 		if !self.filename.is_empty() {
 			writer.text_element("filename", &self.filename);
+			if let Some((layout, gains)) = &self.routing {
+				writer.text_element(
+					"audio_routing",
+					&format!(
+						"{} {}",
+						layout,
+						gains
+							.iter()
+							.map(f32::to_string)
+							.collect::<Vec<_>>()
+							.join(" ")
+					),
+				);
+			}
 		}
 		if self.timestamp != 0 {
 			writer.text_element("timestamp", &self.timestamp.to_string());
@@ -544,6 +562,29 @@ impl NodeBehavior for FootageBehavior {
 		while reader.next_start_element() {
 			match reader.name() {
 				"filename" => self.filename = reader.read_element_text(),
+				"audio_routing" => {
+					let text = reader.read_element_text();
+					let mut parts = text.split_whitespace();
+					let mask = parts
+						.next()
+						.and_then(|m| m.parse::<u64>().ok())
+						.unwrap_or(0);
+					let inputs = mask.count_ones() as usize;
+					if let Ok(gains) = parts
+						.take(513)
+						.map(str::parse::<f32>)
+						.collect::<Result<Vec<_>, _>>()
+					{
+						if inputs > 0
+							&& !gains.is_empty()
+							&& gains.len() <= 8 * inputs
+							&& gains.len() % inputs == 0
+							&& gains.iter().all(|v| v.abs() <= 4.0)
+						{
+							self.routing = Some((mask, gains));
+						}
+					}
+				}
 				"timestamp" => {
 					self.timestamp = reader.read_element_text().trim().parse().unwrap_or(0)
 				}

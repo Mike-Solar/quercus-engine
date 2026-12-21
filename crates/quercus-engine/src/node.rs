@@ -4733,3 +4733,51 @@ mod persist_tests {
 		}
 	}
 }
+
+/// Returns output rows (zero for automatic), or -1 for invalid/no audio.
+/// Writes native input count and, when provided, the output-major coefficients.
+///
+/// # Safety
+/// The project must be live. inputs must be writable, and gains must be
+/// null or point to capacity writable floats, disjoint from inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_footage_audio_routing(
+	project: *const ProjectHandle,
+	id: u64,
+	inputs: *mut i32,
+	gains: *mut f32,
+	capacity: usize,
+) -> i32 {
+	if inputs.is_null() {
+		return -1;
+	}
+	let Some(id) = node_id(id) else { return -1 };
+	with_project(project, |p| {
+		let f = behavior_as::<FootageBehavior>(p, id)?;
+		let layout = f.audio_params(0)?.channel_layout;
+		let n = layout.count_ones() as usize;
+		if n == 0 {
+			return None;
+		}
+		unsafe {
+			inputs.write(n as i32);
+		}
+		let Some((mask, weights)) = &f.routing else {
+			return Some(0);
+		};
+		if *mask != layout {
+			return None;
+		}
+		if !gains.is_null() {
+			if capacity < weights.len() {
+				return None;
+			}
+			unsafe {
+				std::ptr::copy_nonoverlapping(weights.as_ptr(), gains, weights.len());
+			}
+		}
+		Some((weights.len() / n) as i32)
+	})
+	.flatten()
+	.unwrap_or(-1)
+}

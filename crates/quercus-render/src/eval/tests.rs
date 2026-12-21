@@ -582,6 +582,7 @@ fn clip_with_effects(effects: Vec<crate::ticket::MontageEffect>) -> crate::ticke
 		fade_out: Rational::new(0, 1),
 		gain_keyframes: Default::default(),
 		effects,
+		routing: None,
 		audio_effects: Vec::new(),
 	}
 }
@@ -823,6 +824,7 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 			fade_out: Rational::new(0, 1),
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -2341,6 +2343,7 @@ fn mix_audio_montage_skips_clips_outside_the_range() {
 		fade_out: Rational::new(0, 1),
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects: Vec::new(),
 	};
 	params.montage = vec![
@@ -2380,6 +2383,7 @@ fn audio_test_clip(
 		fade_out,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects,
 	}
 }
@@ -2914,6 +2918,7 @@ fn wav_clip(
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects,
 	}
 }
@@ -4632,6 +4637,7 @@ fn montage_frame_into_rejects_bad_geometry_and_skips_uncovered_clips() {
 			fade_out: Rational::new(0, 1),
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -5679,6 +5685,7 @@ fn montage_params_with_effect(
 			fade_out: Rational::new(0, 1),
 			gain_keyframes: Default::default(),
 			effects: vec![unknown_effect(effect_type_id)],
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -6396,6 +6403,7 @@ fn montage_params_for_clip(path: &str) -> crate::ticket::VideoTicketParams {
 			fade_out: Rational::new(0, 1),
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),

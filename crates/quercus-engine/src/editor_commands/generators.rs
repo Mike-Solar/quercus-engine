@@ -100,6 +100,31 @@ pub fn place_nested_sequence_clip(
 	}
 	let (tb, list, source_behavior) = {
 		let g = lock(p);
+		// Sequence membership is stored on tracks, not represented by ordinary edges.
+		// Walk both membership and effect inputs to prevent recursive rendering.
+		let mut pending = vec![source_seq];
+		let mut seen = std::collections::HashSet::new();
+		while let Some(node) = pending.pop() {
+			if node == host_seq {
+				return Err("Circular sequence reference".into());
+			}
+			if !seen.insert(node) {
+				continue;
+			}
+			if sequence_behavior(&g.graph, node).is_some() {
+				for kind in [TrackType::Video, TrackType::Audio] {
+					for track in track_ids(&g.graph, node, kind) {
+						pending.extend(clip_ids(&g.graph, track));
+					}
+				}
+			}
+			pending.extend(
+				g.graph
+					.input_connections(node)
+					.into_iter()
+					.map(|(from, _, _)| from),
+			);
+		}
 		sequence_behavior(&g.graph, source_seq)
 			.ok_or_else(|| "the source sequence is not in the project".to_string())?;
 		let tb = sequence_time_base(&g.graph, host_seq)
@@ -157,7 +182,27 @@ pub fn place_nested_sequence_clip(
 		clip,
 		quercus_node::block::clip_input::TEXTURE_INPUT,
 	)?;
-	push_multi(vec![place, edge], "Add Clip")?;
+	let camera = {
+		let guard = lock(p);
+		guard
+			.graph
+			.output_connections(source_seq)
+			.iter()
+			.any(|(to, _, _)| {
+				guard
+					.graph
+					.get(*to)
+					.is_some_and(|e| e.behavior.type_id() == "org.olivevideoeditor.Olive.multicam")
+			})
+	};
+	let mut commands = vec![place, edge];
+	if camera {
+		commands.push(quercus_timeline::multicam::multicam_enable(
+			vec![node_ref(p, clip)],
+			node_ref(p, source_seq),
+		));
+	}
+	push_multi(commands, "Add Clip")?;
 	Ok(clip)
 }
 

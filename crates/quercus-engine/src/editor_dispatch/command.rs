@@ -337,6 +337,20 @@ pub enum EditCommand {
 	DeleteEntry {
 		node: u64,
 	},
+	/// Per-footage input routing before clip gain, pan and effects.
+	SetAudioRouting {
+		/// Source.
+		node: u64,
+		/// Output rows by input channels. Empty resets automatic conversion.
+		gains: Vec<f64>,
+	},
+	/// Move a bin item without changing its media path or graph connections.
+	MoveEntry {
+		/// Mounted footage, sequence or folder.
+		node: u64,
+		/// Destination folder, including the project root.
+		folder: u64,
+	},
 	SetFootageProxyParams {
 		footage: u64,
 		params: proxymanager::ProxyParams,
@@ -364,6 +378,15 @@ pub enum EditCommand {
 		source: i32,
 		split_clip: bool,
 		playhead: WireRational,
+	},
+	CreateMulticamWithHost {
+		width: i32,
+		height: i32,
+		rate: WireRational,
+		interlaced: bool,
+		angles: Vec<u64>,
+		offsets: Vec<f64>,
+		name: String,
 	},
 	CreateMulticamSequence {
 		host_sequence: u64,

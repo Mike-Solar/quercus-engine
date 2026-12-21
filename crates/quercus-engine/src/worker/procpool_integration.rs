@@ -500,6 +500,7 @@ fn montage_effects_render_through_the_worker() {
 		fade_out: Rational::new(0, 1),
 		gain_keyframes: Default::default(),
 		effects,
+		routing: None,
 		audio_effects: Vec::new(),
 	};
 	let montages = [
@@ -1363,6 +1364,7 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		track_buses: vec![AudioTrackBus {
@@ -1526,6 +1528,7 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 				fade_out: Rational::new(0, 1),
 				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: Vec::new(),
 			},
 			MontageClip {
@@ -1540,6 +1543,7 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 				fade_out: Rational::new(0, 1),
 				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: Vec::new(),
 			},
 		],

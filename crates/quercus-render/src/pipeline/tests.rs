@@ -400,6 +400,7 @@ fn playback_decode_requests_mirror_montage_times() {
 			fade_out: Rational::new(0, 1),
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}
 	};

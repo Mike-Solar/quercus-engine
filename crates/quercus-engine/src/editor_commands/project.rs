@@ -404,16 +404,26 @@ pub fn ensure_sequences_mounted(project: &ProjectRef) {
 	let (root, orphans) = {
 		let guard = lock(project);
 		let root = guard.root;
-		let children = guard
-			.graph
-			.get(root)
-			.and_then(|e| e.behavior.as_any())
-			.and_then(|a| a.downcast_ref::<FolderBehavior>())
-			.map(|f| f.children.clone())
-			.unwrap_or_default();
+		// A stale bin_folder field alone does not prove a mount. Follow the
+		// actual tree, including subfolders, once even on malformed cycles.
+		let mut mounted = std::collections::HashSet::new();
+		let mut pending = vec![root];
+		while let Some(id) = pending.pop() {
+			if !mounted.insert(id) {
+				continue;
+			}
+			if let Some(folder) = guard
+				.graph
+				.get(id)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<FolderBehavior>())
+			{
+				pending.extend(folder.children.iter().copied());
+			}
+		}
 		let orphans = sequence_ids(&guard)
 			.into_iter()
-			.filter(|&id| !children.contains(&id))
+			.filter(|id| !mounted.contains(id))
 			.collect::<Vec<_>>();
 		(root, orphans)
 	};

@@ -724,6 +724,12 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			id(footage)?,
 			path::Path::new(&path),
 		)),
+		EditCommand::SetAudioRouting { node, gains } => {
+			empty(ops::set_audio_routing(project, id(node)?, gains))
+		}
+		EditCommand::MoveEntry { node, folder } => {
+			empty(ops::move_entry(project, id(node)?, id(folder)?))
+		}
 		EditCommand::DeleteEntry { node } => empty(ops::delete_entry(project, id(node)?)),
 		EditCommand::SetFootageProxyParams { footage, params } => empty(
 			ops::set_footage_proxy_params(project, id(footage)?, Some(params)),
@@ -758,6 +764,31 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			split_clip,
 			playhead.native(),
 		)),
+		EditCommand::CreateMulticamWithHost {
+			width,
+			height,
+			rate,
+			interlaced,
+			angles,
+			offsets,
+			name,
+		} => {
+			if width <= 0 || height <= 0 || rate.num <= 0 || rate.den <= 0 {
+				return Err("Invalid camera destination format".into());
+			}
+			let host = ops::create_multicam_with_host(
+				project,
+				(width, height, rate.native(), interlaced),
+				&ids(&angles)?,
+				&offsets,
+				&name,
+			)?;
+			session.select_sequence(host);
+			Ok(EditResult {
+				primary: Some(host.identity()),
+				..EditResult::default()
+			})
+		}
 		EditCommand::CreateMulticamSequence {
 			host_sequence,
 			angles,

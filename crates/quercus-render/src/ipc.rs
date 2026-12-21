@@ -546,6 +546,8 @@ pub struct WireAudioTrackBus {
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WireMontageClip {
+	/// Native channel routing, absent on older peers.
+	pub routing: Option<(u64, Vec<f32>)>,
 	/// Footage filename.
 	pub filename: String,
 	/// Media stream index.
@@ -730,6 +732,7 @@ pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageC
 		fade_out_num,
 		fade_out_den,
 		gain_keyframes,
+		routing: clip.routing.clone(),
 		audio_effects: clip
 			.audio_effects
 			.iter()
@@ -764,6 +767,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 			.map(|anim| anim.to_track().1)
 			.unwrap_or_default(),
 		effects: wire.effects.iter().map(montage_effect_from).collect(),
+		routing: wire.routing.clone(),
 		audio_effects: wire
 			.audio_effects
 			.iter()

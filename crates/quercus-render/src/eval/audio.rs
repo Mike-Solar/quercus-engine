@@ -1,3 +1,5 @@
+#[path = "routing.rs"]
+mod routing;
 use super::*;
 
 /// Render the audio montage over `params.range` (M12 P1): every clip
@@ -776,9 +778,38 @@ fn mix_clip_into(
 	let decoder = open_decoder(&clip.filename, clip.stream_index)?;
 	let range = TimeRange::new(media_start, media_end);
 	let decode_slice = &mut buf[leading_silence_frames * channels_usize..];
-	let status = decoder
-		.retrieve_audio(decode_slice, &range, rate, params.channel_layout)
-		.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?;
+	// Decode the native layout first. Asking the decoder for stereo here
+	// would irreversibly combine channels before the user's routing matrix.
+	let status = if let Some((layout, gains)) = &clip.routing {
+		let inputs = layout.count_ones() as usize;
+		if inputs == 0 || gains.len() % inputs != 0 || gains.len() > 8 * inputs {
+			return Err(Error::Failed("Invalid channel layout".into()));
+		}
+		let mut native = vec![
+			0f32;
+			decode_frames
+				.checked_mul(inputs)
+				.ok_or_else(|| Error::Failed("Audio buffer overflow".into()))?
+		];
+		let status = decoder
+			.retrieve_audio(&mut native, &range, rate, *layout)
+			.map_err(|e| Error::Failed(format!("native audio decode: {e:?}")))?;
+		if !routing::route_samples(
+			&native,
+			decode_slice,
+			inputs,
+			gains.len() / inputs,
+			gains,
+			channels_usize,
+		) {
+			return Err(Error::Failed("Invalid channel routing".into()));
+		}
+		status
+	} else {
+		decoder
+			.retrieve_audio(decode_slice, &range, rate, params.channel_layout)
+			.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?
+	};
 	let written = match status {
 		RetrieveAudioStatus::Success => frames,
 		_ => 0,

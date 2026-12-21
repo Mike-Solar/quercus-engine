@@ -1426,6 +1426,7 @@ fn audio_ticket_params_maps_montage_and_effects() {
 			fade_out_num: 0,
 			fade_out_den: 1,
 			gain_keyframes: None,
+			routing: None,
 			audio_effects: vec![],
 			effects: vec![WireMontageEffect {
 				metadata: Default::default(),
@@ -1560,6 +1561,7 @@ fn audio_ticket_params_maps_audio_keyframes_and_legacy_defaults() {
 				AUDIO_GAIN_INPUT,
 				&gain_track,
 			)),
+			routing: None,
 			audio_effects: vec![WireMontageAudioEffect {
 				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
 				enabled: true,
@@ -2132,6 +2134,7 @@ fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		track_buses: vec![AudioTrackBus {
@@ -2329,6 +2332,7 @@ fn render_audio_batch_animated_keyframes_matches_inline_render() {
 		fade_out: Rational::new(1, 16),
 		gain_keyframes: gain_track,
 		effects: Vec::new(),
+		routing: None,
 		audio_effects: vec![
 			MontageAudioEffect {
 				type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
@@ -2505,6 +2509,7 @@ fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain(
 				fade_out: Rational::new(0, 1),
 				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: Vec::new(),
 			},
 			MontageClip {
@@ -2519,6 +2524,7 @@ fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain(
 				fade_out: Rational::new(0, 1),
 				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: Vec::new(),
 			},
 		],

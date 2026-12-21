@@ -339,6 +339,14 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			footage: p.a,
 			path: text(p.path, p.path_len),
 		},
+		QuercusEditOp::SetAudioRouting => EditCommand::SetAudioRouting {
+			node: p.a,
+			gains: values,
+		},
+		QuercusEditOp::MoveEntry => EditCommand::MoveEntry {
+			node: p.a,
+			folder: p.b,
+		},
 		QuercusEditOp::DeleteEntry => EditCommand::DeleteEntry { node: p.a },
 		QuercusEditOp::SetFootageProxyParams => EditCommand::SetFootageProxyParams {
 			footage: p.a,
@@ -366,6 +374,18 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			split_clip: p.enabled,
 			playhead: p.rate,
 		},
+		// kind 1 asks for a fresh editing timeline with explicit format.
+		QuercusEditOp::CreateMulticamSequence if p.kind == 1 => {
+			EditCommand::CreateMulticamWithHost {
+				width: i32::try_from(p.a).map_err(|_| "invalid width")?,
+				height: i32::try_from(p.b).map_err(|_| "invalid height")?,
+				rate: p.rate,
+				interlaced: p.enabled,
+				angles: ids,
+				offsets: values,
+				name: text(p.name, p.name_len),
+			}
+		}
 		QuercusEditOp::CreateMulticamSequence => EditCommand::CreateMulticamSequence {
 			host_sequence: p.a,
 			angles: ids,

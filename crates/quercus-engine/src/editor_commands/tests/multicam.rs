@@ -942,3 +942,30 @@ fn wizard_source_tracks_keep_host_format_and_editable_ownership_after_redo() {
 	check(2);
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn new_camera_host_and_nested_drop_undo() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let p = create_project();
+	let a = footage_with_duration(&p, Rational::new(2, 1));
+	let b = footage_with_duration(&p, Rational::new(2, 1));
+	let target = create_sequence(&p, "Target");
+	let format = (1920, 1080, Rational::new(30, 1), false);
+	assert!(create_multicam_with_host(&p, format, &[], &[], "Bad").is_err());
+	assert_eq!(sequence_ids(&lock(&p)).len(), 1);
+	let host = create_multicam_with_host(&p, format, &[a, b], &[0., 0.], "Cut").unwrap();
+	assert_eq!(sequence_ids(&lock(&p)).len(), 3);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(sequence_ids(&lock(&p)), vec![target]);
+	quercus_undo::global::redo().unwrap();
+	let state =
+		multicam_state(&p, multicam_clip_at(&p, host, Rational::new(0, 1)).unwrap()).unwrap();
+	let nested = place_nested_sequence_clip(&p, target, state.sequence, 0, 0, 25).unwrap();
+	let dropped = multicam_state(&p, nested).unwrap();
+	assert_eq!(dropped.source_count, 2);
+	assert_ne!(dropped.multicam, state.multicam);
+	assert!(place_nested_sequence_clip(&p, state.sequence, target, 0, 0, 25).is_err());
+	assert!(place_nested_sequence_clip(&p, target, target, 0, 0, 25).is_err());
+	quercus_undo::global::clear().unwrap();
+}

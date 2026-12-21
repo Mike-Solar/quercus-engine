@@ -240,6 +240,8 @@ fn normalize_duration(value: Rational) -> Rational {
 /// composites them topmost-last.
 #[derive(Clone, Debug)]
 pub struct MontageClip {
+	/// Optional native channel layout and output-by-input routing matrix.
+	pub routing: Option<(u64, Vec<f32>)>,
 	/// Footage filename.
 	pub filename: String,
 	/// Media stream index.

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 817 functions. */
+/* 63 POD structs, 16 enums, 818 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -171,6 +171,8 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
 #define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
 #define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
+#define QUERCUS_EDITOP_MOVEENTRY 79U
+#define QUERCUS_EDITOP_SETAUDIOROUTING 80U
 typedef uint8_t Extrapolation;
 #define QUERCUS_EXTRAPOLATION_HOLD 0U
 #define QUERCUS_EXTRAPOLATION_LOOP 1U
@@ -1281,6 +1283,7 @@ uint64_t quercus_folder_child_at(const void* project, uint64_t id, int32_t index
 int32_t quercus_folder_child_count(const void* project, uint64_t id);
 uint64_t quercus_folder_create(const void* project, uint64_t parent, const uint8_t* name, size_t name_len);
 bool quercus_footage_audio_params(const void* project, uint64_t id, int32_t ordinal, StreamAudioParams* out);
+int32_t quercus_footage_audio_routing(const void* project, uint64_t id, int32_t* inputs, float* gains, size_t capacity);
 int32_t quercus_footage_audio_stream_count(const void* project, uint64_t id);
 bool quercus_footage_custom_proxy_params(void* project, uint64_t id, ProxyParams* out);
 Rational quercus_footage_duration(const void* project, uint64_t id);

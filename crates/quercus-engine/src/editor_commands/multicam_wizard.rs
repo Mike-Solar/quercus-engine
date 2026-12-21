@@ -394,6 +394,47 @@ pub fn create_multicam_sequence(
 	}
 }
 
+/// The host and its default tracks are normally created outside history.
+/// Capture those nodes before installing angles so a single abort/undo
+/// also removes the destination, without altering the previous timeline.
+pub fn create_multicam_with_host(
+	project: &ProjectRef,
+	format: (i32, i32, Rational, bool),
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+) -> Result<NodeId, String> {
+	global::group_begin("New multicam sequence").map_err(|e| e.to_string())?;
+	let before: std::collections::HashSet<_> = lock(project).graph.node_ids().into_iter().collect();
+	let host = super::project::create_sequence_with_params(project, name, Some(format));
+	let mut remove = UndoCommand::multi();
+	for node in lock(project)
+		.graph
+		.node_ids()
+		.into_iter()
+		.filter(|n| !before.contains(n))
+	{
+		remove.multi_add_child(quercus_task::nodeops::remove_node_command(
+			project.clone(),
+			node,
+		));
+	}
+	let capture = UndoCommand::new(SourceGraph(remove));
+	let result = push_command(capture, "New multicam host").and_then(|_| {
+		install_multicam(project, host, angles, offsets, &format!("{name} · Source"))
+	});
+	match result {
+		Ok(_) => {
+			global::group_end().map_err(|e| e.to_string())?;
+			Ok(host)
+		}
+		Err(e) => {
+			global::group_abort().map_err(|e| e.to_string())?;
+			Err(e)
+		}
+	}
+}
+
 fn install_multicam(
 	project: &ProjectRef,
 	host_sequence: NodeId,

@@ -496,6 +496,14 @@ impl CommandArgs {
 				self.simple(QuercusEditOp::ReplaceFootage, footage);
 				self.path(path);
 			}
+			EditCommand::SetAudioRouting { node, gains } => {
+				self.simple(QuercusEditOp::SetAudioRouting, node);
+				self.values(gains);
+			}
+			EditCommand::MoveEntry { node, folder } => {
+				self.simple(QuercusEditOp::MoveEntry, node);
+				self.params.b = folder.raw();
+			}
 			EditCommand::DeleteEntry { node } => self.simple(QuercusEditOp::DeleteEntry, node),
 			EditCommand::SetFootageProxyParams { footage, params } => {
 				self.simple(QuercusEditOp::SetFootageProxyParams, footage);

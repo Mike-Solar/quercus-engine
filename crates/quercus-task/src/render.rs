@@ -601,6 +601,7 @@ impl RenderTask {
 						} else {
 							Self::clip_effects(&guard.graph, seq, *block_id, time)
 						},
+						routing: None,
 						audio_effects: audio.effects,
 					});
 				}
@@ -736,6 +737,7 @@ impl RenderTask {
 					// Audio clips carry no video effect stack; the
 					// clip's audio chain is `audio_effects` below.
 					effects: Vec::new(),
+					routing: footage.routing.clone(),
 					audio_effects: audio.effects,
 				});
 			}

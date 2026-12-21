@@ -101,6 +101,13 @@ unsafe extern "C" {
 		ordinal: i32,
 		out: *mut StreamVideoParams,
 	) -> bool;
+	fn quercus_footage_audio_routing(
+		project: *const c_void,
+		id: u64,
+		inputs: *mut i32,
+		gains: *mut f32,
+		capacity: usize,
+	) -> i32;
 	fn quercus_footage_audio_params(
 		project: *const c_void,
 		id: u64,
@@ -821,6 +828,27 @@ impl Project {
 		} else {
 			None
 		}
+	}
+
+	/// Return native channel count and output-major gains (empty for automatic conversion).
+	pub fn footage_audio_routing(&self, footage: NodeId) -> Option<(usize, Vec<f32>)> {
+		let mut inputs = 0;
+		let mut gains = vec![0f32; 64 * 8];
+		// SAFETY: the project is live and both output buffers are disjoint and writable.
+		let rows = unsafe {
+			quercus_footage_audio_routing(
+				self.ptr,
+				footage.0,
+				&mut inputs,
+				gains.as_mut_ptr(),
+				gains.len(),
+			)
+		};
+		if !(1..=64).contains(&inputs) || !(0..=8).contains(&rows) {
+			return None;
+		}
+		gains.truncate((rows * inputs) as usize);
+		Some((inputs as usize, gains))
 	}
 
 	/// Returns the per-footage proxy override, or `None` when global defaults apply.

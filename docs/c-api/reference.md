@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `08bb0675459f13d18dc2562dbeec12c96a3001f8d5edc34d6b1bb35d7f75e848` |
-| Header lines | 1693 |
-| Functions | 817 |
+| Header SHA-256 | `44453202d1f0e044a505aa5a93aef0ff5ce51a2816cb6d3d5417b15ec9e95629` |
+| Header lines | 1696 |
+| Functions | 818 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -42,7 +42,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`core`](#module-core) | 118 |
 | [`editor`](#module-editor) | 125 |
 | [`project`](#module-project) | 28 |
-| [`footage`](#module-footage) | 14 |
+| [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **817** |
+| **Total** | **818** |
 
 ## Enums (16)
 
@@ -336,6 +336,8 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
 #define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
 #define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
+#define QUERCUS_EDITOP_MOVEENTRY 79U
+#define QUERCUS_EDITOP_SETAUDIOROUTING 80U
 ```
 
 ### `RetrieveAudioStatus`
@@ -2649,11 +2651,15 @@ bool quercus_project_unset_setting(const void* project, const uint8_t* key, size
 int32_t quercus_project_uuid(const void* project, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-footage"></a>
-## Module: `footage` (14 functions)
+## Module: `footage` (15 functions)
 
 ### `quercus_footage_audio_params` — Returns the parameters of the `ordinal`-th audio stream of `footage` (zero-based; counts audio streams only).
 ```c
 bool quercus_footage_audio_params(const void* project, uint64_t id, int32_t ordinal, StreamAudioParams* out);
+```
+### `quercus_footage_audio_routing` — Return native channel count and output-major gains (empty for automatic conversion).
+```c
+int32_t quercus_footage_audio_routing(const void* project, uint64_t id, int32_t* inputs, float* gains, size_t capacity);
 ```
 ### `quercus_footage_audio_stream_count` — Returns the number of audio streams in the footage's probed media; `0` for a non-footage token or an unprobed file. Stream ordinals for `Project::footage_audio_params` count audio streams only.
 ```c
@@ -4910,6 +4916,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 747 | 817 |
-| Functions (neutral fallback) | 70 | 817 |
+| Functions (Rust SDK summary) | 748 | 818 |
+| Functions (neutral fallback) | 70 | 818 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

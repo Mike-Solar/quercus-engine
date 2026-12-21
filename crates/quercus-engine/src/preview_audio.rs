@@ -197,6 +197,7 @@ fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> {
 		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))?;
 	let use_proxy = configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
 	if use_proxy
+		&& footage.routing.is_none()
 		&& footage.proxy_enabled
 		&& proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
 			== proxymanager::ProxyState::Ready
@@ -308,6 +309,7 @@ fn audio_montage(
 				fade_out: audio.fade_out,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
+				routing: footage.routing.clone(),
 				audio_effects: audio.effects,
 			});
 		}
@@ -379,6 +381,7 @@ fn render_audio_with_clamp(
 						fade_out: audio.fade_out,
 						gain_keyframes: audio.gain_keyframes,
 						effects: Vec::new(),
+						routing: footage.routing.clone(),
 						audio_effects: audio.effects,
 					}],
 					Vec::new(),
@@ -557,6 +560,7 @@ pub(crate) fn render_clip_audio(
 				fade_out: audio.fade_out,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
+				routing: footage.routing.clone(),
 				audio_effects: audio.effects,
 			}],
 			bus_effects: Vec::new(),

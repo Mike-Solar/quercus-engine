@@ -48,6 +48,7 @@ fn params(media: &str, width: i32, height: i32, cpu_effect: bool) -> VideoTicket
 			} else {
 				Vec::new()
 			},
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),

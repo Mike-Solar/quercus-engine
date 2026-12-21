@@ -241,6 +241,7 @@ pub(crate) fn video_montage_with_adjustments(
 					fade_out: audio.fade_out,
 					gain_keyframes: audio.gain_keyframes,
 					effects: clip_effects(project, sequence, *block_id, time),
+					routing: None,
 					audio_effects: audio.effects,
 				});
 			}
@@ -499,6 +500,7 @@ pub(crate) fn single_track_video_montage(
 			fade_out: audio.fade_out,
 			gain_keyframes: audio.gain_keyframes,
 			effects: clip_effects(project, sequence, *block_id, time),
+			routing: None,
 			audio_effects: audio.effects,
 		});
 	}

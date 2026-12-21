@@ -377,3 +377,46 @@ fn delete_area_restores_media_and_links() {
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(media);
 }
+
+#[test]
+fn bin_moves_reject_cycles_and_preserve_sequence_mounts() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let root = lock(&project).root;
+	let a = create_folder(&project, "A").unwrap();
+	let seq = create_sequence(&project, "Sequence");
+	let b = create_folder(&project, "B").unwrap();
+	let children = |id| {
+		let p = lock(&project);
+		p.graph
+			.get(id)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.children
+			.clone()
+	};
+	let before = children(root);
+	move_entry(&project, b, a).unwrap();
+	assert!(move_entry(&project, a, b).is_err());
+	assert!(move_entry(&project, b, b).is_err());
+	assert!(delete_entry(&project, a).is_err());
+	move_entry(&project, seq, b).unwrap();
+	ensure_sequences_mounted(&project);
+	assert_eq!(children(b), vec![seq]);
+	assert!(!children(root).contains(&seq));
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(children(root), before);
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(children(a), vec![b]);
+	delete_entry(&project, b).unwrap();
+	assert!(children(a).is_empty());
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(children(a), vec![b]);
+	quercus_undo::global::clear().unwrap();
+}
