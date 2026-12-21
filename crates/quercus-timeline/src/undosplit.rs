@@ -30,17 +30,17 @@
 //! noted at each site.
 
 use crate::undocommon;
+use crate::util::ParkedEntry;
 use quercus_core::Rational;
 use quercus_core::TimeRange;
-use quercus_node::graph::NodeEntry;
 use quercus_node::id::NodeId;
 use quercus_node::track;
 use quercus_undo::undocommand::UndoCommand;
 
 use crate::util::{
-	block_in, block_length, block_out, block_set_length_and_media_out, block_set_range,
-	block_track, clip_media_in, clip_set_media_in, track_insert_block_after,
-	track_ripple_remove_block, GraphBlockRange, NodeRef,
+	GraphBlockRange, NodeRef, block_in, block_length, block_out, block_set_length_and_media_out,
+	block_set_range, block_track, clip_media_in, clip_set_media_in, track_insert_block_after,
+	track_ripple_remove_block,
 };
 
 /// `BlockSplitCommand` — split one block at a point
@@ -76,7 +76,7 @@ pub struct BlockSplitCommand {
 	copied_edges: Vec<(NodeId, NodeId, String, i32)>,
 	/// Detached arena entries for [`Self::copied`] (index-parallel), owned
 	/// by this command between `undo` and the next `redo`.
-	detached: Vec<Option<NodeEntry>>,
+	detached: Vec<Option<ParkedEntry>>,
 	/// Length of `block` before the split, restored on `undo`.
 	old_length: Rational,
 }
@@ -160,7 +160,7 @@ impl BlockSplitCommand {
 			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		for (i, id) in self.copied.iter().enumerate() {
 			if let Some(entry) = self.detached[i].take() {
-				p.graph.add_entry(entry, *id);
+				entry.restore(&mut p.graph, *id);
 			}
 		}
 		for (from, to, input, element) in &self.copied_edges {
@@ -178,7 +178,7 @@ impl BlockSplitCommand {
 			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		for (i, id) in self.copied.iter().enumerate() {
 			if self.detached[i].is_none() {
-				self.detached[i] = p.graph.take_node(*id);
+				self.detached[i] = ParkedEntry::take(&mut p.graph, *id);
 			}
 		}
 	}

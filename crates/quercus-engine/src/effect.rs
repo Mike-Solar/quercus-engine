@@ -352,6 +352,7 @@ fn add_node_command(
 	p: &ProjectRef,
 	entry: quercus_node::graph::NodeEntry,
 ) -> (UndoCommand, AddNodeState) {
+	let reservation = sync::Arc::new(());
 	let state: AddNodeState = sync::Arc::new(sync::Mutex::new((Some(entry), None)));
 	let (s1, s2) = (state.clone(), state.clone());
 	let (p1, p2) = (p.clone(), p.clone());
@@ -375,7 +376,7 @@ fn add_node_command(
 					return;
 				};
 				let mut g = lock(&p2);
-				st.0 = g.graph.take_node(id);
+				st.0 = g.graph.take_for_undo(id, &reservation);
 			},
 		),
 		state,
@@ -1299,7 +1300,10 @@ mod tests {
 		let dyn_count = quercus_effect_factory_dynamic_count();
 		assert!(dyn_count >= 0);
 		for index in [-1, dyn_count] {
-			assert_eq!(quercus_effect_factory_dynamic_grouping_at(index, buf.as_mut_ptr(), buf.len()), -1);
+			assert_eq!(
+				quercus_effect_factory_dynamic_grouping_at(index, buf.as_mut_ptr(), buf.len()),
+				-1
+			);
 		}
 		assert_eq!(
 			quercus_effect_factory_dynamic_type_id_at(0, buf.as_mut_ptr(), buf.len()),

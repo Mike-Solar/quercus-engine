@@ -155,7 +155,9 @@ unsafe fn replace(
 			ops::find_or_create_track_list(&p, seq, TrackType::Subtitle).ok_or(Error::Invalid)?;
 		// Keep detached nodes for redo, retaining graph identities and heights.
 		let detached = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+		let reservation = std::sync::Arc::new(());
 		let write = |doc: Captions, enabled: bool| {
+			let reservation = reservation.clone();
 			let items = items.clone();
 			let project = p.clone();
 			let detached = detached.clone();
@@ -203,7 +205,7 @@ unsafe fn replace(
 					order.push(id);
 				}
 				for (key, id) in existing {
-					if let Some(entry) = g.take_node(id) {
+					if let Some(entry) = g.take_for_undo(id, &reservation) {
 						saved.insert(key, (id, entry));
 					}
 				}
@@ -226,6 +228,8 @@ unsafe fn replace(
 
 #[test]
 fn captions_in_worker_snapshot() {
+	let _guard = crate::editor_commands::test_lock();
+	quercus_undo::global::clear().unwrap();
 	let p = quercus_node::project::Project::new();
 	ops::lock(&p).initialize().unwrap();
 	let seq = ops::create_sequence(&p, "snapshot");
@@ -254,6 +258,14 @@ fn captions_in_worker_snapshot() {
 			b.len(),
 		)
 	});
+	let tracks = || ops::track_ids(&ops::lock(&p).graph, seq, TrackType::Subtitle);
+	let original = tracks();
+	quercus_undo::global::undo().unwrap();
+	assert!(tracks().is_empty());
+	ops::create_sequence(&p, "intervening allocation");
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(tracks(), original);
+	quercus_undo::global::clear().unwrap();
 	let store = quercus_render::worker::GraphSnapshotStore::new();
 	let path = store.acquire(&p, 1).unwrap();
 	let loaded = quercus_node::serializer::load(&std::fs::read_to_string(&path).unwrap()).unwrap();

@@ -25,25 +25,24 @@
 //! pointers (see `undocommon`). Detached blocks are held as owned arena
 //! entries on the command that detached them.
 
+use crate::util::ParkedEntry;
 use quercus_core::{Rational, TimeRange};
 use quercus_node::block::transition_input::{IN_BLOCK, OUT_BLOCK};
-use quercus_node::graph::NodeEntry;
 use quercus_node::id;
 use quercus_node::track::TrackType;
 use quercus_undo::undocommand::UndoCommand;
 
-use crate::undocommon::{box_command, create_block_remove_command, Command};
+use crate::undocommon::{Command, box_command, create_block_remove_command};
 use crate::undosplit::BlockSplitPreservingLinksCommand;
 use crate::util::{
-	block_add_to_graph, block_connect, block_connected_input, block_disconnect_input,
+	BlockKind, NodeRef, block_connect, block_connected_input, block_disconnect_input,
 	block_enabled, block_gap_create, block_in, block_kind, block_length, block_next, block_out,
-	block_previous, block_range, block_remove_from_graph, block_set_enabled, block_set_in,
-	block_set_length_and_media_in, block_set_length_and_media_out, block_set_length_keeping_out,
-	block_set_range, block_track, clip_media_in, clip_set_media_in, same_block, track_append_block,
+	block_previous, block_range, block_set_enabled, block_set_in, block_set_length_and_media_in,
+	block_set_length_and_media_out, block_set_length_keeping_out, block_set_range, block_track,
+	clip_media_in, clip_set_media_in, park_block, restore_block, same_block, track_append_block,
 	track_create, track_insert_block_after, track_insert_block_before, track_replace_block,
 	track_ripple_remove_block, tracklist_append, tracklist_remove, tracklist_track_at,
-	tracklist_track_count, tracklist_type, transition_offsets, transition_set_offsets, BlockKind,
-	NodeRef,
+	tracklist_track_count, tracklist_type, transition_offsets, transition_set_offsets,
 };
 
 // `quercusnode/sequence.h` element input ids (the C++ automerge branch).
@@ -232,7 +231,7 @@ pub struct TimelineAddTrackCommand {
 	automerge_tracks: bool,
 	/// The detached arena entry while `track` is out of the graph
 	/// (between `undo` and the next `redo`).
-	track_entry: Option<NodeEntry>,
+	track_entry: Option<ParkedEntry>,
 }
 
 impl TimelineAddTrackCommand {
@@ -286,7 +285,7 @@ impl TimelineAddTrackCommand {
 		// input edges are not modelled), so only the list append is
 		// performed.
 		if self.track_entry.is_some() {
-			block_add_to_graph(&self.track, self.track_entry.take());
+			restore_block(&self.track, self.track_entry.take());
 		}
 		// NLE track-growth direction is a DISPLAY concern: the graph list
 		// always appends, and the UI renders video/subtitle lists reversed
@@ -304,7 +303,7 @@ impl TimelineAddTrackCommand {
 		// remaining tracks.
 		tracklist_remove(&self.timeline, &self.track);
 		if self.track_entry.is_none() {
-			self.track_entry = block_remove_from_graph(&self.track);
+			self.track_entry = park_block(&self.track);
 		}
 	}
 
@@ -363,7 +362,7 @@ pub struct TimelineRemoveTrackCommand {
 	index: Option<usize>,
 	/// The detached arena entry while `track` is out of the graph
 	/// (between `redo` and `undo`).
-	track_entry: Option<NodeEntry>,
+	track_entry: Option<ParkedEntry>,
 }
 
 impl TimelineRemoveTrackCommand {
@@ -478,7 +477,7 @@ impl TimelineRemoveTrackCommand {
 			// (the C++ also removes the sequence input connection, which the
 			// Rust model does not track as edges).
 			if self.track_entry.is_none() {
-				self.track_entry = block_remove_from_graph(&self.track);
+				self.track_entry = park_block(&self.track);
 			}
 		}
 	}
@@ -492,7 +491,7 @@ impl TimelineRemoveTrackCommand {
 			return;
 		};
 		if self.track_entry.is_some() {
-			block_add_to_graph(&self.track, self.track_entry.take());
+			restore_block(&self.track, self.track_entry.take());
 		}
 		let index = self.index.unwrap_or(0);
 		// Re-insert the track into the list and collect the tracks after it
@@ -815,9 +814,9 @@ pub struct TrackReplaceBlockWithGapCommand {
 	/// Gap created by this command (owned until placed in the graph).
 	our_gap: Option<NodeRef>,
 	/// Arena entry of `our_gap` while detached from the graph.
-	our_gap_entry: Option<NodeEntry>,
+	our_gap_entry: Option<ParkedEntry>,
 	/// Arena entry of `existing_merged_gap` while detached from the graph.
-	merged_gap_entry: Option<NodeEntry>,
+	merged_gap_entry: Option<ParkedEntry>,
 	/// Child transition-removal commands (empty: see
 	/// `create_remove_transition_command_if_necessary`).
 	transition_remove_commands: Vec<TransitionRemoveCommand>,
@@ -883,7 +882,7 @@ impl TrackReplaceBlockWithGapCommand {
 				if let Some(m) = &merged {
 					new_gap_length = new_gap_length + block_length(m);
 					track_ripple_remove_block(&self.track, m);
-					self.merged_gap_entry = block_remove_from_graph(m);
+					self.merged_gap_entry = park_block(m);
 				}
 			} else if previous_is_a_gap {
 				// Extend this gap to fill the space left by the block.
@@ -925,7 +924,7 @@ impl TrackReplaceBlockWithGapCommand {
 					}
 				}
 				if let Some(gap) = &self.our_gap {
-					block_add_to_graph(gap, self.our_gap_entry.take());
+					restore_block(gap, self.our_gap_entry.take());
 					track_replace_block(&self.track, &self.block, gap);
 				}
 			}
@@ -942,7 +941,7 @@ impl TrackReplaceBlockWithGapCommand {
 			{
 				if let Some(gap) = &preceding {
 					track_ripple_remove_block(&self.track, gap);
-					self.merged_gap_entry = block_remove_from_graph(gap);
+					self.merged_gap_entry = park_block(gap);
 					self.existing_merged_gap = Some(gap.clone());
 				}
 			}
@@ -960,7 +959,7 @@ impl TrackReplaceBlockWithGapCommand {
 				// We made this gap, simply swap it back.
 				track_replace_block(&self.track, gap, &self.block);
 				if self.our_gap_entry.is_none() {
-					self.our_gap_entry = block_remove_from_graph(gap);
+					self.our_gap_entry = park_block(gap);
 				}
 			} else if let Some(gap) = &self.existing_gap {
 				// We extended an existing gap; restore its original length.
@@ -970,7 +969,7 @@ impl TrackReplaceBlockWithGapCommand {
 				if let Some(merged) = &self.existing_merged_gap {
 					original_gap_length = original_gap_length - block_length(merged);
 					track_insert_block_after(&self.track, merged, Some(gap));
-					block_add_to_graph(merged, self.merged_gap_entry.take());
+					restore_block(merged, self.merged_gap_entry.take());
 					self.existing_merged_gap = None;
 				}
 
@@ -998,7 +997,7 @@ impl TrackReplaceBlockWithGapCommand {
 			// and then the block.
 			if let Some(merged) = &self.existing_merged_gap {
 				track_append_block(&self.track, merged);
-				block_add_to_graph(merged, self.merged_gap_entry.take());
+				restore_block(merged, self.merged_gap_entry.take());
 				self.existing_merged_gap = None;
 			}
 			track_append_block(&self.track, &self.block);
@@ -1140,7 +1139,7 @@ struct AddGap {
 	/// The inserted gap block.
 	gap: NodeRef,
 	/// Arena entry while `gap` is detached from the graph.
-	entry: Option<NodeEntry>,
+	entry: Option<ParkedEntry>,
 	/// Block the gap is inserted after (`None` = front of the track).
 	before: Option<NodeRef>,
 	/// Track the gap is inserted on.
@@ -1264,7 +1263,7 @@ impl TrackListInsertGaps {
 			let gap_in = g.before.as_ref().map(block_out).unwrap_or(self.point);
 			block_set_in(&g.gap, gap_in);
 			block_set_length_and_media_out(&g.gap, self.length);
-			block_add_to_graph(&g.gap, g.entry.take());
+			restore_block(&g.gap, g.entry.take());
 			track_insert_block_after(&g.track, &g.gap, g.before.as_ref());
 		}
 	}
@@ -1277,7 +1276,7 @@ impl TrackListInsertGaps {
 				track_ripple_remove_block(&t, &g.gap);
 			}
 			if g.entry.is_none() {
-				g.entry = block_remove_from_graph(&g.gap);
+				g.entry = park_block(&g.gap);
 			}
 		}
 

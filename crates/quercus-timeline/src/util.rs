@@ -24,11 +24,9 @@
 //! references are plain `Option<NodeRef>` — the old `CHandle::null()`
 //! sentinel is `None`, and identity (`same_*`) is `NodeId` equality.
 //!
-//! Blocks/tracks that a command detaches from the project graph are stored
-//! as an owned [`quercus_node::graph::NodeEntry`] on the command itself:
-//! [`block_remove_from_graph`] takes the entry out of the arena (identity is
-//! preserved for re-insertion) and [`block_add_to_graph`] puts it back — the
-//! Rust equivalent of the C++ `setParent(&memory_manager_)` re-homing.
+//! Timeline commands use `park_block` and `restore_block` to hold a detached
+//! entry with its slot reservation until it returns or history drops it.
+//! The unreserved transfer helpers are for immediate, non-history moves.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -743,6 +741,40 @@ pub fn track_ripple_remove_block(track: &NodeRef, block: &NodeRef) {
 // ---------------------------------------------------------------------------
 // Project graph attach / detach (C++ `setParent(&memory_manager_)` paths)
 // ---------------------------------------------------------------------------
+
+/// Keep a detached timeline entry and its arena reservation together.
+/// Existing undo commands and edges keep referencing the original ID even
+/// if another command eagerly creates nodes before the next undo/redo.
+pub(crate) struct ParkedEntry {
+	entry: NodeEntry,
+	_reservation: std::sync::Arc<()>,
+}
+
+impl ParkedEntry {
+	pub(crate) fn take(graph: &mut Graph, id: NodeId) -> Option<Self> {
+		let owner = std::sync::Arc::new(());
+		let entry = graph.take_for_undo(id, &owner)?;
+		Some(Self {
+			entry,
+			_reservation: owner,
+		})
+	}
+
+	pub(crate) fn restore(self, graph: &mut Graph, id: NodeId) {
+		let actual = graph.add_entry(self.entry, id);
+		debug_assert_eq!(actual, id);
+	}
+}
+
+pub(crate) fn restore_block(block: &NodeRef, entry: Option<ParkedEntry>) {
+	if let Some(entry) = entry {
+		entry.restore(&mut block.lock().graph, block.id);
+	}
+}
+
+pub(crate) fn park_block(block: &NodeRef) -> Option<ParkedEntry> {
+	ParkedEntry::take(&mut block.lock().graph, block.id)
+}
 
 /// `block_add_to_graph`: re-insert a previously detached block entry
 /// into the project graph, preserving its identity where the original

@@ -335,6 +335,7 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		guard.graph.add_node(core, behavior)
 	};
 	let detached: Arc<Mutex<Option<NodeEntry>>> = Arc::new(Mutex::new(None));
+	let reservation = std::sync::Arc::new(());
 	let (redo_detached, undo_detached) = (detached.clone(), detached.clone());
 	let (redo_project, undo_project) = (project.clone(), project.clone());
 	let redo = move || {
@@ -375,7 +376,7 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		if let Some(entry) = guard.graph.get_mut(id) {
 			entry.core.bin_folder = None;
 		}
-		let taken = guard.graph.take_node(id);
+		let taken = guard.graph.take_for_undo(id, &reservation);
 		*undo_detached.lock().unwrap_or_else(|e| e.into_inner()) = taken;
 	};
 	let cmd = quercus_undo::undocommand::UndoCommand::from_closures(redo, undo);

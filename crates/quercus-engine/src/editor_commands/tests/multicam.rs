@@ -144,6 +144,9 @@ pub(crate) fn enabling_multicam_twice_is_idempotent() {
 			"undo restores the direct sequence edge"
 		);
 	}
+	// A non-history allocation must not steal the parked node identity.
+	let extra = footage_with_duration(&project, Rational::new(1, 1));
+	assert_ne!(extra.index(), first.multicam.index());
 	quercus_undo::global::redo().expect("redo enable");
 	assert_eq!(
 		multicam_state(&project, clip).map(|state| state.multicam),
