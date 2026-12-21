@@ -141,7 +141,7 @@ impl Frame {
 	}
 
 	/// Take ownership of a decoder buffer already in the frame's exact row layout.
-	pub(crate) fn adopt_pixels(&mut self, data: Vec<u8>) -> error::Result<()> {
+	pub fn adopt_pixels(&mut self, data: Vec<u8>) -> error::Result<()> {
 		let params = self.params.as_ref().ok_or(error::Error::State)?;
 		let format = pixel_format_from_i32(params.format.code());
 		let stride = self.linesize_bytes;
@@ -398,6 +398,17 @@ mod tests {
 		assert_eq!(Frame::generate_linesize_bytes(PixelFormat::U16, 16), 8 * 32);
 		// U10 is a packed 4-byte RGBA pixel regardless of channel count.
 		assert_eq!(Frame::generate_linesize_bytes(PixelFormat::U10, 16), 4 * 32);
+	}
+
+	#[test]
+	fn adopt_pixels_preserves_allocation_and_validates_padding() {
+		let mut f = frame(33, 2);
+		let pixels = vec![7; 64 * 2 * 4];
+		let ptr = pixels.as_ptr();
+		f.adopt_pixels(pixels).unwrap();
+		assert!(f.has_current_format());
+		assert!(f.adopt_pixels(vec![1; 33 * 2 * 4]).is_err());
+		assert_eq!(f.data().unwrap().as_ptr(), ptr);
 	}
 
 	#[test]

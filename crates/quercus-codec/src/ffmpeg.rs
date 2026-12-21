@@ -4008,7 +4008,7 @@ impl EncoderState {
 			)));
 		}
 
-		let mut src = encoder_source(frame, video.pix_fmt)?;
+		let src = encoder_source(frame, video.pix_fmt)?;
 
 		let mut scaled = ffmpeg::frame::Video::empty();
 		let src_format = src.format();
@@ -4383,7 +4383,7 @@ fn default_pixel_format_for_codec(codec: ffmpeg::codec::Id) -> Pixel {
 fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 	match codec {
 		ffmpeg::codec::Id::PCM_S16LE => Sample::I16(SampleType::Packed),
-		ffmpeg::codec::Id::FLAC => Sample::I16(SampleType::Planar),
+		ffmpeg::codec::Id::FLAC => Sample::I16(SampleType::Packed),
 		ffmpeg::codec::Id::MP3 => Sample::F32(SampleType::Packed),
 		_ => Sample::F32(SampleType::Planar),
 	}
@@ -4435,6 +4435,16 @@ fn encoder_source(frame: &Frame, destination: Pixel) -> error::Result<ffmpeg::fr
 		.checked_mul(height)
 		.filter(|&n| n <= isize::MAX as usize)
 		.ok_or(error::Error::Invalid)?;
+	// Packed GPU output already has the encoder source layout. Initialize
+	// the AVFrame once instead of zeroing the entire frame before copying.
+	if input_bytes == output_bytes && pitch == stride {
+		// SAFETY: the fresh, non-aliasing AVFrame has pitch * height writable
+		// bytes. The source length was validated against the same stride.
+		unsafe {
+			std::ptr::copy_nonoverlapping(data.as_ptr(), (*src.as_mut_ptr()).data[0], len);
+		}
+		return Ok(src);
+	}
 	// SAFETY: av_frame_get_buffer allocated this exclusively owned, packed
 	// plane with pitch bytes per row. Initialize padding as well as samples
 	// before constructing a Rust byte slice over the whole plane.

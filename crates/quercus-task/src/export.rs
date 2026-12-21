@@ -67,6 +67,7 @@ pub struct ExportTask {
 	pub encoding_params: EncodingParams,
 	/// The opened encoder (direct quercuscodec trait object).
 	encoder: Option<Arc<dyn Encoder>>,
+	frames: Option<std::sync::mpsc::SyncSender<quercus_codec::frame::Frame>>,
 	/// GPU output packing (working F32 ACEScg → delivery RGB, 8/10-bit).
 	/// `None` falls back to the legacy CPU color transform path.
 	output_pack: Option<OutputPack>,
@@ -184,6 +185,7 @@ impl ExportTask {
 			viewer_node: viewer,
 			encoding_params: params,
 			encoder: None,
+			frames: None,
 			output_pack: None,
 			pack_frames: 0,
 			output_origin: Rational::new(0, 1),
@@ -395,7 +397,7 @@ impl ExportTask {
 						"Render frame readback for the encoder failed: {e:?}"
 					))
 				})?;
-				Self::codec_frame_from_cpu(&frame)
+				Self::owned_codec_frame(frame)
 			}
 			// Unresolved planar frames never reach an encoder; the decode
 			// path resolves them before delivery.
@@ -403,6 +405,31 @@ impl ExportTask {
 				"unresolved planar texture for the encoder".into(),
 			)),
 		}
+	}
+
+	/// GPU downloads already own their RGBA storage. Move it into the
+	/// encoder when the row pitches match, including high-depth delivery.
+	fn owned_codec_frame(
+		mut frame: quercus_core::texture::Frame,
+	) -> Result<quercus_codec::frame::Frame> {
+		let format = quercus_core::ocioutils::PixelFormat::from_code(frame.format as i32);
+		let mut out = quercus_codec::frame::Frame::with_params(CommonVideoParams::new_basic(
+			frame.width,
+			frame.height,
+			format,
+			4,
+			1,
+			1,
+			0,
+			1,
+		));
+		if frame.linesize_bytes() != out.linesize_bytes() as usize {
+			return Self::codec_frame_from_cpu(&frame);
+		}
+		out.timestamp = frame.timestamp;
+		out.adopt_pixels(std::mem::take(&mut frame.data))
+			.map_err(|_| Error::Failed("Invalid GPU export buffer".into()))?;
+		Ok(out)
 	}
 
 	/// Wrap a CPU frame (F32 working-space, or the GPU pack pass's
@@ -531,8 +558,48 @@ impl TaskBehavior for ExportTask {
 		// after, before the encoder flush below.
 		let mut render =
 			std::mem::replace(&mut self.render, crate::render::RenderTask::placeholder());
+		// Overlap the next graph evaluation and GPU readback with FFmpeg
+		// conversion/encoding. Audio is delivered first. Keep subtitle muxing
+		// synchronous and avoid queuing extra large high-depth frames.
+		let pipeline = self.encoding_params.video_enabled
+			&& !self.encoding_params.subtitles_enabled
+			&& self.output_pack.is_some_and(|pack| pack.bit_depth == 8);
+		let writer = if pipeline {
+			let (tx, rx) = std::sync::mpsc::sync_channel(1);
+			let output = encoder.clone();
+			let cancel = task.cancel_atom.clone();
+			let worker = std::thread::Builder::new()
+				.name("export-video".into())
+				.spawn(move || {
+					for frame in rx {
+						if cancel.is_cancelled() {
+							break;
+						}
+						write_frame(output.as_ref(), &frame)?;
+					}
+					Ok::<(), String>(())
+				});
+			if worker.is_ok() {
+				self.frames = Some(tx);
+			}
+			worker.ok()
+		} else {
+			None
+		};
 		let result = render.render(task, self);
 		self.render = render;
+		// Disconnect and join even after cancellation or failed renders. A
+		// writer failure must reach the caller before publication or flush.
+		self.frames = None;
+		if let Some(worker) = writer {
+			if let Err(message) = worker
+				.join()
+				.unwrap_or_else(|_| Err("Video encoder panicked".into()))
+			{
+				task.error = Some(message.clone());
+				return Err(Error::Failed(message));
+			}
+		}
 		result?;
 
 		// Flush the encoder and surface any trailing error.
@@ -597,7 +664,7 @@ impl RenderTaskBehavior for ExportTask {
 								cpu.height
 							);
 						}
-						Self::codec_frame_from_cpu(&cpu)?
+						Self::owned_codec_frame(cpu)?
 					}
 					None => {
 						let mut cpu_frame = Self::to_codec_frame(frame)?;
@@ -636,14 +703,11 @@ impl RenderTaskBehavior for ExportTask {
 		// Render and caption lookup use sequence time. The audio encoder starts
 		// counting samples at zero, so rebase video only at the mux boundary.
 		codec_frame.timestamp = output_time(codec_frame.timestamp, self.output_origin);
-		if let Err(error) = encoder.write_video(&codec_frame) {
-			let detail = encoder.get_error();
-			let message = if detail.is_empty() {
-				format!("Failed to write frame: {error}")
-			} else {
-				format!("Failed to write frame: {detail}")
-			};
-			task.error = Some((&message).to_string());
+		if let Some(tx) = &self.frames {
+			tx.send(codec_frame)
+				.map_err(|_| Error::Failed("Video encoder stopped".into()))?;
+		} else if let Err(message) = write_frame(encoder.as_ref(), &codec_frame) {
+			task.error = Some(message.clone());
 			return Err(Error::Failed(message));
 		}
 		// Progress is reported by the render loop itself (native signalling).
@@ -690,6 +754,20 @@ impl RenderTaskBehavior for ExportTask {
 		}
 		Ok(())
 	}
+}
+
+fn write_frame(
+	encoder: &dyn Encoder,
+	frame: &quercus_codec::frame::Frame,
+) -> std::result::Result<(), String> {
+	encoder.write_video(frame).map_err(|error| {
+		let detail = encoder.get_error();
+		if detail.is_empty() {
+			format!("Failed to write frame: {error}")
+		} else {
+			format!("Failed to write frame: {detail}")
+		}
+	})
 }
 
 fn output_time(timestamp: Rational, origin: Rational) -> Rational {

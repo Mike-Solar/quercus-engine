@@ -622,7 +622,7 @@ fn default_encoder_formats_per_codec() {
 	));
 	assert!(matches!(
 		default_sample_format_for_codec(Id::FLAC),
-		Sample::I16(SampleType::Planar)
+		Sample::I16(SampleType::Packed)
 	));
 	assert!(matches!(
 		default_sample_format_for_codec(Id::MP3),
