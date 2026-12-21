@@ -390,6 +390,7 @@ fn cached_frame(pts: Option<i64>) -> RefFrame {
 
 fn video_state(cache: Vec<RefFrame>, cache_at_zero: bool, cache_at_eof: bool) -> VideoDecodeState {
 	VideoDecodeState {
+		still: false,
 		scaler: None,
 		cache: cache.into(),
 		cache_at_zero,

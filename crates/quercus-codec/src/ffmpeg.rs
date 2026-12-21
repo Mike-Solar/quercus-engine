@@ -900,8 +900,24 @@ enum DecoderInner {
 unsafe impl Send for DecoderState {}
 unsafe impl Sync for DecoderState {}
 
+fn standalone_image(format: &str, frames: i64, duration: i64) -> bool {
+	// image2 counts duration in frame ticks. Do not freeze numbered
+	// sequences, animated containers or continuous MJPEG streams.
+	frames <= 1
+		&& match format {
+			"image2" => duration == 1,
+			"jpeg_pipe" | "png_pipe" | "bmp_pipe" | "tiff_pipe" | "webp_pipe" | "exr_pipe"
+			| "dpx_pipe" | "jxl_pipe" | "j2k_pipe" | "ppm_pipe" | "pgm_pipe" | "pbm_pipe"
+			| "psd_pipe" | "svg_pipe" => duration <= 1,
+			_ => false,
+		}
+}
+
 /// Video decode state: the frame cache plus a cached swscale context.
 struct VideoDecodeState {
+	/// A single image has no seekable timeline. Its decoded surface is valid
+	/// for every source time, including negative offsets after head extension.
+	still: bool,
 	scaler: Option<ScalingCache>,
 	cache: VecDeque<RefFrame>,
 	cache_at_zero: bool,
@@ -1155,6 +1171,11 @@ impl DecoderState {
 		let second_ts = (stream_time_base.1 as f64 / stream_time_base.0 as f64).round() as i64;
 		let video = if matches!(medium, MediaType::Video) {
 			Some(VideoDecodeState {
+				still: standalone_image(
+					input.format().name(),
+					fstream.frames(),
+					fstream.duration(),
+				),
 				scaler: None,
 				cache: VecDeque::new(),
 				cache_at_zero: false,
@@ -1633,6 +1654,14 @@ impl DecoderState {
 			};
 		}
 
+		if video.still && !video.cache.is_empty() {
+			let result = video.cache.front().cloned();
+			self.video = Some(video);
+			return Ok(result);
+		}
+		// Read the first packet directly. Even seeking to zero is unsupported
+		// by some image2 inputs. The same path serves CPU and GPU requests.
+		let any_timecode = any_timecode || video.still;
 		let mut target_ts = quercus_rational(self.stream_time_base).time_to_timestamp(*time);
 		if self.format_start_time != AV_NOPTS_VALUE {
 			target_ts += unsafe {
@@ -4600,3 +4629,14 @@ fn audio_frame_position(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn standalone_image_excludes_sequences_and_timed_video() {
+	assert!(standalone_image("image2", 0, 1));
+	assert!(standalone_image("jpeg_pipe", 0, AV_NOPTS_VALUE));
+	assert!(standalone_image("png_pipe", 1, 0));
+	assert!(!standalone_image("image2", 0, 2));
+	assert!(!standalone_image("webp_pipe", 2, 1));
+	assert!(!standalone_image("mjpeg", 0, 0));
+	assert!(!standalone_image("mov,mp4,m4a,3gp,3g2,mj2", 1, 1));
+}
