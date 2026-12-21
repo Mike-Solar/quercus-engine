@@ -210,6 +210,25 @@ fn text_preview_preserves_nested_multicam_and_respects_track_mute() {
 	let time = Rational::new(1, 4);
 	let needs_graph = || requires_graph_mode(&lock(&project), host, time);
 	assert!(!needs_graph(), "multicam alone stays in montage mode");
+	let nested = {
+		let graph = &lock(&project).graph;
+		let camera =
+			quercus_node::nodes::multicamnode::multicam_source(graph, built.host_clip).unwrap();
+		quercus_node::nodes::multicamnode::active_sequence_clip(graph, camera, time).unwrap()
+	};
+	crate::effect::insert_impl(
+		&project,
+		nested,
+		0,
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+	)
+	.unwrap();
+	assert!(
+		needs_graph(),
+		"must not flatten a graded angle to raw footage"
+	);
+	quercus_undo::global::undo().unwrap();
+	assert!(!needs_graph());
 
 	let track = clip_track(&lock(&project).graph, built.host_clip).unwrap();
 	let index = add_track(&project, host, TrackType::Video).unwrap();

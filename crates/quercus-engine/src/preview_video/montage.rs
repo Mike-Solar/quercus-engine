@@ -407,6 +407,17 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				if needs_effect_graph(project, *block_id) {
 					return true;
 				}
+				// A montage flattens a camera to its footage path and carries
+				// only the host effects. Preserve the active angle's own stack
+				// (including opacity) by evaluating the graph in source time.
+				if let Some(camera) = multicam_source(&project.graph, *block_id)
+					&& let Some(angle) =
+						active_sequence_clip(&project.graph, camera, clip.core.media_time(time))
+					&& (!effect::chain(&project.graph, angle).is_empty()
+						|| needs_effect_graph(project, angle))
+				{
+					return true;
+				}
 				let has_texture_source = project
 					.graph
 					.connected_output(*block_id, clip_input::TEXTURE_INPUT, -1)
