@@ -21,6 +21,7 @@
 
 use crate::factory;
 pub mod audio_dsp;
+mod basiclight;
 pub mod blur;
 mod checkerboard;
 mod chromakey;
@@ -47,7 +48,6 @@ mod flipdistortnode;
 mod gamma;
 mod gate;
 mod generatorwithmerge;
-mod basiclight;
 mod grade;
 pub mod graphendpoints;
 pub mod group;
@@ -86,6 +86,7 @@ pub mod textbackend;
 mod textv1;
 mod textv2;
 mod textv3;
+pub use textv3::TextGeneratorV3;
 mod threewaycolor;
 mod tiledistortnode;
 mod timeformat;

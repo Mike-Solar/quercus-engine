@@ -54,7 +54,7 @@ fn create_wires_inherited_and_own_inputs() {
 		.iter()
 		.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true)));
 	let valign = core.get_input(VERTICAL_ALIGNMENT_INPUT).unwrap();
-	assert_ne!(valign.flags & crate::input::flags::HIDDEN, 0);
+	assert_eq!(valign.flags & crate::input::flags::HIDDEN, 0);
 	assert_ne!(valign.flags & crate::input::flags::NOT_CONNECTABLE, 0);
 	assert_ne!(valign.flags & crate::input::flags::NOT_KEYFRAMABLE, 0);
 	let use_args = core.get_input(USE_ARGS_INPUT).unwrap();

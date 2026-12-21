@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `4ec0f00510b4ee108500666dab9cc131f88af80966ad0f89c04fa1db320ba931` |
-| Header lines | 1699 |
-| Functions | 820 |
+| Header SHA-256 | `fc4f7caf64772beebe3ac84f3aff058ce8bc12c3e70c98ff4c4eba900d4e38dd` |
+| Header lines | 1701 |
+| Functions | 822 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,13 +40,13 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 125 |
+| [`editor`](#module-editor) | 126 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
-| [`block`](#module-block) | 22 |
+| [`block`](#module-block) | 23 |
 | [`effect`](#module-effect) | 19 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **820** |
+| **Total** | **822** |
 
 ## Enums (16)
 
@@ -2034,7 +2034,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (125 functions)
+## Module: `editor` (126 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2504,6 +2504,10 @@ bool quercus_editor_subtitle_style(const void* session, uint64_t clip, QuercusSu
 ```c
 QuercusSubtitleStyle quercus_editor_subtitle_style_default(void);
 ```
+### `quercus_editor_text_extent` — Measure the text box in sequence pixels at a clip-local timestamp.
+```c
+int32_t quercus_editor_text_extent(const void* session, uint64_t node, Rational time, int32_t* width, int32_t* height);
+```
 ### `quercus_editor_text_has_caption_design` — Check a Text generator for a caption presentation override even behind effects. C returns 1 for rich, 0 for plain, -1 for invalid.
 ```c
 int32_t quercus_editor_text_has_caption_design(const void* session, uint64_t node);
@@ -2852,7 +2856,7 @@ uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t in
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
 ```
 <a id="module-block"></a>
-## Module: `block` (22 functions)
+## Module: `block` (23 functions)
 
 ### `quercus_block_create_adjustment` — Creates an adjustment block.
 ```c
@@ -2933,6 +2937,10 @@ bool quercus_block_set_media_in(const void* project, uint64_t block, Rational va
 ### `quercus_block_speed` — Returns the block's playback speed multiplier: `1.0` = normal, `0.5` = half speed, `2.0` = double speed.
 ```c
 double quercus_block_speed(const void* project, uint64_t id);
+```
+### `quercus_block_still_extent` — Original footprint of an image placed at native size, in sequence pixels.
+```c
+bool quercus_block_still_extent(const void* project, uint64_t id, int32_t* width, int32_t* height);
 ```
 ### `quercus_block_track` — Returns the track that currently holds `block`, or `None` when the block is not placed on a track, is stale, or is not a block.
 ```c
@@ -4925,6 +4933,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 750 | 820 |
-| Functions (neutral fallback) | 70 | 820 |
+| Functions (Rust SDK summary) | 752 | 822 |
+| Functions (neutral fallback) | 70 | 822 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

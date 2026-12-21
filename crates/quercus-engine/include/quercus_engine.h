@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 820 functions. */
+/* 63 POD structs, 16 enums, 822 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -916,6 +916,7 @@ bool quercus_block_set_length(const void* project, uint64_t block, Rational valu
 bool quercus_block_set_length_and_media_in(const void* project, uint64_t block, Rational value);
 bool quercus_block_set_media_in(const void* project, uint64_t block, Rational value);
 double quercus_block_speed(const void* project, uint64_t id);
+bool quercus_block_still_extent(const void* project, uint64_t id, int32_t* width, int32_t* height);
 uint64_t quercus_block_track(const void* project, uint64_t id);
 Rational quercus_block_transition_width(const void* project, uint64_t id, bool start_edge);
 void* quercus_capture_open(const uint8_t* name, size_t len, int32_t* rate);
@@ -1254,6 +1255,7 @@ bool quercus_editor_storage_bound(const void* session);
 int32_t quercus_editor_storage_last_error(const void* session, uint8_t* buf, size_t buf_len);
 bool quercus_editor_subtitle_style(const void* session, uint64_t clip, QuercusSubtitleStyle* out);
 QuercusSubtitleStyle quercus_editor_subtitle_style_default(void);
+int32_t quercus_editor_text_extent(const void* session, uint64_t node, Rational time, int32_t* width, int32_t* height);
 int32_t quercus_editor_text_has_caption_design(const void* session, uint64_t node);
 int32_t quercus_editor_track_audio_effect_count(const void* session, uint64_t track);
 bool quercus_editor_track_audio_effect_info(const void* session, uint64_t track, int32_t index, QuercusClipAudioEffectInfo* out);

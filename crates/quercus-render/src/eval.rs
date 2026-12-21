@@ -467,6 +467,10 @@ pub struct RenderEvalHooks {
 	/// size as a paused full-res frame. `None` (non-sequence renders)
 	/// falls back to the render-target size.
 	pub sequence_size: Option<(i32, i32)>,
+	still_extent: Option<(i32, i32)>,
+	// The identity transform can pass through without a shader. Track only
+	// the clip's primary input chain so secondary masks retain their timing.
+	still_path: HashSet<quercus_node::id::NodeId>,
 	/// Position of the adjustment layer currently being swept, in
 	/// `0.0..=1.0` (C++ the adjustment/transition `progress_in` uniform).
 	/// [`render_graph_frame`] sets this for the duration of one adjustment
@@ -791,7 +795,15 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
+			let saved = if self.still_extent.is_some() && !self.still_path.contains(&node) {
+				self.still_extent.take()
+			} else {
+				None
+			};
 			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node, &mut *memo)));
+			if saved.is_some() {
+				self.still_extent = saved;
+			}
 		}
 	}
 }
@@ -2209,7 +2221,24 @@ fn evaluate_block_frame(
 		clip_metadata::block_interval(graph, block, hooks.project.sanitized().frame_rate);
 	let duration = hooks.project.effect_duration;
 	hooks.project.effect_duration = block_effect_duration(graph, block, duration);
+	hooks.still_extent = graph
+		.get(block)
+		.and_then(|n| n.behavior.as_any())
+		.and_then(|b| b.downcast_ref::<quercus_node::block::ClipBlockBehavior>())
+		.and_then(|clip| clip.core.still_extent);
+	if hooks.still_extent.is_some() {
+		let mut source = block;
+		while hooks.still_path.insert(source) {
+			let Some(entry) = graph.get(source) else { break };
+			let Some(next) = graph.connected_output(source, &entry.core.effect_input, -1) else {
+				break;
+			};
+			source = next;
+		}
+	}
 	let result = traverser.evaluate(graph, &request, hooks);
+	hooks.still_path.clear();
+	let extent = hooks.still_extent.take();
 	hooks.project.effect_duration = duration;
 	hooks.clip_interval = previous;
 	let table = result
@@ -2225,6 +2254,9 @@ fn evaluate_block_frame(
 	else {
 		return Ok(None);
 	};
+	if let Some(extent) = extent {
+		return hooks.place_still(texture, time, extent).map(Some);
+	}
 	Ok(Some(texture))
 }
 
@@ -2900,19 +2932,9 @@ fn render_graph_stack(
 		match step {
 			TrackRenderStep::Clips(clips) => {
 				for (clip, time) in clips {
-					hooks.clip_interval =
-						clip_metadata::block_interval(graph, clip, project_metadata.frame_rate);
-					hooks.project.effect_duration =
-						block_effect_duration(graph, clip, project_metadata.effect_duration);
 					let clip_sw = perf.then(std::time::Instant::now);
-					let request = quercus_node::traverser::EvalRequest::new(clip, time);
-					let table = traverser
-						.evaluate(graph, &request, &mut hooks)
-						.map_err(|e| {
-							Error::Failed(format!(
-								"graph evaluation of clip {clip:?} failed: {e:?}"
-							))
-						})?;
+					let rendered =
+						evaluate_block_frame(graph, &mut traverser, &mut hooks, clip, time)?;
 					if perf {
 						perf_clip_hist.push((
 							"clip",
@@ -2926,17 +2948,7 @@ fn render_graph_stack(
 						perf_collect_ms += t0.elapsed().as_secs_f64() * 1000.0;
 						perf_collect = Some(std::time::Instant::now());
 					}
-					let Some(NodeValue::Texture(handle)) =
-						table.get(quercus_node::value::ValueType::Texture)
-					else {
-						continue;
-					};
-					if handle.ctx.is_null() {
-						continue;
-					}
-					let Some(texture) =
-						(unsafe { quercus_node::handle::get_checked::<Texture>(handle) }).cloned()
-					else {
+					let Some(texture) = rendered else {
 						continue;
 					};
 					frames.insert(0, texture);

@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use crate::node::NodeId;
+use crate::types::Rational;
 
 use super::EditorSession;
 
@@ -432,6 +433,13 @@ impl EditorSession {
 
 use quercus_captions::LegacyText;
 unsafe extern "C" {
+	fn quercus_editor_text_extent(
+		session: *const c_void,
+		node: u64,
+		time: Rational,
+		width: *mut i32,
+		height: *mut i32,
+	) -> i32;
 	fn quercus_editor_text_has_caption_design(session: *const c_void, node: u64) -> i32;
 	fn quercus_editor_legacy_text_v1(
 		session: *const c_void,
@@ -452,6 +460,13 @@ unsafe extern "C" {
 	) -> bool;
 }
 impl EditorSession {
+	/// Measure the text box in sequence pixels at a clip-local timestamp.
+	pub fn text_extent(&self, node: NodeId, time: Rational) -> Option<(i32, i32)> {
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: the session is live and both outputs refer to local storage.
+		(unsafe { quercus_editor_text_extent(self.ptr, node.raw(), time, &mut w, &mut h) } == 1)
+			.then_some((w, h))
+	}
 	/// Check a Text generator for a caption presentation override even behind effects. C returns 1 for rich, 0 for plain, -1 for invalid.
 	pub fn text_has_caption_design(&self, node: NodeId) -> Option<bool> {
 		match unsafe { quercus_editor_text_has_caption_design(self.ptr, node.raw()) } {

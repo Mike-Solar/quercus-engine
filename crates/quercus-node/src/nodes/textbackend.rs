@@ -185,6 +185,8 @@ static RENDER: sync::Mutex<(Option<TextRenderBackend>, Option<AnimatedTextBacken
 /// Title animation is evaluated in clip-local time before outline and glow.
 #[derive(Clone, Copy)]
 pub struct TitleAnimation {
+	/// Horizontal paragraph alignment, 0 left, 1 center, 2 right.
+	pub alignment: i64,
 	/// Animation preset shared with subtitle cues.
 	pub motion: quercus_captions::Motion,
 	/// Normalised progress, clamped to [0, 1].

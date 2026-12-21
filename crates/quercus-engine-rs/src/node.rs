@@ -199,6 +199,7 @@ unsafe extern "C" {
 	fn quercus_block_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_length(project: *const c_void, id: u64) -> Rational;
+	fn quercus_block_still_extent(project: *const c_void, id: u64, width: *mut i32, height: *mut i32) -> bool;
 	fn quercus_block_media_time(project: *const c_void, id: u64, time: Rational) -> Rational;
 	fn quercus_block_media_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_media_out(project: *const c_void, id: u64) -> Rational;
@@ -1128,6 +1129,13 @@ impl Project {
 	/// trim. Returns the null rational (`den == 0`) for a non-block token.
 	pub fn block_media_in(&self, block: NodeId) -> Rational {
 		unsafe { quercus_block_media_in(self.ptr, block.0) }
+	}
+
+	/// Original footprint of an image placed at native size, in sequence pixels.
+	pub fn block_still_extent(&self, block: NodeId) -> Option<(i32, i32)> {
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: this project remains live and both outputs are writable.
+		unsafe { quercus_block_still_extent(self.ptr, block.0, &mut w, &mut h) }.then_some((w, h))
 	}
 
 	/// Map a timeline position to media time, including trims, speed and reversal.

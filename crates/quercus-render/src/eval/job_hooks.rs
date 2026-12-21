@@ -10,6 +10,8 @@ impl RenderEvalHooks {
 			ticket: None,
 			frame_size: None,
 			sequence_size: None,
+			still_extent: None,
+			still_path: HashSet::new(),
 			layer_progress: None,
 			adjustment: None,
 			stack: None,
@@ -287,11 +289,17 @@ impl RenderEvalHooks {
 		&mut self,
 		payload: &FootageJobPayload,
 	) -> Option<NodeValue> {
-		let size = self.frame_size.unwrap_or((0, 0));
+		// Keep the entire source, including pixels outside the sequence, until
+		// the first transform. Reuse the single decoded texture at every time.
+		let (size, time) = if self.still_extent.is_some() {
+			((0, 0), Rational::new(0, 1))
+		} else {
+			(self.frame_size.unwrap_or((0, 0)), payload.time)
+		};
 		match render_footage_frame(
 			&payload.filename,
 			payload.stream_index,
-			payload.time,
+			time,
 			size,
 			PixelFormat::F32,
 		) {
@@ -335,14 +343,76 @@ impl RenderEvalHooks {
 				.map(texture_value)
 				.unwrap_or(NodeValue::None);
 		}
+		let placement = self.still_extent.filter(|_| payload.type_id == "org.olivevideoeditor.Olive.transform");
+		if let Some(extent) = placement {
+			self.map_still(&mut payload, extent);
+		}
 		match self.process_shader_job(&payload) {
-			Some(texture) => texture_value(texture),
+			Some(texture) => {
+				if placement.is_some() {
+					self.still_extent = None;
+				}
+				texture_value(texture)
+			}
 			None => payload
 				.params
 				.get(&payload.effect_input)
 				.cloned()
 				.unwrap_or(NodeValue::None),
 		}
+	}
+
+	// The transform shader maps sequence-centred coordinates back to source
+	// pixels. Normalize the inverse by the image dimensions, not the viewport.
+	fn map_still(&self, payload: &mut ShaderJobPayload, extent: (i32, i32)) {
+		let canvas = self.sequence_size.or(self.frame_size).unwrap_or(extent);
+		if let Some(NodeValue::Matrix(m)) = payload.params.get_mut("transform_in") {
+			for (row, (size, src)) in [(canvas.0, extent.0), (canvas.1, extent.1)]
+				.into_iter()
+				.enumerate()
+			{
+				for value in &mut m[4 * row..4 * row + 4] {
+					*value *= size as f64 / src as f64;
+				}
+			}
+		}
+		payload
+			.params
+			.insert("still_canvas".into(), NodeValue::Boolean(true));
+	}
+
+	pub(super) fn place_still(
+		&self,
+		texture: Texture,
+		time: Rational,
+		extent: (i32, i32),
+	) -> Result<Texture> {
+		if self.sequence_size == Some(extent) && self.frame_size == Some(texture.size()) {
+			return Ok(texture);
+		}
+		let mut identity = [0.; 16];
+		for i in [0, 5, 10, 15] {
+			identity[i] = 1.;
+		}
+		let mut payload = ShaderJobPayload {
+			time,
+			type_id: "org.olivevideoeditor.Olive.transform".into(),
+			effect_input: "tex_in".into(),
+			params: NodeValueRow::from([
+				("tex_in".into(), texture_value(texture)),
+				("transform_in".into(), NodeValue::Matrix(identity)),
+			]),
+			..Default::default()
+		};
+		self.map_still(&mut payload, extent);
+		if let Some(rendered) = self.process_shader_job(&payload) {
+			return Ok(rendered);
+		}
+		payload.params.insert(
+			"size_in".into(),
+			NodeValue::Vec2([extent.0 as f64, extent.1 as f64]),
+		);
+		self.present_raster(&payload, false).ok_or(Error::State)
 	}
 
 	/// Place a shape-sized text raster on the actual output frame. Text is
@@ -369,6 +439,10 @@ impl RenderEvalHooks {
 				});
 			}
 		}
+		self.present_raster(payload, true)
+	}
+
+	fn present_raster(&self, payload: &ShaderJobPayload, premultiplied: bool) -> Option<Texture> {
 		let NodeValue::Texture(handle) = payload.params.get(&payload.effect_input)? else {
 			return None;
 		};
@@ -460,7 +534,7 @@ impl RenderEvalHooks {
 				// expects straight RGB and applies alpha itself, including fades.
 				let mut pixel = sample(src_x, src_y);
 				let alpha = pixel[3];
-				if alpha > 0.0 && alpha < 1.0 {
+				if premultiplied && alpha > 0.0 && alpha < 1.0 {
 					for channel in &mut pixel[..3] {
 						*channel /= alpha;
 					}
@@ -982,7 +1056,13 @@ impl RenderEvalHooks {
 		// Generators bind no texture: render at the requested frame size
 		// (the graph driver sets it to the sequence size); 1x1 only when
 		// nobody knows better.
-		let size = size.or(self.frame_size).unwrap_or((1, 1));
+		let size = if payload.params.contains_key("still_canvas") {
+			self.frame_size
+		} else {
+			size
+		}
+		.or(self.frame_size)
+		.unwrap_or((1, 1));
 
 		// `resolution_in` anchors to the sequence square resolution, not
 		// the render target (C++ inserts the NodeGlobals square

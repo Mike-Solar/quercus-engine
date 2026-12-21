@@ -256,6 +256,10 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 	use quercus_node::nodes::plugin::PluginNode;
 	use quercus_ofx_plugin::node_factory;
 
+	// A flattened montage always resizes footage to its output dimensions.
+	if ops::clip_behavior(&project.graph, block).is_some_and(|c| c.core.still_extent.is_some()) {
+		return true;
+	}
 	effect::full_chain(&project.graph, block)
 		.into_iter()
 		.any(|id| {

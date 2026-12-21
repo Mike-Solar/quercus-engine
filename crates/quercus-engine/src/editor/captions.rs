@@ -667,3 +667,40 @@ pub unsafe extern "C" fn quercus_editor_text_has_caption_design(
 		_ => -1,
 	}
 }
+
+/// Measure a text generator's evaluated box in native sequence pixels.
+/// Returns 1 on success or 0 for invalid arguments. Time is clip-local.
+/// # Safety
+/// Supply a live editor session and writable width/height pointers or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_text_extent(
+	session: *const EditorSessionHandle,
+	node: u64,
+	time: crate::coretypes::QuercusRational,
+	width: *mut i32,
+	height: *mut i32,
+) -> i32 {
+	use crate::handle::NativeMirror;
+	let (Some(s), Some(id)) = (unsafe { session.as_ref() }, NodeId::from_identity(node)) else {
+		return 0;
+	};
+	if width.is_null() || height.is_null() || time.den <= 0 {
+		return 0;
+	}
+	let project = s.project();
+	let guard = ops::lock(&project);
+	let Some(entry) = guard.graph.get(id) else {
+		return 0;
+	};
+	if entry.behavior.type_id() != ops::TEXT_FOOTAGE_TYPE_ID {
+		return 0;
+	}
+	quercus_render::textengine::install();
+	let (w, h) = quercus_node::nodes::TextGeneratorV3::extent(&entry.core, time.to_native());
+	// SAFETY: the caller provides valid writable output pointers.
+	unsafe {
+		*width = w;
+		*height = h;
+	}
+	1
+}

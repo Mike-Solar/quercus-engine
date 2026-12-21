@@ -1180,6 +1180,34 @@ block_rational! {
 	quercus_block_media_out => |c| c.media_out(),
 }
 
+/// Original still-image footprint in sequence pixels. Returns false for
+/// ordinary footage and legacy clips that fill the sequence.
+///
+/// # Safety
+/// The project must be live or null. Both output pointers must be writable
+/// for one i32 or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_still_extent(
+	project: *const ProjectHandle,
+	id: u64,
+	width: *mut i32,
+	height: *mut i32,
+) -> bool {
+	let Some(id) = node_id(id) else { return false };
+	let Some((w, h)) = with_project(project, |p| {
+		block_core(p, id).and_then(|c| c.still_extent)
+	}).flatten() else { return false };
+	if width.is_null() || height.is_null() {
+		return false;
+	}
+	// SAFETY: caller supplies writable outputs, checked for null above.
+	unsafe {
+		width.write(w);
+		height.write(h);
+	}
+	true
+}
+
 /// Convert timeline time to source time, or return a null rational on invalid input.
 ///
 /// # Safety

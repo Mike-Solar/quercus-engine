@@ -401,6 +401,14 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		));
 	};
 	core.label = TEXT_FOOTAGE_LABEL.to_string();
+	core.set_standard_value(
+		"auto_size_in",
+		-1,
+		quercus_node::value::NodeValue::Boolean(true),
+	);
+	for axis in ["halign_in", "valign_in"] {
+		core.set_standard_value(axis, -1, quercus_node::value::NodeValue::Combo(1));
+	}
 	// The eager insert gives the caller an id for the bin entry before the
 	// command is built; the undo parks the entry here between runs.
 	let id = {

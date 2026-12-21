@@ -78,8 +78,8 @@ use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use quercus_node::nodes::textbackend::{
-	set_animated_text_backends, TextLayoutMode, TextLayoutRequest, TextLayoutSize,
-	TextRenderTarget, TextRenderTransform, TitleAnimation,
+	TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform,
+	TitleAnimation, set_animated_text_backends,
 };
 
 /// Fallback font size in points (the text nodes' `font_size_in` default).
@@ -215,6 +215,7 @@ pub(crate) fn render_aligned(
 		target,
 		align,
 		TitleAnimation {
+			alignment: 0,
 			motion: quercus_captions::Motion::Still,
 			progress: 1.,
 		},
@@ -227,7 +228,12 @@ fn render_title(
 	target: TextRenderTarget,
 	animation: TitleAnimation,
 ) {
-	paint_text(req, transform, target, None, animation)
+	let align = match animation.alignment {
+		1 => Align::Center,
+		2 => Align::Right,
+		_ => Align::Left,
+	};
+	paint_text(req, transform, target, Some(align), animation)
 }
 
 fn paint_text(
@@ -271,7 +277,9 @@ fn paint_text(
 	} = &mut *sys;
 	// Shape the whole title once. Reveal/highlight use logical cluster order
 	// across wrapped lines, keeping ligatures and combining marks together.
-	let TitleAnimation { motion, progress } = animation;
+	let TitleAnimation {
+		motion, progress, ..
+	} = animation;
 	let mut clusters = Vec::new();
 	if matches!(motion, Motion::Reveal | Motion::Highlight) {
 		for run in buffer.layout_runs() {

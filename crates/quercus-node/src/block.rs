@@ -192,6 +192,9 @@ impl ClipAudioEffect {
 /// Block core data (C++ `Block` members): timeline span + media range.
 #[derive(Clone, Debug)]
 pub struct BlockCore {
+	/// Native image extent at insertion. Absent in legacy projects whose
+	/// single-frame media was stretched to the sequence raster.
+	pub still_extent: Option<(i32, i32)>,
 	/// Position and length on the timeline.
 	pub range: TimeRange,
 	/// Media in-point.
@@ -230,6 +233,7 @@ pub struct BlockCore {
 impl Default for BlockCore {
 	fn default() -> Self {
 		BlockCore {
+			still_extent: None,
 			range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 1)),
 			media_in: Rational::new(0, 1),
 			speed: 1.0,
@@ -824,6 +828,9 @@ impl NodeBehavior for ClipBlockBehavior {
 	fn save_custom(&self, core: &NodeCore, writer: &mut dyn serializer::XmlWrite) {
 		let _ = core;
 		save_block_core(writer, &self.core);
+		if let Some((w, h)) = self.core.still_extent {
+			writer.text_element("still_extent", &format!("{w}x{h}"));
+		}
 		if let Some(f) = self.footage {
 			writer.text_element("footage", &f.identity().to_string());
 		}
@@ -833,13 +840,23 @@ impl NodeBehavior for ClipBlockBehavior {
 	/// serializer's post-load pass.
 	fn load_custom(&mut self, _core: &mut NodeCore, reader: &mut dyn serializer::XmlRead) -> bool {
 		let footage = &mut self.footage;
+		let mut extent: Option<(i32, i32)> = None;
 		load_block_core(reader, &mut self.core, &mut |name, reader| match name {
+			"still_extent" => {
+				extent = reader
+					.read_element_text()
+					.split_once('x')
+					.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+					.filter(|&(w, h)| w > 0 && h > 0);
+				true
+			}
 			"footage" => {
 				*footage = serializer::parse_node_ref(&reader.read_element_text());
 				true
 			}
 			_ => false,
 		});
+		self.core.still_extent = extent;
 		true
 	}
 
