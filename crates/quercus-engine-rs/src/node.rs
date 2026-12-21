@@ -199,6 +199,7 @@ unsafe extern "C" {
 	fn quercus_block_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_length(project: *const c_void, id: u64) -> Rational;
+	fn quercus_block_media_time(project: *const c_void, id: u64, time: Rational) -> Rational;
 	fn quercus_block_media_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_media_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_enabled(project: *const c_void, id: u64) -> bool;
@@ -1127,6 +1128,11 @@ impl Project {
 	/// trim. Returns the null rational (`den == 0`) for a non-block token.
 	pub fn block_media_in(&self, block: NodeId) -> Rational {
 		unsafe { quercus_block_media_in(self.ptr, block.0) }
+	}
+
+	/// Map a timeline position to media time, including trims, speed and reversal.
+	pub fn block_media_time(&self, block: NodeId, time: Rational) -> Rational {
+		unsafe { quercus_block_media_time(self.ptr, block.0, time) }
 	}
 
 	/// Returns the block's media out-point in rational seconds: the source

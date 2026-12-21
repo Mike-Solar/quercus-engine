@@ -985,3 +985,39 @@ fn new_camera_host_and_nested_drop_undo() {
 	assert!(place_nested_sequence_clip(&p, target, target, 0, 0, 25).is_err());
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn late_first_camera_keeps_audio_linked_across_early_cut() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Late start");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[1., 0.], "AV").unwrap();
+	let check = |time, footage, expected| {
+		let clip = multicam_clip_at(&project, host, time).unwrap();
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		let audio = graph.links_of(clip);
+		assert_eq!(audio.len(), 1);
+		let video = &clip_behavior(graph, clip).unwrap().core;
+		let sound = &clip_behavior(graph, audio[0]).unwrap().core;
+		assert_eq!(sound.in_(), video.in_());
+		assert_eq!(sound.out(), video.out());
+		assert_eq!(sound.media_time(time), expected);
+		assert_eq!(find_input_footage(graph, audio[0]), Some(footage));
+	};
+	let tb = sequence_time_base(&lock(&project).graph, host).unwrap();
+	let cut = ts_to_rational(rational_to_ts(Rational::new(1, 2), tb), tb);
+	let delay = ts_to_rational(rational_to_ts(Rational::new(1, 1), tb), tb);
+	check(cut, first, cut - delay);
+	switch_multicam(&project, built.host_clip, 1, true, cut).unwrap();
+	check(cut, second, cut);
+	quercus_undo::global::undo().unwrap();
+	check(cut, first, cut - delay);
+	quercus_undo::global::redo().unwrap();
+	check(cut, second, cut);
+	quercus_undo::global::clear().unwrap();
+}

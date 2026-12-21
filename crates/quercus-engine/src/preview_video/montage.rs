@@ -124,15 +124,17 @@ fn covering_adjustment(
 fn multicam_media(
 	project: &Project,
 	multicam: NodeId,
-	host_in: Rational,
+	host: &quercus_node::block::BlockCore,
 	time: Rational,
 ) -> Option<(String, i32, Rational)> {
-	let block = active_sequence_clip(&project.graph, multicam, time)?;
+	let local = host.media_time(time);
+	let block = active_sequence_clip(&project.graph, multicam, local)?;
 	let clip = ops::clip_behavior(&project.graph, block)?;
 	let footage_id = ops::find_input_footage(&project.graph, block)?;
 	let footage = ops::footage_behavior(&project.graph, footage_id)?;
 	let (filename, stream_index) = preview_media(footage)?;
-	let media_in = clip.core.media_in + (host_in - clip.core.in_());
+	// The montage sampler adds the elapsed host time to media_in.
+	let media_in = clip.core.media_time(local) - (time - host.in_());
 	Some((filename, stream_index, media_in))
 }
 
@@ -206,7 +208,7 @@ pub(crate) fn video_montage_with_adjustments(
 				let (filename, stream_index, media_in) =
 					match multicam_source(&project.graph, *block_id) {
 						Some(multicam) => {
-							let Some(media) = multicam_media(project, multicam, in_time, time)
+							let Some(media) = multicam_media(project, multicam, &clip.core, time)
 							else {
 								continue;
 							};

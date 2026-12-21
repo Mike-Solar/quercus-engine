@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 819 functions. */
+/* 63 POD structs, 16 enums, 820 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -907,6 +907,7 @@ uint64_t quercus_block_link_at(const void* project, uint64_t id, int32_t index);
 int32_t quercus_block_link_count(const void* project, uint64_t id);
 Rational quercus_block_media_in(const void* project, uint64_t id);
 Rational quercus_block_media_out(const void* project, uint64_t id);
+Rational quercus_block_media_time(const void* project, uint64_t id, Rational time);
 uint64_t quercus_block_multicam_source(const void* project, uint64_t id);
 Rational quercus_block_out(const void* project, uint64_t id);
 bool quercus_block_reversed(const void* project, uint64_t id);

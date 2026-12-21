@@ -2112,7 +2112,7 @@ fn composite_tracks_cpu(frames: &[Texture], size: (i32, i32)) -> Texture {
 /// (the adjustment sweep needs `&mut` on the very same graph).
 enum TrackRenderStep {
 	/// The track's enabled clips covering the frame time.
-	Clips(Vec<quercus_node::id::NodeId>),
+	Clips(Vec<(quercus_node::id::NodeId, Rational)>),
 	/// The track's enabled transition block covering the frame time: the
 	/// two blocks it joins are evaluated at `time` and blended with the
 	/// transition's shader. `progress` is the block's position across its
@@ -2614,7 +2614,7 @@ fn needs_native_raster(graph: &quercus_node::graph::Graph, steps: &[TrackRenderS
 	let mut pending = Vec::new();
 	for step in steps {
 		match step {
-			TrackRenderStep::Clips(ids) => pending.extend(ids.iter().copied()),
+			TrackRenderStep::Clips(ids) => pending.extend(ids.iter().map(|(id, _)| *id)),
 			TrackRenderStep::Transition {
 				out_block,
 				in_block,
@@ -2804,7 +2804,7 @@ fn render_graph_stack(
 					}
 				}
 				if step.is_none() {
-					let mut clips: Vec<quercus_node::id::NodeId> = Vec::new();
+					let mut clips = Vec::new();
 					for block_id in &track.blocks {
 						let Some(block) = graph.get(*block_id) else {
 							continue;
@@ -2823,9 +2823,12 @@ fn render_graph_stack(
 							if let Some(source) = multicam_source(graph, *block_id).filter(|id| {
 								graph.connected_output(*id, SEQUENCE_INPUT, -1).is_some()
 							}) {
-								clips.extend(active_sequence_clip(graph, source, time));
+								let local = clip.core.media_time(time);
+								if let Some(angle) = active_sequence_clip(graph, source, local) {
+									clips.push((angle, local));
+								}
 							} else {
-								clips.push(*block_id);
+								clips.push((*block_id, time));
 							}
 						}
 					}
@@ -2896,7 +2899,7 @@ fn render_graph_stack(
 	for step in steps {
 		match step {
 			TrackRenderStep::Clips(clips) => {
-				for clip in clips {
+				for (clip, time) in clips {
 					hooks.clip_interval =
 						clip_metadata::block_interval(graph, clip, project_metadata.frame_rate);
 					hooks.project.effect_duration =

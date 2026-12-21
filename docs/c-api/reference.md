@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `468c4fbb58fe5d7756b83aaa6ddba081ae658f0b8e71094cfe67fc275db842d4` |
-| Header lines | 1697 |
-| Functions | 819 |
+| Header SHA-256 | `c94ef28011cdafc7cb0f4e4d31b8f04037d04b87c1d032c8d7002dc3ab916bf4` |
+| Header lines | 1698 |
+| Functions | 820 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -46,7 +46,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
-| [`block`](#module-block) | 21 |
+| [`block`](#module-block) | 22 |
 | [`effect`](#module-effect) | 19 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **819** |
+| **Total** | **820** |
 
 ## Enums (16)
 
@@ -2851,7 +2851,7 @@ uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t in
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
 ```
 <a id="module-block"></a>
-## Module: `block` (21 functions)
+## Module: `block` (22 functions)
 
 ### `quercus_block_create_adjustment` — Creates an adjustment block.
 ```c
@@ -2900,6 +2900,10 @@ Rational quercus_block_media_in(const void* project, uint64_t id);
 ### `quercus_block_media_out` — Returns the block's media out-point in rational seconds: the source position where playback ends.
 ```c
 Rational quercus_block_media_out(const void* project, uint64_t id);
+```
+### `quercus_block_media_time` — Map a timeline position to media time, including trims, speed and reversal.
+```c
+Rational quercus_block_media_time(const void* project, uint64_t id, Rational time);
 ```
 ### `quercus_block_multicam_source` — The multicam source the block reads from, when its texture input is a multicam node.
 ```c
@@ -4920,6 +4924,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 749 | 819 |
-| Functions (neutral fallback) | 70 | 819 |
+| Functions (Rust SDK summary) | 750 | 820 |
+| Functions (neutral fallback) | 70 | 820 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

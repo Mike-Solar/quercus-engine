@@ -524,10 +524,9 @@ fn install_multicam(
 				rational_to_ts(range.1, time_base),
 			)
 		};
-		// The host uses angle one's production sound at its source offset.
-		let in_ts = in_ts + ts_for_seconds(offsets[0], time_base);
-		let duration = footage_duration_seconds(&lock(project).graph, angles[0]).unwrap_or(10.0);
-		let out_ts = out_ts.min(in_ts + ts_for_seconds(duration, time_base).max(1));
+		// Keep both host blocks coextensive so every cut has a linked audio
+		// half, even when camera one starts late or ends before other angles.
+		// AFV maps leading silence to negative media time, not a track gap.
 		let audio_clip = place_footage_clip(
 			project,
 			host_sequence,
@@ -539,6 +538,9 @@ fn install_multicam(
 			0,
 		)?;
 		set_clips_linked(project, &[host_clip, audio_clip], true)?;
+		if let Some(command) = super::multicam::afv_audio_switch(project, host_clip, 0) {
+			push_command(command, "Align Camera Audio")?;
+		}
 	}
 	Ok(MulticamCreateResult {
 		source_sequence,

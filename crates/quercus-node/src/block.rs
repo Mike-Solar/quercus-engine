@@ -333,6 +333,23 @@ impl BlockCore {
 	pub fn media_out(&self) -> Rational {
 		self.media_in + self.length()
 	}
+
+	/// Convert an absolute timeline timestamp to the source clock. A move
+	/// changes only the timeline origin, while a head trim changes both.
+	pub fn media_time(&self, time: Rational) -> Rational {
+		let mut media = time - self.in_();
+		if (self.speed - 1.0).abs() > 1e-9 {
+			if self.speed.abs() < 1e-12 {
+				media = Rational::new(0, 1);
+			} else {
+				media = Rational::from_double(media.to_f64() * self.speed);
+			}
+		}
+		if self.reversed {
+			media = self.length() - media;
+		}
+		media + self.media_in
+	}
 }
 
 /// Clip block behavior (media-bearing block; C++ `ClipBlock`).
@@ -841,18 +858,7 @@ impl NodeBehavior for ClipBlockBehavior {
 		if input != clip_input::TEXTURE_INPUT {
 			return time;
 		}
-		let mut media = time.in_() - self.core.in_();
-		if (self.core.speed - 1.0).abs() > 1e-9 {
-			if self.core.speed.abs() < 1e-12 {
-				media = Rational::new(0, 1);
-			} else {
-				media = Rational::from_double(media.to_f64() * self.core.speed);
-			}
-		}
-		if self.core.reversed {
-			media = self.core.length() - media;
-		}
-		media = media + self.core.media_in;
+		let media = self.core.media_time(time.in_());
 		TimeRange::new(media, media + (time.out() - time.in_()))
 	}
 

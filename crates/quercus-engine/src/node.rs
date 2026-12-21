@@ -1180,6 +1180,28 @@ block_rational! {
 	quercus_block_media_out => |c| c.media_out(),
 }
 
+/// Convert timeline time to source time, or return a null rational on invalid input.
+///
+/// # Safety
+/// The project must be a live handle or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_media_time(
+	project: *const ProjectHandle,
+	id: u64,
+	time: QuercusRational,
+) -> QuercusRational {
+	let null = QuercusRational { num: 0, den: 0 };
+	let Some(id) = node_id(id).filter(|_| time.den > 0) else {
+		return null;
+	};
+	with_project(project, |p| {
+		block_core(p, id)
+			.map(|core| QuercusRational::from_native(&core.media_time(time.to_native())))
+	})
+	.flatten()
+	.unwrap_or(null)
+}
+
 /// The track's display height in pixels.
 ///
 /// Converts the stored internal height to pixels (rounded) and floors it at 24 px,

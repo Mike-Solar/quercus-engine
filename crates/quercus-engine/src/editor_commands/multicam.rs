@@ -282,7 +282,7 @@ pub fn set_multicam_enabled(
 
 /// Move only the footage edge of a private linear AFV chain. Do not
 /// bypass effects or modify other consumers of a shared or mixed input.
-fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<UndoCommand> {
+pub(super) fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<UndoCommand> {
 	let guard = lock(project);
 	let graph = &guard.graph;
 	let mut to = graph.links_of(clip).into_iter().find(|&linked| {
@@ -322,10 +322,10 @@ fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<U
 		let audio = clip_behavior(graph, audio_block)?;
 		// Map the linked audio start through the host's media time into
 		// the newly selected recording. Negative media time is silence.
-		let start = video.core.media_in + (audio.core.in_() - video.core.in_());
+		let start = video.core.media_time(audio.core.in_());
 		(
 			find_input_footage(graph, *angle_clip)?,
-			target.core.media_in + start - target.core.in_(),
+			target.core.media_time(start),
 		)
 	};
 	let old_in = clip_behavior(graph, audio_block)?.core.media_in;
