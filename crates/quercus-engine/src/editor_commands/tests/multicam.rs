@@ -1056,3 +1056,29 @@ fn align_multicam_sound_restores_signed_offset_and_undo_restores_recording() {
 	check(first, delay);
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn disabling_wizard_camera_then_undoing_restores_every_angle_edge() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Angles");
+	let assets = [av_angle(&project), av_angle(&project)];
+	let built = create_multicam_sequence(&project, host, &assets, &[0., 0.], "AV").unwrap();
+	let mc = multicam_state(&project, built.host_clip).unwrap().multicam;
+	let edges = || {
+		let mut inputs = lock(&project).graph.input_connections(mc);
+		inputs.sort();
+		inputs
+	};
+	let original = edges();
+	assert_eq!(original.len(), 3);
+	set_multicam_enabled(&project, &[built.host_clip], false).unwrap();
+	for _ in 0..2 {
+		assert!(multicam_state(&project, built.host_clip).is_none());
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(edges(), original);
+		quercus_undo::global::redo().unwrap();
+	}
+	quercus_undo::global::clear().unwrap();
+}

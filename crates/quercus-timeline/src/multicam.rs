@@ -505,6 +505,9 @@ struct DisableState {
 	/// The sequence the multicam pulled angles from (from its
 	/// `sequence_in` edge).
 	sequence: NodeId,
+	/// The wizard also wires each camera clip into an array element.
+	/// Removing the node detaches these edges together with sequence_in.
+	inputs: Vec<(NodeId, String, i32)>,
 	/// The multicam's output edges `(target, input_id, element)` that
 	/// must be re-wired straight to the sequence.
 	outputs: Vec<(NodeId, String, i32)>,
@@ -551,7 +554,10 @@ impl MultiCamDisableCommand {
 			let Some(mc) = clip_find_multicam(&clip) else {
 				continue;
 			};
-			let (sequence, outputs) = {
+			if self.state.iter().any(|st| st.multicam == mc.id) {
+				continue;
+			}
+			let (sequence, inputs, outputs) = {
 				let p = clip
 					.project
 					.lock()
@@ -561,7 +567,7 @@ impl MultiCamDisableCommand {
 					.connected_output(mc.id, SEQUENCE_INPUT, -1)
 					.unwrap_or(NodeId::INVALID);
 				let outputs = p.graph.output_connections(mc.id);
-				(sequence, outputs)
+				(sequence, p.graph.input_connections(mc.id), outputs)
 			};
 			if sequence == NodeId::INVALID {
 				// No connected sequence: nothing to bypass back to; leave
@@ -571,6 +577,7 @@ impl MultiCamDisableCommand {
 			self.state.push(DisableState {
 				multicam: mc.id,
 				sequence,
+				inputs,
 				outputs,
 				entry: None,
 			});
@@ -633,9 +640,9 @@ impl MultiCamDisableCommand {
 				p.graph.disconnect(st.sequence, *target, input, *element);
 				p.graph.connect(st.multicam, *target, input, *element).ok();
 			}
-			p.graph
-				.connect(st.sequence, st.multicam, SEQUENCE_INPUT, -1)
-				.ok();
+			for (source, input, element) in &st.inputs {
+				p.graph.connect(*source, st.multicam, input, *element).ok();
+			}
 			sync_multicam_sequence(&mut p.graph, st.multicam, Some(st.sequence));
 		}
 	}
