@@ -5,8 +5,8 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `c94ef28011cdafc7cb0f4e4d31b8f04037d04b87c1d032c8d7002dc3ab916bf4` |
-| Header lines | 1698 |
+| Header SHA-256 | `4ec0f00510b4ee108500666dab9cc131f88af80966ad0f89c04fa1db320ba931` |
+| Header lines | 1699 |
 | Functions | 820 |
 | Modules | 27 |
 | Named POD structs | 63 |
@@ -338,6 +338,7 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
 #define QUERCUS_EDITOP_MOVEENTRY 79U
 #define QUERCUS_EDITOP_SETAUDIOROUTING 80U
+#define QUERCUS_EDITOP_ALIGNMULTICAMAUDIO 81U
 ```
 
 ### `RetrieveAudioStatus`

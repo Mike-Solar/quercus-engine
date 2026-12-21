@@ -496,6 +496,9 @@ impl CommandArgs {
 				self.simple(QuercusEditOp::ReplaceFootage, footage);
 				self.path(path);
 			}
+			EditCommand::AlignMulticamAudio { clip } => {
+				self.simple(QuercusEditOp::AlignMulticamAudio, clip)
+			}
 			EditCommand::SetAudioRouting { node, gains } => {
 				self.simple(QuercusEditOp::SetAudioRouting, node);
 				self.values(gains);

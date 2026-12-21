@@ -97,6 +97,8 @@ pub(crate) enum QuercusEditOp {
 	MoveEntry,
 	/// First audio stream, a = footage, values = row-major mix matrix or empty for default.
 	SetAudioRouting,
+	/// Match linked audio to the current camera (a = host video clip).
+	AlignMulticamAudio,
 }
 
 impl QuercusEditOp {

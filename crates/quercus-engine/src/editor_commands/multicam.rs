@@ -282,7 +282,12 @@ pub fn set_multicam_enabled(
 
 /// Move only the footage edge of a private linear AFV chain. Do not
 /// bypass effects or modify other consumers of a shared or mixed input.
-pub(super) fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<UndoCommand> {
+pub(super) fn afv_audio_switch(
+	project: &ProjectRef,
+	clip: NodeId,
+	source: i32,
+) -> Option<UndoCommand> {
+	let multicam = multicam_state(project, clip)?.multicam;
 	let guard = lock(project);
 	let graph = &guard.graph;
 	let mut to = graph.links_of(clip).into_iter().find(|&linked| {
@@ -308,9 +313,6 @@ pub(super) fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) 
 		from = *upstream;
 	}
 	let (target_footage, media_in) = {
-		let multicam = guard
-			.graph
-			.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
 		let sequence = guard.graph.connected_output(multicam, SEQUENCE_INPUT, -1)?;
 		let list = track_list_of(&guard.graph, sequence, TrackType::Audio)?;
 		let audio_track = track_list_behavior(&guard.graph, list)?
@@ -426,6 +428,14 @@ pub fn switch_multicam(
 		}),
 	];
 	push_multi_command(commands, quercus_timeline::multicam::SWITCH_LABEL)
+}
+
+/// Rebind a newly linked companion, preserving any signed source offset.
+pub fn align_multicam_audio(project: &ProjectRef, clip: NodeId) -> Result<(), String> {
+	let state = multicam_state(project, clip).ok_or("not a camera clip")?;
+	let command = afv_audio_switch(project, clip, state.current_source)
+		.ok_or("camera has no linked audio or matching source")?;
+	push_command(command, "Align Camera Audio")
 }
 
 /// Sets a clip's audio gain as one undoable command.

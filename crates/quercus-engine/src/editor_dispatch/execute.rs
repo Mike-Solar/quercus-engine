@@ -724,6 +724,9 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			id(footage)?,
 			path::Path::new(&path),
 		)),
+		EditCommand::AlignMulticamAudio { clip } => {
+			empty(ops::align_multicam_audio(project, id(clip)?))
+		}
 		EditCommand::SetAudioRouting { node, gains } => {
 			empty(ops::set_audio_routing(project, id(node)?, gains))
 		}

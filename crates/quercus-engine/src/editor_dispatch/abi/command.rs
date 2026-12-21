@@ -339,6 +339,7 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			footage: p.a,
 			path: text(p.path, p.path_len),
 		},
+		QuercusEditOp::AlignMulticamAudio => EditCommand::AlignMulticamAudio { clip: p.a },
 		QuercusEditOp::SetAudioRouting => EditCommand::SetAudioRouting {
 			node: p.a,
 			gains: values,

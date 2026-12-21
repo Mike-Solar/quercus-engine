@@ -610,6 +610,11 @@ pub enum EditCommand {
 		/// The `node` field.
 		node: NodeId,
 	},
+	/// Align linked audio without changing the active angle.
+	AlignMulticamAudio {
+		/// Host video clip.
+		clip: NodeId,
+	},
 	/// Per-footage input routing before clip gain, pan and effects.
 	SetAudioRouting {
 		/// Source.

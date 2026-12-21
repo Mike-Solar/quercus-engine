@@ -1021,3 +1021,35 @@ fn late_first_camera_keeps_audio_linked_across_early_cut() {
 	check(cut, second, cut);
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn align_multicam_sound_restores_signed_offset_and_undo_restores_recording() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Repair");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[1., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	// Simulate a link to a different recording without switching the picture.
+	let wrong = afv_audio_switch(&project, built.host_clip, 1).unwrap();
+	super::super::media::push_command(wrong, "Wrong recording").unwrap();
+	let check = |asset, offset| {
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		assert_eq!(find_input_footage(graph, audio), Some(asset));
+		assert_eq!(clip_behavior(graph, audio).unwrap().core.media_in, offset);
+	};
+	let tb = sequence_time_base(&lock(&project).graph, host).unwrap();
+	let delay = ts_to_rational(rational_to_ts(Rational::new(-1, 1), tb), tb);
+	check(second, Rational::new(0, 1));
+	align_multicam_audio(&project, built.host_clip).unwrap();
+	check(first, delay);
+	quercus_undo::global::undo().unwrap();
+	check(second, Rational::new(0, 1));
+	quercus_undo::global::redo().unwrap();
+	check(first, delay);
+	quercus_undo::global::clear().unwrap();
+}

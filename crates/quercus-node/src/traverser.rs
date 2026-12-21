@@ -186,6 +186,7 @@ pub struct Traverser {
 enum Frame {
 	Enter(NodeId, Rational),
 	Exit(NodeId, Rational),
+	Camera(NodeId, Rational, Option<NodeId>),
 }
 
 impl Traverser {
@@ -416,6 +417,25 @@ fn walk_dfs(
 				let Some(entry) = graph.get(node) else {
 					continue;
 				};
+				// Sequence-backed cameras are dynamic edges. Pull just the
+				// selected clip in sequence time, including its own effects,
+				// then pass the result through the host's downstream graph.
+				use crate::nodes::multicamnode::{
+					MultiCamNode, SEQUENCE_INPUT, active_sequence_clip,
+				};
+				if entry
+					.behavior
+					.as_any()
+					.is_some_and(|a| a.is::<MultiCamNode>())
+					&& graph.connected_output(node, SEQUENCE_INPUT, -1).is_some()
+				{
+					let angle = active_sequence_clip(graph, node, time);
+					stack.push(Frame::Camera(node, time, angle));
+					if let Some(id) = angle {
+						stack.push(Frame::Enter(id, time));
+					}
+					continue;
+				}
 				stack.push(Frame::Exit(node, time));
 				// Queue every connected upstream at its adjusted time.
 				for (from, input, element) in graph.input_connections(node) {
@@ -429,6 +449,13 @@ fn walk_dfs(
 						stack.push(Frame::Enter(from, adjusted));
 					}
 				}
+			}
+			Frame::Camera(node, time, angle) => {
+				let rows = angle
+					.and_then(|id| cache.tables.get(&(id, time)))
+					.map(|table| table.rows.clone())
+					.unwrap_or_default();
+				cache.tables.insert((node, time), NodeValueTable { rows });
 			}
 			Frame::Exit(node, time) => {
 				if cache.tables.contains_key(&(node, time)) {

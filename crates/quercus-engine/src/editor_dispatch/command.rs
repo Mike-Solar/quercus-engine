@@ -337,6 +337,11 @@ pub enum EditCommand {
 	DeleteEntry {
 		node: u64,
 	},
+	/// Align linked audio without changing the active angle.
+	AlignMulticamAudio {
+		/// Host video clip.
+		clip: u64,
+	},
 	/// Per-footage input routing before clip gain, pan and effects.
 	SetAudioRouting {
 		/// Source.
