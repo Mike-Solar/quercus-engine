@@ -524,6 +524,7 @@ impl TaskBehavior for ThumbnailRenderBehavior {
 }
 
 struct WaveformExtractBehavior {
+	max_seconds: Option<u32>,
 	filename: String,
 	stream_index: i32,
 	samples_per_point: i32,
@@ -535,10 +536,11 @@ impl TaskBehavior for WaveformExtractBehavior {
 		if task.is_cancelled() {
 			return Err(error::Error::Cancelled);
 		}
-		let waveform = audio_analysis::extract_waveform(
+		let waveform = audio_analysis::extract_prefix(
 			&self.filename,
 			self.stream_index,
 			self.samples_per_point,
+			self.max_seconds,
 			|| task.is_cancelled(),
 		);
 		if task.is_cancelled() {
@@ -553,6 +555,7 @@ impl TaskBehavior for WaveformExtractBehavior {
 /// Starts full audio-stream peak extraction on an engine worker.
 /// Returns 0 for arguments that are known to be invalid before submission.
 pub(crate) fn spawn_waveform_extract(
+	max_seconds: Option<u32>,
 	filename: &str,
 	stream_index: i32,
 	samples_per_point: i32,
@@ -562,6 +565,7 @@ pub(crate) fn spawn_waveform_extract(
 	}
 	let slot = Arc::new(Mutex::new(None));
 	let behavior = WaveformExtractBehavior {
+		max_seconds,
 		filename: filename.to_string(),
 		stream_index,
 		samples_per_point,
@@ -929,7 +933,34 @@ pub unsafe extern "C" fn quercus_task_waveform_extract(
 	let Some(filename) = (unsafe { str_arg(filename, filename_len) }) else {
 		return 0;
 	};
-	spawn_waveform_extract(filename, stream_index, samples_per_point)
+	spawn_waveform_extract(None, filename, stream_index, samples_per_point)
+}
+
+/// Like quercus_task_waveform_extract, limited to the first max_seconds seconds.
+/// Returns zero for a nonpositive duration.
+///
+/// # Safety
+/// filename must point to filename_len readable UTF-8 bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_task_waveform_prefix(
+	filename: *const u8,
+	filename_len: usize,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: i32,
+) -> u64 {
+	let Some(filename) = (unsafe { str_arg(filename, filename_len) }) else {
+		return 0;
+	};
+	if max_seconds <= 0 {
+		return 0;
+	}
+	spawn_waveform_extract(
+		Some(max_seconds as u32),
+		filename,
+		stream_index,
+		samples_per_point,
+	)
 }
 
 /// Starts an asynchronous thumbnail render. The task owns a strong reference
@@ -1360,6 +1391,7 @@ mod tests {
 		let (start, gate) = std::sync::mpsc::channel();
 		let slot = Arc::new(Mutex::new(None));
 		let worker = WaveformExtractBehavior {
+			max_seconds: None,
 			filename: "unused.wav".into(),
 			stream_index: 0,
 			samples_per_point: 256,

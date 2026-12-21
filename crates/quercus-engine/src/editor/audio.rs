@@ -1367,7 +1367,7 @@ mod tests {
 
 	#[test]
 	fn waveform_can_stop_between_audio_chunks_and_retry() {
-		let wav = write_stereo_sine_wav("wave_cancel", 48_000, 0.25);
+		let wav = write_stereo_sine_wav_seconds("wave_cancel", 48_000, 0.25, 2);
 		let path = wav.0.to_str().unwrap();
 		let mut checks = 0;
 		let stopped = crate::audio_analysis::extract_waveform(path, 0, 256, || {
@@ -1377,10 +1377,17 @@ mod tests {
 		assert!(stopped.is_err());
 		assert_eq!(checks, 2);
 		let complete = crate::audio_analysis::extract_waveform(path, 0, 256, || false).unwrap();
-		assert_eq!(complete.points.len(), 188 * 2);
+		assert_eq!(complete.points.len(), 375 * 2);
+		let prefix =
+			crate::audio_analysis::extract_prefix(path, 0, 256, Some(1), || false).unwrap();
+		assert_eq!(prefix.points.len(), 188 * 2);
 	}
 
 	fn write_stereo_sine_wav(tag: &str, rate: i32, amp: f32) -> TempWav {
+		write_stereo_sine_wav_seconds(tag, rate, amp, 1)
+	}
+
+	fn write_stereo_sine_wav_seconds(tag: &str, rate: i32, amp: f32, seconds: i32) -> TempWav {
 		let path = std::env::temp_dir().join(format!(
 			"quercus_engine_audio_norm_{tag}_{}.wav",
 			std::process::id()
@@ -1407,7 +1414,9 @@ mod tests {
 			samples.push(v);
 			samples.push(v);
 		}
-		enc.write_audio(&samples, rate).expect("write wav");
+		for _ in 0..seconds {
+			enc.write_audio(&samples, rate).expect("write wav");
+		}
 		let _ = enc.flush();
 		enc.close();
 		TempWav(path)

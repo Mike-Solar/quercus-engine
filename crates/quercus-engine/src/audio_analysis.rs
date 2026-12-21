@@ -112,15 +112,26 @@ pub(crate) fn extract_waveform(
 	samples_per_point: i32,
 	cancelled: impl FnMut() -> bool,
 ) -> Result<WaveformData, String> {
+	extract_prefix(filename, stream_index, samples_per_point, None, cancelled)
+}
+
+pub(crate) fn extract_prefix(
+	filename: &str,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: Option<u32>,
+	cancelled: impl FnMut() -> bool,
+) -> Result<WaveformData, String> {
 	if filename.is_empty() || stream_index < 0 || samples_per_point <= 0 {
 		return Err("invalid waveform extraction arguments".into());
 	}
 	let filename_c = ffi::CString::new(filename)
 		.map_err(|_| "media filename contains an interior NUL".to_string())?;
-	let outcome = quercus_audio::waveform::extract_cancellable(
+	let outcome = quercus_audio::waveform::extract_prefix(
 		&filename_c,
 		stream_index,
 		samples_per_point,
+		max_seconds,
 		cancelled,
 	)
 	.map_err(|e| e.to_string())?;

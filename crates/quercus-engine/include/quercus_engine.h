@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 818 functions. */
+/* 63 POD structs, 16 enums, 819 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1624,6 +1624,7 @@ uint64_t quercus_task_video_render_playback(const void* project, uint64_t viewer
 uint64_t quercus_task_video_render_track(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, int32_t pixel_format);
 bool quercus_task_wait(uint64_t id);
 uint64_t quercus_task_waveform_extract(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point);
+uint64_t quercus_task_waveform_prefix(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point, int32_t max_seconds);
 void quercus_thumbnail_add_ref(const void* thumbnail);
 size_t quercus_thumbnail_copy_pixels(const void* thumbnail, float* dst, size_t capacity);
 bool quercus_thumbnail_info(const void* thumbnail, ThumbnailInfo* out);

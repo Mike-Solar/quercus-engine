@@ -785,6 +785,17 @@ pub fn extract_cancellable(
 	filename: &CStr,
 	stream_index: i32,
 	samples_per_point: i32,
+	cancelled: impl FnMut() -> bool,
+) -> Result<ExtractOutcome> {
+	extract_prefix(filename, stream_index, samples_per_point, None, cancelled)
+}
+
+/// Decode only the requested leading seconds for bounded sync searches.
+pub fn extract_prefix(
+	filename: &CStr,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: Option<u32>,
 	mut cancelled: impl FnMut() -> bool,
 ) -> Result<ExtractOutcome> {
 	if samples_per_point <= 0 || stream_index < 0 {
@@ -838,6 +849,7 @@ pub fn extract_cancellable(
 		)));
 	}
 	let duration_sec = duration_ts as f64 * f64::from(time_base_num) / f64::from(time_base_den);
+	let duration_sec = max_seconds.map_or(duration_sec, |s| duration_sec.min(f64::from(s)));
 	let total_frames = (duration_sec * f64::from(sample_rate)).round() as i64;
 	let layout_mask = if channel_layout != 0 {
 		channel_layout

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `44453202d1f0e044a505aa5a93aef0ff5ce51a2816cb6d3d5417b15ec9e95629` |
-| Header lines | 1696 |
-| Functions | 818 |
+| Header SHA-256 | `468c4fbb58fe5d7756b83aaa6ddba081ae658f0b8e71094cfe67fc275db842d4` |
+| Header lines | 1697 |
+| Functions | 819 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -58,7 +58,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 40 |
 | [`storage`](#module-storage) | 40 |
-| [`task`](#module-task) | 23 |
+| [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **818** |
+| **Total** | **819** |
 
 ## Enums (16)
 
@@ -4703,7 +4703,7 @@ bool quercus_storage_unregister_transport(int32_t slot);
 bool quercus_storage_uri_is_valid(const uint8_t* uri, size_t uri_len);
 ```
 <a id="module-task"></a>
-## Module: `task` (23 functions)
+## Module: `task` (24 functions)
 
 ### `quercus_task_audio_render` — Starts asynchronous audio mixing for a sequence or footage range.
 ```c
@@ -4796,6 +4796,10 @@ bool quercus_task_wait(uint64_t id);
 ### `quercus_task_waveform_extract` — Starts asynchronous min/max peak extraction from one audio stream of `filename`.
 ```c
 uint64_t quercus_task_waveform_extract(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point);
+```
+### `quercus_task_waveform_prefix` — Starts an asynchronous waveform analysis limited to the first positive `max_seconds` seconds. Use `Task::take_waveform` after successful completion.
+```c
+uint64_t quercus_task_waveform_prefix(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point, int32_t max_seconds);
 ```
 <a id="module-thumbnail"></a>
 ## Module: `thumbnail` (4 functions)
@@ -4916,6 +4920,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 748 | 818 |
-| Functions (neutral fallback) | 70 | 818 |
+| Functions (Rust SDK summary) | 749 | 819 |
+| Functions (neutral fallback) | 70 | 819 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
