@@ -47,6 +47,7 @@ mod flipdistortnode;
 mod gamma;
 mod gate;
 mod generatorwithmerge;
+mod basiclight;
 mod grade;
 pub mod graphendpoints;
 pub mod group;
@@ -206,6 +207,7 @@ pub fn register_all() {
 	limiter::register(&mut meta);
 	gate::register(&mut meta);
 	ducking::register(&mut meta);
+	basiclight::register(&mut meta);
 
 	// Quercus-only virtual graph endpoints (see
 	// [`graphendpoints`](crate::nodes::graphendpoints)). No C++ menu
