@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `fc4f7caf64772beebe3ac84f3aff058ce8bc12c3e70c98ff4c4eba900d4e38dd` |
-| Header lines | 1701 |
-| Functions | 822 |
+| Header SHA-256 | `2bf1bdd364960c0da069051b2a4705d2340c42cbb3ef32e8fea2cd0f65534979` |
+| Header lines | 1703 |
+| Functions | 824 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -46,7 +46,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`sequence`](#module-sequence) | 11 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
-| [`block`](#module-block) | 23 |
+| [`block`](#module-block) | 25 |
 | [`effect`](#module-effect) | 19 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **822** |
+| **Total** | **824** |
 
 ## Enums (16)
 
@@ -2856,7 +2856,7 @@ uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t in
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
 ```
 <a id="module-block"></a>
-## Module: `block` (23 functions)
+## Module: `block` (25 functions)
 
 ### `quercus_block_create_adjustment` — Creates an adjustment block.
 ```c
@@ -2873,6 +2873,10 @@ uint64_t quercus_block_create_gap(const void* project);
 ### `quercus_block_create_transition` — Creates a transition block.
 ```c
 uint64_t quercus_block_create_transition(const void* project);
+```
+### `quercus_block_edit_transition` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_block_edit_transition(const void* project, uint64_t id, Rational left, Rational right, int32_t style);
 ```
 ### `quercus_block_enabled` — Whether the block is enabled; disabled clips, gaps, transitions and adjustments contribute nothing to playback or render.
 ```c
@@ -2945,6 +2949,10 @@ bool quercus_block_still_extent(const void* project, uint64_t id, int32_t* width
 ### `quercus_block_track` — Returns the track that currently holds `block`, or `None` when the block is not placed on a track, is stale, or is not a block.
 ```c
 uint64_t quercus_block_track(const void* project, uint64_t id);
+```
+### `quercus_block_transition_info` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_block_transition_info(const void* project, uint64_t id, uint64_t* previous, uint64_t* next, Rational* left, Rational* right, int32_t* style);
 ```
 ### `quercus_block_transition_width` — The width of the transition on one edge of the clip, if any.
 ```c
@@ -4933,6 +4941,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 752 | 822 |
-| Functions (neutral fallback) | 70 | 822 |
+| Functions (Rust SDK summary) | 752 | 824 |
+| Functions (neutral fallback) | 72 | 824 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

@@ -212,6 +212,22 @@ unsafe extern "C" {
 	fn quercus_node_color(project: *const c_void, id: u64) -> i32;
 	fn quercus_block_footage(project: *const c_void, id: u64) -> u64;
 	fn quercus_block_multicam_source(project: *const c_void, id: u64) -> u64;
+	fn quercus_block_transition_info(
+		project: *const c_void,
+		id: u64,
+		previous: *mut u64,
+		next: *mut u64,
+		left: *mut Rational,
+		right: *mut Rational,
+		style: *mut i32,
+	) -> bool;
+	fn quercus_block_edit_transition(
+		project: *const c_void,
+		id: u64,
+		left: Rational,
+		right: Rational,
+		style: i32,
+	) -> bool;
 	fn quercus_block_transition_width(
 		project: *const c_void,
 		id: u64,

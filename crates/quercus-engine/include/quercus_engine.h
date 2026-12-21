@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 822 functions. */
+/* 63 POD structs, 16 enums, 824 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -900,6 +900,7 @@ uint64_t quercus_block_create_adjustment(const void* project);
 uint64_t quercus_block_create_clip(const void* project);
 uint64_t quercus_block_create_gap(const void* project);
 uint64_t quercus_block_create_transition(const void* project);
+bool quercus_block_edit_transition(const void* project, uint64_t id, Rational left, Rational right, int32_t style);
 bool quercus_block_enabled(const void* project, uint64_t id);
 uint64_t quercus_block_footage(const void* project, uint64_t id);
 Rational quercus_block_in(const void* project, uint64_t id);
@@ -918,6 +919,7 @@ bool quercus_block_set_media_in(const void* project, uint64_t block, Rational va
 double quercus_block_speed(const void* project, uint64_t id);
 bool quercus_block_still_extent(const void* project, uint64_t id, int32_t* width, int32_t* height);
 uint64_t quercus_block_track(const void* project, uint64_t id);
+bool quercus_block_transition_info(const void* project, uint64_t id, uint64_t* previous, uint64_t* next, Rational* left, Rational* right, int32_t* style);
 Rational quercus_block_transition_width(const void* project, uint64_t id, bool start_edge);
 void* quercus_capture_open(const uint8_t* name, size_t len, int32_t* rate);
 int32_t quercus_capture_read(void* handle, float* samples, size_t capacity);

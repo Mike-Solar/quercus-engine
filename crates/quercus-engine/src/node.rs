@@ -1194,9 +1194,11 @@ pub unsafe extern "C" fn quercus_block_still_extent(
 	height: *mut i32,
 ) -> bool {
 	let Some(id) = node_id(id) else { return false };
-	let Some((w, h)) = with_project(project, |p| {
-		block_core(p, id).and_then(|c| c.still_extent)
-	}).flatten() else { return false };
+	let Some((w, h)) =
+		with_project(project, |p| block_core(p, id).and_then(|c| c.still_extent)).flatten()
+	else {
+		return false;
+	};
 	if width.is_null() || height.is_null() {
 		return false;
 	}
@@ -4830,4 +4832,80 @@ pub unsafe extern "C" fn quercus_footage_audio_routing(
 	})
 	.flatten()
 	.unwrap_or(-1)
+}
+
+/// Read a transition's outgoing and incoming clips (0 for the open side),
+/// widths in seconds and stable shader index.
+///
+/// # Safety
+/// The project must be null or live. Each output must point to writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_transition_info(
+	project: *const ProjectHandle,
+	id: u64,
+	previous: *mut u64,
+	next: *mut u64,
+	left: *mut QuercusRational,
+	right: *mut QuercusRational,
+	style: *mut i32,
+) -> bool {
+	use quercus_node::block::transition_input as input;
+	let Some(id) = node_id(id) else { return false };
+	if previous.is_null() || next.is_null() || left.is_null() || right.is_null() || style.is_null()
+	{
+		return false;
+	}
+	with_project(project, |p| {
+		let t = behavior_as::<TransitionBlockBehavior>(p, id)?;
+		let source = |key| {
+			p.graph
+				.connected_output(id, key, -1)
+				.map_or(0, |n| n.identity())
+		};
+		let kind = p
+			.graph
+			.get(id)?
+			.core
+			.standard_value(input::TYPE_INPUT, -1)
+			.to_double();
+		unsafe {
+			previous.write(source(input::OUT_BLOCK));
+			next.write(source(input::IN_BLOCK));
+			left.write(QuercusRational::from_native(&t.in_offset));
+			right.write(QuercusRational::from_native(&t.out_offset));
+			style.write(kind as i32);
+		}
+		Some(())
+	})
+	.flatten()
+	.is_some()
+}
+
+/// Edit an existing transition with undo support. Style -1 removes it.
+///
+/// # Safety
+/// The project must be null or live and edits serialized on the editor thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_edit_transition(
+	project: *const ProjectHandle,
+	id: u64,
+	left: QuercusRational,
+	right: QuercusRational,
+	style: i32,
+) -> bool {
+	let Some(id) = node_id(id) else { return false };
+	let Some(handle) = (unsafe { project.as_ref() }) else {
+		return false;
+	};
+	if left.den <= 0 || right.den <= 0 || left.num < 0 || right.num < 0 {
+		return false;
+	}
+	crate::editor_commands::edit_transition(
+		&handle.inner,
+		id,
+		left.to_native(),
+		right.to_native(),
+		style,
+	)
+	.is_ok()
 }

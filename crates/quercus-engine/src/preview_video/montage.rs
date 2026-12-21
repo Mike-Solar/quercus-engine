@@ -382,6 +382,17 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				continue;
 			}
 			for block_id in &track.blocks {
+				// A montage samples just one clip per track. A transition needs both
+				// neighbors (or transparent black at an open edge).
+				if project
+					.graph
+					.get(*block_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|a| a.downcast_ref::<quercus_node::block::TransitionBlockBehavior>())
+					.is_some_and(|t| t.core.enabled && time >= t.core.in_() && time < t.core.out())
+				{
+					return true;
+				}
 				if let Some(adjustment) = project
 					.graph
 					.get(*block_id)

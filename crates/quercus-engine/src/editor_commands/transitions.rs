@@ -481,3 +481,109 @@ pub fn set_transition_length(
 	)?;
 	Ok(clamped)
 }
+
+/// Change both offsets and the shader in a single undo row. A removal only
+/// detaches the overlay and its edges. The clips keep their full source ranges.
+pub(crate) fn edit_transition(
+	p: &ProjectRef,
+	id: NodeId,
+	left: Rational,
+	right: Rational,
+	style: i32,
+) -> Result<(), String> {
+	use quercus_node::block::{TransitionBlockBehavior, transition_input as input};
+	use quercus_node::value::NodeValue;
+	let (track, old) = {
+		let guard = lock(p);
+		let g = &guard.graph;
+		let entry = g.get(id).ok_or("unknown transition")?;
+		let t = entry
+			.behavior
+			.as_any()
+			.and_then(|a| a.downcast_ref::<TransitionBlockBehavior>())
+			.ok_or("not a transition")?;
+		let owner = t.core.track.ok_or("unmounted transition")?;
+		let lane = track_behavior(g, owner).ok_or("missing track")?;
+		if lane.locked || !lane.blocks.contains(&id) {
+			return Err("unavailable track".into());
+		}
+		if style != -1 {
+			if !(0..quercus_node::nodes::transitions::TYPE_NAMES.len() as i32).contains(&style) {
+				return Err("unknown transition style".into());
+			}
+			let zero = Rational::new(0, 1);
+			let seam = t.core.in_() + t.in_offset;
+			for (port, width) in [(input::OUT_BLOCK, left), (input::IN_BLOCK, right)] {
+				match g.connected_output(id, port, -1) {
+					None if width == zero => (),
+					Some(clip)
+						if width > zero
+							&& block_core_of(g, clip).is_some_and(|b| {
+								b.track == Some(owner)
+									&& width <= b.length()
+									&& (if port == input::OUT_BLOCK {
+										b.out()
+									} else {
+										b.in_()
+									}) == seam
+							}) =>
+					{
+						()
+					}
+					_ => return Err("invalid transition edge".into()),
+				}
+			}
+			if left == zero && right == zero
+				|| lane.blocks.iter().any(|&other| {
+					other != id
+						&& g.get(other)
+							.and_then(|e| e.behavior.as_any())
+							.and_then(|a| a.downcast_ref::<TransitionBlockBehavior>())
+							.is_some_and(|b| {
+								b.core.in_() < seam + right && b.core.out() > seam - left
+							})
+				}) {
+				return Err("empty or overlapping transition".into());
+			}
+		}
+		(owner, entry.core.standard_value(input::TYPE_INPUT, -1))
+	};
+	if style == -1 {
+		return push_multi(
+			vec![
+				disconnect_command(p, id, input::OUT_BLOCK)?,
+				disconnect_command(p, id, input::IN_BLOCK)?,
+				quercus_timeline::undotrack::TrackRippleRemoveBlockCommand::new(
+					node_ref(p, track),
+					node_ref(p, id),
+				)
+				.to_command(),
+			],
+			"Remove Transition",
+		);
+	}
+	let set = |p: ProjectRef, value: NodeValue| {
+		move || {
+			if let Some(entry) = lock(&p).graph.get_mut(id) {
+				entry
+					.core
+					.set_standard_value(input::TYPE_INPUT, -1, value.clone());
+			}
+		}
+	};
+	push_multi(
+		vec![
+			quercus_timeline::undogeneral::TransitionSetOffsetsCommand::new(
+				node_ref(p, id),
+				Some(left),
+				Some(right),
+			)
+			.to_command(),
+			quercus_undo::undocommand::UndoCommand::from_closures(
+				set(p.clone(), NodeValue::Combo(style as i64)),
+				set(p.clone(), old),
+			),
+		],
+		"Edit Transition",
+	)
+}
