@@ -290,6 +290,7 @@ fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<U
 			.and_then(|track| track_behavior(graph, track))
 			.is_some_and(|track| track.kind == TrackType::Audio)
 	})?;
+	let audio_block = to;
 	let mut input = clip_input::TEXTURE_INPUT.to_string();
 	let mut from = graph.connected_output(to, &input, -1)?;
 	let old_footage = find_input_footage(graph, to)?;
@@ -306,7 +307,7 @@ fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<U
 		input = name.clone();
 		from = *upstream;
 	}
-	let target_footage = {
+	let (target_footage, media_in) = {
 		let multicam = guard
 			.graph
 			.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
@@ -316,11 +317,37 @@ fn afv_audio_switch(project: &ProjectRef, clip: NodeId, source: i32) -> Option<U
 			.tracks
 			.get(source as usize)?;
 		let angle_clip = track_behavior(&guard.graph, *audio_track)?.blocks.first()?;
-		find_input_footage(&guard.graph, *angle_clip)?
+		let target = clip_behavior(graph, *angle_clip)?;
+		let video = clip_behavior(graph, clip)?;
+		let audio = clip_behavior(graph, audio_block)?;
+		// Map the linked audio start through the host's media time into
+		// the newly selected recording. Negative media time is silence.
+		let start = video.core.media_in + (audio.core.in_() - video.core.in_());
+		(
+			find_input_footage(graph, *angle_clip)?,
+			target.core.media_in + start - target.core.in_(),
+		)
 	};
-	(old_footage != target_footage).then(|| {
-		super::tracks::rewire(project, to, &input, Some(old_footage), Some(target_footage))
-	})
+	let old_in = clip_behavior(graph, audio_block)?.core.media_in;
+	let mut command = UndoCommand::multi();
+	if old_footage != target_footage {
+		command.multi_add_child(super::tracks::rewire(
+			project,
+			to,
+			&input,
+			Some(old_footage),
+			Some(target_footage),
+		));
+	}
+	if old_in != media_in {
+		let redo = node_ref(project, audio_block);
+		let undo = redo.clone();
+		command.multi_add_child(UndoCommand::from_closures(
+			move || clip_set_media_in(&redo, media_in),
+			move || clip_set_media_in(&undo, old_in),
+		));
+	}
+	Some(command)
 }
 
 /// A split creates the right-hand linked audio block only when the video

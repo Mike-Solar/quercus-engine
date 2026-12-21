@@ -67,6 +67,10 @@ pub(crate) fn wizard_offsets_follow_sequence_timebase() {
 		Some((1, 30)),
 		"the fixture sequence runs at 30 fps"
 	);
+	assert_eq!(
+		clip_range(&g.graph, built.host_clip).unwrap().1,
+		Rational::new(3, 2)
+	);
 	let tracks = track_ids(&g.graph, built.source_sequence, TrackType::Video);
 	assert_eq!(tracks.len(), 2, "one angle track per footage");
 	let range_of = |index: usize| {
@@ -830,7 +834,7 @@ fn cut_switch_rewires_only_following_audio_including_on_redo() {
 	let first = av_angle(&project);
 	let second = av_angle(&project);
 	let built =
-		create_multicam_sequence(&project, host, &[first, second], &[0., 0.], "AV").unwrap();
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.5], "AV").unwrap();
 	let texture = quercus_node::block::clip_input::TEXTURE_INPUT;
 	let volume = {
 		let mut guard = lock(&project);
@@ -861,6 +865,18 @@ fn cut_switch_rewires_only_following_audio_including_on_redo() {
 				.connected_output(effect, "samples_in", -1)
 				.unwrap()
 		};
+		let audio = guard.graph.links_of(back)[0];
+		let block = clip_behavior(&guard.graph, audio).unwrap();
+		let delay = if split {
+			Rational::new(1, 2)
+		} else {
+			Rational::new(0, 1)
+		};
+		let tb = sequence_time_base(&guard.graph, host).unwrap();
+		assert_eq!(
+			block.core.media_in,
+			block.core.in_() - ts_to_rational(rational_to_ts(delay, tb), tb)
+		);
 		assert_eq!(audio_source(front), first);
 		assert_eq!(audio_source(back), if split { second } else { first });
 	};

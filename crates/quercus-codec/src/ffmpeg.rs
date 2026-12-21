@@ -3028,8 +3028,32 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 		.iter()
 		.map(|(k, v)| (k.to_string(), v.to_string()))
 		.collect();
-	let mut source_start_time =
-		extract_source_start_time(&file_meta, FfRational(1, FB_TIME_BASE as i32), 0);
+	// SMPTE FF counts video frames, not container ticks. A 30 fps MOV
+	// may have a 1/15360 timebase. Its frame 15 still means half a second.
+	// Container and tmcd metadata also need the picture stream's cadence.
+	let frame_period = |s: &ffmpeg::Stream<'_>| {
+		if s.parameters().medium() != MediaType::Video {
+			return None;
+		}
+		[s.avg_frame_rate(), s.rate()]
+			.into_iter()
+			.find(|r| r.0 > 0 && r.1 > 0)
+			.map(|r| FfRational(r.1, r.0))
+	};
+	let picture_period = input.streams().find_map(|s| frame_period(&s));
+	let audio_rate = input
+		.streams()
+		.find_map(|s| {
+			let params = s.parameters();
+			// SAFETY: the stream owns params while the input remains open.
+			(params.medium() == MediaType::Audio).then(|| unsafe { (*params.as_ptr()).sample_rate })
+		})
+		.unwrap_or(0);
+	let mut source_start_time = extract_source_start_time(
+		&file_meta,
+		picture_period.unwrap_or(FfRational(0, 1)),
+		audio_rate,
+	);
 
 	let stream_count = input.nb_streams();
 	for i in 0..stream_count {
@@ -3049,10 +3073,13 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				.map(|(k, v)| (k.to_string(), v.to_string()))
 				.collect();
 			let raw = unsafe { params.as_ptr() };
-			source_start_time =
-				extract_source_start_time(&stream_meta, stream.time_base(), unsafe {
-					(*raw).sample_rate
-				});
+			source_start_time = extract_source_start_time(
+				&stream_meta,
+				frame_period(&stream)
+					.or(picture_period)
+					.unwrap_or(FfRational(0, 1)),
+				unsafe { (*raw).sample_rate },
+			);
 		}
 
 		// Only proceed if a decoder exists for this stream
@@ -3179,7 +3206,7 @@ fn extract_source_start_time(
 		time: Rational::new(0, 1),
 	};
 	for (key, value) in metadata {
-		if key == "timecode" {
+		if key.eq_ignore_ascii_case("timecode") && timebase.0 > 0 && timebase.1 > 0 {
 			let parsed = timecodemetadata::SourceTime::from_timecode_string(
 				value,
 				&quercus_rational(timebase),
@@ -3189,7 +3216,7 @@ fn extract_source_start_time(
 				out.time = parsed.time;
 				return out;
 			}
-		} else if key == "time_reference" {
+		} else if key.eq_ignore_ascii_case("time_reference") {
 			let parsed = timecodemetadata::SourceTime::from_bwf_time_reference(value, sample_rate);
 			if parsed.valid {
 				out.valid = true;

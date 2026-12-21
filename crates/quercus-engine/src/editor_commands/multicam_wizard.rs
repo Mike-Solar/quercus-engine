@@ -95,6 +95,12 @@ fn build_multicam_sequence(
 	if angles.is_empty() {
 		return Err("no angles selected".into());
 	}
+	if offsets
+		.iter()
+		.any(|v| !v.is_finite() || *v < 0.0 || *v > 86400.0 * 365.0)
+	{
+		return Err("invalid multicam start offset".into());
+	}
 	if angles.len() != offsets.len() {
 		return Err("angle/offset count mismatch".into());
 	}
@@ -468,12 +474,26 @@ fn install_multicam(
 		Some(clip) => clip,
 		None => {
 			let footage = angles[0];
-			let duration = footage_duration_seconds(&lock(project).graph, footage).unwrap_or(10.0);
+			// A late or longer angle must still be reachable after angle one ends.
+			let length = {
+				let guard = lock(project);
+				angles
+					.iter()
+					.zip(offsets)
+					.map(|(&angle, &delay)| {
+						let duration =
+							footage_duration_seconds(&guard.graph, angle).unwrap_or(10.0);
+						ts_for_seconds(delay, time_base)
+							.saturating_add(ts_for_seconds(duration, time_base).max(1))
+					})
+					.max()
+					.unwrap_or(1)
+			};
 			if track_ids(&lock(project).graph, host_sequence, TrackType::Video).is_empty() {
 				add_track(project, host_sequence, TrackType::Video)?;
 			}
 			let in_ts = rational_to_ts(playhead, time_base).max(0);
-			let length = ts_for_seconds(duration, time_base).max(1);
+
 			place_footage_clip(
 				project,
 				host_sequence,
@@ -504,6 +524,10 @@ fn install_multicam(
 				rational_to_ts(range.1, time_base),
 			)
 		};
+		// The host uses angle one's production sound at its source offset.
+		let in_ts = in_ts + ts_for_seconds(offsets[0], time_base);
+		let duration = footage_duration_seconds(&lock(project).graph, angles[0]).unwrap_or(10.0);
+		let out_ts = out_ts.min(in_ts + ts_for_seconds(duration, time_base).max(1));
 		let audio_clip = place_footage_clip(
 			project,
 			host_sequence,
