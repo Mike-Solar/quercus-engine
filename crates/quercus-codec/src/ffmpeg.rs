@@ -310,6 +310,17 @@ impl FFmpegDecoder {
 		}
 	}
 
+	/// Prime an unopened cut's first frame in the native decoder cache. No
+	/// conversion, GPU import or readback is performed on the lookahead thread.
+	pub fn prime_video(&self, time: Rational) -> error::Result<()> {
+		let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.as_mut().ok_or(error::Error::State)?;
+		if !matches!(state.inner, DecoderInner::Video(_)) {
+			return Err(error::Error::Invalid);
+		}
+		state.retrieve_frame(&time, false, None).map(|_| ())
+	}
+
 	/// The hardware device driving this session (`None` = software
 	/// decoding), as a display name (`videotoolbox` / `vaapi` /
 	/// `cuda/nvdec` / `d3d11va`). An observability hook for the
@@ -603,14 +614,13 @@ impl Decoder for FFmpegDecoder {
 			color_trc: trc,
 		};
 		let Some(imported) = gpuinterop::try_import_hw_frame(&req) else {
-			// Zero-copy import unavailable for this frame (an unsupported
-			// surface layout). Count it: a 4:2:2 10-bit stream that keeps
-			// failing here is cheaper to decode in software.
-			if let Some(key) = state.hw_key {
-				crate::hwdecode::note_hw_import_unsupported(&key);
-			}
+			// The CPU fallback records the download. Counting here as well
+			// would turn one transient miss into two consecutive failures.
 			return Ok(None);
 		};
+		if let Some(key) = state.hw_key {
+			crate::hwdecode::note_hw_import_success(&key);
+		}
 		crate::hwdecode::HW_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let transform = imported.transform(matrix, full_range);
 		let mut planar = if imported.borrowed_planes {
@@ -986,10 +996,16 @@ impl DecoderState {
 	/// Open `(filename, stream_index)` for decoding, preferring hardware
 	/// decoding and probing the input.
 	///
-	/// Shorthand for [`DecoderState::open_impl`] with `allow_hw` and `probe`
-	/// both `true`: the platform hardware device is used when available and a
-	/// software decoder otherwise.
+	/// MOV/MP4 carry indexed streams. A short probe avoids reading up to
+	/// 20 MB at every cut. Retry with the full probe for incomplete headers.
 	fn open(stream: &CodecStream) -> error::Result<DecoderState> {
+		let extension = std::path::Path::new(stream.filename()).extension()
+			.and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+		if matches!(extension.as_str(), "mov" | "mp4" | "m4v") {
+			if let Ok(state) = Self::open_impl(stream, true, false) {
+				return Ok(state);
+			}
+		}
 		Self::open_impl(stream, true, true)
 	}
 
@@ -1064,7 +1080,10 @@ impl DecoderState {
 		// SAFETY: params belongs to the open input. Freeze before the demuxer
 		// can update its stream parameters on an in-band order change.
 		let declared_order = display_order(unsafe { (*params.as_ptr()).field_order });
-		let hw_opened = if allow_hw
+		// A single image has no subsequent frames over which to amortize
+		// device creation, hardware format negotiation or driver fallback.
+		let single_image = standalone_image(input.format().name(), fstream.frames(), fstream.duration());
+		let hw_opened = if allow_hw && !single_image
 			&& declared_order == Interlacing::None
 			&& matches!(medium, MediaType::Video)
 			&& crate::hwdecode::hardware_decoding_enabled()
@@ -1171,11 +1190,7 @@ impl DecoderState {
 		let second_ts = (stream_time_base.1 as f64 / stream_time_base.0 as f64).round() as i64;
 		let video = if matches!(medium, MediaType::Video) {
 			Some(VideoDecodeState {
-				still: standalone_image(
-					input.format().name(),
-					fstream.frames(),
-					fstream.duration(),
-				),
+				still: single_image,
 				scaler: None,
 				cache: VecDeque::new(),
 				cache_at_zero: false,

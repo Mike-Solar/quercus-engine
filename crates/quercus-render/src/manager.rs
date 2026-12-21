@@ -344,6 +344,8 @@ impl RenderManager {
 			// dispatches are idempotent.
 			manager.dispatch.shutdown();
 			manager.audio_dispatch.shutdown();
+			crate::eval::preroll::drain();
+			crate::eval::static_layers::clear();
 			if manager.ofx_host.is_some() {
 				ofxhost::install_client(None);
 			}

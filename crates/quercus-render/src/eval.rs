@@ -90,6 +90,8 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
 mod clip_metadata;
+pub(crate) mod static_layers;
+pub(crate) mod preroll;
 mod job_hooks;
 
 struct FrameDiagnostics {
@@ -1103,6 +1105,8 @@ fn decoders() -> std::sync::MutexGuard<
 /// keep their own Arc. Stop new renders and wait for outstanding work before
 /// calling this to unlock media files for replacement on Windows.
 pub fn release_cached_decoders() {
+	preroll::drain();
+	static_layers::clear();
 	// Close FFmpeg handles outside the cache mutex.
 	let frames = std::mem::take(&mut *decoded_frames());
 	let retired = std::mem::take(&mut *decoders());
@@ -1175,11 +1179,16 @@ fn open_decoder(
 	// could hit it, so every frame re-opened the decoder (~0.5 s each) and
 	// playback could never keep up (the [open] (request) log flood without
 	// a single CACHED hit).
-	let decoder: Arc<dyn quercus_codec::decoder::Decoder> = Arc::new(FFmpegDecoder::new());
-	let stream = CodecStream::with_block(filename.to_string(), stream_index, None);
-	decoder
-		.open(&stream)
-		.map_err(|e| Error::Failed(format!("footage decode open: {e:?}")))?;
+	let decoder: Arc<dyn quercus_codec::decoder::Decoder> = if let Some(ready) = preroll::take(&key) {
+		ready
+	} else {
+		let decoder: Arc<dyn quercus_codec::decoder::Decoder> = Arc::new(FFmpegDecoder::new());
+		let stream = CodecStream::with_block(filename.to_string(), stream_index, None);
+		decoder
+			.open(&stream)
+			.map_err(|e| Error::Failed(format!("footage decode open: {e:?}")))?;
+		decoder
+	};
 	let mut cache = decoders();
 	// LRU eviction: hardware-first (free the GPU memory a full cache of
 	// hardware sessions pins — the scarcity that breaks the next open);
@@ -2788,6 +2797,12 @@ fn render_graph_stack(
 						}) else {
 							continue;
 						};
+						if stack.depth == 0 && (stack.interactive || PREVIEW_HDR.get().is_some())
+							&& transition.core.enabled && transition.core.in_() > time
+							&& transition.core.in_() - time <= Rational::new(4, 5)
+						{
+							preroll::prepare(graph, *block_id, transition.core.in_(), stack.interactive);
+						}
 						if !(transition.core.enabled
 							&& time >= transition.core.in_()
 							&& time < transition.core.out())
@@ -2933,8 +2948,7 @@ fn render_graph_stack(
 			TrackRenderStep::Clips(clips) => {
 				for (clip, time) in clips {
 					let clip_sw = perf.then(std::time::Instant::now);
-					let rendered =
-						evaluate_block_frame(graph, &mut traverser, &mut hooks, clip, time)?;
+					let rendered = static_layers::render(graph, &mut traverser, &mut hooks, clip, time)?;
 					if perf {
 						perf_clip_hist.push((
 							"clip",
