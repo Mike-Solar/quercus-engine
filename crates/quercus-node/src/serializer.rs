@@ -1164,7 +1164,11 @@ fn load_input_element(reader: &mut dyn XmlRead, core: &mut NodeCore, input_id: &
 	while reader.next_start_element() {
 		match reader.name() {
 			"subelements" => {
-				// Count attr; elements follow as `<element>`.
+				// Serialized elements replace factory defaults. Appending to
+				// a mask's pentagon cancels its fill under the odd-even rule.
+				for index in (0..core.input_array_size(input_id)).rev() {
+					core.input_array_remove(input_id, index);
+				}
 				while reader.next_start_element() {
 					if reader.name() == "element" {
 						// Element index derived from order.
@@ -1618,6 +1622,32 @@ mod tests {
 			load_immediate(&mut reader, &mut loaded, "p", -1, ty);
 			assert_eq!(loaded.standard_value("p", -1), v);
 			assert_eq!(loaded.keyframe_track("p", -1).unwrap().keys()[0].value, v);
+		}
+	}
+
+	#[test]
+	fn restored_vertices_replace_factory_defaults() {
+		for name in ["mask", "polygon"] {
+			let create = || crate::factory::Factory::global().create_any(&format!("org.olivevideoeditor.Olive.{name}")).unwrap();
+			let (mut core, _) = create();
+			let edited = match core.input_data_type("points_in") {
+				Some(ValueType::Vec4) => NodeValue::Vec4([1., -100., 0., 0.]),
+				_ => NodeValue::Vec2([1., -100.]),
+			};
+			core.set_standard_value("points_in", 0, edited.clone());
+			core.input_array_remove("points_in", 4);
+			for _ in 0..2 {
+				let mut writer = XmlWriterBridge::new().unwrap();
+				writer.start_element("input");
+				save_input(&mut writer, &core, "points_in");
+				writer.end_element();
+				let mut reader = XmlReaderBridge::new(&writer.output()).unwrap();
+				assert!(reader.next_start_element());
+				core = create().0;
+				load_input_element(&mut reader, &mut core, "points_in");
+				assert_eq!(core.input_array_size("points_in"), 4);
+				assert_eq!(core.standard_value("points_in", 0), edited);
+			}
 		}
 	}
 
