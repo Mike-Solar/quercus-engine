@@ -2691,3 +2691,32 @@ fn chained_input_uses_effect_output_par_and_scaled_identity() {
 	let (out, _) = render_frame(&inst, &j).unwrap();
 	assert_eq!(first_pixel(&out), [0.5; 4]);
 }
+
+#[test]
+fn beauty_box_respects_gpu_toggle_on_each_ticket() {
+	let _environment = install_cuda_test_environment();
+	let mut inst = make_instance(
+		vec![],
+		vec![(
+			crate::host::PROP_CUDA_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		&["Source", "Output"],
+		vec![Box::new(ParamInstance::from_def(ParamDef::new(
+			"useGPU",
+			crate::param::TYPE_BOOLEAN,
+		)))],
+	);
+	let mut ticket = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	assert!(!cpu_requested(&inst, 0.));
+	std::sync::Arc::get_mut(&mut inst.plugin)
+		.unwrap()
+		.identifier = "com.digitalanarchy.BeautyBox6".into();
+	for enabled in [true, false, true] {
+		ticket.values = vec![("useGPU".into(), crate::node::Value::bool_(enabled))];
+		render_frame(&inst, &ticket).unwrap();
+		assert!(
+			matches!(inst.props.get("test.cuda_enabled", 0), Some(Value::Int(v)) if v == i32::from(enabled))
+		);
+	}
+}

@@ -264,7 +264,7 @@ pub(crate) fn begin_sequence_locked(
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.fallback = None;
-	if fields::active(inst) {
+	if fields::active(inst) || cpu_requested(inst, range.min) {
 		if !instance_supports_cpu(inst) {
 			return Err(crate::error::Error::Invalid);
 		}
@@ -780,11 +780,6 @@ fn render_pixels_locked(
 
 	// CUDA unavailability does not imply that CPU rendering is permitted.
 	let allow_cpu_render = instance_supports_cpu(inst);
-	if cuda_requested && std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
-		eprintln!(
-			"[ofx] CUDA negotiated: stream={provide_cuda_stream} cpu_fallback={allow_cpu_render} opengl={use_opengl}"
-		);
-	}
 	// Destination frame and params (F32 validation; basis for output assembly). dst takes a local copy:
 	// value-type textures: assembly writes back to the copy and returns it (job.dst read-only).
 	let (dst_params, w, h) = read_dst(&job.dst)?;
@@ -826,6 +821,26 @@ fn render_pixels_locked(
 		.unwrap_or_else(|e| e.into_inner())
 		.draft = job.project.draft;
 	apply_param_overrides(inst, &job.values);
+
+	// CUDA capability is not the current per-frame GPU preference. In
+	// particular, handing device pointers to Beauty Box 6 while Use GPU
+	// is off can crash its CPU path on scaled previews.
+	if cpu_requested(inst, job.time) {
+		if !allow_cpu_render {
+			return Err(Error::Failed(
+				"GPU disabled but CPU rendering unavailable".into(),
+			));
+		}
+		transition_gpu_to_cpu(inst)?;
+		cuda_requested = false;
+		use_opengl = false;
+	}
+
+	if cuda_requested && std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+		eprintln!(
+			"[ofx] CUDA negotiated: stream={provide_cuda_stream} cpu_fallback={allow_cpu_render} opengl={use_opengl}"
+		);
+	}
 
 	let mut time_params: Vec<&str> = Vec::new();
 	for (name, track) in &job.animations {
@@ -930,7 +945,7 @@ fn render_pixels_locked(
 				));
 			}
 			inst.backend_fallback("OpenGL", &"RGBA inputs required");
-			transition_gl_to_cpu(inst)?;
+			transition_gpu_to_cpu(inst)?;
 			use_opengl = false;
 		}
 	}
@@ -1225,7 +1240,7 @@ fn render_pixels_locked(
 					)));
 					}
 					inst.backend_fallback("OpenGL", &gl_err);
-					transition_gl_to_cpu(inst)?;
+					transition_gpu_to_cpu(inst)?;
 					(depth, depth_format) = cpu_depth_format(&prefs.output_bit_depth)?;
 					set_backend_formats(inst, depth_format, components, Some(&input_formats));
 					eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
@@ -1305,8 +1320,8 @@ fn transition_cuda_fallback(
 	}
 }
 
-fn transition_gl_to_cpu(inst: &Instance) -> crate::error::Result<()> {
-	if inst.sequence_mode() != Some(crate::instance::RenderMode::OpenGl) {
+fn transition_gpu_to_cpu(inst: &Instance) -> crate::error::Result<()> {
+	if matches!(inst.sequence_mode(), None | Some(crate::instance::RenderMode::Cpu)) {
 		return Ok(());
 	}
 	let range = inst
@@ -1372,7 +1387,7 @@ fn render_cpu_frame(
 		},
 	));
 	output.set_geometry(par, scale, output.bounds());
-	if use_opencl(inst) {
+	if !cpu_requested(inst, time) && use_opencl(inst) {
 		let result = (|| {
 			let buffer = Arc::new(crate::opencl::Buffer::upload(&output)?);
 			inst.render_with_backing_locked(
@@ -1869,11 +1884,25 @@ fn should_provide_cuda_stream(host: crate::host::CudaCapabilities, inst: &Instan
 		&& instance_supports_cuda_stream(inst)
 }
 
-/// Whether the current instance can render with CPU buffers.
-///
-/// Absence means true for compatibility with plug-ins created before
-/// `kOfxImageEffectPropCPURenderSupported` was introduced in OFX 1.5.1.
-/// An explicitly false or malformed property is not overridden by the host.
+// useGPU is a vendor parameter, not a standard OFX capability.
+// Use the same snapshot as the parameter suite, never the live project.
+fn cpu_requested(inst: &Instance, time: f64) -> bool {
+	if inst.plugin.identifier != "com.digitalanarchy.BeautyBox6" {
+		return false;
+	}
+	let Some(param) = inst.params.find("useGPU") else {
+		return false;
+	};
+	if let Some(Some(track)) = param.render_animation_override() {
+		if let Some(quercus_node::value::NodeValue::Boolean(enabled)) =
+			crate::node::ofx_time_to_rational(time).and_then(|t| track.value_at(t))
+		{
+			return !enabled;
+		}
+	}
+	matches!(param.get(), crate::param::ParamValue::Bool(false))
+}
+
 fn use_opencl(inst: &Instance) -> bool {
 	if let Some(mode) = inst.sequence_mode() {
 		return mode == crate::instance::RenderMode::OpenCl;
@@ -1881,6 +1910,12 @@ fn use_opencl(inst: &Instance) -> bool {
 	matches!(inst.props.get(crate::opencl::SUPPORT,0),Some(Value::String(v)) if v.to_bytes()==b"true")
 		&& crate::opencl::runtime().is_some()
 }
+
+/// Whether the current instance can render with CPU buffers.
+///
+/// Absence means true for compatibility with plug-ins created before
+/// `kOfxImageEffectPropCPURenderSupported` was introduced in OFX 1.5.1.
+/// An explicitly false or malformed property is not overridden by the host.
 fn instance_supports_cpu(inst: &Instance) -> bool {
 	match inst.props.get(crate::host::PROP_CPU_RENDER_SUPPORTED, 0) {
 		None => true,
