@@ -540,6 +540,8 @@ fn unload_is_binary_scoped_and_blocks_later_entries() {
 	);
 }
 
+static FAILED_DESCRIBE_UNLOADS: AtomicUsize = AtomicUsize::new(0);
+
 unsafe extern "C" fn entry_load_then_fail_describe(
 	action: *const c_char,
 	_: *const c_void,
@@ -550,14 +552,14 @@ unsafe extern "C" fn entry_load_then_fail_describe(
 		return status::ERR_FATAL;
 	}
 	if action_is(action, ACTION_UNLOAD) {
-		UNLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		FAILED_DESCRIBE_UNLOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 	}
 	status::OK
 }
 
 #[test]
 fn successful_load_is_recorded_before_describe_failure() {
-	UNLOAD_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	FAILED_DESCRIBE_UNLOADS.store(0, std::sync::atomic::Ordering::SeqCst);
 	let cache = test_cache();
 	let api = CString::new("OfxImageEffectPluginAPI").unwrap();
 	let identifier = CString::new("test.describe.unload").unwrap();
@@ -580,7 +582,7 @@ fn successful_load_is_recorded_before_describe_failure() {
 	assert!(plugin.is_none());
 	assert_eq!(loaded.len(), 1);
 	notify_binary_unload(&loaded);
-	assert_eq!(UNLOAD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+	assert_eq!(FAILED_DESCRIBE_UNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
