@@ -2693,7 +2693,7 @@ fn chained_input_uses_effect_output_par_and_scaled_identity() {
 }
 
 #[test]
-fn beauty_box_respects_gpu_toggle_on_each_ticket() {
+fn respects_boolean_gpu_toggle_on_each_ticket() {
 	let _environment = install_cuda_test_environment();
 	let mut inst = make_instance(
 		vec![],
@@ -2708,15 +2708,22 @@ fn beauty_box_respects_gpu_toggle_on_each_ticket() {
 		)))],
 	);
 	let mut ticket = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
-	assert!(!cpu_requested(&inst, 0.));
-	std::sync::Arc::get_mut(&mut inst.plugin)
-		.unwrap()
-		.identifier = "com.digitalanarchy.BeautyBox6".into();
-	for enabled in [true, false, true] {
-		ticket.values = vec![("useGPU".into(), crate::node::Value::bool_(enabled))];
-		render_frame(&inst, &ticket).unwrap();
-		assert!(
-			matches!(inst.props.get("test.cuda_enabled", 0), Some(Value::Int(v)) if v == i32::from(enabled))
-		);
+	for name in ["useGPU", "UseGpu", "use_gpu", "enableGPU", "enable_gpu"] {
+		inst.params.params[0].def.name = name.into();
+		for enabled in [true, false, true] {
+			ticket.values = vec![(name.into(), crate::node::Value::bool_(enabled))];
+			render_frame(&inst, &ticket).unwrap();
+			assert!(
+				matches!(inst.props.get("test.cuda_enabled", 0), Some(Value::Int(v)) if v == i32::from(enabled))
+			);
+		}
 	}
+	inst.params.params[0].def.name = "gpuDevice".into();
+	inst.params.params[0].set_ofx(crate::param::ParamValue::Bool(false));
+	assert!(!cpu_requested(&inst, 0.));
+	inst.params.params[0] = Box::new(ParamInstance::from_def(ParamDef::new(
+		"useGPU",
+		crate::param::TYPE_CHOICE,
+	)));
+	assert!(!cpu_requested(&inst, 0.));
 }

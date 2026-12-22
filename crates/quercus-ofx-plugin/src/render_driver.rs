@@ -823,7 +823,7 @@ fn render_pixels_locked(
 	apply_param_overrides(inst, &job.values);
 
 	// CUDA capability is not the current per-frame GPU preference. In
-	// particular, handing device pointers to Beauty Box 6 while Use GPU
+	// particular, handing device pointers to a plug-in while Use GPU
 	// is off can crash its CPU path on scaled previews.
 	if cpu_requested(inst, job.time) {
 		if !allow_cpu_render {
@@ -1887,12 +1887,18 @@ fn should_provide_cuda_stream(host: crate::host::CudaCapabilities, inst: &Instan
 // useGPU is a vendor parameter, not a standard OFX capability.
 // Use the same snapshot as the parameter suite, never the live project.
 fn cpu_requested(inst: &Instance, time: f64) -> bool {
-	if inst.plugin.identifier != "com.digitalanarchy.BeautyBox6" {
-		return false;
-	}
-	let Some(param) = inst.params.find("useGPU") else {
-		return false;
-	};
+	// Match explicit Boolean switches only. A choice index of zero may
+	// mean Auto, and a GPU device selector is not an enable switch.
+	let mut switches = inst.params.params.iter().filter(|p| {
+		p.def.ofx_type == crate::param::TYPE_BOOLEAN
+			&& ["useGPU", "use_gpu", "enableGPU", "enable_gpu"]
+				.iter()
+				.any(|id| p.def.name.eq_ignore_ascii_case(id))
+	});
+	switches.any(|param| gpu_disabled_at(param, time))
+}
+
+fn gpu_disabled_at(param: &crate::param::ParamInstance, time: f64) -> bool {
 	if let Some(Some(track)) = param.render_animation_override() {
 		if let Some(quercus_node::value::NodeValue::Boolean(enabled)) =
 			crate::node::ofx_time_to_rational(time).and_then(|t| track.value_at(t))
