@@ -872,11 +872,26 @@ impl RenderEvalHooks {
 
 		// The emitting node behavior: the type id selects the fragment
 		// source (C++ `node->get_shader_code(shader_id)`).
-		let Some((_, behavior)) =
+		let Some((core, behavior)) =
 			quercus_node::factory::Factory::global().create_any(&payload.type_id)
 		else {
 			warn("unknown node type");
 			return None;
+		};
+
+		// Missing chroma-key params use the constructor defaults instead of
+		// zero-filled uniforms. Values already present in the job always win.
+		let mut default_params;
+		let params = if payload.type_id == "org.olivevideoeditor.Olive.chromakey" {
+			default_params = payload.params.clone();
+			for input in &core.inputs {
+				default_params
+					.entry(input.id.clone())
+					.or_insert_with(|| input.default.clone());
+			}
+			&default_params
+		} else {
+			&payload.params
 		};
 
 		// OCIO-based nodes splice the auto-generated OCIO function into
@@ -1029,7 +1044,7 @@ impl RenderEvalHooks {
 
 		// The effect input binds first: `run_effect` falls back to
 		// `inputs.first()` for the shader's first declared sampler.
-		let effect_value = payload.params.get(&payload.effect_input).cloned();
+		let effect_value = params.get(&payload.effect_input).cloned();
 		if let Some(value) = &effect_value {
 			bind(
 				&payload.effect_input,
@@ -1040,7 +1055,7 @@ impl RenderEvalHooks {
 				&mut size,
 			);
 		}
-		for (key, value) in &payload.params {
+		for (key, value) in params {
 			if key == &payload.effect_input {
 				continue;
 			}
@@ -1056,7 +1071,7 @@ impl RenderEvalHooks {
 		// Generators bind no texture: render at the requested frame size
 		// (the graph driver sets it to the sequence size); 1x1 only when
 		// nobody knows better.
-		let size = if payload.params.contains_key("still_canvas") {
+		let size = if params.contains_key("still_canvas") {
 			self.frame_size
 		} else {
 			size
@@ -1081,21 +1096,21 @@ impl RenderEvalHooks {
 		// row is only cloned when something actually needs inserting.
 		let mut anchored_row;
 		let needs_resolution = self.sequence_size.is_some()
-			&& !payload.params.contains_key("resolution_in")
+			&& !params.contains_key("resolution_in")
 			&& compiled
 				.translated
 				.uniforms
 				.iter()
 				.any(|u| u.name == "resolution_in");
 		let needs_progress = self.layer_progress.is_some()
-			&& !payload.params.contains_key("progress_in")
+			&& !params.contains_key("progress_in")
 			&& compiled
 				.translated
 				.uniforms
 				.iter()
 				.any(|u| u.name == "progress_in");
 		let params = if needs_resolution || needs_progress {
-			anchored_row = payload.params.clone();
+			anchored_row = params.clone();
 			if needs_resolution {
 				let (w, h) = self.sequence_size.unwrap();
 				anchored_row.insert(
@@ -1116,7 +1131,7 @@ impl RenderEvalHooks {
 			}
 			&anchored_row
 		} else {
-			&payload.params
+			params
 		};
 
 		let dst = match ctx.create_texture(size.0.max(1), size.1.max(1)) {

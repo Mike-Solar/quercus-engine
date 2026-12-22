@@ -1331,6 +1331,61 @@ fn gpu_chromakey_keys_green_with_ocio_stub() {
 	ctx.destroy_texture(src);
 }
 
+#[test]
+fn gpu_chromakey_default_fallback_preserves_skin_and_explicit_tolerances() {
+	let Some(_ctx) = quercus_core::backend::shared_gpu_or_skip("an eval GPU test") else {
+		return;
+	};
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	if quercus_core::color::ocio_function_shader(
+		"SceneLinearToCIEXYZ_d65",
+		"scene_linear",
+		"cie_xyz_d65_interchange",
+	)
+	.is_none()
+	{
+		eprintln!("no OCIO config; skipping");
+		return;
+	}
+
+	let render = |rgba: [f32; 4], tolerances: Option<(f64, f64)>| {
+		let mut inputs = NodeValueRow::new();
+		inputs.insert(
+			"tex_in".into(),
+			texture_value(filled_frame((1, 1), rgba)),
+		);
+		if let Some((lower, upper)) = tolerances {
+			inputs.insert("lower_tolerance_in".into(), NodeValue::Float(lower));
+			inputs.insert("upper_tolerance_in".into(), NodeValue::Float(upper));
+		}
+		let out = eval_node_row("org.olivevideoeditor.Olive.chromakey", inputs, None);
+		pixel_at(&out, 0, 0)
+	};
+
+	// With no tolerance params, the render fallback supplies the node's 2/10
+	// defaults. Correct unit-luminance Lab distances keep these skin tones.
+	for skin in [[0.63, 0.35, 0.22, 1.0], [0.35, 0.16, 0.09, 1.0]] {
+		let got = render(skin, None);
+		for (channel, (got, want)) in got.iter().zip(skin).enumerate() {
+			assert!(
+				(got - want).abs() < 1e-4,
+				"skin channel {channel}: expected {want}, got {got}"
+			);
+		}
+	}
+
+	let green = [0.0, 1.0, 0.0, 1.0];
+	assert_eq!(render(green, None), [0.0; 4], "default green keys out");
+	assert_eq!(
+		render(green, Some((0.0, 0.0))),
+		green,
+		"explicit zero tolerances are not replaced by fallback defaults"
+	);
+}
+
 /// Pixel readback helper for the GPU verification tests.
 fn pixel_at(frame: &Frame, x: usize, y: usize) -> [f32; 4] {
 	let at = (y * frame.width as usize + x) * 16;
