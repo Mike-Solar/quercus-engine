@@ -2176,7 +2176,7 @@ impl Instance {
 	/// Dispatches an instance-level action without holding any instance state
 	/// lock. Destroyed instances and unloaded plug-ins fail closed before the
 	/// plug-in entry point can be touched.
-	fn dispatch_lifecycle_action(
+	pub(crate) fn dispatch_lifecycle_action(
 		&self,
 		action: &'static str,
 		in_args: Option<&PropertySet>,

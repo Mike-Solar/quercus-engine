@@ -1156,7 +1156,9 @@ impl Plugin {
 			None => null_mut(),
 		};
 		let action = cs(action);
-		unsafe { (self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr) }
+		crate::suites::dialog::during_action(handle, || unsafe {
+			(self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr)
+		})
 	}
 
 	/// Calls through a given entry function (an interact's overlay entry can differ from

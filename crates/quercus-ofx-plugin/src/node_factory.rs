@@ -77,6 +77,15 @@ fn instances() -> &'static Mutex<HashMap<u64, Arc<RefBox<Instance>>>> {
 	INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Resolve a borrowed OFX effect handle without dereferencing plug-in input.
+// The registry ID is never reused, even if the same address is recycled.
+pub(crate) fn registered_effect_id(handle: *mut std::ffi::c_void) -> Option<u64> {
+	use crate::suites::tag;
+	instances().lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(&id, inst)| {
+		(tag::make(&inst.value.props, tag::INSTANCE) == handle).then_some(id)
+	})
+}
+
 /// Registers an instance and returns a non-zero handle key (the identity of
 /// the C++ `Instance*` pointer).
 /// The instance lives for the process lifetime (matching the C++ factory's
