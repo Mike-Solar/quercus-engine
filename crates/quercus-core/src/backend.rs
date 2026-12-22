@@ -363,6 +363,8 @@ pub struct GpuContext {
 	preview_readback: Mutex<Option<wgpu::Buffer>>,
 	// Reuse only after the queue has finished reading and remapped the buffer.
 	working_upload: Mutex<Option<(wgpu::Buffer, Arc<AtomicBool>)>>,
+	#[cfg(target_os = "linux")]
+	input_scrub: std::sync::OnceLock<wgpu::ComputePipeline>,
 	// Kept alive for the whole context: the instance must outlive the
 	// adapter on native backends. `None` for an adopted context.
 	_instance: Option<wgpu::Instance>,
@@ -1048,6 +1050,8 @@ impl GpuContext {
 				external_lock: Arc::new(Mutex::new(())),
 				preview_readback: Mutex::new(None),
 				working_upload: Mutex::new(None),
+				#[cfg(target_os = "linux")]
+				input_scrub: Default::default(),
 				ofx_zerocopy: zerocopy_requested(),
 			}));
 		}
@@ -1093,6 +1097,8 @@ impl GpuContext {
 			external_lock: Arc::new(Mutex::new(())),
 			preview_readback: Mutex::new(None),
 			working_upload: Mutex::new(None),
+			#[cfg(target_os = "linux")]
+			input_scrub: Default::default(),
 			ofx_zerocopy: zerocopy_requested(),
 		})
 	}

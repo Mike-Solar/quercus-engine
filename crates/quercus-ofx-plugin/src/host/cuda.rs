@@ -282,6 +282,51 @@ unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
+	/// Import a sanitized, tightly packed raster into a private CUDA allocation.
+	/// The plugin can retain the input until render completion without holding
+	/// a Vulkan resource or the external-transfer lock.
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	pub(crate) fn from_gpu(
+		gpu: &quercus_core::backend::GpuContext,
+		token: u64,
+		size: usize,
+	) -> Option<Arc<dyn CudaMemory>> {
+		let runtime = shared_runtime()?;
+		let api = runtime.api.external.as_ref()?;
+		let _guard = CudaActionContext::from_runtime(&runtime).ok()?;
+		let mut ptr = 0;
+		if unsafe { (runtime.api.mem_alloc)(&mut ptr, size) } != 0 {
+			return None;
+		}
+		let memory = Arc::new(Self {
+			runtime: runtime.clone(),
+			ptr,
+			size,
+		});
+		// SAFETY: transfer verifies device identity and synchronizes the
+		// bounded copy before unmapping. No mapping escapes the callback.
+		unsafe {
+			gpu.read_external_rgba(token, |fd, allocation, uuid, bytes| {
+				size == bytes
+					&& api.transfer(
+						&runtime.api,
+						runtime.device,
+						ptr,
+						true,
+						fd,
+						allocation,
+						uuid,
+						bytes,
+					)
+			})?;
+		}
+		Some(memory)
+	}
+
 	/// Allocates and zeroes device memory without staging through a CPU buffer.
 	pub(crate) fn zeroed(size: usize, stream: Option<*mut c_void>) -> Result<Arc<dyn CudaMemory>> {
 		#[cfg(test)]
@@ -426,10 +471,11 @@ impl CudaMemory for CudaBuffer {
 		unsafe {
 			gpu.stage_external_rgba(token, |fd, size, uuid, bytes| {
 				bytes == self.size
-					&& api.write(
+					&& api.transfer(
 						&self.runtime.api,
 						self.runtime.device,
 						self.ptr,
+						false,
 						fd,
 						size,
 						uuid,

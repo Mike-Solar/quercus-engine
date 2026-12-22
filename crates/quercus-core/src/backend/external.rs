@@ -1821,19 +1821,52 @@ impl GpuContext {
 		token: u64,
 		write: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
 	) -> Option<()> {
+		unsafe { self.external_rgba(token, false, write) }
+	}
+
+	/// Read a packed working raster on another GPU API without staging in RAM.
+	/// The external user must complete the read and unmap before returning.
+	///
+	/// # Safety
+	/// The callback may only read the declared pixel bytes. No access or
+	/// imported handle may survive the call, including on error.
+	pub unsafe fn read_external_rgba(
+		&self,
+		token: u64,
+		read: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
+	) -> Option<()> {
+		unsafe { self.external_rgba(token, true, read) }
+	}
+
+	unsafe fn external_rgba(
+		&self,
+		token: u64,
+		read: bool,
+		transfer: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
+	) -> Option<()> {
 		use ash::vk;
 		use wgpu::hal::api::Vulkan;
 
-		let dst = lock(&self.textures).get(&token).cloned()?;
-		let row = dst.width.checked_mul(16)?;
-		let size = u64::from(row) * u64::from(dst.height);
+		let entry = lock(&self.textures).get(&token).cloned()?;
+		let row = entry.width.checked_mul(16)?;
+		let size = u64::from(row) * u64::from(entry.height);
 		if !self.ofx_zerocopy
 			|| self.device_lost()
-			|| dst.format != wgpu::TextureFormat::Rgba32Float
-			|| dst.texture.depth_or_array_layers() != 1
-			|| !dst.texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+			|| entry.format != wgpu::TextureFormat::Rgba32Float
+			|| entry.texture.depth_or_array_layers() != 1
+			|| !entry.texture.usage().contains(if read {
+				wgpu::TextureUsages::COPY_SRC
+			} else {
+				wgpu::TextureUsages::COPY_DST
+			})
 			|| row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
 			|| size > self.device.limits().max_buffer_size
+			|| read
+				&& (size > self.device.limits().max_storage_buffer_binding_size as u64
+					|| size.div_ceil(4096)
+						> self.device.limits().max_compute_workgroups_per_dimension as u64
+					|| self.device.limits().max_compute_invocations_per_workgroup < 256
+					|| self.device.limits().max_compute_workgroup_size_x < 256)
 		{
 			return None;
 		}
@@ -1848,7 +1881,11 @@ impl GpuContext {
 		unsafe { instance.get_physical_device_properties2(physical, &mut props) };
 		let types = unsafe { instance.get_physical_device_memory_properties(physical) };
 		let kind = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
-		let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+		let usage = if read {
+			vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER
+		} else {
+			vk::BufferUsageFlags::TRANSFER_SRC
+		};
 		let query = vk::PhysicalDeviceExternalBufferInfo::default()
 			.usage(usage)
 			.handle_type(kind);
@@ -1898,13 +1935,122 @@ impl GpuContext {
 		if unsafe { get_fd(raw.handle(), &info, &mut fd) } != vk::Result::SUCCESS || fd < 0 {
 			return None;
 		}
-		if !write(
-			unsafe { OwnedFd::from_raw_fd(fd) },
-			req.size,
-			ids.device_uuid,
-			size as usize,
-		) {
+		let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+		let handoff = || transfer(fd, req.size, ids.device_uuid, size as usize);
+		// The producer must initialize the complete raster before wgpu adopts it.
+		// For input, record the full texture copy before letting the consumer read.
+		let mut handoff = Some(handoff);
+		if !read && !(handoff.take()?)() {
 			return None;
+		}
+		let hal =
+			unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, pending.2, 0, req.size) };
+		pending.1 = vk::Buffer::null();
+		pending.2 = vk::DeviceMemory::null();
+		let source = unsafe {
+			self.device.create_buffer_from_hal::<Vulkan>(
+				hal,
+				&wgpu::BufferDescriptor {
+					label: Some("OFX device raster"),
+					size,
+					usage: if read {
+						wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE
+					} else {
+						wgpu::BufferUsages::COPY_SRC
+					},
+					mapped_at_creation: false,
+				},
+			)
+		};
+
+		if read {
+			let mut encoder = self.device.create_command_encoder(&Default::default());
+			encoder.copy_texture_to_buffer(
+				entry.texture.as_image_copy(),
+				wgpu::TexelCopyBufferInfo {
+					buffer: &source,
+					layout: wgpu::TexelCopyBufferLayout {
+						offset: 0,
+						bytes_per_row: Some(row),
+						rows_per_image: None,
+					},
+				},
+				entry.texture.size(),
+			);
+			// Match the CPU scrub bit-for-bit. Integer masks preserve signed
+			// zeros, subnormals, negative values and highlights in ACEScg.
+			let pipeline = self.input_scrub.get_or_init(|| {
+				let module = self
+					.device
+					.create_shader_module(wgpu::ShaderModuleDescriptor {
+						label: Some("OFX scrub input"),
+						source: wgpu::ShaderSource::Wgsl(
+							r#"
+@group(0) @binding(0) var<storage,read_write> pixels: array<vec4<u32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+	if id.x >= arrayLength(&pixels) { return; }
+	let v = pixels[id.x];
+	let mask = vec4<u32>(0x7f800000u);
+	pixels[id.x] = select(v, vec4<u32>(0u), (v & mask) == mask);
+}
+"#
+							.into(),
+						),
+					});
+				self.device
+					.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+						label: Some("OFX scrub input"),
+						layout: None,
+						module: &module,
+						entry_point: Some("main"),
+						compilation_options: Default::default(),
+						cache: None,
+					})
+			});
+			let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: None,
+				layout: &pipeline.get_bind_group_layout(0),
+				entries: &[wgpu::BindGroupEntry {
+					binding: 0,
+					resource: source.as_entire_binding(),
+				}],
+			});
+			{
+				let mut pass = encoder.begin_compute_pass(&Default::default());
+				pass.set_pipeline(pipeline);
+				pass.set_bind_group(0, &bind, &[]);
+				pass.dispatch_workgroups(size.div_ceil(4096) as u32, 1, 1);
+			}
+			let mut release = self.device.create_command_encoder(&Default::default());
+			unsafe {
+				release.as_hal_mut::<Vulkan, _, _>(|cmd| {
+					let barrier = vk::BufferMemoryBarrier::default()
+						.buffer(buffer)
+						.size(size)
+						.src_queue_family_index(family)
+						.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+						.src_access_mask(vk::AccessFlags::SHADER_WRITE);
+					raw.cmd_pipeline_barrier(
+						cmd?.raw_handle(),
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[barrier],
+						&[],
+					);
+					Some(())
+				})?;
+			}
+			let index = self.queue.submit([encoder.finish(), release.finish()]);
+			self.device
+				.poll(wgpu::PollType::Wait {
+					submission_index: Some(index),
+					timeout: Some(std::time::Duration::from_secs(5)),
+				})
+				.ok()?;
+			return (handoff.take()?)().then_some(());
 		}
 		// CUDA has finished the write. Acquire ownership before reading the
 		// buffer in a separate wgpu command encoder on this queue.
@@ -1929,21 +2075,6 @@ impl GpuContext {
 				Some(())
 			})?;
 		}
-		let hal =
-			unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, pending.2, 0, req.size) };
-		pending.1 = vk::Buffer::null();
-		pending.2 = vk::DeviceMemory::null();
-		let source = unsafe {
-			self.device.create_buffer_from_hal::<Vulkan>(
-				hal,
-				&wgpu::BufferDescriptor {
-					label: Some("OFX device raster"),
-					size,
-					usage: wgpu::BufferUsages::COPY_SRC,
-					mapped_at_creation: false,
-				},
-			)
-		};
 		let mut copy = self.device.create_command_encoder(&Default::default());
 		copy.copy_buffer_to_texture(
 			wgpu::TexelCopyBufferInfo {
@@ -1954,8 +2085,8 @@ impl GpuContext {
 					rows_per_image: None,
 				},
 			},
-			dst.texture.as_image_copy(),
-			dst.texture.size(),
+			entry.texture.as_image_copy(),
+			entry.texture.size(),
 		);
 		self.queue.submit([acquire.finish(), copy.finish()]);
 		Some(())

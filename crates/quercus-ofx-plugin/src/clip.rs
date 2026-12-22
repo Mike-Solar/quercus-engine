@@ -581,44 +581,24 @@ impl ClipInstance {
 		if texture.is_dummy() {
 			return Err(Error::NotFound);
 		}
-		// Borrow CPU pixels or share one GPU readback within this sample.
-		let downloaded;
-		let frame = match texture {
-			crate::render::Texture::Cpu(frame) => frame,
-			_ => {
-				downloaded = sample.fetch()?;
-				&downloaded.0
-			}
-		};
-		let params = frame.video_params();
 		// OFX row zero is the bottom of the picture. Convert all attached
 		// sources to that orientation for the duration of a fielded pass.
 		let fielded=crate::suites::current_output().is_some_and(|out|matches!(out.props().get("OfxImagePropField",0),Some(crate::property::Value::String(f)) if f.to_bytes()!=b"OfxFieldNone"));
-		let format = params.format;
-		if format != PIXEL_FORMAT_F32
-			&& format != crate::render::PIXEL_FORMAT_U8
-			&& format != quercus_core::PixelFormat::U16 as i32
-			&& format != quercus_core::PixelFormat::F16 as i32
-		{
-			return Err(Error::Failed(format!(
-				"input frame format {format} not supported (only U8/U16/F16/F32)"
-			)));
-		}
 		let par = self.pixel_aspect();
 		let graph = crate::render_driver::graph_scale();
 		let sampling = RenderScale {
 			x: scale.x / graph.x,
 			y: scale.y / graph.y,
 		};
+		let (width, height) = texture.size();
 		if region.is_some_and(|r| {
 			r.x2 <= 0.
 				|| r.y2 <= 0.
-				|| r.x1 * graph.x >= frame.width as f64 * par
-				|| r.y1 * graph.y >= frame.height as f64
+				|| r.x1 * graph.x >= width as f64 * par
+				|| r.y1 * graph.y >= height as f64
 		}) {
 			return Err(Error::NotFound);
 		}
-		let (width, height) = (frame.width, frame.height);
 		if width <= 0 || height <= 0 {
 			return Err(Error::Invalid);
 		}
@@ -648,6 +628,86 @@ impl ClipInstance {
 		let components =
 			components_from_props(&self.props).unwrap_or(crate::image::Components::Rgba);
 		let channels = components.channel_count();
+		let negotiated = self
+			.props
+			.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0)
+			.and_then(|v| match v {
+				crate::property::Value::String(s) => {
+					crate::image::BitDepth::from_ofx(&s.to_string_lossy())
+				}
+				_ => None,
+			})
+			.unwrap_or(crate::image::BitDepth::Float);
+		#[cfg(all(
+			target_os = "linux",
+			target_pointer_width = "64",
+			target_endian = "little"
+		))]
+		if cuda.is_some()
+			&& !fielded
+			&& sampling.x == 1.
+			&& sampling.y == 1.
+			&& components == crate::image::Components::Rgba
+			&& negotiated == crate::image::BitDepth::Float
+			&& w == width as usize
+			&& h == height as usize
+			&& w % 16 == 0
+			&& std::env::var_os("QUERCUS_OFX_CUDA_INPUT_HOST").is_none()
+		{
+			if let crate::render::Texture::Gpu {
+				ctx,
+				token,
+				format: quercus_core::PixelFormat::F32,
+				..
+			} = texture
+			{
+				if let Some(gpu) = ctx
+					.as_any()
+					.and_then(|a| a.downcast_ref::<quercus_core::backend::GpuContext>())
+					.filter(|g| g.is_working_texture(*token) && g.ofx_zerocopy_enabled())
+				{
+					let bytes = w * h * 16;
+					let mut cache = sample.cuda.lock().unwrap_or_else(|e| e.into_inner());
+					if let Some(memory) = cache
+						.clone()
+						.or_else(|| crate::host::CudaBuffer::from_gpu(gpu, *token, bytes))
+					{
+						if sample.current && bytes <= 128 * 1024 * 1024 {
+							*cache = Some(memory.clone());
+						}
+						let image = crate::image::CudaImage::device_rgba(memory, bounds);
+						crate::image::Image::set_geometry_props(&image.props, par, scale, rod);
+						if std::env::var_os("QUERCUS_OFX_TRANSFER_TRACE").is_some() {
+							eprintln!("[ofx] Vulkan -> CUDA device buffer {w}x{h}");
+						}
+						return Ok(Fetch::Cuda(image));
+					}
+				}
+			}
+		}
+		// Borrow CPU pixels or share one GPU readback within this sample.
+		let downloaded;
+		let frame = match texture {
+			crate::render::Texture::Cpu(frame) => frame,
+			_ => {
+				downloaded = sample.fetch()?;
+				&downloaded.0
+			}
+		};
+		let params = frame.video_params();
+		if frame.width != width || frame.height != height {
+			return Err(Error::Invalid);
+		}
+		let format = params.format;
+		if format != PIXEL_FORMAT_F32
+			&& format != crate::render::PIXEL_FORMAT_U8
+			&& format != quercus_core::PixelFormat::U16 as i32
+			&& format != quercus_core::PixelFormat::F16 as i32
+		{
+			return Err(Error::Failed(format!(
+				"input frame format {format} not supported (only U8/U16/F16/F32)"
+			)));
+		}
 		let source_channels = usize::try_from(frame.channels).map_err(|_| Error::Invalid)?;
 		if !(1..=4).contains(&source_channels) || w > i32::MAX as usize / (channels * 4) {
 			return Err(Error::Invalid);
@@ -673,16 +733,6 @@ impl ClipInstance {
 		{
 			return Err(Error::Invalid);
 		}
-		let negotiated = self
-			.props
-			.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0)
-			.and_then(|v| match v {
-				crate::property::Value::String(s) => {
-					crate::image::BitDepth::from_ofx(&s.to_string_lossy())
-				}
-				_ => None,
-			})
-			.unwrap_or(crate::image::BitDepth::Float);
 		// Device upload is synchronous with respect to the borrowed bytes.
 		// Only the exact native layout can skip staging. Nonfinite inputs
 		// still go through the scrubber, as do tiles and converted layouts.

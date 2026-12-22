@@ -46,11 +46,12 @@ impl ExternalApi {
 		}
 	}
 
-	pub(super) fn write(
+	pub(super) fn transfer(
 		&self,
 		driver: &super::CudaApi,
 		device: i32,
-		src: u64,
+		local: u64,
+		read: bool,
 		fd: OwnedFd,
 		size: u64,
 		uuid: [u8; 16],
@@ -90,7 +91,8 @@ impl ExternalApi {
 			std::mem::forget(fd);
 			let mut ok = (self.map)(&mut dst, memory, &region) == 0;
 			if ok {
-				ok = (self.copy)(dst, src, bytes) == 0;
+				let (to, from) = if read { (local, dst) } else { (dst, local) };
+				ok = (self.copy)(to, from, bytes) == 0;
 				// Device-to-device copies may return before the GPU completes.
 				ok &= sync(std::ptr::null_mut()) == 0;
 				ok &= (driver.mem_free)(dst) == 0;
@@ -125,7 +127,24 @@ fn cuda_vulkan_preserves_working_raster() {
 		assert!(src.stage_device(&gpu, token));
 		drop(src);
 		assert!(gpu.download(token).unwrap().data == data);
+		let input = super::CudaBuffer::from_gpu(&gpu, token, data.len()).unwrap();
+		assert!(input.download(None).unwrap() == data);
 	}
+	let raw = [f32::INFINITY, -0., f32::NEG_INFINITY, f32::NAN]
+		.map(f32::to_le_bytes)
+		.concat()
+		.repeat(128 * 64);
+	assert!(gpu.stage_working_pixels(token, |mut bytes| {
+		bytes.copy_from_slice(&raw);
+		true
+	}));
+	let expected = [0f32, -0., 0., 0.]
+		.map(f32::to_le_bytes)
+		.concat()
+		.repeat(128 * 64);
+	let input = super::CudaBuffer::from_gpu(&gpu, token, raw.len()).unwrap();
+	assert!(input.download(None).unwrap() == expected);
+	assert!(gpu.download(token).unwrap().data == raw);
 	gpu.destroy_texture(odd);
 	gpu.destroy_texture(token);
 
@@ -138,5 +157,7 @@ fn cuda_vulkan_preserves_working_raster() {
 	assert!(src.stage_device(&gpu, token));
 	drop(src);
 	assert!(gpu.download(token).unwrap().data == data);
+	let input = super::CudaBuffer::from_gpu(&gpu, token, data.len()).unwrap();
+	assert!(input.download(None).unwrap() == data);
 	gpu.destroy_texture(token);
 }

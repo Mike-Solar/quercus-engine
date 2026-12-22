@@ -588,6 +588,13 @@ impl CudaImage {
 				memory
 			}
 		};
+		Ok(Self::device_rgba(memory, bounds))
+	}
+
+	pub(crate) fn device_rgba(memory: Arc<dyn CudaMemory>, bounds: OfxRectD) -> Self {
+		let depth = BitDepth::Float;
+		let components = Components::Rgba;
+		let (row_bytes, _) = Image::layout(depth, components, bounds);
 		let props = Image::make_props(
 			depth,
 			components,
@@ -595,13 +602,13 @@ impl CudaImage {
 			row_bytes,
 			memory.device_ptr() as usize as *mut c_void,
 		);
-		Ok(Self {
+		Self {
 			props,
 			memory,
 			depth,
 			components,
 			bounds,
-		})
+		}
 	}
 
 	/// Uploads an existing CPU image, preserving its negotiated metadata.
