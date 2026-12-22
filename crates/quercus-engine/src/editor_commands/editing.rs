@@ -26,7 +26,7 @@ pub fn trim_clip(
 	if new_in_ts < 0 || new_out_ts <= new_in_ts {
 		return Err("invalid trim range (need 0 <= new_in < new_out)".to_string());
 	}
-	let (tb, old_in, old_out, old_length) = {
+	let (tb, old_in, old_out) = {
 		let g = lock(p);
 		if !is_timeline_clip(&g.graph, clip) {
 			return Err("the node is not a clip".into());
@@ -40,27 +40,49 @@ pub fn trim_clip(
 			.ok_or_else(|| "the clip's sequence has no valid frame rate".to_string())?;
 		let (in_r, out_r, _) =
 			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
-		let length = out_r - in_r;
-		(tb, in_r, out_r, length)
+		(tb, in_r, out_r)
 	};
 	if new_in_ts == rational_to_ts(old_in, tb) && new_out_ts == rational_to_ts(old_out, tb) {
 		return Ok(());
 	}
-	let new_in = ts_to_rational(new_in_ts, tb);
-	let new_out = ts_to_rational(new_out_ts, tb);
+	// The ABI transmits integer frames even when the untouched edge is
+	// sample-accurate. Preserve that edge exactly instead of rounding it.
+	let new_in = if new_in_ts == rational_to_ts(old_in, tb) {
+		old_in
+	} else {
+		ts_to_rational(new_in_ts, tb)
+	};
+	let new_out = if new_out_ts == rational_to_ts(old_out, tb) {
+		old_out
+	} else {
+		ts_to_rational(new_out_ts, tb)
+	};
+	if new_out <= new_in {
+		return Err("empty trim range".into());
+	}
 
 	let mut children = trim_gap_commands(p, clip, new_in, new_out)?;
-	if new_in != old_in {
-		// in-trim: length = block out - new in (out anchored).
-		children.push(trim_command(p, clip, true, old_length, old_out - new_in));
-	}
-	if new_out != old_out {
-		// out-trim: length = new out - new in (in anchored); the old
-		// length is the post-in-trim length (out - new in) when both ends
-		// move.
-		let post_in_trim = old_out - new_in;
-		children.push(trim_command(p, clip, false, post_in_trim, new_out - new_in));
-	}
+	let (old_media, new_media) = {
+		let g = lock(p);
+		let core = block_core_of(&g.graph, clip).ok_or("missing clip")?;
+		(core.media_in, core.media_in_for_range(new_in, new_out))
+	};
+	// Restore the saved offset exactly. Repeated inverse floating-point
+	// speed calculations would otherwise drift across undo/redo cycles.
+	let change = |start, end, media| {
+		let project = p.clone();
+		move || {
+			let mut g = lock(&project);
+			with_block_core_mut(&mut g.graph, clip, |core| {
+				core.range = quercus_core::TimeRange::new(start, end);
+				core.media_in = media;
+			});
+		}
+	};
+	children.push(quercus_undo::undocommand::UndoCommand::from_closures(
+		change(new_in, new_out, new_media),
+		change(old_in, old_out, old_media),
+	));
 	push_multi(children, "Trim Clip")
 }
 

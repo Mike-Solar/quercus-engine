@@ -338,6 +338,17 @@ impl BlockCore {
 		self.media_in + self.length()
 	}
 
+	/// Preserve the source clock when trimming or splitting. A reversed
+	/// block measures from its end, so resizing also changes its origin.
+	pub fn media_in_for_range(&self, start: Rational, end: Rational) -> Rational {
+		let at_start = self.media_time(start);
+		if self.reversed {
+			at_start - (end - start)
+		} else {
+			at_start
+		}
+	}
+
 	/// Convert an absolute timeline timestamp to the source clock. A move
 	/// changes only the timeline origin, while a head trim changes both.
 	pub fn media_time(&self, time: Rational) -> Rational {

@@ -61,3 +61,47 @@ fn trim_consumes_explicit_gaps_and_restores_them() {
 	let _ = std::fs::remove_file(media);
 	quercus_undo::global::clear().unwrap();
 }
+
+#[test]
+fn trim_and_split_keep_retimed_source_and_fractional_edge() {
+	let _guard = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, seq, footage, media) = project_with_footage("trim_retime");
+	let clip = place_clip(&project, seq, footage, 0, 24);
+	let tb = sequence_time_base(&lock(&project).graph, seq).unwrap();
+	let t = |n| ts_to_rational(n, tb);
+	let end = t(24) + Rational::new(1, 48000);
+	let sample = |id, at| {
+		block_core_of(&lock(&project).graph, id)
+			.unwrap()
+			.media_time(t(at))
+	};
+	for (speed, reverse) in [(2., false), (0.5, false), (1., true), (2., true)] {
+		with_block_core_mut(&mut lock(&project).graph, clip, |c| {
+			c.set_out(end);
+			c.speed = speed;
+			c.reversed = reverse;
+			c.media_in = t(50);
+		});
+		let expected = sample(clip, 12);
+		trim_clip(&project, clip, 4, 24).unwrap();
+		assert_eq!(clip_range(&lock(&project).graph, clip).unwrap().1, end);
+		assert!((expected.to_f64() - sample(clip, 12).to_f64()).abs() < 1e-6);
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(
+			clip_range(&lock(&project).graph, clip).unwrap(),
+			(t(0), end, t(50))
+		);
+		let left = sample(clip, 3);
+		let rear = split_clip(&project, clip, 8).unwrap();
+		assert!((left.to_f64() - sample(clip, 3).to_f64()).abs() < 1e-6);
+		assert!((expected.to_f64() - sample(rear, 12).to_f64()).abs() < 1e-6);
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(
+			clip_range(&lock(&project).graph, clip).unwrap(),
+			(t(0), end, t(50))
+		);
+	}
+	let _ = std::fs::remove_file(media);
+	quercus_undo::global::clear().unwrap();
+}

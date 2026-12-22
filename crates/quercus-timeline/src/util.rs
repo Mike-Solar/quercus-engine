@@ -417,6 +417,14 @@ pub fn clip_media_in(b: &NodeRef) -> Rational {
 		.unwrap_or_else(|| Rational::new(0, 1))
 }
 
+/// Source offset for a subrange before changing the original range.
+pub(crate) fn media_in_for_range(b: &NodeRef, start: Rational, end: Rational) -> Rational {
+	let p = b.lock();
+	block_core_of(&p, b.id)
+		.map(|core| core.media_in_for_range(start, end))
+		.unwrap_or_else(|| Rational::new(0, 1))
+}
+
 /// Set the block's media-in point.
 ///
 /// `b` is the block reference; `media_in` is the source-media time that maps

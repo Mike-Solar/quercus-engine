@@ -79,6 +79,7 @@ pub struct BlockSplitCommand {
 	detached: Vec<Option<ParkedEntry>>,
 	/// Length of `block` before the split, restored on `undo`.
 	old_length: Rational,
+	old_media: Rational,
 }
 
 impl BlockSplitCommand {
@@ -94,6 +95,7 @@ impl BlockSplitCommand {
 			copied_edges: Vec::new(),
 			detached: Vec::new(),
 			old_length: Rational::new(0, 1),
+			old_media: Rational::new(0, 1),
 		}
 	}
 
@@ -212,7 +214,9 @@ impl BlockSplitCommand {
 		let second_half_length = block_out - self.point;
 		// The second half continues the media exactly where the first half
 		// stops (C++ `ClipBlock::set_length_and_media_in` on the copy).
-		let media_in = clip_media_in(&self.block);
+		self.old_media = clip_media_in(&self.block);
+		let left = crate::util::media_in_for_range(&self.block, block_in, self.point);
+		let right = crate::util::media_in_for_range(&self.block, self.point, block_out);
 
 		if let Some(new_block) = &self.new_block {
 			// First half: the original's in point stays and its out lands on
@@ -225,7 +229,8 @@ impl BlockSplitCommand {
 				new_block,
 				TimeRange::new(self.point, self.point + second_half_length),
 			);
-			clip_set_media_in(new_block, media_in + first_half_length);
+			clip_set_media_in(&self.block, left);
+			clip_set_media_in(new_block, right);
 
 			if let Some(track) = block_track(&self.block) {
 				track_insert_block_after(&track, new_block, Some(&self.block));
@@ -244,8 +249,9 @@ impl BlockSplitCommand {
 		if let Some(track) = block_track(&self.block) {
 			// The redo shrank the original from its out point (it became the
 			// first half, in-anchored), so the restore grows it at the out
-			// again; the media window was never touched.
+			// again and restores the original reverse playback anchor.
 			block_set_length_and_media_out(&self.block, self.old_length);
+			clip_set_media_in(&self.block, self.old_media);
 			if let Some(new_block) = &self.new_block {
 				track_ripple_remove_block(&track, new_block);
 			}
