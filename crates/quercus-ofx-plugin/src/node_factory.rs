@@ -410,6 +410,7 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String
 			self.0.edit_end();
 		}
 	}
+	let _scope = inst.value.instance_edit_scope().map_err(|e| e.to_string())?;
 	inst.value.edit_begin_with_label(Some(param_name));
 	let _finish = Finish(&inst.value);
 	p.set_ofx(ParamValue::PushButton);
