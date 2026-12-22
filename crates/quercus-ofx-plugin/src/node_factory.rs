@@ -1046,6 +1046,11 @@ fn build_core(inst: &Instance) -> NodeCore {
 			None => Input::new(&input_id, value_type, NodeValue::None),
 		};
 
+		// Persistant (OFX spelling) defaults to true. Only an explicit
+		// zero excludes the value from project and recovery snapshots.
+		if matches!(def.props.get(ofx::P_PERSISTANT, 0), Some(PropValue::Int(0))) {
+			input.flags |= input_flags::TRANSIENT;
+		}
 		if is_secret {
 			input.flags |= input_flags::HIDDEN;
 		}

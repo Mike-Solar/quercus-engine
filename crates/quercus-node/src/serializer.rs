@@ -569,6 +569,9 @@ pub fn save_node(
 	}
 
 	for input in &core.inputs {
+		if input.flags & crate::input::flags::TRANSIENT != 0 {
+			continue;
+		}
 		writer.start_element("input");
 		writer.attribute("id", &input.id);
 		save_input(writer, core, &input.id);
@@ -1059,7 +1062,12 @@ fn load_node_body(
 			}
 			"input" => {
 				let input_id = reader.attribute("id").unwrap_or_default();
-				load_input_element(reader, core, &input_id);
+				if core.input_flags(&input_id) & crate::input::flags::TRANSIENT != 0 {
+					// Older hosts may have saved a session-only value.
+					reader.skip_current_element();
+				} else {
+					load_input_element(reader, core, &input_id);
+				}
 			}
 			"context_position" => {
 				let number = |key: &str| {

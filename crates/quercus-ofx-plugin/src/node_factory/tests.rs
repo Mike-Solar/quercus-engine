@@ -1732,3 +1732,17 @@ fn fixture_plugin_renders_through_the_executor() {
 	}
 	with_trace(|| render_real_plugin_smoke("org.quercus.test-plugin"));
 }
+
+#[test]
+fn persistence_is_opt_out_per_parameter() {
+	let _g = PUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let id = instance_with_push_button();
+	let inst = instance_from_id(id).unwrap();
+	let gain = inst.value.params.find("gain").unwrap();
+	assert_eq!(build_core(&inst.value).input_flags("gain") & input_flags::TRANSIENT, 0);
+	gain.def.props.set_one(ofx::P_PERSISTANT, PropValue::Int(0));
+	let core = build_core(&inst.value);
+	assert_ne!(core.input_flags("gain") & input_flags::TRANSIENT, 0);
+	assert_eq!(core.input_flags("button") & input_flags::TRANSIENT, 0);
+	unregister_instance(id);
+}
