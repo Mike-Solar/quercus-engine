@@ -119,6 +119,19 @@ void main(void) {
 }
 "#;
 
+// Single-sided Fade keeps straight RGB intact. The stack compositor applies
+// coverage once, including any existing key/mask on this clip.
+const SHADER_EDGE_FADE: &str = r#"uniform sampler2D tex_in;
+uniform float progress_in;
+in vec2 ove_texcoord;
+out vec4 frag_color;
+
+void main(void) {
+    vec4 c = texture(tex_in, ove_texcoord);
+    frag_color = vec4(c.rgb, c.a * progress_in);
+}
+"#;
+
 /// Fade: a dip through the fade color (black), outgoing image down over
 /// the first half, incoming image up over the second — the classic
 /// "fade to color" cut. The other end of the dip (white) is not exposed
@@ -322,6 +335,7 @@ impl TransitionNode {
 	fn shader_frag(shader_id: &str) -> &'static str {
 		match shader_id {
 			"fade" => SHADER_FADE,
+			"edgefade" => SHADER_EDGE_FADE,
 			"wipe" => SHADER_WIPE,
 			"slide" => SHADER_SLIDE,
 			"diptowhite" => SHADER_DIP_TO_WHITE,

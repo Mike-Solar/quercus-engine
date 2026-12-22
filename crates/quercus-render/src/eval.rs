@@ -2310,6 +2310,65 @@ fn blend_transition(
 		return Ok(None);
 	}
 
+	// A dip through opaque black is only appropriate between two clips.
+	// At a real track edge, fade the evaluated (possibly keyed) layer
+	// over the lower tracks without allocating a second, blank texture.
+	if shader == "fade" && (out_block.is_none() || in_block.is_none()) {
+		let coverage = if in_block.is_none() {
+			1.0 - progress
+		} else {
+			progress
+		};
+		let texture = from.or(to).unwrap();
+		if coverage >= 1.0 {
+			return Ok(Some(texture));
+		}
+		if coverage <= 0.0 {
+			return Ok(None);
+		}
+		let payload = ShaderJobPayload {
+			node_id: quercus_node::id::NodeId::INVALID,
+			time,
+			iterations: 1,
+			type_id: "org.olivevideoeditor.Olive.transition".to_string(),
+			shader_id: "edgefade".to_string(),
+			effect_input: String::new(),
+			params: NodeValueRow::from([
+				(
+					transitions::TEXTURE_INPUT.to_string(),
+					texture_value(texture.clone()),
+				),
+				(
+					transitions::PROGRESS_INPUT.to_string(),
+					NodeValue::Float(coverage),
+				),
+			]),
+			iterative_input: String::new(),
+		};
+		if let Some(output) = hooks.process_shader_job(&payload) {
+			return Ok(Some(output));
+		}
+		let mut frame = texture.to_frame()?;
+		if frame.format != PixelFormat::F32 || frame.channels != 4 {
+			return Err(Error::Invalid);
+		}
+		let stride = frame.linesize_bytes();
+		let width = frame.width as usize;
+		quercus_core::cpuparallel::for_each_row(
+			&mut frame.data,
+			stride,
+			frame.height as usize,
+			width,
+			|_, row| {
+				for pixel in row[..width * 16].chunks_exact_mut(16) {
+					let alpha = f32::from_le_bytes(pixel[12..].try_into().unwrap());
+					pixel[12..].copy_from_slice(&(alpha * coverage as f32).to_le_bytes());
+				}
+			},
+		);
+		return Ok(Some(Texture::wrap_frame(frame)));
+	}
+
 	// A single-sided transition blends against transparent black (a head
 	// fade-in from nothing, a tail fade-out to nothing) — the same
 	// shaders, with one side generated empty. GPU-resident sides blend
