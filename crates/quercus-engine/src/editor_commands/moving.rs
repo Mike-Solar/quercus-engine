@@ -323,6 +323,19 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 // Clipboard (Cut / Copy / Paste)
 // ---------------------------------------------------------------------------
 
+/// An owned multicam snapshot, including the selected angle and source edges.
+#[derive(Clone)]
+pub(crate) struct ClipboardMulticam {
+	pub(crate) state: quercus_node::node::NodeCore,
+	pub(crate) inputs: Vec<(NodeId, String, i32)>,
+}
+
+impl std::fmt::Debug for ClipboardMulticam {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ClipboardMulticam").field("inputs", &self.inputs).finish_non_exhaustive()
+	}
+}
+
 /// One clip captured in the clipboard (Cut/Copy). Everything needed to
 /// re-place it on a timeline is here; effect snapshots stay in the session.
 #[derive(Clone, Debug)]
@@ -334,7 +347,8 @@ pub struct ClipboardClip {
 	pub(crate) original: NodeId,
 	pub(crate) links: Vec<NodeId>,
 	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
-	/// The footage or generator node feeding the clip.
+	pub(crate) multicam: Option<ClipboardMulticam>,
+	/// The footage, generator or original multicam node feeding the clip.
 	pub footage: NodeId,
 	/// Track type the clip was on.
 	pub kind: TrackType,
@@ -351,11 +365,11 @@ pub struct ClipboardClip {
 	pub speed: f64,
 }
 
-/// Captures footage- and generator-backed clips into owned, time-ordered
-/// clipboard entries.
+/// Captures footage-, generator- and multicam-backed clips into owned,
+/// time-ordered clipboard entries.
 ///
-/// Nodes without upstream footage or a generator, a readable clip range, an
-/// owning track or a track list are skipped. Frame timestamps are derived from
+/// Nodes without a supported source, a readable clip range, an owning track or
+/// a track list are skipped. Frame timestamps are derived from
 /// each source sequence's timebase, falling back to 1/25 when that timebase is
 /// unavailable. The returned entries are sorted by `start_ts`; no graph mutation
 /// or undo entry is produced. Cut is implemented by callers as copy followed by
@@ -364,9 +378,17 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 	let g = lock(p);
 	let mut out = Vec::new();
 	for &clip in clips {
+		let is_multicam = |id| {
+			g.graph.get(id).is_some_and(|entry| {
+				entry.behavior.as_any().is_some_and(|behavior| {
+					behavior.is::<quercus_node::nodes::multicamnode::MultiCamNode>()
+				})
+			})
+		};
 		let Some(footage) = crate::effect::media_source(&g.graph, clip)
 			.filter(|&id| {
 				super::footage_behavior(&g.graph, id).is_some()
+					|| is_multicam(id)
 					|| g.graph.get(id).is_some_and(|entry| {
 						entry
 							.behavior
@@ -384,6 +406,15 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 		else {
 			continue;
 		};
+		let multicam = is_multicam(footage).then(|| {
+			let entry = g.graph.get(footage).unwrap();
+			let mut state = entry.core.clone();
+			state.links.clear();
+			ClipboardMulticam {
+				state,
+				inputs: g.graph.input_connections(footage),
+			}
+		});
 		let Some((in_r, out_r, media_in)) = clip_range(&g.graph, clip) else {
 			continue;
 		};
@@ -423,6 +454,7 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 			original: clip,
 			links: g.graph.links_of(clip),
 			effects: crate::effect::snapshot_chain(&g.graph, clip),
+			multicam,
 			footage,
 			kind: list.kind,
 			track_index: t.index.max(0) as usize,

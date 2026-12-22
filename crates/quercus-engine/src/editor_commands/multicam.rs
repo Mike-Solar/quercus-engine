@@ -280,8 +280,9 @@ pub fn set_multicam_enabled(
 	}
 }
 
-/// Move only the footage edge of a private linear AFV chain. Do not
-/// bypass effects or modify other consumers of a shared or mixed input.
+/// Move only the footage edge of a private linear AFV chain, disabling the
+/// linked audio while the selected angle has none. Do not bypass effects or
+/// modify other consumers of a shared or mixed input.
 pub(super) fn afv_audio_switch(
 	project: &ProjectRef,
 	clip: NodeId,
@@ -312,7 +313,7 @@ pub(super) fn afv_audio_switch(
 		input = name.clone();
 		from = *upstream;
 	}
-	let (target_footage, media_in) = {
+	let target = (|| {
 		let sequence = guard.graph.connected_output(multicam, SEQUENCE_INPUT, -1)?;
 		let list = track_list_of(&guard.graph, sequence, TrackType::Audio)?;
 		let audio_track = track_list_behavior(&guard.graph, list)?
@@ -325,28 +326,41 @@ pub(super) fn afv_audio_switch(
 		// Map the linked audio start through the host's media time into
 		// the newly selected recording. Negative media time is silence.
 		let start = video.core.media_time(audio.core.in_());
-		(
+		Some((
 			find_input_footage(graph, *angle_clip)?,
 			target.core.media_time(start),
-		)
-	};
-	let old_in = clip_behavior(graph, audio_block)?.core.media_in;
+		))
+	})();
+	let audio = clip_behavior(graph, audio_block)?;
+	let old_in = audio.core.media_in;
+	let old_enabled = audio.core.enabled;
+	let enabled = target.is_some();
 	let mut command = UndoCommand::multi();
-	if old_footage != target_footage {
-		command.multi_add_child(super::tracks::rewire(
-			project,
-			to,
-			&input,
-			Some(old_footage),
-			Some(target_footage),
-		));
+	if let Some((target_footage, media_in)) = target {
+		if old_footage != target_footage {
+			command.multi_add_child(super::tracks::rewire(
+				project,
+				to,
+				&input,
+				Some(old_footage),
+				Some(target_footage),
+			));
+		}
+		if old_in != media_in {
+			let redo = node_ref(project, audio_block);
+			let undo = redo.clone();
+			command.multi_add_child(UndoCommand::from_closures(
+				move || clip_set_media_in(&redo, media_in),
+				move || clip_set_media_in(&undo, old_in),
+			));
+		}
 	}
-	if old_in != media_in {
+	if old_enabled != enabled {
 		let redo = node_ref(project, audio_block);
 		let undo = redo.clone();
 		command.multi_add_child(UndoCommand::from_closures(
-			move || clip_set_media_in(&redo, media_in),
-			move || clip_set_media_in(&undo, old_in),
+			move || quercus_timeline::util::block_set_enabled(&redo, enabled),
+			move || quercus_timeline::util::block_set_enabled(&undo, old_enabled),
 		));
 	}
 	Some(command)

@@ -54,6 +54,70 @@ fn has_sidechain(item: &ClipboardClip) -> bool {
 		.any(|effect| effect.sidechain_track.is_some())
 }
 
+fn paste_multicam(
+	p: &ProjectRef,
+	snapshot: &ClipboardMulticam,
+) -> Result<(NodeId, quercus_undo::undocommand::UndoCommand), String> {
+	use quercus_node::nodes::multicamnode::{MultiCamNode, SEQUENCE_INPUT};
+
+	{
+		let g = lock(p);
+		if snapshot
+			.inputs
+			.iter()
+			.any(|(from, _, _)| !g.graph.is_valid(*from))
+		{
+			return Err("The copied multicam source is no longer available".into());
+		}
+	}
+	let sequence = snapshot
+		.inputs
+		.iter()
+		.find_map(|(from, input, _)| (input == SEQUENCE_INPUT).then_some(*from));
+	let (_, mut behavior) = quercus_node::nodes::multicamnode::create();
+	let mut state = snapshot.state.clone();
+	state.links.clear();
+	if let Some(camera) = behavior
+		.as_any_mut()
+		.and_then(|behavior| behavior.downcast_mut::<MultiCamNode>())
+	{
+		camera.set_sequence(&mut state, sequence);
+	}
+	let id = lock(p).graph.add_node(state, behavior);
+	let parked = Arc::new(Mutex::new(None));
+	let reservation = Arc::new(());
+	let (redo_parked, undo_parked) = (parked.clone(), parked.clone());
+	let (redo_project, undo_project) = (p.clone(), p.clone());
+	let redo_inputs = snapshot.inputs.clone();
+	let undo_reservation = reservation.clone();
+	let command = quercus_undo::undocommand::UndoCommand::from_closures(
+		move || {
+			let mut g = lock(&redo_project);
+			if let Some(entry) = redo_parked.lock().unwrap_or_else(|e| e.into_inner()).take() {
+				g.graph.add_entry(entry, id);
+			}
+			for (from, input, element) in &redo_inputs {
+				let _ = g.graph.connect(*from, id, input, *element);
+			}
+			let sequence = g.graph.connected_output(id, SEQUENCE_INPUT, -1);
+			if let Some(entry) = g.graph.get_mut(id)
+				&& let Some(camera) = entry
+					.behavior
+					.as_any_mut()
+					.and_then(|behavior| behavior.downcast_mut::<MultiCamNode>())
+			{
+				camera.set_sequence(&mut entry.core, sequence);
+			}
+		},
+		move || {
+			let mut g = lock(&undo_project);
+			let entry = g.graph.take_for_undo(id, &undo_reservation);
+			*undo_parked.lock().unwrap_or_else(|e| e.into_inner()) = entry;
+		},
+	);
+	Ok((id, command))
+}
+
 fn paste_clip_layout(items: &[ClipboardClip], tb: (i64, i64)) -> Result<Vec<(i64, i64)>, String> {
 	if items
 		.iter()
@@ -305,6 +369,13 @@ pub(crate) fn paste_clips_commands(
 		let in_r = ts_to_rational(start, tb);
 		let media_r = item.state.media_in;
 		let length_r = ts_to_rational(out, tb) - in_r;
+		let source = if let Some(snapshot) = &item.multicam {
+			let (multicam, command) = paste_multicam(p, snapshot)?;
+			commands.push(command);
+			multicam
+		} else {
+			item.footage
+		};
 
 		let clip = {
 			let mut g = lock(p);
@@ -345,12 +416,12 @@ pub(crate) fn paste_clips_commands(
 		if chain.is_empty() {
 			commands.push(connect_command(
 				p,
-				item.footage,
+				source,
 				clip,
 				quercus_node::block::clip_input::TEXTURE_INPUT,
 			)?);
 		} else {
-			commands.push(crate::effect::paste_chain(p, item.footage, clip, chain));
+			commands.push(crate::effect::paste_chain(p, source, clip, chain));
 		}
 	}
 	let positions: std::collections::HashMap<_, _> = items

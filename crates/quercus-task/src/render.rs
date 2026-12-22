@@ -657,7 +657,7 @@ impl RenderTask {
 	/// effect buses.
 	///
 	/// Export renders the audio of a whole range in one ticket, so the
-	/// montage must contain every clip overlapping that range. Filtering on
+	/// montage must contain every enabled clip overlapping that range. Filtering on
 	/// the range start alone dropped every clip that begins after it: in an
 	/// export starting at 0 only the clips playing at 0 s were mixed, and
 	/// audio placed later came out silent. Solo/mute filtering matches
@@ -697,7 +697,7 @@ impl RenderTask {
 				let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
 					continue;
 				};
-				if core.out() <= decode_start || core.in_() >= range_out {
+				if !core.enabled || core.out() <= decode_start || core.in_() >= range_out {
 					continue;
 				}
 				let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {

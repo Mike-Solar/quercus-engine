@@ -924,6 +924,91 @@ fn cut_switch_rewires_only_following_audio_including_on_redo() {
 }
 
 #[test]
+fn follow_angle_silences_a_silent_angle_and_restores_audio_on_switch_back() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Silent angle");
+	let first = av_angle(&project);
+	let second = footage_with_duration(&project, Rational::new(2, 1));
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	let check = |current, enabled| {
+		assert_eq!(
+			multicam_state(&project, built.host_clip)
+				.unwrap()
+				.current_source,
+			current
+		);
+		let guard = lock(&project);
+		assert_eq!(
+			clip_behavior(&guard.graph, audio).unwrap().core.enabled,
+			enabled
+		);
+		assert_eq!(find_input_footage(&guard.graph, audio), Some(first));
+	};
+
+	check(0, true);
+	switch_multicam(&project, built.host_clip, 1, false, Rational::new(0, 1)).unwrap();
+	check(1, false);
+	switch_multicam(&project, built.host_clip, 0, false, Rational::new(0, 1)).unwrap();
+	check(0, true);
+	quercus_undo::global::undo().unwrap();
+	check(1, false);
+	quercus_undo::global::undo().unwrap();
+	check(0, true);
+	quercus_undo::global::redo().unwrap();
+	check(1, false);
+	quercus_undo::global::redo().unwrap();
+	check(0, true);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn switching_angles_leaves_unlinked_fixed_audio_untouched() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Fixed audio");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	{
+		let mut guard = lock(&project);
+		for block in [built.host_clip, audio] {
+			let other = if block == built.host_clip {
+				audio
+			} else {
+				built.host_clip
+			};
+			guard
+				.graph
+				.get_mut(block)
+				.unwrap()
+				.core
+				.links
+				.retain(|linked| *linked != other);
+		}
+	}
+	let check = || {
+		let guard = lock(&project);
+		assert!(clip_behavior(&guard.graph, audio).unwrap().core.enabled);
+		assert_eq!(find_input_footage(&guard.graph, audio), Some(first));
+	};
+
+	switch_multicam(&project, built.host_clip, 1, false, Rational::new(0, 1)).unwrap();
+	check();
+	quercus_undo::global::undo().unwrap();
+	check();
+	quercus_undo::global::redo().unwrap();
+	check();
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
 fn wizard_source_tracks_keep_host_format_and_editable_ownership_after_redo() {
 	let _g = test_lock();
 	quercus_undo::global::clear().unwrap();

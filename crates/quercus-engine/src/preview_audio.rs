@@ -232,8 +232,8 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// node yields an empty vector). Only audio track lists are walked; when any
 /// audio track has `solo == true`, only unmuted soloed tracks contribute,
 /// otherwise all unmuted audio tracks contribute (`muted` always takes
-/// precedence over `solo`). Clips outside the range and its DSP preroll
-/// and clips whose footage cannot be resolved are skipped. Each surviving clip
+/// precedence over `solo`). Disabled clips, clips outside the range and its DSP
+/// preroll, and clips whose footage cannot be resolved are skipped. Each surviving clip
 /// carries its timeline in/out, media in point, gain/pan/fades and audio
 /// effects, with the preview media chosen by [`preview_media`].
 ///
@@ -280,7 +280,7 @@ fn audio_montage(
 			};
 			let in_time = clip.core.in_();
 			let out_time = clip.core.out();
-			if out_time <= decode_start || in_time >= range.out() {
+			if !clip.core.enabled || out_time <= decode_start || in_time >= range.out() {
 				continue;
 			}
 			let Some(footage) = footage_of(project, *block_id) else {
