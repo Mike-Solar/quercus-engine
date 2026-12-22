@@ -48,7 +48,9 @@ impl RenderEvalHooks {
 		let mut tex = tex;
 		if let Texture::Cpu(frame) = &mut tex {
 			// The CPU leg converts in place (real OCIO `convert_frame`).
-			payload.color_processor.convert_frame(frame)?;
+			payload
+				.color_processor
+				.convert_frame(std::sync::Arc::make_mut(frame))?;
 			return Ok(tex);
 		}
 		// GPU leg: bake the processor into a 3D LUT and run the GPU color
@@ -112,8 +114,11 @@ impl RenderEvalHooks {
 			));
 		};
 		let generated = generate_frame(time, (frame.width, frame.height), frame.format)?;
-		frame.data = generated.data;
-		frame.timestamp = time;
+		*frame = std::sync::Arc::new(Frame {
+			data: generated.data,
+			timestamp: time,
+			..**frame
+		});
 		Ok(())
 	}
 

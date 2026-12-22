@@ -521,7 +521,7 @@ pub unsafe extern "C" fn quercus_render_preview_f32_or_fd(
 	// Consume the CPU texture instead of cloning a complete frame. The
 	// GPU path still needs one download. Neither buffer escapes this call.
 	let mut frame = match texture {
-		quercus_core::texture::Texture::Cpu(frame) => frame,
+		quercus_core::texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
 		other => match other.to_frame() {
 			Ok(frame) => frame,
 			Err(_) => return -1,

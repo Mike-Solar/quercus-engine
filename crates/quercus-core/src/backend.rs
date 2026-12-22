@@ -4606,7 +4606,7 @@ impl DisplayRenderer {
 					return Err(Error::Invalid);
 				}
 				let h = frame.height as usize;
-				frame
+				std::sync::Arc::make_mut(frame)
 					.data
 					.copy_from_slice(unsafe { slice::from_raw_parts(pixels, stride * h) });
 				Ok(())
@@ -4669,6 +4669,7 @@ impl DisplayRenderer {
 				if sf.width != df.width || sf.height != df.height {
 					return Err(Error::Invalid);
 				}
+				let df = std::sync::Arc::make_mut(df);
 				df.data.clear();
 				df.data.extend_from_slice(&sf.data);
 				if let Some(p) = processor {

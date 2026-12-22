@@ -92,7 +92,7 @@ pub(super) fn restore(
 	};
 	let mut scratch = None;
 	let frame = match dst {
-		Texture::Cpu(f) => f,
+		Texture::Cpu(f) => std::sync::Arc::make_mut(f),
 		Texture::Gpu { .. } => {
 			scratch.insert(dst.to_frame().map_err(|e| Error::Failed(e.to_string()))?)
 		}

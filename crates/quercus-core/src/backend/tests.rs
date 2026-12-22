@@ -722,6 +722,7 @@ fn cpu_blit_applies_color_and_copy() {
 	let Texture::Cpu(sf) = &mut src else {
 		unreachable!()
 	};
+	let sf = std::sync::Arc::make_mut(sf);
 	sf.data[0] = 0x11;
 	sf.data[4] = 0x22;
 	// Plain copy.

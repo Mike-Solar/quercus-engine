@@ -343,7 +343,7 @@ impl RenderTask {
 		if !frame.allocate() {
 			return None;
 		}
-		Some(Texture::Cpu(frame))
+		Some(Texture::wrap_frame(frame))
 	}
 
 	/// The forced output size from [`ForceParams`], or `None`.

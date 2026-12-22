@@ -178,7 +178,7 @@ fn text_presentation_clamps_before_interpolating_the_top_left_edge() {
 		channel.copy_from_slice(&1.0f32.to_le_bytes());
 	}
 	let mut params = NodeValueRow::new();
-	params.insert("tex_in".into(), texture_value(Texture::Cpu(frame)));
+	params.insert("tex_in".into(), texture_value(Texture::wrap_frame(frame)));
 	params.insert("size_in".into(), NodeValue::Vec2([4.0, 4.0]));
 	let job = Job::ShaderJob(ShaderJobPayload {
 		type_id: "org.olivevideoeditor.Olive.text3".into(),
@@ -555,7 +555,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 			c.copy_from_slice(&v.to_le_bytes());
 		}
 	}
-	Texture::Cpu(frame)
+	Texture::wrap_frame(frame)
 }
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
@@ -878,7 +878,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 				c.copy_from_slice(&v.to_le_bytes());
 			}
 		}
-		Ok(Texture::Cpu(frame))
+		Ok(Texture::wrap_frame(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
 		metadata: Default::default(),
@@ -1860,6 +1860,10 @@ fn gpu_despill_average_caps_green() {
 /// both the decode and the shader pass ran inside the sweep.
 #[test]
 fn bfs_endpoint_sweep_renders_footage_through_position() {
+	// Compare both decodes under the same global working color space.
+	let _guard = working_space_test_lock()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
 	use quercus_node::nodes::graphendpoints::{GRAPH_INPUT_FEED_INPUT, GRAPH_OUTPUT_INPUT};
 
 	if quercus_core::backend::shared_gpu_or_skip("an eval GPU test").is_none() {

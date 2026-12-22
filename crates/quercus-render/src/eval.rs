@@ -4107,7 +4107,7 @@ fn apply_effect_with_source(
 			src
 		} else {
 			match src.to_frame() {
-				Ok(frame) => Texture::Cpu(frame),
+				Ok(frame) => Texture::wrap_frame(frame),
 				Err(err) => {
 					plugin_failure(&effect.type_id, err);
 					return src;
@@ -4120,6 +4120,7 @@ fn apply_effect_with_source(
 				return texture;
 			}
 			// Match the shader on all four channels, including inverted bounds.
+			let frame = std::sync::Arc::make_mut(frame);
 			for channel in frame.data.chunks_exact_mut(4) {
 				let value = f32::from_le_bytes(channel[..].try_into().unwrap());
 				channel.copy_from_slice(&value.max(lo).min(hi).to_le_bytes());
@@ -4170,6 +4171,7 @@ fn apply_effect_with_source(
 		match &mut tex {
 			Texture::Cpu(frame) => {
 				let stride = frame.linesize_bytes();
+				let frame = std::sync::Arc::make_mut(frame);
 				scale_channels_in_place(&mut frame.data, stride, frame.width, frame.height, factor);
 			}
 			Texture::Planar(_) => {

@@ -1030,9 +1030,11 @@ fn recursive_param_change_does_not_reenter_instance_changed() {
 	unregister_params_of(inst_props);
 }
 
+// These callbacks share the process-wide undo stack.
+static UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn set_value_writes_back_to_bound_node() {
-	static UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	quercus_undo::global::clear().unwrap();
 	let (inst, ih) = make_instance_with_entry(entry_record_param_actions);
@@ -1191,6 +1193,7 @@ fn callback_failure_is_a_post_commit_error_without_local_rollback() {
 		}
 	}
 
+	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	quercus_undo::global::clear().unwrap();
 	let (mut inst, ih) = make_instance();
 	Arc::get_mut(&mut inst).unwrap().plugin =
@@ -1254,7 +1257,6 @@ fn callback_failure_is_a_post_commit_error_without_local_rollback() {
 
 #[test]
 fn bound_node_keyframe_ops_types_undo_and_errors() {
-	static UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	quercus_undo::global::clear().unwrap();
 

@@ -361,13 +361,21 @@ impl Image {
 		scale: crate::instance::RenderScale,
 		rod: OfxRectD,
 	) {
-		self.props
-			.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
-		self.props.define(
+		Self::set_geometry_props(&self.props, par, scale, rod);
+	}
+
+	pub(crate) fn set_geometry_props(
+		props: &PropertySet,
+		par: f64,
+		scale: crate::instance::RenderScale,
+		rod: OfxRectD,
+	) {
+		props.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
+		props.define(
 			"OfxImageEffectPropRenderScale",
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
 		);
-		self.props.define(
+		props.define(
 			K_IMAGE_PROP_ROD,
 			[rod.x1, rod.y1, rod.x2, rod.y2]
 				.map(|v| Value::Int(v as i32))
@@ -493,6 +501,35 @@ impl CudaImage {
 			return Err(Error::Failed("cannot allocate an empty CUDA image".into()));
 		}
 		let memory = CudaBuffer::zeroed(size, stream)?;
+		let props = Image::make_props(
+			depth,
+			components,
+			bounds,
+			row_bytes,
+			memory.device_ptr() as usize as *mut c_void,
+		);
+		Ok(Self {
+			props,
+			memory,
+			depth,
+			components,
+			bounds,
+		})
+	}
+
+	/// Upload a validated full-frame float raster without staging a second CPU image.
+	pub(crate) fn upload_rgba(
+		bytes: &[u8],
+		bounds: OfxRectD,
+		stream: Option<*mut c_void>,
+	) -> Result<Self> {
+		let depth = BitDepth::Float;
+		let components = Components::Rgba;
+		let (row_bytes, height) = Image::layout(depth, components, bounds);
+		if bytes.is_empty() || row_bytes.checked_mul(height) != Some(bytes.len()) {
+			return Err(Error::Invalid);
+		}
+		let memory = CudaBuffer::from_bytes(bytes, stream)?;
 		let props = Image::make_props(
 			depth,
 			components,

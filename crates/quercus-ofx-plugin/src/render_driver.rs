@@ -682,6 +682,7 @@ fn render_request_locked(
 		if ratio.numerator() <= 0 || ratio.denominator() <= 0 {
 			return Err(crate::error::Error::Invalid);
 		}
+		let frame = std::sync::Arc::make_mut(frame);
 		frame.params.interlacing = fields::job_order(job);
 		frame.params.pixel_aspect_num = ratio.numerator() as i32;
 		frame.params.pixel_aspect_den = ratio.denominator() as i32;
@@ -1099,7 +1100,10 @@ fn render_pixels_locked(
 									&& frame.linesize_bytes() == output.row_bytes()
 									&& frame.data.len() == output.data.len() =>
 							{
-								frame.data = output.data
+								*frame = std::sync::Arc::new(quercus_core::texture::Frame {
+									data: output.data,
+									..**frame
+								})
 							}
 							_ => write_output_frame(&mut dst, &output)?,
 						}
@@ -2102,7 +2106,7 @@ fn write_output_window(
 	match dst {
 		// Write back in place (value-type CPU texture: to_frame is a copy, must write back into the original).
 		Texture::Cpu(f) => {
-			f.data = frame.data;
+			*f = std::sync::Arc::new(frame);
 		}
 		// GPU destination texture: the copy only lands in the downloaded frame, upload it back via the backend.
 		Texture::Gpu { token, ctx, .. } => {

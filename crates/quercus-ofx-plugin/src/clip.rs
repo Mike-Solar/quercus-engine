@@ -143,6 +143,11 @@ fn f16_to_f32(bits: u16) -> f32 {
 	crate::image::f16_to_f32(bits)
 }
 
+pub(crate) enum Fetch {
+	Cpu(crate::image::Image),
+	Cuda(crate::image::CudaImage),
+}
+
 impl ClipInstance {
 	pub(crate) fn optional_mask(&self) -> bool {
 		[
@@ -508,6 +513,20 @@ impl ClipInstance {
 		region: Option<OfxRectD>,
 		negotiated_depth: bool,
 	) -> crate::error::Result<crate::image::Image> {
+		match self.fetch_target(time, scale, region, negotiated_depth, None)? {
+			Fetch::Cpu(image) => Ok(image),
+			Fetch::Cuda(_) => unreachable!("no CUDA target requested"),
+		}
+	}
+
+	pub(crate) fn fetch_target(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		region: Option<OfxRectD>,
+		negotiated_depth: bool,
+		cuda: Option<Option<*mut std::ffi::c_void>>,
+	) -> crate::error::Result<Fetch> {
 		use crate::error::Error;
 		use crate::render::PIXEL_FORMAT_F32;
 
@@ -619,6 +638,45 @@ impl ClipInstance {
 		{
 			return Err(Error::Invalid);
 		}
+		let negotiated = self
+			.props
+			.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0)
+			.and_then(|v| match v {
+				crate::property::Value::String(s) => {
+					crate::image::BitDepth::from_ofx(&s.to_string_lossy())
+				}
+				_ => None,
+			})
+			.unwrap_or(crate::image::BitDepth::Float);
+		// Device upload is synchronous with respect to the borrowed bytes.
+		// Only the exact native layout can skip staging. Nonfinite inputs
+		// still go through the scrubber, as do tiles and converted layouts.
+		if let Some(stream) = cuda {
+			if !fielded
+				&& format == PIXEL_FORMAT_F32
+				&& source_channels == 4
+				&& components == crate::image::Components::Rgba
+				&& negotiated == crate::image::BitDepth::Float
+				&& sampling.x == 1.
+				&& sampling.y == 1.
+				&& w == width as usize
+				&& h == height as usize
+				&& row == w * 16
+				&& src_bytes.len() == row * h
+				&& src_bytes
+					.as_chunks::<4>()
+					.0
+					.iter()
+					.fold(0_u32, |bad, bytes| {
+						bad | u32::from(!f32::from_le_bytes(*bytes).is_finite())
+					})
+					== 0
+			{
+				let image = crate::image::CudaImage::upload_rgba(src_bytes, bounds, stream)?;
+				crate::image::Image::set_geometry_props(&image.props, par, scale, rod);
+				return Ok(Fetch::Cuda(image));
+			}
+		}
 		let mut image =
 			crate::image::Image::allocate(crate::image::BitDepth::Float, components, bounds);
 		let dst = image.data.as_mut_slice();
@@ -716,16 +774,6 @@ impl ClipInstance {
 		// when the plugin does not support F32 the input image is converted to the negotiated
 		// depth — the output side converts back to F32 in the render driver). The clip props'
 		// PixelDepth is written by the negotiation flow (set_video_params); default = F32.
-		let negotiated = self
-			.props
-			.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0)
-			.and_then(|v| match v {
-				crate::property::Value::String(s) => {
-					crate::image::BitDepth::from_ofx(&s.to_string_lossy())
-				}
-				_ => None,
-			})
-			.unwrap_or(crate::image::BitDepth::Float);
 		if negotiated_depth && negotiated != crate::image::BitDepth::Float {
 			image = image.convert_depth(negotiated);
 		}
@@ -737,9 +785,10 @@ impl ClipInstance {
 				par,
 				time,
 				params.interlacing,
-			);
+			)
+			.map(Fetch::Cpu);
 		}
-		Ok(image)
+		Ok(Fetch::Cpu(image))
 	}
 
 	/// Write the output image back into the quercusrender texture (used by the
@@ -809,7 +858,7 @@ impl ClipInstance {
 		// on the downloaded frame, so upload it back through the backend.
 		match &mut texture {
 			crate::render::Texture::Cpu(f) => {
-				f.data = frame.data;
+				*f = std::sync::Arc::new(frame);
 			}
 			crate::render::Texture::Gpu { token, ctx, .. } => {
 				ctx.upload(*token, &frame)

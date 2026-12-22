@@ -531,24 +531,27 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			.collect(),
 		project: job.project,
 	};
-	match executor(&PluginJobRequest { spec: &spec, src }) {
-		Ok(texture) => match match texture {
-			Texture::Cpu(frame) => Ok(frame),
-			other => other.to_frame(),
-		} {
-			Ok(frame) => match write_output_frame(&pools.output, &frame) {
-				Ok(slot) => OfxResultMsg {
-					job: job.job,
-					slot,
-					error: String::new(),
-				}
-				.to_json(),
-				Err(err) => fail(err),
-			},
-			Err(err) => fail(format!("plugin output readback failed: {err:?}")),
+	let texture = match executor(&PluginJobRequest { spec: &spec, src }) {
+		Ok(texture) => texture,
+		Err(err) => return fail(format!("plugin render failed: {err:?}")),
+	};
+	let frame = match texture {
+		Texture::Cpu(frame) => frame,
+		other => match other.to_frame() {
+			Ok(frame) => std::sync::Arc::new(frame),
+			Err(err) => return fail(format!("plugin output readback failed: {err:?}")),
 		},
-		Err(err) => fail(format!("plugin render failed: {err:?}")),
+	};
+	let slot = match write_output_frame(&pools.output, &frame) {
+		Ok(slot) => slot,
+		Err(err) => return fail(err),
+	};
+	OfxResultMsg {
+		job: job.job,
+		slot,
+		error: String::new(),
 	}
+	.to_json()
 }
 
 /// Test-only crash hooks (deterministic crash/restart acceptance tests).

@@ -172,12 +172,12 @@ struct HostJobFrames {
 	instance_key: u64,
 	time: f64,
 	effect_input_id: String,
-	inputs: Vec<(String, Option<f64>, Frame)>,
+	inputs: Vec<(String, Option<f64>, Arc<Frame>)>,
 	metadata: crate::eval::ClipMetadata,
 	project: crate::eval::ProjectMetadata,
 	/// The main source frame (sent separately from the named inputs; the
 	/// evaluator's `src` may not correspond to any named clip).
-	src: Option<Frame>,
+	src: Option<Arc<Frame>>,
 	values: Vec<WireEffectParam>,
 	animations: Vec<WireEffectAnimation>,
 }
@@ -331,7 +331,7 @@ pub fn validate_ofx_frame(frame: &Frame) -> result::Result<usize, String> {
 	.map_err(|err| format!("invalid OFX frame: {err}"))
 }
 
-fn read_ofx_frame(texture: &Texture) -> Result<Frame> {
+fn read_ofx_frame(texture: &Texture) -> Result<Arc<Frame>> {
 	if texture.format() != PixelFormat::F32 {
 		return Err(Error::Failed("OFX input must be F32".into()));
 	}
@@ -342,7 +342,10 @@ fn read_ofx_frame(texture: &Texture) -> Result<Frame> {
 			}
 		}
 	}
-	let frame = texture.to_frame()?;
+	let frame = match texture {
+		Texture::Cpu(frame) => Arc::clone(frame),
+		other => Arc::new(other.to_frame()?),
+	};
 	validate_ofx_frame(&frame).map_err(Error::Failed)?;
 	Ok(frame)
 }
@@ -1291,6 +1294,11 @@ mod tests {
 		assert_eq!(frames.inputs[1].1, Some(0.5));
 		assert_eq!(frames.inputs.len(), 2);
 		assert_eq!(frames.inputs[0].2.data[0], 0x7F);
+		assert!(Arc::ptr_eq(
+			frames.src.as_ref().unwrap(),
+			&frames.inputs[0].2
+		));
+		assert!(Arc::ptr_eq(&frames.inputs[1].2, &frames.inputs[0].2));
 		assert_eq!(frames.input_slots(), 3, "named clips + source");
 		assert_eq!(
 			frames.values,
