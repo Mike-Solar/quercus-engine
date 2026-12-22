@@ -256,6 +256,7 @@ mod win32 {
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 pub(crate) mod cuda;
+pub use cuda::with_readback_storage;
 #[cfg(test)]
 pub(crate) use cuda::test_factory;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};

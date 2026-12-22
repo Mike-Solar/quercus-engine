@@ -165,9 +165,11 @@ pub struct OfxHost {
 	submit_lock: Mutex<()>,
 }
 
-/// One job's pre-read frames (read once, re-posted unchanged across
-/// crashes).
+/// Own CPU snapshots or retain the GPU lease through the last retry.
+/// Only single-input jobs can defer a fallible read until slot acquisition:
+/// a failed read must never strand earlier inputs in the ready ring.
 struct HostJobFrames {
+	direct: Option<(String, Texture)>,
 	type_id: String,
 	instance_key: u64,
 	time: f64,
@@ -184,7 +186,7 @@ struct HostJobFrames {
 
 impl HostJobFrames {
 	fn max_bytes(&self) -> usize {
-		let output_size = if self.src.is_none() && self.inputs.is_empty() {
+		let output_size = if self.input_slots() == 0 {
 			Some(self.project.generator_size())
 		} else {
 			self.project.render_size
@@ -193,6 +195,7 @@ impl HostJobFrames {
 			.iter()
 			.map(|(_, _, f)| f.data.len())
 			.chain(self.src.iter().map(|f| f.data.len()))
+			.chain(self.direct.iter().map(|(_, t)| texture_bytes(t)))
 			.chain(output_size.map(|(w, h)| {
 				(w.max(0) as usize)
 					.saturating_mul(h.max(0) as usize)
@@ -204,7 +207,7 @@ impl HostJobFrames {
 
 	/// Input-pool slots the job needs (named clips + the source).
 	fn input_slots(&self) -> u32 {
-		self.inputs.len() as u32 + u32::from(self.src.is_some())
+		self.inputs.len() as u32 + u32::from(self.src.is_some()) + u32::from(self.direct.is_some())
 	}
 }
 
@@ -577,7 +580,15 @@ impl OfxHost {
 			.as_mut()
 			.ok_or_else(|| SubmitError::Died("OFX host has no stdin".to_string()))?;
 
-		let mut inputs = Vec::with_capacity(frames.inputs.len());
+		let mut inputs = Vec::with_capacity(frames.input_slots() as usize);
+		if let Some((name, texture)) = &frames.direct {
+			let slot = write_gpu_input(&input, texture).map_err(SubmitError::Failed)?;
+			inputs.push(OfxInputRef {
+				name: name.clone(),
+				slot,
+				time: None,
+			});
+		}
 		for (name, time, frame) in &frames.inputs {
 			let slot = match write_input_frame(&input, frame) {
 				Ok(slot) => slot,
@@ -673,8 +684,15 @@ impl OfxHost {
 			.max()
 			.unwrap_or(0);
 		pool_layout(config, count, bytes)?;
+		let direct = match inputs.as_slice() {
+			[(name, texture)] if count == 1 && direct_gpu(texture).is_some() => {
+				Some((name.clone(), texture.clone()))
+			}
+			_ => None,
+		};
 		let frames = inputs
 			.iter()
+			.filter(|_| direct.is_none())
 			.map(|(name, texture)| (name, None, texture))
 			.chain(
 				temporal_inputs
@@ -704,6 +722,7 @@ impl OfxHost {
 			.map(|(input, track)| WireEffectAnimation::from_track(input, track))
 			.collect();
 		Ok(HostJobFrames {
+			direct,
 			type_id: type_id.clone(),
 			instance_key: *instance,
 			time: *time,
@@ -901,6 +920,61 @@ fn resolve_host_bin(config: &OfxHostConfig) -> Result<PathBuf> {
 	)))
 }
 
+fn direct_gpu(texture: &Texture) -> Option<(&quercus_core::backend::GpuContext, u64)> {
+	let Texture::Gpu {
+		ctx,
+		token,
+		format: PixelFormat::F32,
+		..
+	} = texture
+	else {
+		return None;
+	};
+	let gpu = ctx
+		.as_any()?
+		.downcast_ref::<quercus_core::backend::GpuContext>()?;
+	gpu.is_working_texture(*token).then_some((gpu, *token))
+}
+
+/// Map the untransformed working raster into an acquired slot. The backend
+/// strips row padding and reuses the staging buffer on subsequent reads.
+fn write_gpu_input(region: &ShmRegionView, texture: &Texture) -> result::Result<u32, String> {
+	let (gpu, token) = direct_gpu(texture).ok_or("invalid OFX working texture")?;
+	let Texture::Gpu { timestamp, .. } = texture else {
+		unreachable!()
+	};
+	let (width, height) = texture.size();
+	let mut frame = Frame::new();
+	frame.set_video_params(VideoParamsPod {
+		width,
+		height,
+		format: PixelFormat::F32 as i32,
+		..Default::default()
+	});
+	frame.timestamp = *timestamp;
+	let bytes = texture_bytes(texture);
+	ofx_f32_rgba_layout(
+		width,
+		height,
+		frame.format as i32,
+		frame.channels,
+		width.checked_mul(16).ok_or("stride overflow")?,
+		i32::try_from(bytes).map_err(|_| "frame too large")?,
+	)?;
+	fill_input(region, &frame, bytes, |dst| {
+		let (prefix, floats, suffix) = unsafe {
+			// SAFETY: MaybeUninit accepts every bit pattern. The slot stays
+			// exclusively owned until the synchronous map has completed.
+			dst.align_to_mut::<std::mem::MaybeUninit<f32>>()
+		};
+		if !prefix.is_empty() || !suffix.is_empty() {
+			return Err("misaligned OFX slot".into());
+		}
+		gpu.read_display_f32(token, (width, height), floats)
+			.map_err(|e| e.to_string())
+	})
+}
+
 /// Writes one input frame into the host's input pool and returns its slot.
 ///
 /// `region` is the shared input region; `frame` supplies the pixel bytes,
@@ -914,8 +988,23 @@ fn resolve_host_bin(config: &OfxHostConfig) -> Result<PathBuf> {
 /// slot, the frame payload is larger than one slot, or publishing fails; an
 /// acquired slot is released in every error path.
 fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u32, String> {
-	let pool = region.pool();
 	let bytes = validate_ofx_frame(frame)?;
+	fill_input(region, frame, bytes, |dst| {
+		// SAFETY: the slot is exclusive, disjoint and exactly the validated length.
+		unsafe {
+			ptr::copy_nonoverlapping(frame.data.as_ptr(), dst.as_mut_ptr().cast(), bytes);
+		}
+		Ok(())
+	})
+}
+
+fn fill_input(
+	region: &ShmRegionView,
+	frame: &Frame,
+	bytes: usize,
+	fill: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> result::Result<(), String>,
+) -> result::Result<u32, String> {
+	let pool = region.pool();
 	let mut slot = 0u32;
 	if !unsafe { pool.acquire(&mut slot) } {
 		return Err("OFX host input pool is full".to_string());
@@ -932,7 +1021,11 @@ fn write_input_frame(region: &ShmRegionView, frame: &Frame) -> result::Result<u3
 	// SAFETY: `slot` was just acquired from this live pool; the copy and
 	// meta fill are the producer side of the SPSC protocol.
 	unsafe {
-		ptr::copy_nonoverlapping(frame.data.as_ptr(), pool.slot_data(slot), bytes);
+		let dst = std::slice::from_raw_parts_mut(pool.slot_data(slot).cast(), bytes);
+		if let Err(err) = fill(dst) {
+			pool.release(slot);
+			return Err(err);
+		}
 		let meta = &mut *pool.meta(slot);
 		*meta = Default::default();
 		meta.set_ofx_aspect(frame.params.pixel_aspect_num, frame.params.pixel_aspect_den);
@@ -1244,6 +1337,7 @@ mod tests {
 	#[test]
 	fn generator_pool_uses_project_pixels_without_a_render_size() {
 		let mut job = HostJobFrames {
+			direct: None,
 			metadata: Default::default(),
 			instance_key: 0,
 			type_id: String::new(),
@@ -1263,6 +1357,56 @@ mod tests {
 		assert_eq!(job.max_bytes(), 50 * 40 * 16);
 		job.project.render_size = Some((10, 8));
 		assert_eq!(job.max_bytes(), 10 * 8 * 16);
+	}
+
+	#[test]
+	fn direct_slot_recovers_from_failure_and_preserves_padded_gpu_rows() {
+		let Some(ctx) = quercus_core::backend::shared_gpu_or_skip("OFX direct readback") else {
+			return;
+		};
+		let region =
+			ShmRegionView::create(&format!("ofx-direct-{}", std::process::id()), 2, 4096).unwrap();
+		let mut frame = generate_frame(Rational::new(1, 2), (7, 3), PixelFormat::F32).unwrap();
+		for (i, channel) in frame.data.chunks_exact_mut(4).enumerate() {
+			channel.copy_from_slice(&(i as f32 - 2.25).to_le_bytes());
+		}
+		// An acquired slot must be returned on failed transfers, even after
+		// more failures than there are available slots.
+		for _ in 0..4 {
+			assert!(
+				fill_input(&region, &frame, frame.data.len(), |_| Err(
+					"failed transfer".into()
+				))
+				.is_err()
+			);
+		}
+		let token = ctx.create_texture(7, 3).unwrap();
+		ctx.upload(token, &frame).unwrap();
+		let tex = Texture::gpu(ctx, token, 7, 3, PixelFormat::F32).with_timestamp(frame.timestamp);
+		let mut spec = plugin_spec("test");
+		if let JobSpec::Plugin { inputs, .. } = &mut spec {
+			inputs.push(("Source".into(), tex.clone()));
+		}
+		let jobs =
+			OfxHost::read_job_frames(&OfxHostConfig::default(), &spec, &Texture::dummy()).unwrap();
+		assert_eq!(jobs.input_slots(), 1);
+		assert_eq!(jobs.max_bytes(), frame.data.len());
+		let (_, direct) = jobs.direct.unwrap();
+		for _ in 0..3 {
+			let slot = write_gpu_input(&region, &direct).unwrap();
+			let actual = read_output_frame(&region, slot).unwrap();
+			assert_eq!(actual.data, frame.data);
+		}
+		if let JobSpec::Plugin {
+			temporal_inputs, ..
+		} = &mut spec
+		{
+			temporal_inputs.push(("Source".into(), 0.5, tex));
+		}
+		let jobs =
+			OfxHost::read_job_frames(&OfxHostConfig::default(), &spec, &Texture::dummy()).unwrap();
+		assert!(jobs.direct.is_none());
+		assert_eq!(jobs.inputs.len(), 2);
 	}
 
 	#[test]

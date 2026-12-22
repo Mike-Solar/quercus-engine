@@ -190,6 +190,10 @@ fn spawn_stdin_reader() -> mpsc::Receiver<String> {
 /// The attached pools. The `SharedMemoryRegion`s must outlive the pools
 /// (the pool views point into the mappings).
 struct HostPools {
+	// Each mapping owns at most one UHD scratch raster in each direction.
+	// No plugin can observe reuse while it still holds a frame reference.
+	input_cache: std::cell::Cell<Option<Arc<Frame>>>,
+	output_cache: std::cell::Cell<Vec<u8>>,
 	_input_region: SharedMemoryRegion,
 	input: FrameSlotPool,
 	_output_region: SharedMemoryRegion,
@@ -249,6 +253,8 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 	}
 
 	Ok(HostPools {
+		input_cache: Default::default(),
+		output_cache: Default::default(),
 		_input_region: input_region,
 		input,
 		_output_region: output_region,
@@ -256,9 +262,11 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 	})
 }
 
+const MAX_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
+
 /// Consume one input frame from the slot pool (the producer is the main process).
 ///
-/// `pool` is the input pool and `slot` the slot index the job announced. The slot
+/// `pools.input` is the input pool and `slot` the slot index the job announced. The slot
 /// must be at the head of the ready ring: a mismatch releases the popped slot and
 /// fails. The metadata must describe tightly packed F32 RGBA with positive
 /// dimensions and an exact payload length no larger than the slot. The pixels are
@@ -270,7 +278,8 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 /// `"input slot missing"` when nothing is ready, an error naming both slot indices
 /// on a mismatch, and an invalid-metadata or oversized-frame error for a bad
 /// layout; the consumed slot is released on the error paths.
-fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
+fn read_input_frame(pools: &HostPools, slot: u32) -> Result<Arc<Frame>, String> {
+	let pool = &pools.input;
 	let mut consumed = 0u32;
 	// SAFETY: consumer side of the SPSC protocol, single-threaded host.
 	if !unsafe { pool.consume(&mut consumed) } {
@@ -313,7 +322,15 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 		));
 	}
 	// SAFETY: the validated `len` is within the slot block.
-	let data = unsafe { slice::from_raw_parts(pool.slot_data_const(slot), len).to_vec() };
+	let bytes = unsafe { slice::from_raw_parts(pool.slot_data_const(slot), len) };
+	let mut data = pools
+		.input_cache
+		.take()
+		.and_then(|previous| Arc::try_unwrap(previous).ok())
+		.map(|frame| frame.data)
+		.unwrap_or_default();
+	data.clear();
+	data.extend_from_slice(bytes);
 	unsafe {
 		pool.release(slot);
 	}
@@ -326,6 +343,10 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	pod.format = PixelFormat::F32 as i32;
 	frame.set_video_params(pod);
 	frame.data = data;
+	let frame = Arc::new(frame);
+	if frame.data.capacity() <= MAX_SCRATCH_BYTES {
+		pools.input_cache.set(Some(Arc::clone(&frame)));
+	}
 	Ok(frame)
 }
 
@@ -417,9 +438,9 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	let mut inputs = Vec::with_capacity(job.inputs.len());
 	let mut temporal_inputs = Vec::new();
 	for input in &job.inputs {
-		match read_input_frame(&pools.input, input.slot) {
+		match read_input_frame(pools, input.slot) {
 			Ok(frame) => {
-				let texture = Texture::wrap_frame(frame);
+				let texture = Texture::Cpu(frame);
 				if let Some(time) = input.time {
 					temporal_inputs.push((input.name.clone(), time, texture));
 				} else {
@@ -430,8 +451,8 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 		}
 	}
 	let src = match job.src_slot {
-		Some(slot) => match read_input_frame(&pools.input, slot) {
-			Ok(frame) => Texture::wrap_frame(frame),
+		Some(slot) => match read_input_frame(pools, slot) {
+			Ok(frame) => Texture::Cpu(frame),
 			Err(err) => return fail(err),
 		},
 		None => {
@@ -531,7 +552,11 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			.collect(),
 		project: job.project,
 	};
-	let texture = match executor(&PluginJobRequest { spec: &spec, src }) {
+	let rendered =
+		quercus_ofx_plugin::host::with_readback_storage(pools.output_cache.take(), || {
+			executor(&PluginJobRequest { spec: &spec, src })
+		});
+	let texture = match rendered {
 		Ok(texture) => texture,
 		Err(err) => return fail(format!("plugin render failed: {err:?}")),
 	};
@@ -546,6 +571,11 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 		Ok(slot) => slot,
 		Err(err) => return fail(err),
 	};
+	if let Ok(frame) = Arc::try_unwrap(frame) {
+		if frame.data.capacity() <= MAX_SCRATCH_BYTES {
+			pools.output_cache.set(frame.data);
+		}
+	}
 	OfxResultMsg {
 		job: job.job,
 		slot,

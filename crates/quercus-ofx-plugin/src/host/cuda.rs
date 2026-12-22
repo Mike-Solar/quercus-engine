@@ -382,6 +382,24 @@ impl CudaBuffer {
 	}
 }
 
+thread_local! {
+	static READBACK: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Offer an owned, previously published raster for one synchronous job.
+/// Only the first CUDA download consumes it. Other threads and nested jobs
+/// cannot reuse it, and unwinding restores the previous scope.
+pub fn with_readback_storage<T>(storage: Vec<u8>, run: impl FnOnce() -> T) -> T {
+	struct Reset(Vec<u8>);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			READBACK.set(std::mem::take(&mut self.0));
+		}
+	}
+	let _reset = Reset(READBACK.replace(storage));
+	run()
+}
+
 impl CudaMemory for CudaBuffer {
 	fn device_ptr(&self) -> u64 {
 		self.ptr
@@ -389,7 +407,9 @@ impl CudaMemory for CudaBuffer {
 
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
 		let _guard = CudaActionContext::from_runtime(&self.runtime)?;
-		let mut bytes = vec![0_u8; self.size];
+		// Both copy paths overwrite every byte before returning success.
+		let mut bytes = READBACK.take();
+		bytes.resize(self.size, 0);
 		let status = if let Some(raw_stream) = stream {
 			let copy = self.runtime.api.memcpy_dtoh_async.ok_or_else(|| {
 				Error::Failed("CUDA asynchronous device-to-host copy is unavailable".into())
@@ -456,4 +476,20 @@ pub(crate) fn device_label() -> Option<String> {
 		.ok()?
 		.to_string_lossy();
 	Some(format!("available on {name} (driver API {version})"))
+}
+
+#[test]
+fn readback_storage_is_consumed_once_and_restored_on_unwind() {
+	with_readback_storage(vec![1], || {
+		let failure = std::panic::catch_unwind(|| {
+			with_readback_storage(vec![2], || {
+				assert_eq!(READBACK.take(), [2]);
+				assert!(READBACK.take().is_empty());
+				panic!("aborted render");
+			})
+		});
+		assert!(failure.is_err());
+		assert_eq!(READBACK.take(), [1]);
+	});
+	assert!(READBACK.take().is_empty());
 }
