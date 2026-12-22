@@ -211,6 +211,10 @@ impl Drop for CudaStream {
 /// Device-memory operations needed by the OFX CUDA image backing.
 pub(crate) trait CudaMemory: Send + Sync {
 	fn device_ptr(&self) -> u64;
+	/// SAFETY: dst must remain writable for len bytes until this call returns.
+	unsafe fn copy_to_host(&self, _dst: *mut u8, _len: usize) -> bool {
+		false
+	}
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>>;
 }
 
@@ -401,6 +405,17 @@ pub fn with_readback_storage<T>(storage: Vec<u8>, run: impl FnOnce() -> T) -> T 
 }
 
 impl CudaMemory for CudaBuffer {
+	unsafe fn copy_to_host(&self, dst: *mut u8, len: usize) -> bool {
+		if len != self.size {
+			return false;
+		}
+		let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) else {
+			return false;
+		};
+		// The render stream is synchronized before this blocking copy.
+		unsafe { (self.runtime.api.memcpy_dtoh)(dst.cast(), self.ptr, len) == 0 }
+	}
+
 	fn device_ptr(&self) -> u64 {
 		self.ptr
 	}

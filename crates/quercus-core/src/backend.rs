@@ -361,6 +361,8 @@ pub trait GpuContextLike: Send + Sync {
 pub struct GpuContext {
 	// One bounded staging slot per device. Never cache a pending or failed map.
 	preview_readback: Mutex<Option<wgpu::Buffer>>,
+	// Reuse only after the queue has finished reading and remapped the buffer.
+	working_upload: Mutex<Option<(wgpu::Buffer, Arc<AtomicBool>)>>,
 	// Kept alive for the whole context: the instance must outlive the
 	// adapter on native backends. `None` for an adopted context.
 	_instance: Option<wgpu::Instance>,
@@ -1045,6 +1047,7 @@ impl GpuContext {
 				device_lost,
 				external_lock: Arc::new(Mutex::new(())),
 				preview_readback: Mutex::new(None),
+				working_upload: Mutex::new(None),
 				ofx_zerocopy: zerocopy_requested(),
 			}));
 		}
@@ -1089,6 +1092,7 @@ impl GpuContext {
 			device_lost: Arc::new(AtomicBool::new(false)),
 			external_lock: Arc::new(Mutex::new(())),
 			preview_readback: Mutex::new(None),
+			working_upload: Mutex::new(None),
 			ofx_zerocopy: zerocopy_requested(),
 		})
 	}
@@ -2825,6 +2829,77 @@ impl GpuContext {
 			},
 		);
 		Ok(())
+	}
+
+	/// Fill a tightly packed RGBA32F upload directly from a synchronous producer.
+	/// A declined transfer never submits a partial image to the GPU.
+	pub fn stage_working_pixels(
+		&self,
+		token: u64,
+		write: impl FnOnce(wgpu::WriteOnly<'_, [u8]>) -> bool,
+	) -> bool {
+		let Some(entry) = lock(&self.textures).get(&token).cloned() else {
+			return false;
+		};
+		let row = entry.width * 16;
+		let size = u64::from(row) * u64::from(entry.height);
+		if self.device_lost()
+			|| entry.format != TextureFormat::Rgba32Float
+			|| entry.texture.depth_or_array_layers() != 1
+			|| !entry
+				.texture
+				.usage()
+				.contains(wgpu::TextureUsages::COPY_DST)
+			|| row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
+			|| size > self.device.limits().max_buffer_size
+		{
+			return false;
+		}
+		let previous = lock(&self.working_upload).take();
+		let buffer = previous
+			.filter(|(buffer, ready)| buffer.size() == size && ready.load(Ordering::Acquire))
+			.map(|(buffer, _)| buffer)
+			.unwrap_or_else(|| {
+				self.device.create_buffer(&wgpu::BufferDescriptor {
+					label: Some("working raster upload"),
+					size,
+					usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+					mapped_at_creation: true,
+				})
+			});
+		let filled = write(buffer.slice(..).get_mapped_range_mut().slice(..));
+		buffer.unmap();
+		if !filled {
+			return false;
+		}
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		encoder.copy_buffer_to_texture(
+			wgpu::TexelCopyBufferInfo {
+				buffer: &buffer,
+				layout: wgpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(row),
+					rows_per_image: None,
+				},
+			},
+			entry.texture.as_image_copy(),
+			wgpu::Extent3d {
+				width: entry.width,
+				height: entry.height,
+				depth_or_array_layers: 1,
+			},
+		);
+		self.queue.submit([encoder.finish()]);
+		if size <= 128 * 1024 * 1024 {
+			let ready = Arc::new(AtomicBool::new(false));
+			let mapped = ready.clone();
+			buffer.slice(..).map_async(MapMode::Write, move |result| {
+				mapped.store(result.is_ok(), Ordering::Release);
+			});
+			*lock(&self.working_upload) = Some((buffer, ready));
+		}
+		GPU_UPLOADS.fetch_add(1, Ordering::Relaxed);
+		true
 	}
 
 	/// Download a texture into a CPU frame. Counted as a GPU→CPU transfer

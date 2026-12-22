@@ -2357,3 +2357,26 @@ fn shutdown_rejects_lost_device() {
 	assert!(!GpuContext::shutdown_shared());
 	assert!(GpuContext::shared().is_none());
 }
+
+#[test]
+fn working_upload_requires_aligned_complete_frames() {
+	let _guard = GPU_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(ctx) = any_gpu() else {
+		return;
+	};
+	let odd = ctx.create_texture(17, 2).unwrap();
+	assert!(!ctx.stage_working_pixels(odd, |_| panic!("unaligned transfer")));
+	ctx.destroy_texture(odd);
+	let token = ctx.create_texture(16, 2).unwrap();
+	for value in [0.25f32, -0.5, 4.0] {
+		let data = value.to_le_bytes().repeat(16 * 2 * 4);
+		assert!(ctx.stage_working_pixels(token, |mut dst| {
+			dst.copy_from_slice(&data);
+			true
+		}));
+		assert!(!ctx.stage_working_pixels(token, |_| false));
+		assert_eq!(ctx.download(token).unwrap().data, data);
+	}
+	ctx.destroy_texture(token);
+	assert!(!ctx.stage_working_pixels(token, |_| panic!("invalid token")));
+}

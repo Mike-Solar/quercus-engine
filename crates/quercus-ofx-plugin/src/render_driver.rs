@@ -1085,6 +1085,21 @@ fn render_pixels_locked(
 				);
 				match render_result {
 					Ok(()) => {
+						// The shared preview needs a GPU texture. Only skip CPU assembly
+						// when the plugin already delivered associated working pixels.
+						if let (Some(src), Texture::Cpu(frame)) = (&job.src, &dst) {
+							let working = quercus_core::color::pipeline_working_ofx_name();
+							if (output_space.eq_ignore_ascii_case(working)
+								|| output_space == "ofx_scene_linear" && working == "ACEScg")
+								&& colour::alpha(inst)? == colour::Alpha::Associated
+								&& job.project.interactive
+								&& src.size() == dst.size()
+							{
+								if let Some(texture) = output.stage_output(src, frame.timestamp) {
+									return finish(texture);
+								}
+							}
+						}
 						let output = output.read_image_after_sync(raw_stream)?;
 						let output = if depth == crate::image::BitDepth::Float {
 							output

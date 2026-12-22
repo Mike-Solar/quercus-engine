@@ -483,6 +483,43 @@ pub struct CudaImage {
 }
 
 impl CudaImage {
+	/// For GPU graphs, bypass the temporary CPU frame and queue.write_texture copy.
+	pub(crate) fn stage_output(
+		&self,
+		src: &crate::render::Texture,
+		timestamp: quercus_core::Rational,
+	) -> Option<crate::render::Texture> {
+		use crate::render::Texture;
+		let Texture::Gpu { ctx, .. } = src else {
+			return None;
+		};
+		let gpu = ctx
+			.as_any()?
+			.downcast_ref::<quercus_core::backend::GpuContext>()?;
+		let (w, h) = src.size();
+		if self.depth != BitDepth::Float
+			|| self.components != Components::Rgba
+			|| self.bounds.x1 != 0.
+			|| self.bounds.y1 != 0.
+			|| self.bounds.x2 != w as f64
+			|| self.bounds.y2 != h as f64
+			|| w % 16 != 0
+		{
+			return None;
+		}
+		let token = gpu.create_texture(w, h).ok()?;
+		let texture = Texture::gpu(ctx.clone(), token, w, h, quercus_core::PixelFormat::F32)
+			.with_timestamp(timestamp);
+		gpu.stage_working_pixels(token, |mut view| {
+			// SAFETY: the exclusive mapping stays alive for this synchronous transfer.
+			unsafe {
+				self.memory
+					.copy_to_host(view.as_raw_element_ptr().as_ptr(), view.len())
+			}
+		})
+		.then_some(texture)
+	}
+
 	/// Allocates and zeroes a CUDA image directly in device memory.
 	///
 	/// This output path does not create a temporary CPU image or perform a
