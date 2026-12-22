@@ -549,6 +549,15 @@ fn temporal_ranges_preserve_subframes_and_limit_work() {
 	assert!(temporal_samples([(f64::NAN, 0.)]).is_err());
 }
 
+/// A local descriptor can rule out temporal requests without sending a
+/// planning job to the worker. Unknown instances still use the full planner.
+static TEMPORAL_QUERY: std::sync::OnceLock<fn(u64, &str) -> bool> = std::sync::OnceLock::new();
+
+/// Install the capability check with the OFX executor.
+pub fn set_plugin_temporal_query(query: fn(u64, &str) -> bool) {
+	let _ = TEMPORAL_QUERY.set(query);
+}
+
 /// Temporal planner installed by quercusplugin. It runs GetFramesNeeded and
 /// returns `(clip, [(first frame, last frame)])` in OFX frame units.
 pub type PluginFramesNeeded = dyn Fn(

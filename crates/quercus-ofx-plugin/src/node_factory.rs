@@ -1795,6 +1795,11 @@ pub fn install_render_executor() {
 		)));
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
 		quercus_render::eval::set_plugin_frames_needed(Some(Arc::new(plugin_frames_needed)));
+		quercus_render::eval::set_plugin_temporal_query(|id, name| {
+			instance_from_id(id)
+				.filter(|inst| inst.value.plugin.identifier == name)
+				.is_none_or(|inst| inst.value.uses_temporal_access())
+		});
 		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {

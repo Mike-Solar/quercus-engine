@@ -528,3 +528,27 @@ fn odd_raster_clips_before_rounding_and_respects_tile_opt_out() {
 	let full = clip.fetch_image(0., scale, Some(part)).unwrap().bounds();
 	assert_eq!((full.x1, full.y1, full.x2, full.y2), (0., 0., 2., 2.));
 }
+
+#[test]
+fn native_rgba_tile_preserves_hdr_and_scrubs_nonfinite_channels() {
+	let c = test_clip("Source");
+	let mut frame = f32_frame(3, 1, 0.125);
+	for (channel, value) in
+		frame.data[16..32]
+			.chunks_exact_mut(4)
+			.zip([-0.75_f32, 3.5, f32::NAN, f32::INFINITY])
+	{
+		channel.copy_from_slice(&value.to_le_bytes());
+	}
+	connect(&c, frame);
+	let tile = OfxRectD {
+		x1: 1.,
+		y1: 0.,
+		x2: 2.,
+		y2: 1.,
+	};
+	let image = c
+		.fetch_image(0., RenderScale { x: 1., y: 1. }, Some(tile))
+		.unwrap();
+	assert_eq!(samples(&image), vec![-0.75, 3.5, 0., 0.]);
+}

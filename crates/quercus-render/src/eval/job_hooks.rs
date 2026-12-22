@@ -160,7 +160,15 @@ impl RenderEvalHooks {
 		note_context(type_id);
 		let size = src.size();
 		if let Some(host) = crate::ofxhost::client() {
-			return match host.submit(spec, &src) {
+			// Graph evaluation derives src from the named input or the first
+			// input. The worker already resolves those slots in the same order.
+			// Keep explicit sources for standalone jobs with no named inputs.
+			let wire_src = if inputs.is_empty() {
+				&src
+			} else {
+				&Texture::dummy()
+			};
+			return match host.submit(spec, wire_src) {
 				Ok(frame) => Ok(Texture::wrap_frame(frame)),
 				Err(err) => {
 					plugin_failure(type_id, &err);
@@ -573,6 +581,12 @@ impl RenderEvalHooks {
 		else {
 			return Err(Error::Invalid);
 		};
+		if super::TEMPORAL_QUERY
+			.get()
+			.is_some_and(|query| !query(payload.instance.0, &payload.type_id))
+		{
+			return Ok(Vec::new());
+		}
 		let needed = if let Some(host) = crate::ofxhost::client() {
 			host.plan(spec, src)?
 		} else if let Some(planner) = plugin_frames_needed() {

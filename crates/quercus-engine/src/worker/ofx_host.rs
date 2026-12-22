@@ -532,7 +532,10 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 		project: job.project,
 	};
 	match executor(&PluginJobRequest { spec: &spec, src }) {
-		Ok(texture) => match texture.to_frame() {
+		Ok(texture) => match match texture {
+			Texture::Cpu(frame) => Ok(frame),
+			other => other.to_frame(),
+		} {
 			Ok(frame) => match write_output_frame(&pools.output, &frame) {
 				Ok(slot) => OfxResultMsg {
 					job: job.job,

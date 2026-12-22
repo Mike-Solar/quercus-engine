@@ -259,16 +259,15 @@ impl ClipInstance {
 		self.props.set_one(UNMAPPED_RATE, Value::Double(raw_rate));
 		set_range(&self.props, PROP_FRAME_RANGE, mapped);
 		set_range(&self.props, UNMAPPED_RANGE, raw);
-		let (format, channels) =
-			source
+		// Unmapped means the upstream image before OFX clip preferences,
+		// which may already have been decoded and composited in float.
+		let (format, channels) = match texture {
+			Some(crate::render::Texture::Cpu(frame)) => (frame.format as i32, frame.channels),
+			Some(tex) => (tex.format() as i32, 4),
+			None => source
 				.map(|s| (s.pixel_format, s.channels))
-				.unwrap_or_else(|| match texture {
-					Some(crate::render::Texture::Cpu(frame)) => {
-						(frame.format as i32, frame.channels)
-					}
-					Some(tex) => (tex.format() as i32, 4),
-					None => (4, 4),
-				});
+				.unwrap_or((4, 4)),
+		};
 		let (depth, components) = format_names(format, channels);
 		self.props
 			.set_one(UNMAPPED_DEPTH, Value::String(CString::new(depth).unwrap()));
@@ -633,6 +632,28 @@ impl ClipInstance {
 			} else {
 				sy
 			} * row;
+			// At native density RGBA floats are already in the negotiated layout.
+			// Keep the per-row origin (tiles, padding and field order), and scrub
+			// non-finite channels without resampling or clamping HDR values.
+			if format == PIXEL_FORMAT_F32
+				&& source_channels == 4
+				&& channels == 4
+				&& sampling.x == 1.
+				&& bounds.x1 >= 0.
+				&& bounds.x1.fract() == 0.
+				&& bounds.x1 + w as f64 <= width as f64
+			{
+				let start = s + bounds.x1 as usize * 16;
+				let from = &src_bytes[start..start + w * 16];
+				let into = &mut dst[y * w * 16..(y + 1) * w * 16];
+				for (src, dest) in from.chunks_exact(4).zip(into.chunks_exact_mut(4)) {
+					let bits = u32::from_le_bytes(src.try_into().unwrap());
+					let finite = bits & 0x7f80_0000 != 0x7f80_0000;
+					scrubbed |= !finite;
+					dest.copy_from_slice(&if finite { bits } else { 0 }.to_le_bytes());
+				}
+				continue;
+			}
 			for x in 0..w {
 				let sx =
 					(((bounds.x1 + x as f64 + 0.5) / sampling.x) as usize).min(width as usize - 1);

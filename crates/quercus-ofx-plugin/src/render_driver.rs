@@ -552,11 +552,11 @@ pub(crate) fn prepare_clips(inst: &Instance, job: &RenderJob) {
 	let rate = job.project.sanitized().frame_rate;
 	// Refresh disconnected clips too: instances can be reused across jobs.
 	for clip in &inst.clips {
-		let input = clip_input(clip, job).filter(usable);
+		let input = clip_input(clip, job).filter(|t| usable(t));
 		let texture = if clip.name == "Output" {
 			Some(&job.dst)
 		} else {
-			input.as_ref()
+			input
 		};
 		clip.apply_metadata(&job.metadata, texture, job.time, rate);
 		prepare_aspect(inst, clip, texture, job.project, &job.metadata);
@@ -796,7 +796,7 @@ fn render_pixels_locked(
 		let current = clip_input(clip, job).filter(|tex| usable(tex));
 		let mut frames = Vec::new();
 		if let Some(texture) = current {
-			frames.push((job.time, texture));
+			frames.push((job.time, texture.clone()));
 		}
 		frames.extend(
 			job.temporal_inputs
@@ -1008,7 +1008,7 @@ fn render_pixels_locked(
 		}
 		clip.effect_tiles
 			.store(tile_enabled, std::sync::atomic::Ordering::Relaxed);
-		if let Some(input) = clip_input(clip, job).filter(usable) {
+		if let Some(input) = clip_input(clip, job).filter(|t| usable(t)) {
 			if !(input.size().0 as f64 * clip.pixel_aspect()).is_finite() {
 				return Err(Error::Invalid);
 			}
@@ -1085,14 +1085,24 @@ fn render_pixels_locked(
 				match render_result {
 					Ok(()) => {
 						let output = output.read_image_after_sync(raw_stream)?;
-						let f32_output;
-						let output_f32 = if depth == crate::image::BitDepth::Float {
-							&output
+						let output = if depth == crate::image::BitDepth::Float {
+							output
 						} else {
-							f32_output = output.convert_depth(crate::image::BitDepth::Float);
-							&f32_output
+							output.convert_depth(crate::image::BitDepth::Float)
 						};
-						write_output_frame(&mut dst, output_f32)?;
+						// CUDA readback owns a full raster. Transfer its storage
+						// directly when the destination is tightly packed RGBA.
+						match &mut dst {
+							Texture::Cpu(frame)
+								if components.channel_count() == 4
+									&& frame.channels == 4
+									&& frame.linesize_bytes() == output.row_bytes()
+									&& frame.data.len() == output.data.len() =>
+							{
+								frame.data = output.data
+							}
+							_ => write_output_frame(&mut dst, &output)?,
+						}
 						return finish(dst);
 					}
 					Err(err)
@@ -1615,7 +1625,7 @@ fn try_render_gl_zerocopy(
 		let Some(tex) = clip_input(clip, job) else {
 			continue;
 		};
-		if !usable(&tex) {
+		if !usable(tex) {
 			continue;
 		}
 		match &tex {
@@ -1625,11 +1635,11 @@ fn try_render_gl_zerocopy(
 				break;
 			}
 			Texture::Gpu { .. } => {
-				let Some(export) = export_for(&tex) else {
+				let Some(export) = export_for(tex) else {
 					unsupported = true;
 					break;
 				};
-				let params = render::texture_get_params(&tex);
+				let params = render::texture_get_params(tex);
 				if params.format != render::PIXEL_FORMAT_F32 {
 					unsupported = true;
 					break;
@@ -1867,13 +1877,13 @@ fn usable(tex: &Texture) -> bool {
 }
 
 /// Optional masks only receive an explicitly connected named input.
-fn clip_input(clip: &crate::clip::ClipInstance, job: &RenderJob) -> Option<Texture> {
+fn clip_input<'a>(clip: &crate::clip::ClipInstance, job: &'a RenderJob) -> Option<&'a Texture> {
 	if clip.optional_mask() {
 		return job
 			.inputs
 			.iter()
 			.find(|(name, _)| name == &clip.name)
-			.map(|(_, t)| t.clone());
+			.map(|(_, t)| t);
 	}
 	pick_input(&clip.name, job)
 }
@@ -1894,24 +1904,24 @@ fn clip_input(clip: &crate::clip::ClipInstance, job: &RenderJob) -> Option<Textu
 ///
 /// # Returns
 ///
-/// A clone of the matched texture (shared frame data); `None` when none of
+/// A borrow of the matched texture; `None` when none of
 /// the three rules matches.
-fn pick_input(clip_name: &str, job: &RenderJob) -> Option<Texture> {
+fn pick_input<'a>(clip_name: &str, job: &'a RenderJob) -> Option<&'a Texture> {
 	if job.effect_input_id.as_deref() == Some(clip_name) {
 		if let Some(src) = &job.src {
-			return Some(src.clone());
+			return Some(src);
 		}
 	}
 	for (name, tex) in &job.inputs {
 		if name == clip_name {
-			return Some(tex.clone());
+			return Some(tex);
 		}
 	}
 	// SimpleSource fallback (pluginrenderer.cpp:1534-1543:
 	// kOfxImageEffectSimpleSourceClipName resolves to k_texture_input, then falls back
 	// to job.src).
 	if clip_name == "Source" {
-		return job.src.clone();
+		return job.src.as_ref();
 	}
 	None
 }

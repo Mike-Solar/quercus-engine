@@ -2025,10 +2025,10 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 		Some(Value::Double(124.0))
 	));
 	assert!(
-		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthByte"))
+		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthFloat"))
 	);
 	assert!(
-		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGB"))
+		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGBA"))
 	);
 	assert!(matches!(
 		mask.props.get(PROP_CLIP_CONNECTED, 0),
