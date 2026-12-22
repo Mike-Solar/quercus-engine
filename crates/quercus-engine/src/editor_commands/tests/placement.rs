@@ -75,10 +75,10 @@ pub(crate) fn copy_and_paste_cover_skip_and_error_branches() {
 		"the speed travels with the clipboard clip"
 	);
 
-	let mut mismatch = items.clone();
-	mismatch[0].time_base.1 *= 2;
-	assert!(paste_clips(&project, seq, &mismatch, 100).is_err());
-	assert!(paste_clips_insert(&project, seq, &mismatch, 100).is_err());
+	let mut invalid_time_base = items.clone();
+	invalid_time_base[0].time_base.1 = 0;
+	assert!(paste_clips(&project, seq, &invalid_time_base, 100).is_err());
+	assert!(paste_clips_insert(&project, seq, &invalid_time_base, 100).is_err());
 
 	// A trackless clip is skipped.
 	let audio_track = {
@@ -354,8 +354,8 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	}
 	quercus_undo::global::undo().unwrap();
 
-	// slide: unmoved clip, right into the neighbor, over a collapsing
-	// left neighbor, and onto the right neighbor without trimming it.
+	// slide: unmoved clip and a valid move; requests that exhaust either
+	// neighbor are rejected without moving any of the three clips.
 	assert!(slide_clip(&project, bogus, 5).is_err());
 	slide_clip(&project, b, 10).expect("unmoved slide");
 	slide_clip(&project, b, 15).expect("slide right");
@@ -366,28 +366,13 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 		assert_eq!(clip_range(&g.graph, c).unwrap().0, ts_to_rational(25, tb));
 	}
 	quercus_undo::global::undo().unwrap();
-	slide_clip(&project, b, 0).expect("slide onto zero");
-	{
+	for new_start in [0, 20] {
+		assert!(slide_clip(&project, b, new_start).is_err());
 		let g = lock(&project);
-		assert_eq!(clip_range(&g.graph, b).unwrap().0, Rational::new(0, 1));
-		assert_eq!(
-			clip_range(&g.graph, a).unwrap().1,
-			ts_to_rational(10, tb),
-			"the collapsing left neighbor is left alone"
-		);
+		assert_eq!(clip_range(&g.graph, a).unwrap().1, ts_to_rational(10, tb));
+		assert_eq!(clip_range(&g.graph, b).unwrap().0, ts_to_rational(10, tb));
+		assert_eq!(clip_range(&g.graph, c).unwrap().0, ts_to_rational(20, tb));
 	}
-	quercus_undo::global::undo().unwrap();
-	slide_clip(&project, b, 20).expect("slide onto the right neighbor");
-	{
-		let g = lock(&project);
-		assert_eq!(clip_range(&g.graph, b).unwrap().0, ts_to_rational(20, tb));
-		assert_eq!(
-			clip_range(&g.graph, c).unwrap().0,
-			ts_to_rational(20, tb),
-			"the right neighbor keeps its length"
-		);
-	}
-	quercus_undo::global::undo().unwrap();
 
 	// slip: a negative request clamps to the old media in (a no-op),
 	// otherwise only the media in-point moves.
@@ -713,7 +698,8 @@ fn clipboard_preserves_fractional_media_and_sequence_scope() {
 		core.audio_effects.push(effect);
 	}
 	let items = copy_clips(&project, &[a]);
-	assert!(paste_clips(&project, other, &items, 0).is_err());
+	let cross_sequence = paste_clips(&project, other, &items, 0).unwrap();
+	assert_eq!(cross_sequence.len(), 1);
 	assert!(nest_clips(&project, seq, &[a]).is_err());
 	let pasted = paste_clips_insert(&project, seq, &items, 0).unwrap()[0];
 	let key_time = |id| {

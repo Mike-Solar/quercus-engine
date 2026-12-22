@@ -402,9 +402,26 @@ pub(crate) fn chain_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
 	connected_node(graph, first, &effect_input_of(graph, first)?)
 }
 
+/// Text generators expose an optional background socket, so the editable
+/// chain can include the generator itself. Clipboard and subtitle operations
+/// need the actual source without changing effect insertion indices.
+pub(crate) fn media_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
+	chain_source(graph, clip).or_else(|| {
+		chain(graph, clip).first().copied().filter(|&id| {
+			graph.get(id).is_some_and(|entry| {
+				entry
+					.behavior
+					.categories()
+					.contains(&quercus_node::node::Category::Generator)
+			})
+		})
+	})
+}
+
 pub(crate) fn snapshot_chain(graph: &Graph, clip: NodeId) -> Vec<CopiedEffect> {
-	chain(graph, clip)
+	full_chain(graph, clip)
 		.into_iter()
+		.skip(1)
 		.filter_map(|id| {
 			let entry = graph.get(id)?;
 			let mut core = entry.core.clone();
@@ -432,7 +449,7 @@ pub(crate) fn prepare_chain(
 	start: f64,
 	end: f64,
 ) -> Result<Vec<PreparedEffect>, String> {
-	if editor_commands::footage_behavior(&lock(p).graph, item.footage).is_none() {
+	if !lock(p).graph.is_valid(item.footage) {
 		return Err("The copied source is no longer available".into());
 	}
 	if item.effects.is_empty() {

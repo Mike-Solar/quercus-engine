@@ -284,18 +284,18 @@ pub fn add_transition_at_edge(
 }
 
 /// Add a default transition at every contiguous seam around the selected
-/// clips, plus BOTH ends of any clip with no junction at all (the
-/// Ctrl+Shift+D action / the timeline clip-menu item — PR's
-/// apply-to-edit-points semantics, extended to lone clips).
+/// clips, plus every free head/tail edge (the Ctrl+Shift+D action / the
+/// timeline clip-menu item — PR's apply-to-edit-points semantics).
 ///
 /// `half` is half of the default transition length: a junction transition
 /// spans `half` on either side of its seam, a head/tail (single-sided)
 /// transition spans `2*half` into its own clip. Every selected clip
 /// contributes the seam before it and the seam after it (a neighbor
 /// counts only when it is a clip block that touches the clip exactly,
-/// shared seams built once), plus a head transition when nothing
-/// precedes it and a tail transition when nothing follows it. Seams and
-/// edges that cannot take a transition (an existing one) are skipped.
+/// shared seams built once), plus a head transition when no contiguous
+/// clip precedes it and a tail transition when no contiguous clip follows
+/// it. Seams and edges that cannot take a transition (an existing one) are
+/// skipped.
 /// The whole batch is one "Add Transition" undo row; a batch that builds
 /// nothing is an error, so the action never leaves an empty row. Returns
 /// the number of transitions created.
@@ -317,8 +317,7 @@ pub fn add_default_transition(
 	};
 
 	let mut seams: Vec<(NodeId, NodeId)> = Vec::new();
-	// Standalone ends, applied ONLY when the clip has no junction at all
-	// (PR's both-ends-on-a-lone-clip default): `(clip, start_edge)`.
+	// Free head/tail edges: `(clip, start_edge)`.
 	let mut edges: Vec<(NodeId, bool)> = Vec::new();
 	for &clip in clip_blocks {
 		let (candidates, touches_prev, touches_next) = {
@@ -365,26 +364,17 @@ pub fn add_default_transition(
 			);
 			(sides, touches_prev, touches_next)
 		};
-		let seam_count = candidates.len();
 		for seam in candidates {
 			if !seams.contains(&seam) {
 				seams.push(seam);
 			}
 		}
-		// A clip with no junction at all and no transition wired to it
-		// takes the free ends (a leading gap is "nothing" — a head
-		// fade-in still applies); a clip with any junction or an existing
-		// transition keeps just what it has (the action is idempotent: a
-		// second run builds nothing).
-		if seam_count == 0
-			&& transition_of_clip(&lock(p).graph, clip, true).is_none()
-			&& transition_of_clip(&lock(p).graph, clip, false).is_none()
-		{
-			if !touches_prev {
-				edges.push((clip, true));
-			}
-			if !touches_next {
-				edges.push((clip, false));
+		// A gap also leaves a free edge. Existing transitions are rejected
+		// by edge_transition_commands, keeping repeated batches idempotent.
+		for (free, start_edge) in [(!touches_prev, true), (!touches_next, false)] {
+			let edge = (clip, start_edge);
+			if free && !edges.contains(&edge) {
+				edges.push(edge);
 			}
 		}
 	}

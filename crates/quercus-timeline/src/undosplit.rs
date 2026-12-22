@@ -38,9 +38,9 @@ use quercus_node::track;
 use quercus_undo::undocommand::UndoCommand;
 
 use crate::util::{
-	GraphBlockRange, NodeRef, block_in, block_length, block_out, block_set_length_and_media_out,
-	block_set_range, block_track, clip_media_in, clip_set_media_in, track_insert_block_after,
-	track_ripple_remove_block,
+	block_in, block_length, block_out, block_set_length_and_media_out, block_set_range,
+	block_track, clip_media_in, clip_set_media_in, track_insert_block_after,
+	track_ripple_remove_block, GraphBlockRange, NodeRef,
 };
 
 /// `BlockSplitCommand` — split one block at a point
@@ -310,7 +310,7 @@ pub struct BlockSplitPreservingLinksCommand {
 }
 
 impl BlockSplitPreservingLinksCommand {
-	/// Construct from blocks + times (one per block).
+	/// Construct from blocks and the timeline times at which to split them.
 	///
 	/// New signature (single-lib): `pub fn new(blocks: Vec<NodeRef>, times: Vec<Rational>) -> BlockSplitPreservingLinksCommand`
 	pub fn new(blocks: Vec<NodeRef>, times: Vec<Rational>) -> Self {
@@ -335,11 +335,22 @@ impl BlockSplitPreservingLinksCommand {
 			// panic across the FFI boundary, so it is not replicated.
 
 			for j in 0..n_blocks {
-				let b_in = block_in(&self.blocks[j]);
-				let b_out = block_out(&self.blocks[j]);
+				let mut target = None;
+				let original = &self.blocks[j];
+				if block_in(original) < time && block_out(original) > time {
+					target = Some(original.clone());
+				}
+				for row in self.splits.iter().take(i) {
+					if let Some(candidate) = &row[j] {
+						if block_in(candidate) < time && block_out(candidate) > time {
+							target = Some(candidate.clone());
+							break;
+						}
+					}
+				}
 
-				if b_in < time && b_out > time {
-					let mut split = BlockSplitCommand::new(self.blocks[j].clone(), time);
+				if let Some(target) = target {
+					let mut split = BlockSplitCommand::new(target, time);
 					split.prepare();
 					split.redo();
 					self.splits[i][j] = split.new_block();

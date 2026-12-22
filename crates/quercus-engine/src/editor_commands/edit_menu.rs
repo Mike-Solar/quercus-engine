@@ -54,6 +54,24 @@ fn has_sidechain(item: &ClipboardClip) -> bool {
 		.any(|effect| effect.sidechain_track.is_some())
 }
 
+fn paste_clip_layout(items: &[ClipboardClip], tb: (i64, i64)) -> Result<Vec<(i64, i64)>, String> {
+	if items
+		.iter()
+		.any(|item| item.time_base.0 <= 0 || item.time_base.1 <= 0)
+	{
+		return Err("Clipboard has an invalid frame rate".into());
+	}
+	let anchor = ts_to_rational(items[0].start_ts, items[0].time_base);
+	Ok(items
+		.iter()
+		.map(|item| {
+			let start = ts_to_rational(item.start_ts, item.time_base) - anchor;
+			let end = start + ts_to_rational(item.length_ts, item.time_base);
+			(rational_to_ts(start, tb), rational_to_ts(end, tb))
+		})
+		.collect())
+}
+
 /// Duplicate `clips` right after the selection's end (undoable
 /// "Duplicate"): clipboard copy + paste anchored at the latest out point
 /// (the C++ Edit > Duplicate semantics).
@@ -143,9 +161,10 @@ pub(crate) fn shift_blocks_at_or_after_commands(
 
 /// Pastes with ripple as one undoable "Paste Insert" entry.
 ///
-/// The pasted span is measured from `items[0].start_ts` to the latest relative
-/// end in the clipboard. Every unlocked video/audio block starting at or after
-/// the playhead first shifts right by that span; the clipboard is then pasted
+/// The pasted span is measured in seconds from `items[0].start_ts` to the latest
+/// relative end in the clipboard, then rounded to destination frames. Every
+/// unlocked video/audio block starting at or after the playhead first shifts
+/// right by that span; the clipboard is then pasted
 /// with its first item anchored at the playhead. An empty clipboard is an
 /// error, and no commands are executed if command construction fails.
 pub fn paste_clips_insert(
@@ -157,10 +176,14 @@ pub fn paste_clips_insert(
 	if items.is_empty() {
 		return Err("the clipboard is empty".to_string());
 	}
-	let anchor = items[0].start_ts;
-	let span = items
-		.iter()
-		.map(|c| c.start_ts - anchor + c.length_ts)
+	let tb = {
+		let g = lock(p);
+		sequence_time_base(&g.graph, seq)
+			.ok_or_else(|| "sequence has no valid frame rate".to_string())?
+	};
+	let span = paste_clip_layout(items, tb)?
+		.into_iter()
+		.map(|(_, out)| out)
 		.max()
 		.unwrap_or(0);
 	let mut children = shift_blocks_at_or_after_commands(p, seq, playhead_ts, span)?;
@@ -175,7 +198,10 @@ pub fn paste_clips_insert(
 ///
 /// The returned commands and node IDs follow `items` order and are not executed
 /// here, allowing paste-insert to prepend tail shifts in the same undo entry.
-/// Only links whose endpoints are both in the clipboard are restored.
+/// Source frame timestamps are converted through rational seconds into the
+/// destination timebase. Only links whose endpoints are both in the clipboard
+/// are restored. Sidechains are remapped by audio-track index and rejected when
+/// their source or destination track cannot be resolved.
 /// Clip nodes are allocated while commands are assembled; if a later item
 /// fails validation, earlier allocations are not transactionally rolled back.
 pub(crate) fn paste_clips_commands(
@@ -187,45 +213,61 @@ pub(crate) fn paste_clips_commands(
 	if items.is_empty() {
 		return Err("the clipboard is empty".to_string());
 	}
-	let anchor = items[0].start_ts;
-	let mut clips = Vec::with_capacity(items.len());
-	for item in items {
-		let start = playhead_ts + (item.start_ts - anchor);
-		let out = start + item.length_ts;
-		clips.push((item, start, out));
-	}
-
 	let tb = {
 		let g = lock(p);
 		sequence_time_base(&g.graph, seq)
 			.ok_or_else(|| "sequence has no valid frame rate".to_string())?
 	};
-	// Never reinterpret a source frame as a different duration.
-	if items.iter().any(|item| {
-		let (n, d) = item.time_base;
-		i128::from(n) * i128::from(tb.1) != i128::from(d) * i128::from(tb.0)
-	}) {
-		return Err("Clipboard and destination frame rates differ".into());
-	}
-	{
+	let clips = items
+		.iter()
+		.zip(paste_clip_layout(items, tb)?)
+		.map(|(item, (start, out))| (item, playhead_ts + start, playhead_ts + out))
+		.collect::<Vec<_>>();
+	let sidechains = {
 		let g = lock(p);
-		let audio = track_list_of(&g.graph, seq, TrackType::Audio)
-			.and_then(|id| track_list_behavior(&g.graph, id));
-		for item in items.iter().filter(|item| has_sidechain(item)) {
-			let tracks = &audio.ok_or("Missing sidechain track list")?.tracks;
-			let target = tracks.get(item.track_index).ok_or("Missing target track")?;
-			for source in item
-				.state
-				.audio_effects
-				.iter()
-				.filter_map(|effect| effect.sidechain_track)
-			{
-				if source != NodeId::INVALID && (source == *target || !tracks.contains(&source)) {
-					return Err("The copied sidechain requires its original sequence".into());
-				}
-			}
-		}
-	}
+		items
+			.iter()
+			.map(|item| {
+				item.state
+					.audio_effects
+					.iter()
+					.map(|effect| {
+						let Some(source) = effect.sidechain_track else {
+							return Ok(None);
+						};
+						if source == NodeId::INVALID {
+							return Ok(Some(NodeId::INVALID));
+						}
+						let source_index = track_behavior(&g.graph, source)
+							.filter(|track| track.kind == TrackType::Audio)
+							.and_then(|track| track.track_list)
+							.and_then(|list| track_list_behavior(&g.graph, list))
+							.filter(|list| list.kind == TrackType::Audio)
+							.and_then(|list| list.tracks.iter().position(|&track| track == source))
+							.ok_or("Missing copied sidechain source track")?;
+						let tracks = &track_list_of(&g.graph, seq, TrackType::Audio)
+							.and_then(|list| track_list_behavior(&g.graph, list))
+							.ok_or("Missing sidechain track list")?
+							.tracks;
+						let target = *tracks
+							.get(source_index)
+							.ok_or("Missing target sidechain track")?;
+						if item.kind == TrackType::Audio {
+							let clip_target = tracks
+								.get(item.track_index.min(tracks.len() - 1))
+								.ok_or("Missing target track")?;
+							if target == *clip_target {
+								return Err(
+									"The copied sidechain cannot reference its own track".into()
+								);
+							}
+						}
+						Ok(Some(target))
+					})
+					.collect::<Result<Vec<_>, String>>()
+			})
+			.collect::<Result<Vec<_>, String>>()?
+	};
 	let track_count_of = |kind: TrackType| -> usize {
 		let g = lock(p);
 		track_list_of(&g.graph, seq, kind)
@@ -247,7 +289,9 @@ pub(crate) fn paste_clips_commands(
 			)
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	for ((item, start, out), chain) in clips.into_iter().zip(effects) {
+	for (((item, start, out), chain), item_sidechains) in
+		clips.into_iter().zip(effects).zip(sidechains)
+	{
 		let list = {
 			let g = lock(p);
 			track_list_of(&g.graph, seq, item.kind)
@@ -278,6 +322,9 @@ pub(crate) fn paste_clips_commands(
 				let mut state = item.state.clone();
 				let delta = in_r - state.range.in_();
 				shift_audio(&mut state, delta);
+				for (effect, sidechain) in state.audio_effects.iter_mut().zip(item_sidechains) {
+					effect.sidechain_track = sidechain;
+				}
 				state.range = c.core.range;
 				state.media_in = c.core.media_in;
 				state.speed = item.speed;
@@ -433,8 +480,9 @@ pub fn delete_area(
 /// Rolls one clip edge and its immediate neighbor to `frame_ts`.
 ///
 /// `at_in` selects the previous block; otherwise the next block is used.
-/// A missing neighbor or a non-clip neighbor is a successful no-op. Otherwise
-/// this delegates to [`roll_edit`]: the blocks must share an exact boundary,
+/// A missing neighbor or a non-clip, non-gap neighbor is a successful no-op.
+/// An explicit gap is rejected because it has no media to roll. Otherwise this
+/// delegates to [`roll_edit`]: the blocks must share an exact boundary,
 /// and `frame_ts` must lie strictly inside their combined range. Invalid
 /// boundaries or out-of-range positions return an error rather than no-op.
 pub fn roll_clip_edge_to(
@@ -464,7 +512,16 @@ pub fn roll_clip_edge_to(
 	let Some(neighbor) = neighbor else {
 		return Ok(());
 	};
-	// Only clip blocks roll (a gap neighbor has no media to reveal).
+	let is_gap = |b: NodeId| {
+		let g = lock(p);
+		g.graph
+			.get(b)
+			.and_then(|node| node.behavior.as_any())
+			.is_some_and(|b| b.is::<quercus_node::block::GapBlockBehavior>())
+	};
+	if is_gap(neighbor) {
+		return Err("roll edit: cannot roll across a gap".into());
+	}
 	let is_clip = |b: NodeId| {
 		let g = lock(p);
 		clip_behavior(&g.graph, b).is_some()

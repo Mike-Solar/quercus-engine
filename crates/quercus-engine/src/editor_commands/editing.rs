@@ -257,8 +257,8 @@ pub fn roll_edit(
 /// in point moves and the out follows — while the adjacent blocks are
 /// shortened/lengthened to fill the gap or absorb the overlap (the left
 /// neighbor's out moves to `new_start`, the right neighbor's in follows
-/// the clip's new out). A neighbor that would collapse to a negative
-/// length is left alone, leaving the hole open.
+/// the clip's new out). The edit is rejected before any command runs if either
+/// neighbor would collapse to an empty or negative length.
 pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), String> {
 	let (tb, old_in, old_out, left, right) = {
 		let g = lock(p);
@@ -294,6 +294,16 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 		return Ok(());
 	}
 	let clip_len = old_out - old_in;
+	if let Some(l) = left {
+		if new <= block_in(&node_ref(p, l)) {
+			return Err("slide clip: the left neighbor would collapse".into());
+		}
+	}
+	if let Some(r) = right {
+		if new + clip_len >= block_out(&node_ref(p, r)) {
+			return Err("slide clip: the right neighbor would collapse".into());
+		}
+	}
 	let mut children = Vec::new();
 	// The clip itself slides: in moves, length and media window stay put
 	// (`set_in` keeps the length and never touches the media in-point).
@@ -306,32 +316,27 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 		));
 	}
 	// Left neighbor: its out follows the clip's new in (in anchored,
-	// media untouched). A neighbor that would collapse to a negative
-	// length is left alone, leaving the hole open.
+	// media untouched).
 	if let Some(l) = left {
 		let l_ref = node_ref(p, l);
 		let l_len = block_length(&l_ref);
-		if new > block_in(&l_ref) {
-			let (r1, r2) = (l_ref.clone(), l_ref);
-			children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-				move || block_set_length_and_media_out(&r1, l_len + delta),
-				move || block_set_length_and_media_out(&r2, l_len),
-			));
-		}
+		let (r1, r2) = (l_ref.clone(), l_ref);
+		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
+			move || block_set_length_and_media_out(&r1, l_len + delta),
+			move || block_set_length_and_media_out(&r2, l_len),
+		));
 	}
 	// Right neighbor: its in follows the clip's new out while its content
 	// end stays anchored (out anchored; the media in advances over the
-	// consumed head); skipped when it would collapse to a negative length.
+	// consumed head).
 	if let Some(r) = right {
 		let r_ref = node_ref(p, r);
 		let r_len = block_length(&r_ref);
-		if new + clip_len < block_out(&r_ref) {
-			let (r1, r2) = (r_ref.clone(), r_ref);
-			children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-				move || block_set_length_keeping_out(&r1, r_len - delta),
-				move || block_set_length_keeping_out(&r2, r_len),
-			));
-		}
+		let (r1, r2) = (r_ref.clone(), r_ref);
+		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
+			move || block_set_length_keeping_out(&r1, r_len - delta),
+			move || block_set_length_keeping_out(&r2, r_len),
+		));
 	}
 	push_multi(children, "Slide Clip")
 }

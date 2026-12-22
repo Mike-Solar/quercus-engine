@@ -334,7 +334,7 @@ pub struct ClipboardClip {
 	pub(crate) original: NodeId,
 	pub(crate) links: Vec<NodeId>,
 	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
-	/// The footage node the clip decodes.
+	/// The footage or generator node feeding the clip.
 	pub footage: NodeId,
 	/// Track type the clip was on.
 	pub kind: TrackType,
@@ -351,19 +351,29 @@ pub struct ClipboardClip {
 	pub speed: f64,
 }
 
-/// Captures footage-backed clips into owned, time-ordered clipboard entries.
+/// Captures footage- and generator-backed clips into owned, time-ordered
+/// clipboard entries.
 ///
-/// Nodes without upstream footage, a readable clip range, an owning track or
-/// a track list are skipped. Frame timestamps are derived from each source
-/// sequence's timebase, falling back to 1/25 when that timebase is unavailable.
-/// The returned entries are sorted by `start_ts`; no graph mutation or undo
-/// entry is produced. Cut is implemented by callers as copy followed by delete.
+/// Nodes without upstream footage or a generator, a readable clip range, an
+/// owning track or a track list are skipped. Frame timestamps are derived from
+/// each source sequence's timebase, falling back to 1/25 when that timebase is
+/// unavailable. The returned entries are sorted by `start_ts`; no graph mutation
+/// or undo entry is produced. Cut is implemented by callers as copy followed by
+/// delete.
 pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 	let g = lock(p);
 	let mut out = Vec::new();
 	for &clip in clips {
-		let Some(footage) = crate::effect::chain_source(&g.graph, clip)
-			.filter(|&id| super::footage_behavior(&g.graph, id).is_some())
+		let Some(footage) = crate::effect::media_source(&g.graph, clip)
+			.filter(|&id| {
+				super::footage_behavior(&g.graph, id).is_some()
+					|| g.graph.get(id).is_some_and(|entry| {
+						entry
+							.behavior
+							.categories()
+							.contains(&quercus_node::node::Category::Generator)
+					})
+			})
 			.or_else(|| {
 				if crate::effect::chain(&g.graph, clip).is_empty() {
 					find_input_footage(&g.graph, clip)
