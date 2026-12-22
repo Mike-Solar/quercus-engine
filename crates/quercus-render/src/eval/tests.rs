@@ -5673,6 +5673,124 @@ fn gpu_grading_job_splices_the_ocio_grading_stub() {
 	);
 }
 
+fn ocio_grading_test_job(type_id: &str, input: Texture) -> ShaderJobPayload {
+	ShaderJobPayload {
+		type_id: type_id.into(),
+		shader_id: "rgb".into(),
+		effect_input: "tex_in".into(),
+		params: NodeValueRow::from([("tex_in".into(), texture_value(input))]),
+		..ShaderJobPayload::default()
+	}
+}
+
+#[test]
+fn ocio_linear_grading_job_value_falls_back_to_cpu_f32() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let input = echo_gpu_texture((2, 2), [0.2, 0.2, 0.2, 1.0], 0x0BAD_6101);
+	let mut payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+		input,
+	);
+	for (key, value) in [
+		("ocio_grading_primary_exposure", [2.0, 2.0, 2.0]),
+		("ocio_grading_primary_contrast", [1.0, 1.0, 1.0]),
+		("ocio_grading_primary_offset", [0.0, 0.0, 0.0]),
+	] {
+		payload.params.insert(key.into(), NodeValue::Vec3(value));
+	}
+	for (key, value) in [
+		("ocio_grading_primary_saturation", 1.0),
+		("ocio_grading_primary_pivot", 0.18),
+		("ocio_grading_primary_clampBlack", -1.0),
+		("ocio_grading_primary_clampWhite", 2.0),
+	] {
+		payload.params.insert(key.into(), NodeValue::Float(value));
+	}
+	let out = RenderEvalHooks::new().process_shader_job_value(&payload, 0, &mut HashSet::new());
+	let NodeValue::Texture(handle) = &out else {
+		panic!("CPU grading fallback returned {out:?}");
+	};
+	let texture = unsafe { quercus_node::handle::get_checked::<Texture>(&handle) }
+		.expect("CPU grading fallback texture");
+	assert!(matches!(texture, Texture::Cpu(_)));
+	let px = first_pixel(texture);
+	for channel in &px[..3] {
+		assert!(
+			(channel - 0.4).abs() < 1e-3,
+			"+1 stop must not pass the 0.2 input through: {px:?}"
+		);
+	}
+	assert_eq!(px[3], 1.0);
+}
+
+#[test]
+fn ocio_log_grading_cpu_fallback_applies_lift() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let mut payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.OCIO_NAMESPACEgradingtransformlog",
+		filled_frame((2, 2), [0.2, 0.2, 0.2, 1.0]),
+	);
+	for (key, value) in [
+		("ocio_grading_primary_brightness", [0.1, 0.1, 0.1]),
+		("ocio_grading_primary_contrast", [1.0, 1.0, 1.0]),
+		("ocio_grading_primary_gamma", [1.0, 1.0, 1.0]),
+	] {
+		payload.params.insert(key.into(), NodeValue::Vec3(value));
+	}
+	for (key, value) in [
+		("ocio_grading_primary_saturation", 1.0),
+		("ocio_grading_primary_pivot", -0.2),
+		("ocio_grading_primary_pivotBlack", 0.0),
+		("ocio_grading_primary_pivotWhite", 1.0),
+		("ocio_grading_primary_clampBlack", -1.0),
+		("ocio_grading_primary_clampWhite", 2.0),
+	] {
+		payload.params.insert(key.into(), NodeValue::Float(value));
+	}
+	let out =
+		RenderEvalHooks::process_ocio_grading_cpu(&payload, quercus_core::color::GradingStyle::Log)
+			.expect("log grading CPU fallback");
+	let px = first_pixel(&out);
+	for channel in &px[..3] {
+		assert!((channel - 0.3).abs() < 1e-3, "lift must apply: {px:?}");
+	}
+	assert_eq!(px[3], 1.0);
+}
+
+#[test]
+fn ocio_grading_job_value_reports_an_unusable_cpu_fallback() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let frame = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::U8).unwrap();
+	let input = Texture::gpu(
+		Arc::new(FrameEchoCtx { frame }),
+		0x0BAD_6102,
+		2,
+		2,
+		PixelFormat::U8,
+	);
+	let payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+		input,
+	);
+	let result = checked_plugins(false, || {
+		let out = RenderEvalHooks::new().process_shader_job_value(&payload, 0, &mut HashSet::new());
+		assert!(matches!(out, NodeValue::None));
+		Ok::<(), Error>(())
+	});
+	let message = result.expect_err("grading failure must escape").to_string();
+	assert!(message.contains("OCIO grading failed"), "{message}");
+	assert!(message.contains("F32 RGBA"), "{message}");
+}
+
 #[test]
 fn gpu_composite_reads_foreign_textures_and_rejects_planar() {
 	let Some(ctx) = quercus_core::backend::shared_gpu_or_skip("an eval GPU test") else {

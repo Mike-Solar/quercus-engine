@@ -329,16 +329,18 @@ impl RenderEvalHooks {
 	/// `mrg` chain), execute the pass, and replace the box with the result
 	/// texture. A failed or un-runnable job falls back to the effect input
 	/// texture from the now-resolved param row (a pass-through — C++ leaves
-	/// the failed shader's output as its input); a row without the effect
-	/// input resolves to `NodeValue::None`.
+	/// the failed shader's output as its input). OCIO grading jobs instead
+	/// retry through the real CPU F32 processor and report a frame error if
+	/// that also fails; a row without the effect input resolves to
+	/// `NodeValue::None`.
 	///
 	/// `payload` is the shader job whose `params` row is resolved in place;
 	/// `depth`/`in_flight` are the recursion state, and each param value is
 	/// resolved at the same `depth` (nested payload recursion happens inside
-	/// [`Self::resolve_value`]/[`Self::process_shader_job`]). Always returns
-	/// a value: the rendered texture, the effect-input value, or
+	/// [`Self::resolve_value`]/[`Self::process_shader_job`]). Returns the
+	/// rendered texture, a CPU grading result, the effect-input value, or
 	/// `NodeValue::None`.
-	fn process_shader_job_value(
+	pub(super) fn process_shader_job_value(
 		&mut self,
 		payload: &ShaderJobPayload,
 		depth: usize,
@@ -367,12 +369,130 @@ impl RenderEvalHooks {
 				}
 				texture_value(texture)
 			}
-			None => payload
-				.params
-				.get(&payload.effect_input)
-				.cloned()
-				.unwrap_or(NodeValue::None),
+			None => {
+				if let Some((_, style)) = OCIO_GRADING_STUBS
+					.iter()
+					.find(|(id, _)| *id == payload.type_id)
+					.copied()
+				{
+					return match Self::process_ocio_grading_cpu(&payload, style) {
+						Ok(texture) => texture_value(texture),
+						Err(err) => {
+							eprintln!("OCIO grading shader and CPU fallback failed: {err:#}");
+							plugin_failure(&payload.type_id, format!("OCIO grading failed: {err}"));
+							NodeValue::None
+						}
+					};
+				}
+				payload
+					.params
+					.get(&payload.effect_input)
+					.cloned()
+					.unwrap_or(NodeValue::None)
+			}
 		}
+	}
+
+	pub(super) fn process_ocio_grading_cpu(
+		payload: &ShaderJobPayload,
+		style: quercus_core::color::GradingStyle,
+	) -> Result<Texture> {
+		let Some(NodeValue::Texture(handle)) = payload.params.get(&payload.effect_input) else {
+			return Err(Error::Invalid);
+		};
+		let texture = (unsafe { quercus_node::handle::get_checked::<Texture>(handle) })
+			.cloned()
+			.ok_or(Error::Invalid)?;
+		let mut frame = texture.to_frame()?;
+		if grading_scalar(payload, "ocio_grading_primary_localBypass")?.unwrap_or(0.0) != 0.0 {
+			return Ok(Texture::wrap_frame(frame));
+		}
+		if frame.format != PixelFormat::F32 || frame.channels != 4 {
+			return Err(Error::Failed(
+				"OCIO grading CPU fallback requires an F32 RGBA frame".into(),
+			));
+		}
+		let processor = quercus_core::color::ColorProcessor::create_grading_primary(style)
+			.filter(|p| p.is_valid())
+			.ok_or_else(|| Error::Failed("OCIO grading processor is unavailable".into()))?;
+		let cpu = processor
+			.processor()
+			.and_then(|p| p.default_cpu_processor().ok())
+			.ok_or_else(|| Error::Failed("OCIO grading CPU processor is unavailable".into()))?;
+		#[allow(deprecated)]
+		let property = cpu.get_dynamic_property(3).ok_or_else(|| {
+			Error::Failed("OCIO grading CPU dynamic property is unavailable".into())
+		})?;
+		let mut values = property
+			.grading_primary_value()
+			.map_err(|err| Error::Failed(format!("OCIO grading values: {err}")))?;
+		// The payload holds shader uniforms. Undo OCIO's precomputation
+		// before setting the dynamic CPU property.
+		for (target, key, master) in [
+			(&mut values.brightness, "ocio_grading_primary_brightness", 0.0),
+			(&mut values.contrast, "ocio_grading_primary_contrast", 1.0),
+			(&mut values.gamma, "ocio_grading_primary_gamma", 1.0),
+			(&mut values.offset, "ocio_grading_primary_offset", 0.0),
+			(&mut values.exposure, "ocio_grading_primary_exposure", 0.0),
+		] {
+			let Some(rgb) = grading_vec3(payload, key)? else { continue };
+			let positive = matches!(key, "ocio_grading_primary_exposure" | "ocio_grading_primary_gamma");
+			if rgb.iter().any(|v| !v.is_finite() || (positive && *v <= 0.0)) {
+				return Err(Error::Failed(format!("Invalid OCIO parameter {key}")));
+			}
+			let map = |v: f64| match key {
+				"ocio_grading_primary_exposure" => v.log2(),
+				"ocio_grading_primary_brightness" => v * 1023.0 / 6.25,
+				"ocio_grading_primary_gamma" => v.recip(),
+				_ => v,
+			};
+			target.red = map(rgb[0]);
+			target.green = map(rgb[1]);
+			target.blue = map(rgb[2]);
+			target.master = master;
+		}
+		for (key, target) in [
+			("ocio_grading_primary_saturation", &mut values.saturation),
+			("ocio_grading_primary_pivotBlack", &mut values.pivot_black),
+			("ocio_grading_primary_pivotWhite", &mut values.pivot_white),
+		] {
+			if let Some(value) = grading_scalar(payload, key)? {
+				*target = value;
+			}
+		}
+		if let Some(pivot) = grading_scalar(payload, "ocio_grading_primary_pivot")? {
+			values.pivot = match style {
+				quercus_core::color::GradingStyle::Log => 2.0 * pivot - 1.0,
+				quercus_core::color::GradingStyle::Lin if pivot > 0.0 => (pivot / 0.18).log2(),
+				_ => values.pivot,
+			};
+		}
+		if let Some(value) = grading_scalar(payload, "ocio_grading_primary_clampBlack")? {
+			if value != -1.0 {
+				values.clamp_black = value;
+			}
+		}
+		if let Some(value) = grading_scalar(payload, "ocio_grading_primary_clampWhite")? {
+			if value != 2.0 {
+				values.clamp_white = value;
+			}
+		}
+		property
+			.set_grading_primary_value(&values)
+			.map_err(|err| Error::Failed(format!("OCIO grading values: {err}")))?;
+		if frame.data.len() % 4 != 0 {
+			return Err(Error::Failed("OCIO grading pixel buffer is not F32".into()));
+		}
+		let pixels = i64::try_from(frame.pixel_count())
+			.map_err(|_| Error::Failed("OCIO grading frame is too large".into()))?;
+		// Every bit pattern is valid for f32. Reject unaligned byte buffers.
+		let (head, samples, tail) = unsafe { frame.data.align_to_mut::<f32>() };
+		if !head.is_empty() || !tail.is_empty() {
+			return Err(Error::Invalid);
+		}
+		cpu.try_apply_rgba_pixels(samples, pixels, 4)
+			.map_err(|err| Error::Failed(format!("OCIO grading CPU apply: {err}")))?;
+		Ok(Texture::wrap_frame(frame))
 	}
 
 	// The transform shader maps sequence-centred coordinates back to source
@@ -1196,6 +1316,37 @@ impl RenderEvalHooks {
 			}
 		}
 	}
+}
+
+fn grading_vec3(payload: &ShaderJobPayload, key: &str) -> Result<Option<[f64; 3]>> {
+	match payload.params.get(key) {
+		None => Ok(None),
+		Some(NodeValue::Vec3(value)) => Ok(Some(*value)),
+		Some(NodeValue::Color(value)) => Ok(Some(value[..3].try_into().unwrap())),
+		Some(_) => Err(Error::Failed(format!(
+			"OCIO grading parameter {key} must be a vec3"
+		))),
+	}
+}
+
+fn grading_scalar(payload: &ShaderJobPayload, key: &str) -> Result<Option<f64>> {
+	let value = match payload.params.get(key) {
+		None => return Ok(None),
+		Some(NodeValue::Float(value)) => *value,
+		Some(NodeValue::Int(value) | NodeValue::Combo(value)) => *value as f64,
+		Some(NodeValue::Boolean(value)) => f64::from(u8::from(*value)),
+		Some(_) => {
+			return Err(Error::Failed(format!(
+				"OCIO grading parameter {key} must be scalar"
+			)))
+		}
+	};
+	if !value.is_finite() {
+		return Err(Error::Failed(format!(
+			"OCIO grading parameter {key} must be finite"
+		)));
+	}
+	Ok(Some(value))
 }
 
 fn blank_text_rows(data: &[u8], stride: usize, height: i32, y: f64) -> bool {
