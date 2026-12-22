@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["crates/quercus-speech"] # Standalone CMake library
 default-members = ["crates/quercus-engine", "crates/quercus-engine-rs"]
 resolver = "2"
 

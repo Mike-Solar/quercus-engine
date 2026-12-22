@@ -387,6 +387,11 @@ pub fn move_clip(p: &ProjectRef, clip: NodeId, new_in_ts: i64) -> Result<(), Str
 	push(move_clip_command(p, clip, new_in_ts.max(0))?, "Move Clip")
 }
 
+pub(crate) enum MovePosition {
+	Frame(i64),
+	Exact(Rational),
+}
+
 /// The undoable cross-track move commands for one clip (gap on the source
 /// track, re-homed in point, place on the destination track), WITHOUT
 /// pushing — assembled by callers that move several clips in one undoable
@@ -395,7 +400,7 @@ pub(crate) fn move_clip_to_track_commands(
 	p: &ProjectRef,
 	clip: NodeId,
 	dest_track: NodeId,
-	new_in_ts: i64,
+	position: MovePosition,
 ) -> Result<Vec<quercus_undo::undocommand::UndoCommand>, String> {
 	let (tb, list, dest_index, source_track) = {
 		let g = lock(p);
@@ -413,7 +418,10 @@ pub(crate) fn move_clip_to_track_commands(
 			.ok_or_else(|| "the sequence has no valid frame rate".to_string())?;
 		(tb, list, dest_index, source_track)
 	};
-	let in_r = ts_to_rational(new_in_ts, tb);
+	let in_r = match position {
+		MovePosition::Frame(frame) => ts_to_rational(frame, tb),
+		MovePosition::Exact(time) => time,
+	};
 
 	let gap = quercus_timeline::undogeneral::TrackReplaceBlockWithGapCommand::new(
 		node_ref(p, source_track),
@@ -462,7 +470,7 @@ pub fn move_clip_to_track(
 	new_in_ts: i64,
 ) -> Result<(), String> {
 	push_multi(
-		move_clip_to_track_commands(p, clip, dest_track, new_in_ts.max(0))?,
+		move_clip_to_track_commands(p, clip, dest_track, MovePosition::Frame(new_in_ts.max(0)))?,
 		"Move Clip to Track",
 	)
 }

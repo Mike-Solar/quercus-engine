@@ -458,6 +458,23 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	)
 	.expect("linked pair");
 	let (v2, a2) = (pair[0], pair[1]);
+	// A linked audio clip may begin between video frames. Moving the
+	// pair must retain that offset, including after reversing the move.
+	let audio = clip_track(&lock(&project).graph, a2).unwrap();
+	let offset = ts_to_rational(80, tb) + Rational::new(1, 48000);
+	push_multi(
+		move_clip_to_track_commands(&project, a2, audio, MovePosition::Exact(offset)).unwrap(),
+		"Offset audio",
+	)
+	.unwrap();
+	move_clip_with_links(&project, v2, Some(track2), 100, &[a2]).unwrap();
+	assert_eq!(
+		clip_range(&lock(&project).graph, a2).unwrap().0,
+		offset + ts_to_rational(20, tb)
+	);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(clip_range(&lock(&project).graph, a2).unwrap().0, offset);
+	quercus_undo::global::undo().unwrap();
 	move_clip_with_links(&project, v2, Some(track2), 100, &[a2, a2]).expect("group move");
 	{
 		let g = lock(&project);

@@ -30,63 +30,52 @@ pub fn move_clip_with_links(
 	new_in_ts: i64,
 	linked: &[NodeId],
 ) -> Result<(), String> {
-	// The dragged clip's old in point frames the shared frame delta.
-	let old_in_ts = {
+	// Only the pointer delta is frame-quantized. Rounding each individual
+	// start destroys sub-frame offsets on a vertical move and skews A/V sync.
+	let moves = {
 		let g = lock(p);
-		let tb = clip_track(&g.graph, clip)
-			.and_then(|t| track_behavior(&g.graph, t))
+		let source =
+			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?;
+		let tb = track_behavior(&g.graph, source)
 			.and_then(|t| t.track_list)
 			.and_then(|l| track_list_behavior(&g.graph, l))
 			.and_then(|l| l.sequence)
 			.and_then(|s| sequence_time_base(&g.graph, s))
 			.ok_or_else(|| "the clip's sequence has no valid frame rate".to_string())?;
-		let (in_r, _, _) =
-			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
-		rational_to_ts(in_r, tb)
-	};
-	// The linked clips' current in points (each stays on its own track;
-	// only its in point follows the shared delta). A linked clip that is
-	// off any track (e.g. ripple-removed) is left in place instead of
-	// failing the whole move.
-	let mut linked_ins: Vec<(NodeId, i64, NodeId)> = Vec::new();
-	let mut seen = std::collections::HashSet::new();
-	for &other in linked {
-		if other == clip || !seen.insert(other) {
-			continue;
-		}
-		let (other_in_ts, track) = {
-			let g = lock(p);
+		let start = clip_range(&g.graph, clip)
+			.ok_or_else(|| "the node is not a clip".to_string())?
+			.0;
+		let mut group = vec![(clip, dest_track.unwrap_or(source), start)];
+		let mut seen = std::collections::HashSet::from([clip]);
+		for &other in linked {
+			if !seen.insert(other) {
+				continue;
+			}
 			let Some(track) = clip_track(&g.graph, other) else {
 				continue;
 			};
-			let tb = track_behavior(&g.graph, track)
+			let rate = track_behavior(&g.graph, track)
 				.and_then(|t| t.track_list)
 				.and_then(|l| track_list_behavior(&g.graph, l))
 				.and_then(|l| l.sequence)
-				.and_then(|s| sequence_time_base(&g.graph, s))
-				.ok_or_else(|| "a linked clip's sequence has no valid frame rate".to_string())?;
-			let (in_r, _, _) = clip_range(&g.graph, other)
-				.ok_or_else(|| "a linked node is not a clip".to_string())?;
-			(rational_to_ts(in_r, tb), track)
-		};
-		linked_ins.push((other, other_in_ts, track));
-	}
-	// Group-aware clamp: the shared delta may not push ANY clip of the
-	// group below frame 0 (per-clip clamping would silently de-sync the
-	// group).
-	let min_in = linked_ins
-		.iter()
-		.map(|(_, ts, _)| *ts)
-		.fold(old_in_ts, i64::min);
-	let delta = (new_in_ts - old_in_ts).max(-min_in);
-	let new_in_ts = old_in_ts + delta;
-
-	let dragged_track = match dest_track {
-		Some(track) => track,
-		None => {
-			let g = lock(p);
-			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?
+				.and_then(|s| sequence_time_base(&g.graph, s));
+			if rate != Some(tb) {
+				return Err("incompatible linked sequence timebase".into());
+			}
+			let point = clip_range(&g.graph, other)
+				.ok_or_else(|| "a linked node is not a clip".to_string())?
+				.0;
+			group.push((other, track, point));
 		}
+		let frames = new_in_ts
+			.max(0)
+			.checked_sub(rational_to_ts(start, tb))
+			.ok_or_else(|| "move delta overflow".to_string())?;
+		let earliest = group.iter().map(|(_, _, point)| *point).min().unwrap();
+		let delta = ts_to_rational(frames, tb).max(Rational::new(0, 1) - earliest);
+		group
+			.into_iter()
+			.map(move |(id, lane, point)| (id, lane, point + delta))
 	};
 	// Destructive placement must never see another moving clip at its old
 	// position. Detach the whole group first, then re-home and place it.
@@ -94,13 +83,9 @@ pub fn move_clip_with_links(
 	let mut gaps = Vec::new();
 	let mut rehomes = Vec::new();
 	let mut places = Vec::new();
-	let moves = std::iter::once((clip, dragged_track, new_in_ts)).chain(
-		linked_ins
-			.into_iter()
-			.map(|(other, other_in_ts, track)| (other, track, other_in_ts + delta)),
-	);
-	for (node, track, in_ts) in moves {
-		let mut commands = move_clip_to_track_commands(p, node, track, in_ts)?.into_iter();
+	for (node, track, point) in moves {
+		let mut commands =
+			move_clip_to_track_commands(p, node, track, MovePosition::Exact(point))?.into_iter();
 		gaps.push(commands.next().expect("move gap command"));
 		rehomes.push(commands.next().expect("move re-home command"));
 		places.push(commands.next().expect("move place command"));
