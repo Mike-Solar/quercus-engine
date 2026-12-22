@@ -418,6 +418,7 @@ fn store_output_image_cpu_paths() {
 }
 
 struct FakeGpu {
+	downloads: std::sync::atomic::AtomicUsize,
 	uploads: std::sync::Mutex<Vec<(u64, crate::render::Frame)>>,
 	fail_upload: bool,
 }
@@ -442,6 +443,8 @@ impl quercus_core::backend::GpuContextLike for FakeGpu {
 		Ok(())
 	}
 	fn download(&self, _token: u64) -> quercus_render::error::Result<crate::render::Frame> {
+		self.downloads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		Ok(f32_frame(2, 2, 0.0))
 	}
 	fn blit(
@@ -461,6 +464,7 @@ fn store_output_image_gpu_upload() {
 	let image = f32_image(2, 2, 0.5);
 
 	let ctx = std::sync::Arc::new(FakeGpu {
+		downloads: Default::default(),
 		uploads: std::sync::Mutex::new(Vec::new()),
 		fail_upload: false,
 	});
@@ -477,6 +481,7 @@ fn store_output_image_gpu_upload() {
 
 	// Upload failure → Failed.
 	let ctx = std::sync::Arc::new(FakeGpu {
+		downloads: Default::default(),
 		uploads: std::sync::Mutex::new(Vec::new()),
 		fail_upload: true,
 	});
@@ -551,4 +556,35 @@ fn native_rgba_tile_preserves_hdr_and_scrubs_nonfinite_channels() {
 		.fetch_image(0., RenderScale { x: 1., y: 1. }, Some(tile))
 		.unwrap();
 	assert_eq!(samples(&image), vec![-0.75, 3.5, 0., 0.]);
+}
+
+#[test]
+fn repeated_fetch_downloads_once_but_same_time_replacement_downloads_again() {
+	use std::sync::atomic::Ordering;
+	let ctx = std::sync::Arc::new(FakeGpu {
+		downloads: Default::default(),
+		uploads: Default::default(),
+		fail_upload: false,
+	});
+	let gpu = |token| {
+		crate::render::Texture::gpu(ctx.clone(), token, 2, 2, quercus_core::PixelFormat::F32)
+	};
+	let c = test_clip("Source");
+	let fetch = |time| {
+		c.fetch_image(time, RenderScale { x: 1., y: 1. }, None)
+			.unwrap()
+	};
+	c.set_input_frames([(1., gpu(1)), (2., gpu(2))], 30., 1.);
+	let mut first = fetch(1.);
+	first.data[0] = 42;
+	assert_eq!(fetch(1.).data[0], 0);
+	assert_eq!(ctx.downloads.load(Ordering::Relaxed), 1);
+	fetch(2.);
+	fetch(1.);
+	assert_eq!(ctx.downloads.load(Ordering::Relaxed), 2);
+	c.set_input_texture(Some(gpu(3)), 1.);
+	fetch(1.);
+	assert_eq!(ctx.downloads.load(Ordering::Relaxed), 3);
+	c.clear_input_frames();
+	assert!(!c.has_input_time(1.));
 }

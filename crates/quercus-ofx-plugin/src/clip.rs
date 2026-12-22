@@ -91,6 +91,32 @@ fn format_names(format: i32, channels: i32) -> (&'static str, &'static str) {
 	(depth, comps)
 }
 
+// Repeated clipGetImage requests can use different regions and depths. Only
+// memoize the immutable working raster, never a plugin-owned writable image.
+// Keep temporal lookups uncached to bound retained memory per clip.
+struct InputSample {
+	texture: crate::render::Texture,
+	current: bool,
+	// Only the native full-frame RGBA32F input is eligible. OFX inputs
+	// are read-only. Each fetch still gets a distinct property set.
+	cuda: std::sync::Mutex<Option<std::sync::Arc<dyn crate::host::CudaMemory>>>,
+	readback: std::sync::Mutex<Option<std::sync::Arc<crate::render::InputReadback>>>,
+}
+
+impl InputSample {
+	fn fetch(&self) -> crate::error::Result<std::sync::Arc<crate::render::InputReadback>> {
+		let mut cached = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(frame) = cached.as_ref() {
+			return Ok(frame.clone());
+		}
+		let frame = std::sync::Arc::new(crate::render::InputReadback::fetch(&self.texture)?);
+		if self.current && frame.0.data.len() <= 128 * 1024 * 1024 {
+			*cached = Some(frame.clone());
+		}
+		Ok(frame)
+	}
+}
+
 /// A clip instance.
 #[repr(C)]
 pub struct ClipInstance {
@@ -101,7 +127,7 @@ pub struct ClipInstance {
 	pub name: String,
 	/// Input textures keyed by OFX time in seconds. Replaced as one snapshot for
 	/// each render job and released when that job finishes.
-	input_frames: std::sync::Mutex<BTreeMap<TimeKey, std::sync::Arc<crate::render::Texture>>>,
+	input_frames: std::sync::Mutex<BTreeMap<TimeKey, std::sync::Arc<InputSample>>>,
 	/// The current render time, used by the GL single-texture compatibility path.
 	current_time: std::sync::Mutex<f64>,
 	/// Frame rate used to expose the cached time domain in OFX frame units.
@@ -362,7 +388,15 @@ impl ClipInstance {
 		let mut snapshot = BTreeMap::new();
 		for (time, texture) in frames {
 			if time.is_finite() {
-				snapshot.insert(TimeKey::new(time), std::sync::Arc::new(texture));
+				snapshot.insert(
+					TimeKey::new(time),
+					std::sync::Arc::new(InputSample {
+						texture,
+						current: time == current_time,
+						cuda: Default::default(),
+						readback: Default::default(),
+					}),
+				);
 			}
 		}
 		let connected = i32::from(!snapshot.is_empty());
@@ -402,7 +436,7 @@ impl ClipInstance {
 		self.input_at_time(time).is_some()
 	}
 
-	fn input_at_time(&self, time: f64) -> Option<std::sync::Arc<crate::render::Texture>> {
+	fn input_at_time(&self, time: f64) -> Option<std::sync::Arc<InputSample>> {
 		let key = TimeKey::new(time);
 		let frame_rate = *self
 			.input_frame_rate
@@ -454,7 +488,7 @@ impl ClipInstance {
 	/// the zero-copy input branch).
 	pub fn input_texture_value(&self) -> Option<crate::render::Texture> {
 		let time = *self.current_time.lock().unwrap_or_else(|e| e.into_inner());
-		self.input_at_time(time).map(|t| (*t).clone())
+		self.input_at_time(time).map(|t| t.texture.clone())
 	}
 
 	/// Attach this clip's output texture (passed in by the render driver after it
@@ -541,18 +575,19 @@ impl ClipInstance {
 		if !time.is_finite() {
 			return Err(Error::Failed("clip image time must be finite".into()));
 		}
-		let texture = self.input_at_time(time).ok_or(Error::NotFound)?;
+		let sample = self.input_at_time(time).ok_or(Error::NotFound)?;
+		let texture = &sample.texture;
 		// Placeholder texture (dummy): treated as no input.
 		if texture.is_dummy() {
 			return Err(Error::NotFound);
 		}
-		// Texture → CPU frame (GPU textures downloaded via the backend; frame released on drop).
+		// Borrow CPU pixels or share one GPU readback within this sample.
 		let downloaded;
-		let frame = match texture.as_ref() {
+		let frame = match texture {
 			crate::render::Texture::Cpu(frame) => frame,
-			other => {
-				downloaded = crate::render::texture_get_frame(other)?;
-				&downloaded
+			_ => {
+				downloaded = sample.fetch()?;
+				&downloaded.0
 			}
 		};
 		let params = frame.video_params();
@@ -663,18 +698,28 @@ impl ClipInstance {
 				&& h == height as usize
 				&& row == w * 16
 				&& src_bytes.len() == row * h
-				&& src_bytes
-					.as_chunks::<4>()
-					.0
-					.iter()
-					.fold(0_u32, |bad, bytes| {
-						bad | u32::from(!f32::from_le_bytes(*bytes).is_finite())
-					})
-					== 0
 			{
-				let image = crate::image::CudaImage::upload_rgba(src_bytes, bounds, stream)?;
-				crate::image::Image::set_geometry_props(&image.props, par, scale, rod);
-				return Ok(Fetch::Cuda(image));
+				let mut cache = sample.cuda.lock().unwrap_or_else(|e| e.into_inner());
+				if cache.is_some()
+					|| src_bytes
+						.as_chunks::<4>()
+						.0
+						.iter()
+						.fold(0_u32, |bad, bytes| {
+							bad | u32::from(!f32::from_le_bytes(*bytes).is_finite())
+						})
+						== 0
+				{
+					let image = crate::image::CudaImage::upload_rgba(
+						src_bytes,
+						bounds,
+						stream,
+						(sample.current && src_bytes.len() <= 128 * 1024 * 1024)
+							.then_some(&mut *cache),
+					)?;
+					crate::image::Image::set_geometry_props(&image.props, par, scale, rod);
+					return Ok(Fetch::Cuda(image));
+				}
 			}
 		}
 		let mut image =

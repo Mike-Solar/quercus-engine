@@ -911,6 +911,8 @@ fn take_param_actions() -> Vec<String> {
 
 #[test]
 fn param_set_value_brackets_single_and_batched_changes() {
+	// Both callbacks record into PARAM_ACTIONS until take_param_actions drains it.
+	let _undo_guard = UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let (inst, ih) = make_instance_with_entry(entry_record_param_actions);
 	let inst_props = &inst.props as *const PropertySet as usize;
 	for name in ["gain", "opacity"] {

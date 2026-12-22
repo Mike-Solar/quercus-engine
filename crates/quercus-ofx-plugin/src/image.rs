@@ -522,6 +522,7 @@ impl CudaImage {
 		bytes: &[u8],
 		bounds: OfxRectD,
 		stream: Option<*mut c_void>,
+		cache: Option<&mut Option<Arc<dyn CudaMemory>>>,
 	) -> Result<Self> {
 		let depth = BitDepth::Float;
 		let components = Components::Rgba;
@@ -529,7 +530,18 @@ impl CudaImage {
 		if bytes.is_empty() || row_bytes.checked_mul(height) != Some(bytes.len()) {
 			return Err(Error::Invalid);
 		}
-		let memory = CudaBuffer::from_bytes(bytes, stream)?;
+		// from_bytes synchronizes the upload before returning, including
+		// when a plugin requests this input from multiple threads.
+		let memory = match cache {
+			Some(Some(memory)) => memory.clone(),
+			slot => {
+				let memory = CudaBuffer::from_bytes(bytes, stream)?;
+				if let Some(slot) = slot {
+					*slot = Some(memory.clone());
+				}
+				memory
+			}
+		};
 		let props = Image::make_props(
 			depth,
 			components,

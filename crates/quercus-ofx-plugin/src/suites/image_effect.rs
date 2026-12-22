@@ -1012,6 +1012,8 @@ mod tests {
 
 	#[test]
 	fn cuda_native_upload_matches_cpu_and_declines_nonfinite_or_rescaled_pixels() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		static COUNT: AtomicUsize = AtomicUsize::new(0);
 		let _factory = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
 			capabilities: crate::host::CudaCapabilities {
 				render: true,
@@ -1019,6 +1021,7 @@ mod tests {
 			},
 			activate: || Ok(()),
 			from_bytes: |bytes, _| {
+				COUNT.fetch_add(1, Ordering::Relaxed);
 				std::sync::Arc::new(CountedCudaMemory {
 					bytes: bytes.to_vec(),
 					drops: Default::default(),
@@ -1061,6 +1064,11 @@ mod tests {
 			.unwrap();
 		assert_eq!(device.read_image(None).unwrap().data, cpu.data);
 		assert!(matches!(fetch(0.5), crate::clip::Fetch::Cpu(_)));
+		assert!(matches!(fetch(1.), crate::clip::Fetch::Cuda(_)));
+		assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+		install(2.);
+		assert!(matches!(fetch(1.), crate::clip::Fetch::Cuda(_)));
+		assert_eq!(COUNT.load(Ordering::Relaxed), 2);
 		install(f32::NAN);
 		let crate::clip::Fetch::Cpu(scrubbed) = fetch(1.) else {
 			panic!("expected scrubber")
