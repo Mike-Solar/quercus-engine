@@ -210,6 +210,10 @@ impl Drop for CudaStream {
 
 /// Device-memory operations needed by the OFX CUDA image backing.
 pub(crate) trait CudaMemory: Send + Sync {
+	#[cfg(target_os = "linux")]
+	fn stage_device(&self, _gpu: &quercus_core::backend::GpuContext, _token: u64) -> bool {
+		false
+	}
 	fn device_ptr(&self) -> u64;
 	/// SAFETY: dst must remain writable for len bytes until this call returns.
 	unsafe fn copy_to_host(&self, _dst: *mut u8, _len: usize) -> bool {
@@ -405,6 +409,37 @@ pub fn with_readback_storage<T>(storage: Vec<u8>, run: impl FnOnce() -> T) -> T 
 }
 
 impl CudaMemory for CudaBuffer {
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	fn stage_device(&self, gpu: &quercus_core::backend::GpuContext, token: u64) -> bool {
+		let Some(api) = &self.runtime.api.external else {
+			return false;
+		};
+		let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) else {
+			return false;
+		};
+		// SAFETY: write checks the device UUID and buffer size, copies the complete
+		// raster, then synchronizes and releases the mapping before returning.
+		unsafe {
+			gpu.stage_external_rgba(token, |fd, size, uuid, bytes| {
+				bytes == self.size
+					&& api.write(
+						&self.runtime.api,
+						self.runtime.device,
+						self.ptr,
+						fd,
+						size,
+						uuid,
+						bytes,
+					)
+			})
+			.is_some()
+		}
+	}
+
 	unsafe fn copy_to_host(&self, dst: *mut u8, len: usize) -> bool {
 		if len != self.size {
 			return false;

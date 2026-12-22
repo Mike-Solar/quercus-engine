@@ -257,6 +257,12 @@ use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 pub(crate) mod cuda;
 pub use cuda::with_readback_storage;
+#[cfg(all(
+	target_os = "linux",
+	target_pointer_width = "64",
+	target_endian = "little"
+))]
+mod cuda_external;
 #[cfg(test)]
 pub(crate) use cuda::test_factory;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
@@ -322,6 +328,12 @@ type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
 /// this object. Failure to resolve any required render symbol rejects the
 /// whole driver; stream symbols are optional and negotiated separately.
 struct CudaApi {
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	external: Option<cuda_external::ExternalApi>,
 	_library: DynamicLibrary,
 	init: CuInit,
 	device_get_count: CuDeviceGetCount,
@@ -381,6 +393,12 @@ impl CudaApi {
 		unsafe {
 			Some(Self {
 				_library: library,
+				#[cfg(all(
+					target_os = "linux",
+					target_pointer_width = "64",
+					target_endian = "little"
+				))]
+				external: cuda_external::ExternalApi::load(handle),
 				init: dlsym_fn(handle, "cuInit")?,
 				device_get_count: dlsym_fn(handle, "cuDeviceGetCount")?,
 				device_get: dlsym_fn(handle, "cuDeviceGet")?,

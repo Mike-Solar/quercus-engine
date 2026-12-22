@@ -510,6 +510,15 @@ impl CudaImage {
 		let token = gpu.create_texture(w, h).ok()?;
 		let texture = Texture::gpu(ctx.clone(), token, w, h, quercus_core::PixelFormat::F32)
 			.with_timestamp(timestamp);
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("QUERCUS_OFX_CUDA_STAGE_HOST").is_none()
+			&& self.memory.stage_device(gpu, token)
+		{
+			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+				eprintln!("[ofx] CUDA -> Vulkan device buffer {w}x{h}");
+			}
+			return Some(texture);
+		}
 		gpu.stage_working_pixels(token, |mut view| {
 			// SAFETY: the exclusive mapping stays alive for this synchronous transfer.
 			unsafe {
