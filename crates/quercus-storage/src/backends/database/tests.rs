@@ -318,3 +318,12 @@ fn pg_project_selector_preserves_connection_options() {
 		assert!(parse_target(&uri(&format!("quercusdb+pg://user@host/db?{query}"))).is_err());
 	}
 }
+
+#[test]
+fn postgres_ipv6_socket_host() {
+	let options = pg_options("oak@[fd00::a]:6543/db?sslmode=prefer").unwrap();
+	assert_eq!(options.get_host(), "fd00::a");
+	assert_eq!(options.get_port(), 6543);
+	assert_eq!(pg_options("[::1]/db").unwrap().get_host(), "::1");
+	assert_eq!(pg_options("db.example/db").unwrap().get_host(), "db.example");
+}

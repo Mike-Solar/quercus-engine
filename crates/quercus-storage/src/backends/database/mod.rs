@@ -1264,6 +1264,24 @@ async fn connect_sqlite(path: &str) -> Result<DatabaseConnection> {
 	Ok(DatabaseConnection::from(pool))
 }
 
+// SQLx retains URL brackets around IPv6 literals. Tokio receives a
+// (host, port) tuple and expects the address without those delimiters.
+fn pg_options(conn: &str) -> Result<sea_orm::sqlx::postgres::PgConnectOptions> {
+	use sea_orm::sqlx::postgres::PgConnectOptions;
+	use std::str::FromStr;
+	let options = PgConnectOptions::from_str(&format!("postgres://{conn}"))
+		.map_err(|e| Error::Io(format!("invalid postgres connection string: {e}")))?;
+	if let Some(ip) = options
+		.get_host()
+		.strip_prefix('[')
+		.and_then(|s| s.strip_suffix(']'))
+		.and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+	{
+		return Ok(options.host(&ip.to_string()));
+	}
+	Ok(options)
+}
+
 /// Open the PostgreSQL database at `conn` (a connection string body,
 /// e.g. `user:pass@host:5432/db`; a scheme is prepended for sqlx).
 ///
@@ -1273,12 +1291,9 @@ async fn connect_sqlite(path: &str) -> Result<DatabaseConnection> {
 /// A single `connect()` surfaces the refusal immediately, so a dead /
 /// unreachable host fails fast with a clean E_IO.
 async fn connect_pg(conn: &str) -> Result<DatabaseConnection> {
-	use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+	use sea_orm::sqlx::postgres::PgPoolOptions;
 	use sea_orm::sqlx::ConnectOptions;
-	use std::str::FromStr;
-	let url = format!("postgres://{conn}");
-	let options = PgConnectOptions::from_str(&url)
-		.map_err(|e| Error::Io(format!("invalid postgres connection string: {e}")))?;
+	let options = pg_options(conn)?;
 	options
 		.connect()
 		.await
