@@ -844,8 +844,7 @@ pub unsafe extern "C" fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_l
 /// Returns one consistent project listing in backend order, as a UTF-8 JSON
 /// array with `uuid`, `name` and `modified_at` (Unix seconds). No project content
 /// is opened. Each call performs one listing, including size queries.
-/// A database backend can create, migrate and cache a connection on first
-/// use. Supply a working copy when the original must remain unchanged.
+/// SQLite can initialize or migrate on first use. PostgreSQL only checks the schema.
 ///
 /// # Arguments
 ///

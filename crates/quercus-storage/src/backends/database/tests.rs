@@ -133,6 +133,16 @@ fn parse_target_pg_conn_string() {
 }
 
 #[test]
+fn pg_connect_never_bootstraps_the_schema() {
+	// The regression guard at the policy level: opening a PostgreSQL
+	// connection must never run the schema bootstrap. The integration
+	// test `pg_client_never_creates_tables` proves it against a real
+	// server; this pins the connect-path decision itself.
+	assert!(DbKey::Sqlite("/tmp/lib.db".to_string()).bootstrap_on_connect());
+	assert!(!DbKey::Pg("user@host:5432/db".to_string()).bootstrap_on_connect());
+}
+
+#[test]
 fn parse_target_pg_invalid_rejected() {
 	// Empty / unparseable connection strings are E_INVALID (clean, no
 	// network touched), matching the sqlite relative-path rule.

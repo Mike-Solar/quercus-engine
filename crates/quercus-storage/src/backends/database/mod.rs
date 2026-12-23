@@ -15,9 +15,15 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! The database backend (plan M13 §1/§2): SQLite and PostgreSQL share
-//! one code path — the same sea-orm entities, diff/save/replay logic and
-//! migrations, with the dialect differences (BIGSERIAL vs AUTOINCREMENT,
-//! `IF NOT EXISTS` DDL) converged in the connection and migration layer.
+//! one code path — the same sea-orm entities, diff/save/replay logic
+//! and schema, with the dialect differences (BIGSERIAL vs
+//! AUTOINCREMENT, `IF NOT EXISTS` DDL) converged in the connection and
+//! migration layer. One deliberate split: a SQLite connection
+//! bootstraps its schema on first open, while a PostgreSQL connection
+//! never creates or migrates tables — the schema is applied explicitly
+//! (server-side or in tests) via `migration::init_postgres`, and a
+//! client connecting to an uninitialized PostgreSQL database fails
+//! instead of self-initializing.
 //!
 //! URI forms:
 //! - `quercusdb+sqlite:///absolute/path.db[?project=<uuid>]` — local file
@@ -61,6 +67,7 @@
 pub mod entities;
 pub mod leases;
 pub mod migration;
+mod pg_schema;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -142,6 +149,18 @@ enum DbKey {
 	Sqlite(String),
 	/// PostgreSQL server (connection string body, see [`DbTarget::Pg`]).
 	Pg(String),
+}
+
+impl DbKey {
+	/// Whether opening this target bootstraps its schema. SQLite
+	/// self-initializes (a fresh file is a valid empty library);
+	/// PostgreSQL never does — its schema is applied explicitly by the
+	/// server-side initializer (`migration::init_postgres`) before
+	/// clients connect, and a client connecting to an uninitialized
+	/// database fails instead of creating tables.
+	fn bootstrap_on_connect(&self) -> bool {
+		matches!(self, DbKey::Sqlite(_))
+	}
 }
 
 /// Parse a storage URI into a [`DbTarget`].
@@ -408,8 +427,9 @@ impl DatabaseBackend {
 
 	/// Run `f` against the database at `key` (an absolute SQLite path or a
 	/// PostgreSQL connection string). The op lock is held for the whole
-	/// call; the connection is opened and migrated on first use, then
-	/// cached.
+	/// call; the connection is opened on first use, then cached. Opening
+	/// bootstraps the schema only when [`DbKey::bootstrap_on_connect`]
+	/// says so — always for SQLite, never for PostgreSQL.
 	fn run<T, F, Fut>(&self, key: DbKey, f: F) -> Result<T>
 	where
 		F: FnOnce(DatabaseConnection) -> Fut,
@@ -423,7 +443,7 @@ impl DatabaseBackend {
 		})
 	}
 
-	/// Open (and migrate) the database at `key`, caching the connection.
+	/// Open the database at `key`, caching the connection.
 	///
 	/// Two writers racing on a fresh SQLite file surface `database is
 	/// locked` (SQLITE_BUSY) — most often when a fresh connection's WAL
@@ -431,7 +451,9 @@ impl DatabaseBackend {
 	/// wait out — so the SQLite connect + migrate are retried a few times
 	/// (plan §6: single-writer is the contract; a clean error beats a
 	/// silent failure). PostgreSQL connections are never retried (their
-	/// errors are not retryable by [`retryable`]).
+	/// errors are not retryable by [`retryable`]) and never migrated
+	/// ([`DbKey::bootstrap_on_connect`]: the schema is initialized
+	/// explicitly before clients connect).
 	async fn connect_cached(&self, key: &DbKey) -> Result<DatabaseConnection> {
 		if let Some(conn) = self
 			.connections
@@ -454,7 +476,9 @@ impl DatabaseBackend {
 					DbKey::Sqlite(path) => connect_sqlite(path).await?,
 					DbKey::Pg(conn) => connect_pg(conn).await?,
 				};
-				migration::migrate(&conn).await?;
+				if key.bootstrap_on_connect() {
+					migration::migrate(&conn).await?;
+				}
 				Ok::<_, Error>(conn)
 			}
 			.await;
@@ -1290,6 +1314,11 @@ fn pg_options(conn: &str) -> Result<sea_orm::sqlx::postgres::PgConnectOptions> {
 /// whole acquire timeout, which would hold a dead server for seconds.
 /// A single `connect()` surfaces the refusal immediately, so a dead /
 /// unreachable host fails fast with a clean E_IO.
+///
+/// The connection never creates or migrates tables: an uninitialized
+/// database surfaces its query errors as-is
+/// ([`DbKey::bootstrap_on_connect`]); the schema is applied explicitly
+/// by `migration::init_postgres` before clients connect.
 async fn connect_pg(conn: &str) -> Result<DatabaseConnection> {
 	use sea_orm::sqlx::postgres::PgPoolOptions;
 	use sea_orm::sqlx::ConnectOptions;
@@ -1304,7 +1333,9 @@ async fn connect_pg(conn: &str) -> Result<DatabaseConnection> {
 		.connect_with(options)
 		.await
 		.map_err(|e| Error::Io(format!("cannot connect to postgres database: {e}")))?;
-	Ok(DatabaseConnection::from(pool))
+	let conn = DatabaseConnection::from(pool);
+	pg_schema::check_schema(&conn).await?;
+	Ok(conn)
 }
 
 /// Whether an error is worth retrying (SQLite BUSY — plan §6 note in

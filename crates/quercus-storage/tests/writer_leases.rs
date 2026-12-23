@@ -17,6 +17,7 @@
 mod common;
 use common::*;
 use quercus_storage::backend::StorageBackend;
+use quercus_storage::backends::database::migration;
 use quercus_storage::backends::database::{
 	DatabaseBackend,
 	leases::{Action::*, Outcome},
@@ -137,6 +138,11 @@ fn postgres_writer_lifetime() {
 	let Ok(url) = std::env::var("QUERCUS_TEST_PG_URL") else {
 		return;
 	};
+	// Client connections never create or migrate tables: the schema is
+	// applied explicitly before the backend touches it.
+	inspect_pg(&url, |conn| async move {
+		migration::init_postgres(&conn).await.unwrap();
+	});
 	let body = url.split_once("://").unwrap().1;
 	exercise(&format!("quercusdb+pg://{body}"), |row| {
 		inspect_pg(&url, |conn| expire(conn, row))
