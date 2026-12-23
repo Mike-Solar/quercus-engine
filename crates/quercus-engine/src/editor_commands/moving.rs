@@ -342,6 +342,7 @@ impl std::fmt::Debug for ClipboardMulticam {
 pub struct ClipboardClip {
 	pub(crate) state: quercus_node::block::BlockCore,
 	pub(crate) time_base: (i64, i64),
+	copied_time_base: (i64, i64),
 	pub(crate) label: String,
 	pub(crate) color: i32,
 	pub(crate) original: NodeId,
@@ -365,13 +366,42 @@ pub struct ClipboardClip {
 	pub speed: f64,
 }
 
+// The integer summary must not advertise a positive subframe span as empty.
+// Placement still uses the exact range and checks the destination edges.
+fn clipboard_length_ts(length: Rational, tb: (i64, i64)) -> i64 {
+	rational_to_ts(length, tb).max(i64::from(length > Rational::new(0, 1)))
+}
+
+impl ClipboardClip {
+	// Keep exact times unless a caller edited the frame fields after copying.
+	pub(super) fn start(&self) -> Rational {
+		if self.time_base == self.copied_time_base
+			&& self.start_ts == rational_to_ts(self.state.in_(), self.time_base)
+		{
+			self.state.in_()
+		} else {
+			ts_to_rational(self.start_ts, self.time_base)
+		}
+	}
+
+	pub(super) fn duration(&self) -> Rational {
+		if self.time_base == self.copied_time_base
+			&& self.length_ts == clipboard_length_ts(self.state.length(), self.time_base)
+		{
+			self.state.length()
+		} else {
+			ts_to_rational(self.length_ts, self.time_base)
+		}
+	}
+}
+
 /// Captures footage-, generator- and multicam-backed clips into owned,
 /// time-ordered clipboard entries.
 ///
 /// Nodes without a supported source, a readable clip range, an owning track or
 /// a track list are skipped. Frame timestamps are derived from
 /// each source sequence's timebase, falling back to 1/25 when that timebase is
-/// unavailable. The returned entries are sorted by `start_ts`; no graph mutation
+/// unavailable. The returned entries are sorted by exact start time; no graph mutation
 /// or undo entry is produced. Cut is implemented by callers as copy followed by
 /// delete.
 pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
@@ -427,17 +457,10 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 		let Some(list) = t.track_list.and_then(|l| track_list_behavior(&g.graph, l)) else {
 			continue;
 		};
-		let (tb_num, tb_den) = {
-			// Frame timestamps are stored rationally; the clipboard keeps
-			// the sequence timebase for exactness.
-			let seq = list.sequence.and_then(|s| sequence_time_base(&g.graph, s));
-			seq.unwrap_or((1, 25))
-		};
-		let to_ts = |r: Rational| {
-			(r.numerator() * tb_den)
-				.checked_div(r.denominator() * tb_num)
-				.unwrap_or(0)
-		};
+		let time_base = list
+			.sequence
+			.and_then(|s| sequence_time_base(&g.graph, s))
+			.unwrap_or((1, 25));
 		let Some(source) = clip_behavior(&g.graph, clip) else {
 			continue;
 		};
@@ -448,7 +471,8 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 		let node = &g.graph.get(clip).unwrap().core;
 		out.push(ClipboardClip {
 			state,
-			time_base: (tb_num, tb_den),
+			time_base,
+			copied_time_base: time_base,
 			label: node.label.clone(),
 			color: node.override_color,
 			original: clip,
@@ -458,13 +482,13 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 			footage,
 			kind: list.kind,
 			track_index: t.index.max(0) as usize,
-			media_in_ts: to_ts(media_in),
-			start_ts: to_ts(in_r),
-			length_ts: to_ts(out_r - in_r),
+			media_in_ts: rational_to_ts(media_in, time_base),
+			start_ts: rational_to_ts(in_r, time_base),
+			length_ts: clipboard_length_ts(out_r - in_r, time_base),
 			speed,
 		});
 	}
-	out.sort_by_key(|c| c.start_ts);
+	out.sort_by_key(|c| c.state.in_());
 	out
 }
 
@@ -492,24 +516,23 @@ pub fn paste_clips(
 
 /// Enables or disables every supplied block as one undoable batch.
 ///
-/// Missing nodes, non-block nodes and blocks already in the requested state
-/// are skipped. Each remaining block captures its own previous flag for undo;
-/// an empty or fully unchanged input therefore produces no undo entry.
+/// Skip missing nodes, non-blocks and unchanged blocks. An explicit disable
+/// overrides an automatic AFV mute even when the block is already silent.
+/// Undo restores both flags.
 pub fn set_blocks_enabled(p: &ProjectRef, blocks: &[NodeId], enabled: bool) -> Result<(), String> {
 	let mut children = Vec::new();
 	for &b in blocks {
-		let old = {
-			let g = lock(p);
-			match block_core_of(&g.graph, b) {
-				Some(core) if core.enabled != enabled => core.enabled,
-				_ => continue,
-			}
-		};
-		let (r1, r2) = (node_ref(p, b), node_ref(p, b));
-		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-			move || quercus_timeline::util::block_set_enabled(&r1, enabled),
-			move || quercus_timeline::util::block_set_enabled(&r2, old),
-		));
+		if block_core_of(&lock(p).graph, b)
+			.is_some_and(|core| core.enabled != enabled || core.afv_muted)
+		{
+			children.push(
+				quercus_timeline::undogeneral::BlockEnableDisableCommand::new(
+					node_ref(p, b),
+					enabled,
+				)
+				.to_command(),
+			);
+		}
 	}
 	push_multi(
 		children,

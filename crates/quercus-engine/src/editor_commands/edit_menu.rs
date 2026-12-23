@@ -57,19 +57,9 @@ fn has_sidechain(item: &ClipboardClip) -> bool {
 fn paste_multicam(
 	p: &ProjectRef,
 	snapshot: &ClipboardMulticam,
-) -> Result<(NodeId, quercus_undo::undocommand::UndoCommand), String> {
+) -> (NodeId, quercus_undo::undocommand::UndoCommand) {
 	use quercus_node::nodes::multicamnode::{MultiCamNode, SEQUENCE_INPUT};
 
-	{
-		let g = lock(p);
-		if snapshot
-			.inputs
-			.iter()
-			.any(|(from, _, _)| !g.graph.is_valid(*from))
-		{
-			return Err("The copied multicam source is no longer available".into());
-		}
-	}
 	let sequence = snapshot
 		.inputs
 		.iter()
@@ -115,7 +105,7 @@ fn paste_multicam(
 			*undo_parked.lock().unwrap_or_else(|e| e.into_inner()) = entry;
 		},
 	);
-	Ok((id, command))
+	(id, command)
 }
 
 fn paste_clip_layout(items: &[ClipboardClip], tb: (i64, i64)) -> Result<Vec<(i64, i64)>, String> {
@@ -125,15 +115,32 @@ fn paste_clip_layout(items: &[ClipboardClip], tb: (i64, i64)) -> Result<Vec<(i64
 	{
 		return Err("Clipboard has an invalid frame rate".into());
 	}
-	let anchor = ts_to_rational(items[0].start_ts, items[0].time_base);
-	Ok(items
+	let anchor = items[0].start();
+	items
 		.iter()
 		.map(|item| {
-			let start = ts_to_rational(item.start_ts, item.time_base) - anchor;
-			let end = start + ts_to_rational(item.length_ts, item.time_base);
-			(rational_to_ts(start, tb), rational_to_ts(end, tb))
+			if item.length_ts <= 0 || item.state.length() <= Rational::new(0, 1) {
+				return Err("Clipboard clip duration must be positive".into());
+			}
+			let start = item.start() - anchor;
+			let end = rational_to_ts(start + item.duration(), tb);
+			let start = rational_to_ts(start, tb);
+			if end <= start {
+				return Err(
+					"Clipboard clip duration collapses at the destination frame rate".into(),
+				);
+			}
+			Ok((start, end))
 		})
-		.collect())
+		.collect()
+}
+
+fn paste_span(items: &[ClipboardClip], tb: (i64, i64)) -> Result<i64, String> {
+	Ok(paste_clip_layout(items, tb)?
+		.into_iter()
+		.map(|(_, out)| out)
+		.max()
+		.unwrap_or(0))
 }
 
 /// Duplicate `clips` right after the selection's end (undoable
@@ -151,12 +158,12 @@ pub fn duplicate_clips(
 	if items.is_empty() {
 		return Err("nothing to duplicate".to_string());
 	}
-	let end = items
-		.iter()
-		.map(|c| c.start_ts + c.length_ts)
-		.max()
-		.unwrap_or(0);
-	paste_clips(p, seq, &items, end)
+	let tb = sequence_time_base(&lock(p).graph, seq).ok_or("sequence has no valid frame rate")?;
+	let end = items.iter().map(|item| item.state.out()).max().unwrap();
+	// Never overwrite the original's fractional tail.
+	let frame = rational_to_ts(end, tb);
+	let start = frame + i64::from(ts_to_rational(frame, tb) < end);
+	paste_clips(p, seq, &items, start)
 }
 
 /// Builds commands that shift every unlocked block starting at or after
@@ -225,7 +232,7 @@ pub(crate) fn shift_blocks_at_or_after_commands(
 
 /// Pastes with ripple as one undoable "Paste Insert" entry.
 ///
-/// The pasted span is measured in seconds from `items[0].start_ts` to the latest
+/// The pasted span is measured in seconds from the first start to the latest
 /// relative end in the clipboard, then rounded to destination frames. Every
 /// unlocked video/audio block starting at or after the playhead first shifts
 /// right by that span; the clipboard is then pasted
@@ -245,11 +252,7 @@ pub fn paste_clips_insert(
 		sequence_time_base(&g.graph, seq)
 			.ok_or_else(|| "sequence has no valid frame rate".to_string())?
 	};
-	let span = paste_clip_layout(items, tb)?
-		.into_iter()
-		.map(|(_, out)| out)
-		.max()
-		.unwrap_or(0);
+	let span = paste_span(items, tb)?;
 	let mut children = shift_blocks_at_or_after_commands(p, seq, playhead_ts, span)?;
 	// The paste machinery's command builder, minus its push.
 	let (mut paste_cmds, new_ids) = paste_clips_commands(p, seq, items, playhead_ts)?;
@@ -266,8 +269,7 @@ pub fn paste_clips_insert(
 /// destination timebase. Only links whose endpoints are both in the clipboard
 /// are restored. Sidechains are remapped by audio-track index and rejected when
 /// their source or destination track cannot be resolved.
-/// Clip nodes are allocated while commands are assembled; if a later item
-/// fails validation, earlier allocations are not transactionally rolled back.
+/// Validate the whole layout, tracks and source references before allocating clips.
 pub(crate) fn paste_clips_commands(
 	p: &ProjectRef,
 	seq: NodeId,
@@ -287,12 +289,27 @@ pub(crate) fn paste_clips_commands(
 		.zip(paste_clip_layout(items, tb)?)
 		.map(|(item, (start, out))| (item, playhead_ts + start, playhead_ts + out))
 		.collect::<Vec<_>>();
-	let sidechains = {
+	let destinations = {
 		let g = lock(p);
 		items
 			.iter()
 			.map(|item| {
-				item.state
+				if let Some(snapshot) = &item.multicam
+					&& snapshot
+						.inputs
+						.iter()
+						.any(|(from, _, _)| !g.graph.is_valid(*from))
+				{
+					return Err("The copied multicam source is no longer available".into());
+				}
+				let list = track_list_of(&g.graph, seq, item.kind)
+					.ok_or("sequence has no track list for this type")?;
+				let last = track_list_behavior(&g.graph, list)
+					.and_then(|list| list.tracks.len().checked_sub(1))
+					.ok_or("no track of the clip's kind to paste onto")?;
+				let track_index = item.track_index.min(last);
+				let sidechains = item
+					.state
 					.audio_effects
 					.iter()
 					.map(|effect| {
@@ -317,9 +334,8 @@ pub(crate) fn paste_clips_commands(
 							.get(source_index)
 							.ok_or("Missing target sidechain track")?;
 						if item.kind == TrackType::Audio {
-							let clip_target = tracks
-								.get(item.track_index.min(tracks.len() - 1))
-								.ok_or("Missing target track")?;
+							let clip_target =
+								tracks.get(track_index).ok_or("Missing target track")?;
 							if target == *clip_target {
 								return Err(
 									"The copied sidechain cannot reference its own track".into()
@@ -328,16 +344,10 @@ pub(crate) fn paste_clips_commands(
 						}
 						Ok(Some(target))
 					})
-					.collect::<Result<Vec<_>, String>>()
+					.collect::<Result<Vec<_>, String>>()?;
+				Ok((list, track_index, sidechains))
 			})
 			.collect::<Result<Vec<_>, String>>()?
-	};
-	let track_count_of = |kind: TrackType| -> usize {
-		let g = lock(p);
-		track_list_of(&g.graph, seq, kind)
-			.and_then(|l| track_list_behavior(&g.graph, l))
-			.map(|l| l.tracks.len())
-			.unwrap_or(0)
 	};
 
 	let mut new_ids = Vec::with_capacity(items.len());
@@ -353,24 +363,14 @@ pub(crate) fn paste_clips_commands(
 			)
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	for (((item, start, out), chain), item_sidechains) in
-		clips.into_iter().zip(effects).zip(sidechains)
+	for (((item, start, out), chain), (list, track_index, item_sidechains)) in
+		clips.into_iter().zip(effects).zip(destinations)
 	{
-		let list = {
-			let g = lock(p);
-			track_list_of(&g.graph, seq, item.kind)
-				.ok_or_else(|| "sequence has no track list for this type".to_string())?
-		};
-		let count = track_count_of(item.kind);
-		if count == 0 {
-			return Err("no track of the clip's kind to paste onto".to_string());
-		}
-		let track_index = item.track_index.min(count - 1);
 		let in_r = ts_to_rational(start, tb);
 		let media_r = item.state.media_in;
 		let length_r = ts_to_rational(out, tb) - in_r;
 		let source = if let Some(snapshot) = &item.multicam {
-			let (multicam, command) = paste_multicam(p, snapshot)?;
+			let (multicam, command) = paste_multicam(p, snapshot);
 			commands.push(command);
 			multicam
 		} else {
@@ -623,12 +623,20 @@ pub fn nest_clips(p: &ProjectRef, seq: NodeId, clips: &[NodeId]) -> Result<NodeI
 	if items.is_empty() {
 		return Err("nothing to nest".to_string());
 	}
-	let start = items.iter().map(|c| c.start_ts).min().unwrap_or(0);
-	let end = items
+	// Validate before creating the nested sequence, which has its own undo entry.
+	let tb = sequence_time_base(&lock(p).graph, seq).ok_or("Invalid sequence time base")?;
+	let start = items[0].start_ts;
+	let end = start + paste_span(&items, tb)?;
+	// A partial overwrite can split a selected block and leave a fragment
+	// whose new ID is not among the originals removed below.
+	let nest_start = ts_to_rational(start, tb);
+	let nest_end = ts_to_rational(end, tb);
+	if items
 		.iter()
-		.map(|c| c.start_ts + c.length_ts)
-		.max()
-		.unwrap_or(0);
+		.any(|item| item.state.in_() < nest_start || item.state.out() > nest_end)
+	{
+		return Err("Nesting would leave a fractional clip fragment".into());
+	}
 	let track_index = items
 		.iter()
 		.find(|item| item.kind == TrackType::Video)
@@ -641,12 +649,10 @@ pub fn nest_clips(p: &ProjectRef, seq: NodeId, clips: &[NodeId]) -> Result<NodeI
 			.get(track_index)
 			.and_then(|id| track_behavior(&g.graph, *id))
 			.ok_or("Missing nesting track")?;
-		let tb = sequence_time_base(&g.graph, seq).ok_or("Invalid sequence time base")?;
 		if track.blocks.iter().any(|id| {
 			!clips.contains(id)
-				&& block_core_of(&g.graph, *id).is_some_and(|c| {
-					c.in_() < ts_to_rational(end, tb) && c.out() > ts_to_rational(start, tb)
-				})
+				&& block_core_of(&g.graph, *id)
+					.is_some_and(|c| c.in_() < nest_end && c.out() > nest_start)
 		}) {
 			return Err("Nesting would overwrite an unselected block".into());
 		}
@@ -688,12 +694,8 @@ pub fn nest_clips(p: &ProjectRef, seq: NodeId, clips: &[NodeId]) -> Result<NodeI
 			}
 		}
 	}
-	// Repack the clips at their relative offsets starting at 0.
-	let mut rel = items.clone();
-	for item in &mut rel {
-		item.start_ts -= start;
-	}
-	paste_clips(p, nested_seq, &rel, 0)?;
+	// Paste already anchors the first clip at zero, retaining exact offsets.
+	paste_clips(p, nested_seq, &items, 0)?;
 	let nested = place_nested_sequence_clip(p, seq, nested_seq, track_index, start, end)?;
 	// The nested clip's placement overwrites the covered originals
 	// (the placement machinery splits/removes what it covers); delete

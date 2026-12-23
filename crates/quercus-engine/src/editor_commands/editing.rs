@@ -15,7 +15,7 @@ use super::{
 /// Trim `clip`'s timeline range to `[new_in_ts, new_out_ts)` (undoable
 /// "Trim Clip"; the facade's `quercusengine_clip_trim` semantics: one end at
 /// a time, trim-in anchors the OUT (its in moves and the media window
-/// follows), trim-out anchors the IN (its out moves, media untouched) —
+/// follows), trim-out anchors the IN (its out moves) —
 /// the same net anchors as the module's own `BlockTrimCommand`).
 pub fn trim_clip(
 	p: &ProjectRef,
@@ -62,27 +62,7 @@ pub fn trim_clip(
 	}
 
 	let mut children = trim_gap_commands(p, clip, new_in, new_out)?;
-	let (old_media, new_media) = {
-		let g = lock(p);
-		let core = block_core_of(&g.graph, clip).ok_or("missing clip")?;
-		(core.media_in, core.media_in_for_range(new_in, new_out))
-	};
-	// Restore the saved offset exactly. Repeated inverse floating-point
-	// speed calculations would otherwise drift across undo/redo cycles.
-	let change = |start, end, media| {
-		let project = p.clone();
-		move || {
-			let mut g = lock(&project);
-			with_block_core_mut(&mut g.graph, clip, |core| {
-				core.range = quercus_core::TimeRange::new(start, end);
-				core.media_in = media;
-			});
-		}
-	};
-	children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-		change(new_in, new_out, new_media),
-		change(old_in, old_out, old_media),
-	));
+	children.push(trim_command(p, &lock(p).graph, clip, new_in, new_out)?);
 	push_multi(children, "Trim Clip")
 }
 
@@ -120,9 +100,9 @@ fn trim_gap_commands(
 			return Err("trim inside overlapping gap".into());
 		}
 		if a < start {
-			changes.push(trim_command(p, id, false, b - a, start - a));
+			changes.push(trim_command(p, &g.graph, id, a, start)?);
 		} else if b > end {
-			changes.push(trim_command(p, id, true, b - a, b - end));
+			changes.push(trim_command(p, &g.graph, id, end, b)?);
 		} else {
 			let prev = i.checked_sub(1).map(|k| node_ref(p, blocks[k]));
 			let t = node_ref(p, track);
@@ -172,25 +152,18 @@ pub fn ripple_trim_clip(
 		(tb, in_r, out_r, blocks[index + 1..].to_vec())
 	};
 	let new = ts_to_rational(new_frame, tb);
-	let old_length = old_out - old_in;
-	// start_edge (trim-in): the out stays anchored, length = out - new;
-	// the tail shifts by (new - in). Otherwise (trim-out): the in stays
-	// anchored, length = new - in; the tail shifts by (new - out).
-	let (trim_len, anchored) = if start_edge {
-		(old_out - new, true)
+	let (start, end, delta) = if start_edge {
+		(new, old_out, new - old_in)
 	} else {
-		(new - old_in, false)
+		(old_in, new, new - old_out)
 	};
-	let delta = if start_edge {
-		new - old_in
-	} else {
-		new - old_out
-	};
+	if start < Rational::new(0, 1) || end <= start {
+		return Err("invalid ripple trim range (need 0 <= start < end)".into());
+	}
 	if delta.is_null() {
 		return Ok(());
 	}
-	let mut children = Vec::new();
-	children.push(trim_command(p, clip, anchored, old_length, trim_len));
+	let mut children = vec![trim_command(p, &lock(p).graph, clip, start, end)?];
 	for b in tail {
 		let b_ref = node_ref(p, b);
 		let b_old_in = block_in(&b_ref);
@@ -260,7 +233,7 @@ pub fn roll_edit(
 /// the clip's new out). The edit is rejected before any command runs if either
 /// neighbor would collapse to an empty or negative length.
 pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), String> {
-	let (tb, old_in, old_out, left, right) = {
+	let (tb, old_in, left, right) = {
 		let g = lock(p);
 		let tb = clip_track(&g.graph, clip)
 			.and_then(|t| track_behavior(&g.graph, t))
@@ -269,7 +242,7 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 			.and_then(|l| l.sequence)
 			.and_then(|s| sequence_time_base(&g.graph, s))
 			.ok_or_else(|| "the clip's sequence has no valid frame rate".to_string())?;
-		let (in_r, out_r, _) =
+		let (in_r, _, _) =
 			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
 		let track =
 			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?;
@@ -283,7 +256,6 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 		(
 			tb,
 			in_r,
-			out_r,
 			blocks.get(index.wrapping_sub(1)).copied(),
 			blocks.get(index + 1).copied(),
 		)
@@ -292,17 +264,6 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 	let delta = new - old_in;
 	if delta.is_null() {
 		return Ok(());
-	}
-	let clip_len = old_out - old_in;
-	if let Some(l) = left {
-		if new <= block_in(&node_ref(p, l)) {
-			return Err("slide clip: the left neighbor would collapse".into());
-		}
-	}
-	if let Some(r) = right {
-		if new + clip_len >= block_out(&node_ref(p, r)) {
-			return Err("slide clip: the right neighbor would collapse".into());
-		}
 	}
 	let mut children = Vec::new();
 	// The clip itself slides: in moves, length and media window stay put
@@ -315,29 +276,24 @@ pub fn slide_clip(p: &ProjectRef, clip: NodeId, new_start: i64) -> Result<(), St
 			move || block_set_in(&r2, old_in),
 		));
 	}
-	// Left neighbor: its out follows the clip's new in (in anchored,
-	// media untouched).
+	// Both neighbors trim at the moving edge. A reversed left neighbor
+	// also needs a new media origin even though its start stays fixed.
+	let g = lock(p);
 	if let Some(l) = left {
-		let l_ref = node_ref(p, l);
-		let l_len = block_length(&l_ref);
-		let (r1, r2) = (l_ref.clone(), l_ref);
-		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-			move || block_set_length_and_media_out(&r1, l_len + delta),
-			move || block_set_length_and_media_out(&r2, l_len),
-		));
+		let (start, end, _) = clip_range(&g.graph, l).ok_or("missing left neighbor")?;
+		if end + delta <= start {
+			return Err("slide clip: the left neighbor would collapse".into());
+		}
+		children.push(trim_command(p, &g.graph, l, start, end + delta)?);
 	}
-	// Right neighbor: its in follows the clip's new out while its content
-	// end stays anchored (out anchored; the media in advances over the
-	// consumed head).
 	if let Some(r) = right {
-		let r_ref = node_ref(p, r);
-		let r_len = block_length(&r_ref);
-		let (r1, r2) = (r_ref.clone(), r_ref);
-		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-			move || block_set_length_keeping_out(&r1, r_len - delta),
-			move || block_set_length_keeping_out(&r2, r_len),
-		));
+		let (start, end, _) = clip_range(&g.graph, r).ok_or("missing right neighbor")?;
+		if start + delta >= end {
+			return Err("slide clip: the right neighbor would collapse".into());
+		}
+		children.push(trim_command(p, &g.graph, r, start + delta, end)?);
 	}
+	drop(g);
 	push_multi(children, "Slide Clip")
 }
 

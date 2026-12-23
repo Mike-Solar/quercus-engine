@@ -207,6 +207,8 @@ pub struct BlockCore {
 	pub links: Vec<NodeId>,
 	/// Enabled flag (C++ `Block::enabled_`).
 	pub enabled: bool,
+	/// Runtime only: audio follow video muted this block for a silent angle.
+	pub afv_muted: bool,
 	/// Maintain audio pitch (ClipBlock `maintain_audio_pitch_in`).
 	pub maintain_audio_pitch: bool,
 	/// Loop mode (ClipBlock `loop_in`).
@@ -240,6 +242,7 @@ impl Default for BlockCore {
 			reversed: false,
 			links: Vec::new(),
 			enabled: true,
+			afv_muted: false,
 			maintain_audio_pitch: false,
 			loop_mode: 0,
 			track: None,

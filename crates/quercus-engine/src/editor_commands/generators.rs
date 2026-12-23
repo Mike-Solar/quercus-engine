@@ -486,38 +486,31 @@ pub fn split_clips_preserving_links(
 	)
 }
 
-/// An undoable length change for `clip` (trim semantics: `out_anchored`
-/// keeps the out point — trim-in — and shifts the in; otherwise the in
-/// stays — trim-out). Shared by [`trim_clip`] and [`ripple_trim_clip`];
-/// the closure applies the new length on redo and restores `old` on undo.
+/// Preserve the source clock on either edge, including reversed clips.
+/// Restore the saved values instead of inverting a floating-point speed.
 pub(crate) fn trim_command(
 	p: &ProjectRef,
+	graph: &Graph,
 	clip: NodeId,
-	out_anchored: bool,
-	old: Rational,
-	new: Rational,
-) -> quercus_undo::undocommand::UndoCommand {
-	let (p1, p2) = (p.clone(), p.clone());
-	quercus_undo::undocommand::UndoCommand::from_closures(
+	start: Rational,
+	end: Rational,
+) -> Result<quercus_undo::undocommand::UndoCommand, String> {
+	let core = block_core_of(graph, clip).ok_or("missing block")?;
+	let change = |range, media| {
+		let project = p.clone();
 		move || {
-			let mut guard = lock(&p1);
-			with_block_core_mut(&mut guard.graph, clip, |core| {
-				if out_anchored {
-					core.set_length_keeping_out(new);
-				} else {
-					core.set_length_and_media_out(new);
-				}
+			let mut g = lock(&project);
+			with_block_core_mut(&mut g.graph, clip, |core| {
+				core.range = range;
+				core.media_in = media;
 			});
-		},
-		move || {
-			let mut guard = lock(&p2);
-			with_block_core_mut(&mut guard.graph, clip, |core| {
-				if out_anchored {
-					core.set_length_keeping_out(old);
-				} else {
-					core.set_length_and_media_out(old);
-				}
-			});
-		},
-	)
+		}
+	};
+	Ok(quercus_undo::undocommand::UndoCommand::from_closures(
+		change(
+			TimeRange::new(start, end),
+			core.media_in_for_range(start, end),
+		),
+		change(core.range, core.media_in),
+	))
 }

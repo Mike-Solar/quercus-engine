@@ -3,6 +3,193 @@
 use super::*;
 
 #[test]
+fn clipboard_fractional_frames_round_once_at_destination() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let text = create_text_footage_node(&project).unwrap();
+	for (fps, duration, dest_fps, frames) in [
+		(24, Rational::new(1, 25), 25, 1),
+		(25, Rational::new(13, 30), 60, 11),
+	] {
+		let sequence = |rate| {
+			create_sequence_with_params(
+				&project,
+				"Fractional",
+				Some((640, 360, Rational::new(rate, 1), false)),
+			)
+		};
+		let source = sequence(fps);
+		let dest = sequence(dest_fps);
+		let clip = place_generator_clip(&project, source, text, 0, 0, 12).unwrap();
+		let start = Rational::new(1, 26);
+		let block = node_ref(&project, clip);
+		quercus_timeline::util::block_set_range(&block, TimeRange::new(start, start + duration));
+		quercus_timeline::util::clip_set_media_in(&block, start);
+		let items = copy_clips(&project, &[clip]);
+		let item = &items[0];
+		assert_eq!(
+			(item.start_ts, item.length_ts, item.media_in_ts),
+			(1, frames, 1)
+		);
+		let pasted = paste_clips(&project, dest, &items, 0).unwrap()[0];
+		assert_eq!(
+			clip_range(&lock(&project).graph, pasted).unwrap(),
+			(Rational::new(0, 1), duration, start)
+		);
+		let duplicate = duplicate_clips(&project, source, &[clip]).unwrap()[0];
+		let g = lock(&project);
+		assert_eq!(clip_range(&g.graph, clip).unwrap().1, start + duration);
+		assert!(clip_range(&g.graph, duplicate).unwrap().0 >= start + duration);
+	}
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn clipboard_rejects_collapsed_or_invalid_durations_before_any_placement() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let sequence = |rate| {
+		create_sequence_with_params(
+			&project,
+			"Paste",
+			Some((640, 360, Rational::new(rate, 1), false)),
+		)
+	};
+	let source = sequence(60);
+	let dest = sequence(24);
+	let text = create_text_footage_node(&project).unwrap();
+	let first = place_generator_clip(&project, source, text, 0, 0, 5).unwrap();
+	let short = place_generator_clip(&project, source, text, 0, 5, 6).unwrap();
+	let tail = place_generator_clip(&project, dest, text, 0, 10, 20).unwrap();
+	let mut items = copy_clips(&project, &[first, short]);
+	quercus_undo::global::clear().unwrap();
+	let snapshot = || {
+		let g = lock(&project);
+		(
+			g.graph.node_count(),
+			clip_range(&g.graph, tail),
+			quercus_undo::global::index().unwrap(),
+			quercus_undo::global::count().unwrap(),
+		)
+	};
+	let before = snapshot();
+	// The first clip fits, but both edges of the second round to frame 2.
+	for length in [1, 0, -1] {
+		items[1].length_ts = length;
+		for paste in [paste_clips, paste_clips_insert] {
+			let error = paste(&project, dest, &items, 0).unwrap_err();
+			assert!(error.contains("duration"), "{error}");
+			assert_eq!(snapshot(), before);
+		}
+	}
+	assert!(
+		duplicate_clips(&project, dest, &[short])
+			.unwrap_err()
+			.contains("duration")
+	);
+	assert_eq!(snapshot(), before);
+
+	// A caller may override the frame fields. A missing destination for
+	// the second item must not leave an unplaced copy of the first.
+	items[1].time_base = (1, 24);
+	items[1].start_ts = 4;
+	items[1].length_ts = 2;
+	items[1].kind = TrackType::Subtitle;
+	for paste in [paste_clips, paste_clips_insert] {
+		assert!(
+			paste(&project, dest, &items, 0)
+				.unwrap_err()
+				.contains("track")
+		);
+		assert_eq!(snapshot(), before);
+	}
+	items[1].kind = TrackType::Video;
+	let pasted = paste_clips(&project, dest, &items, 0).unwrap();
+	let (start, end, _) = clip_range(&lock(&project).graph, pasted[1]).unwrap();
+	assert_eq!((start, end), (Rational::new(4, 24), Rational::new(6, 24)));
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn clipboard_time_base_override_wins_even_when_frame_counts_match() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let sequence = |rate| {
+		create_sequence_with_params(
+			&project,
+			"Override",
+			Some((640, 360, Rational::new(rate, 1), false)),
+		)
+	};
+	let source = sequence(30);
+	let dest = sequence(120);
+	let text = create_text_footage_node(&project).unwrap();
+	let clips = [0, 1].map(|i| place_generator_clip(&project, source, text, 0, i, i + 1).unwrap());
+	let mut items = copy_clips(&project, &clips);
+	// A frame at 30 fps still rounds to one at 24 fps, but takes four
+	// destination frames instead of the requested five.
+	for item in &mut items {
+		item.time_base = (1, 24);
+	}
+	let pasted = paste_clips(&project, dest, &items, 0).unwrap();
+	let (start, end, _) = clip_range(&lock(&project).graph, pasted[1]).unwrap();
+	assert_eq!((start, end), (Rational::new(1, 24), Rational::new(2, 24)));
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn clipboard_rejects_subframe_nest_before_creating_a_sequence() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let seq = create_sequence_with_params(
+		&project,
+		"Nest",
+		Some((640, 360, Rational::new(24, 1), false)),
+	);
+	let text = create_text_footage_node(&project).unwrap();
+	let clip = place_generator_clip(&project, seq, text, 0, 0, 1).unwrap();
+	quercus_timeline::util::block_set_range(
+		&node_ref(&project, clip),
+		TimeRange::new(Rational::new(0, 1), Rational::new(1, 60)),
+	);
+	quercus_undo::global::clear().unwrap();
+	let before = lock(&project).graph.node_count();
+	let history = quercus_undo::global::count().unwrap();
+	assert!(
+		nest_clips(&project, seq, &[clip])
+			.unwrap_err()
+			.contains("duration")
+	);
+	assert_eq!(lock(&project).graph.node_count(), before);
+	assert_eq!(quercus_undo::global::count().unwrap(), history);
+
+	// At 24 fps the first range rounds from [0.75, 3.15) to [1, 3).
+	// Also exercise either uncovered edge by itself.
+	let index = quercus_undo::global::index().unwrap();
+	for (a, b) in [(15, 63), (15, 60), (0, 63)] {
+		let start = Rational::new(a, 480);
+		let end = Rational::new(b, 480);
+		quercus_timeline::util::block_set_range(
+			&node_ref(&project, clip),
+			TimeRange::new(start, end),
+		);
+		let result = nest_clips(&project, seq, &[clip]);
+		assert_eq!(lock(&project).graph.node_count(), before);
+		assert!(result.unwrap_err().contains("fractional"));
+		assert_eq!(
+			clip_range(&lock(&project).graph, clip).unwrap(),
+			(start, end, Rational::new(0, 1))
+		);
+		assert_eq!(quercus_undo::global::index().unwrap(), index);
+		assert_eq!(quercus_undo::global::count().unwrap(), history);
+	}
+}
+
+#[test]
 fn paste_converts_linked_av_and_insert_span_to_destination_frames() {
 	let _g = test_lock();
 	quercus_undo::global::clear().unwrap();
