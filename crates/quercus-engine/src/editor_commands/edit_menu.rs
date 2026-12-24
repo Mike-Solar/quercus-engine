@@ -258,6 +258,43 @@ pub fn paste_clips_insert(
 	Ok(new_ids)
 }
 
+/// Clones clipboard entries and routes clips of the selected media kind to an
+/// unlocked track in the destination sequence. Other media kinds keep their
+/// original relative lanes, and the session clipboard remains unchanged.
+pub fn retarget_clipboard(
+	p: &ProjectRef,
+	seq: NodeId,
+	items: &[ClipboardClip],
+	target: NodeId,
+) -> Result<Vec<ClipboardClip>, String> {
+	if target == NodeId::INVALID {
+		return Ok(items.to_vec());
+	}
+	let (kind, track_index) = {
+		let g = lock(p);
+		let track = track_behavior(&g.graph, target).ok_or("Missing target track")?;
+		if track.locked {
+			return Err("Target track is locked".into());
+		}
+		if track.kind == TrackType::Subtitle {
+			return Err("Cannot paste media onto a subtitle track".into());
+		}
+		let list = track_list_of(&g.graph, seq, track.kind).ok_or("Missing target track list")?;
+		if track.track_list != Some(list) {
+			return Err("Target track belongs to another sequence".into());
+		}
+		let index = track_list_behavior(&g.graph, list)
+			.and_then(|tracks| tracks.tracks.iter().position(|&id| id == target))
+			.ok_or("Missing target track")?;
+		(track.kind, index)
+	};
+	let mut result = items.to_vec();
+	for item in result.iter_mut().filter(|item| item.kind == kind) {
+		item.track_index = track_index;
+	}
+	Ok(result)
+}
+
 /// Builds the placement, footage-connection and link commands for a paste.
 ///
 /// The returned commands and node IDs follow `items` order and are not executed

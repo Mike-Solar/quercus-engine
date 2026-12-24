@@ -253,6 +253,7 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 		QuercusEditOp::CopyClips => EditCommand::CopyClips { clips: ids },
 		QuercusEditOp::PasteClips => EditCommand::PasteClips {
 			playhead_ts: p.in_ts,
+			target_track: p.a,
 		},
 		QuercusEditOp::SetBlocksEnabled => EditCommand::SetBlocksEnabled {
 			clips: ids,
@@ -269,6 +270,7 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 		QuercusEditOp::DuplicateClips => EditCommand::DuplicateClips { clips: ids },
 		QuercusEditOp::PasteClipsInsert => EditCommand::PasteClipsInsert {
 			playhead_ts: p.in_ts,
+			target_track: p.a,
 		},
 		QuercusEditOp::NestClips => EditCommand::NestClips { clips: ids },
 		QuercusEditOp::EffectInsert => EditCommand::EffectInsert {
