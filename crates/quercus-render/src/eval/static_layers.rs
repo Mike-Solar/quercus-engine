@@ -63,7 +63,9 @@ fn invariant(graph: &Graph, mut node: NodeId) -> bool {
 			Some("text3") => {
 				return inputs.is_empty()
 					&& matches!(
-						entry.core.value_at_time("caption_motion_in", -1, Rational::new(0, 1)),
+						entry
+							.core
+							.value_at_time("caption_motion_in", -1, Rational::new(0, 1)),
 						NodeValue::None | NodeValue::Combo(0) | NodeValue::Int(0)
 					)
 					&& !matches!(
