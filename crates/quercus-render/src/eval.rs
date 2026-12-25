@@ -257,8 +257,8 @@ thread_local! {
  static INTENT:std::cell::Cell<Option<(bool,bool)>>=const{std::cell::Cell::new(None)};
 }
 
-/// Keep scheduler intent local to the producer thread. The captured project
-/// metadata also carries both flags to isolated OFX jobs.
+/// Keep scheduler intent and preview-media selection local to the producer
+/// thread. The captured project metadata also carries both flags to isolated OFX jobs.
 pub fn with_render_intent<T>(interactive: bool, draft: bool, render: impl FnOnce() -> T) -> T {
 	struct Reset(Option<(bool, bool)>);
 	impl Drop for Reset {
@@ -267,7 +267,11 @@ pub fn with_render_intent<T>(interactive: bool, draft: bool, render: impl FnOnce
 		}
 	}
 	let _guard = Reset(INTENT.replace(Some((interactive, draft))));
-	render()
+	quercus_node::footage::with_preview_media(interactive, render)
+}
+
+pub(crate) fn interactive_intent() -> bool {
+	INTENT.get().is_some_and(|(interactive, _)| interactive)
 }
 
 impl ProjectMetadata {

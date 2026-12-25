@@ -185,7 +185,7 @@ impl RenderManager {
 									viewer_id,
 									time,
 									params.render_size(),
-									false,
+									eval::interactive_intent(),
 								)? {
 									return Ok(crate::ticket::TicketPayload::Video(texture));
 								}
