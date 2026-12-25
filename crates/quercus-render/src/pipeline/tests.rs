@@ -262,11 +262,43 @@ fn shutdown_makes_the_service_unavailable() {
 	let service = DecodeService::new(DECODE_LRU_CAP, always());
 	service.shutdown();
 	service.shutdown(); // idempotent
-	assert!(service
-		.request(request(&path, Rational::new(0, 1)))
-		.is_none());
+	assert!(
+		service
+			.request(request(&path, Rational::new(0, 1)))
+			.is_none()
+	);
 	assert!(!service.prefetch(request(&path, Rational::new(0, 1))));
 	assert!(!service.wait_idle());
+	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn decode_capacity_scales_with_tracks_but_stays_bounded() {
+	assert_eq!(decode_lru_capacity(1), DECODE_LRU_CAP);
+	assert_eq!(decode_lru_capacity(4), 16);
+	assert_eq!(decode_lru_capacity(8), 32);
+	assert_eq!(decode_lru_capacity(64), 32);
+	assert_eq!(planar_frame_capacity(1), 4);
+	assert_eq!(planar_frame_capacity(4), 8);
+	assert_eq!(planar_frame_capacity(8), 16);
+	assert_eq!(planar_frame_capacity(64), 16);
+}
+
+#[test]
+fn service_capacity_can_grow_during_playback() {
+	let _guard = pin_legacy_working_space();
+	let path = test_clip("capacity_growth");
+	let service = DecodeService::new(1, always());
+	let time = |n: i64| request(&path, Rational::new(n, 10));
+	service.request(time(0)).unwrap().unwrap();
+	service.set_lru_capacity(3);
+	service.request(time(1)).unwrap().unwrap();
+	service.request(time(2)).unwrap().unwrap();
+	assert_eq!(service.lru_len(), 3);
+	service.request(time(3)).unwrap().unwrap();
+	assert_eq!(service.lru_len(), 3);
+	assert_eq!(service.stats().evictions, 1);
+	service.shutdown();
 	let _ = std::fs::remove_file(&path);
 }
 

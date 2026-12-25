@@ -38,6 +38,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
+use crate::pipeline::{decode_lru_capacity, planar_frame_capacity};
 use crate::shaderfx::{compile_effect, run_effect};
 use quercus_codec::decoder::{
 	CodecStream, RenderMode, RetrieveAudioStatus, RetrieveVideoParams, K_COLOR_RANGE_DEFAULT,
@@ -1002,15 +1003,30 @@ pub fn reset_decode_invocations() {
 /// the forward window from cache instead of thrashing the decoder: the
 /// window is sequential, so a short FIFO of recently decoded frames hits
 /// on every pre-render restart and on repeat plays).
+#[cfg(test)]
 const MAX_CACHED_FRAMES: usize = 24;
-
-/// Cap on cached PLANAR hardware frames (M5 audit): each planar entry
-/// pins a decoder surface through its keep-alive guard, and the driver's
-/// surface pool is finite. Planar textures only need to bridge the decode
-/// thread → resolve, so they get a much smaller budget than the general
-/// frame LRU. Eviction drops only the import; the decoder session cache
-/// still holds the raw frame, so a re-request re-imports (no re-decode).
+#[cfg(test)]
 const MAX_CACHED_PLANAR_FRAMES: usize = 4;
+/// Maximum estimated residency of cached planar hardware frames.
+const MAX_PLANAR_BYTES: u64 = 512 * 1024 * 1024;
+static PREVIEW_TRACK_COUNT: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(1);
+
+/// Set the number of video tracks used to size decode-ahead caches.
+pub fn set_preview_track_count(tracks: usize) {
+	PREVIEW_TRACK_COUNT.store(tracks.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn preview_track_count() -> usize {
+	PREVIEW_TRACK_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn planar_bytes(texture: &Texture) -> u64 {
+	let (width, height) = texture.size();
+	(width.max(0) as u64)
+		.saturating_mul(height.max(0) as u64)
+		.saturating_mul(3)
+}
 
 /// Decoded-frame LRU key: `(filename, stream, time, w, h)`. The size is
 /// part of the key: the same media at a different target resolution is a
@@ -1055,7 +1071,7 @@ fn insert_cached_frame(
 	if cache.contains_key(&key) {
 		return;
 	}
-	while cache.len() >= MAX_CACHED_FRAMES {
+	while cache.len() >= decode_lru_capacity(preview_track_count()) {
 		let Some(victim) = cache
 			.iter()
 			.filter(|(_, (_, t, _))| *t > 0)
@@ -1066,26 +1082,30 @@ fn insert_cached_frame(
 		};
 		cache.remove(&victim);
 	}
-	if texture.is_planar() {
-		prune_planar_frames(cache, MAX_CACHED_PLANAR_FRAMES.saturating_sub(1));
+	let is_planar = texture.is_planar();
+	if is_planar {
+		prune_planar_frames(cache, planar_frame_capacity(preview_track_count()).saturating_sub(1));
 	}
 	cache.insert(key, (texture, tick, trc));
+	if is_planar {
+		prune_planar_frames(cache, planar_frame_capacity(preview_track_count()));
+	}
 }
 
 /// Evict the least-recently-used planar entries until at most `keep`
 /// remain (hardware-surface residency bound, M5 audit).
 fn prune_planar_frames(cache: &mut DecodedFrameCache, keep: usize) {
-	let mut planar: Vec<(DecodedFrameKey, u64)> = cache
+	let mut planar: Vec<(DecodedFrameKey, u64, u64)> = cache
 		.iter()
 		.filter(|(_, (t, _, _))| t.is_planar())
-		.map(|(k, (_, tick, _))| (k.clone(), *tick))
+		.map(|(k, (texture, tick, _))| (k.clone(), *tick, planar_bytes(texture)))
 		.collect();
-	if planar.len() <= keep {
-		return;
-	}
-	planar.sort_by_key(|(_, tick)| *tick);
-	for (key, _) in planar.drain(..planar.len() - keep) {
+	planar.sort_by_key(|(_, tick, _)| *tick);
+	let mut bytes = planar.iter().map(|(_, _, size)| *size).sum::<u64>();
+	while planar.len() > keep || (bytes > MAX_PLANAR_BYTES && planar.len() > 1) {
+		let (key, _, size) = planar.remove(0);
 		cache.remove(&key);
+		bytes = bytes.saturating_sub(size);
 	}
 }
 
