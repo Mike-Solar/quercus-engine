@@ -4777,6 +4777,16 @@ fn decoded_frame_cache_dedups_breaks_and_prunes_planar() {
 	// At or under the budget: a no-op.
 	prune_planar_frames(&mut cache, 99);
 	assert_eq!(cache.values().filter(|(t, _, _)| t.is_planar()).count(), 2);
+
+	// Byte pressure also evicts LRU first, while retaining one oversized frame
+	// so the newest request remains usable.
+	let mut cache = std::collections::HashMap::new();
+	cache.insert(key(200), (planar_texture((16_384, 16_384)), 1, 0));
+	cache.insert(key(201), (planar_texture((16_384, 16_384)), 2, 0));
+	prune_planar_frames(&mut cache, 4);
+	assert!(!cache.contains_key(&key(200)));
+	assert!(cache.contains_key(&key(201)));
+	assert_eq!(cache.values().filter(|(t, _, _)| t.is_planar()).count(), 1);
 }
 
 #[test]
