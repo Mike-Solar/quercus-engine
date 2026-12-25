@@ -31,7 +31,7 @@ jobs:
             runner: warp-ubuntu-latest-x64-8x
             platform: linux
           - name: macOS
-            runner: warp-macos-26-arm64-8x
+            runner: warp-macos-26-arm64-12x
             platform: macos
           - name: Windows
             runner: warp-windows-2025-vs2026-x64-8x
