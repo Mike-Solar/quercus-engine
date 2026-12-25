@@ -262,11 +262,9 @@ fn shutdown_makes_the_service_unavailable() {
 	let service = DecodeService::new(DECODE_LRU_CAP, always());
 	service.shutdown();
 	service.shutdown(); // idempotent
-	assert!(
-		service
-			.request(request(&path, Rational::new(0, 1)))
-			.is_none()
-	);
+	assert!(service
+		.request(request(&path, Rational::new(0, 1)))
+		.is_none());
 	assert!(!service.prefetch(request(&path, Rational::new(0, 1))));
 	assert!(!service.wait_idle());
 	let _ = std::fs::remove_file(&path);

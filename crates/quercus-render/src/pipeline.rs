@@ -87,7 +87,7 @@ use quercus_core::{PixelFormat, Rational};
 use crate::error::{Error, Result};
 use crate::eval::montage_prefers_gpu;
 use crate::scheduler::FramePriority;
-use crate::worker::{Job, JobDispatch, execute_job};
+use crate::worker::{execute_job, Job, JobDispatch};
 /// Render-queue bound (jobs). Small on purpose: the queue exists to keep
 /// the render thread fed across a UI tick, not to buffer a whole
 /// pre-render window — a backlog this deep already means the pipeline is
