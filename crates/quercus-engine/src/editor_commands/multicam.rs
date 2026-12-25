@@ -288,7 +288,7 @@ pub(super) fn afv_audio_switch(
 	clip: NodeId,
 	source: i32,
 ) -> Option<UndoCommand> {
-	let multicam = multicam_state(project, clip)?.multicam;
+	let sequence = multicam_state(project, clip)?.sequence;
 	let guard = lock(project);
 	let graph = &guard.graph;
 	let mut to = graph.links_of(clip).into_iter().find(|&linked| {
@@ -313,30 +313,31 @@ pub(super) fn afv_audio_switch(
 		input = name.clone();
 		from = *upstream;
 	}
-	let target = (|| {
-		let sequence = guard.graph.connected_output(multicam, SEQUENCE_INPUT, -1)?;
-		let list = track_list_of(&guard.graph, sequence, TrackType::Audio)?;
-		let audio_track = track_list_behavior(&guard.graph, list)?
-			.tracks
-			.get(source as usize)?;
-		let angle_clip = track_behavior(&guard.graph, *audio_track)?.blocks.first()?;
-		let target = clip_behavior(graph, *angle_clip)?;
-		let video = clip_behavior(graph, clip)?;
-		let audio = clip_behavior(graph, audio_block)?;
-		// Map the linked audio start through the host's media time into
-		// the newly selected recording. Negative media time is silence.
-		let start = video.core.media_time(audio.core.in_());
-		Some((
-			find_input_footage(graph, *angle_clip)?,
-			target.core.media_time(start),
-		))
-	})();
+	let video = clip_behavior(graph, clip)?;
 	let audio = clip_behavior(graph, audio_block)?;
+	let angle_audio = |index: i32| {
+		let list = track_list_of(graph, sequence, TrackType::Audio)?;
+		let tracks = &track_list_behavior(graph, list)?.tracks;
+		let track = *usize::try_from(index).ok().and_then(|i| tracks.get(i))?;
+		let angle = *track_behavior(graph, track)?.blocks.first()?;
+		Some((
+			find_input_footage(graph, angle)?,
+			clip_behavior(graph, angle)?,
+		))
+	};
+	let target = angle_audio(source);
 	let old_in = audio.core.media_in;
-	let old_enabled = audio.core.enabled;
-	let enabled = target.is_some();
+	let old_state = (audio.core.enabled, audio.core.afv_muted);
+	// Only AFV may restore a companion that it muted itself.
+	let follows = audio.core.enabled || audio.core.afv_muted;
+	let enabled = target.is_some() && video.core.enabled && follows;
+	let afv_muted = target.is_none() && follows;
 	let mut command = UndoCommand::multi();
-	if let Some((target_footage, media_in)) = target {
+	if let Some((target_footage, recording)) = target {
+		// Map the linked audio start through the host into the recording.
+		let media_in = recording
+			.core
+			.media_time(video.core.media_time(audio.core.in_()));
 		if old_footage != target_footage {
 			command.multi_add_child(super::tracks::rewire(
 				project,
@@ -355,12 +356,12 @@ pub(super) fn afv_audio_switch(
 			));
 		}
 	}
-	if old_enabled != enabled {
+	if old_state != (enabled, afv_muted) {
 		let redo = node_ref(project, audio_block);
 		let undo = redo.clone();
 		command.multi_add_child(UndoCommand::from_closures(
-			move || quercus_timeline::util::block_set_enabled(&redo, enabled),
-			move || quercus_timeline::util::block_set_enabled(&undo, old_enabled),
+			move || quercus_timeline::util::block_set_enabled_state(&redo, (enabled, afv_muted)),
+			move || quercus_timeline::util::block_set_enabled_state(&undo, old_state),
 		));
 	}
 	Some(command)

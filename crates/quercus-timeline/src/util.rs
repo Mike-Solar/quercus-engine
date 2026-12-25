@@ -339,8 +339,14 @@ pub fn block_kind(b: &NodeRef) -> BlockKind {
 /// `quercusnode_block_get_enabled`: the block's enabled flag (false for a
 /// stale node).
 pub fn block_enabled(b: &NodeRef) -> bool {
+	block_enabled_state(b).0
+}
+
+pub(crate) fn block_enabled_state(b: &NodeRef) -> (bool, bool) {
 	let p = b.lock();
-	block_core_of(&p, b.id).map(|c| c.enabled).unwrap_or(false)
+	block_core_of(&p, b.id)
+		.map(|c| (c.enabled, c.afv_muted))
+		.unwrap_or_default()
 }
 
 /// Enable or disable block `b`.
@@ -350,9 +356,14 @@ pub fn block_enabled(b: &NodeRef) -> bool {
 /// node, so callers that need confirmation should re-read [`block_enabled`].
 /// No undo is pushed.
 pub fn block_set_enabled(b: &NodeRef, enabled: bool) {
+	block_set_enabled_state(b, (enabled, false));
+}
+
+/// Apply both (enabled, AFV-muted) flags together for angle changes and undo.
+pub fn block_set_enabled_state(b: &NodeRef, state: (bool, bool)) {
 	let mut p = b.lock();
 	if let Some(core) = block_core_of_mut(&mut p, b.id) {
-		core.enabled = enabled;
+		(core.enabled, core.afv_muted) = state;
 	}
 }
 

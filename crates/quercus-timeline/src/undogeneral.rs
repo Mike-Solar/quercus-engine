@@ -35,14 +35,15 @@ use quercus_undo::undocommand::UndoCommand;
 use crate::undocommon::{Command, box_command, create_block_remove_command};
 use crate::undosplit::BlockSplitPreservingLinksCommand;
 use crate::util::{
-	BlockKind, NodeRef, block_connect, block_connected_input, block_disconnect_input,
-	block_enabled, block_gap_create, block_in, block_kind, block_length, block_next, block_out,
-	block_previous, block_range, block_set_enabled, block_set_in, block_set_length_and_media_in,
-	block_set_length_and_media_out, block_set_length_keeping_out, block_set_range, block_track,
-	clip_media_in, clip_set_media_in, park_block, restore_block, same_block, track_append_block,
-	track_create, track_insert_block_after, track_insert_block_before, track_replace_block,
-	track_ripple_remove_block, tracklist_append, tracklist_remove, tracklist_track_at,
-	tracklist_track_count, tracklist_type, transition_offsets, transition_set_offsets,
+	block_connect, block_connected_input, block_disconnect_input, block_enabled_state,
+	block_gap_create, block_in, block_kind, block_length, block_next, block_out, block_previous,
+	block_range, block_set_enabled, block_set_enabled_state, block_set_in,
+	block_set_length_and_media_in, block_set_length_and_media_out, block_set_length_keeping_out,
+	block_set_range, block_track, clip_media_in, clip_set_media_in, park_block, restore_block,
+	same_block, track_append_block, track_create, track_insert_block_after,
+	track_insert_block_before, track_replace_block, track_ripple_remove_block, tracklist_append,
+	tracklist_remove, tracklist_track_at, tracklist_track_count, tracklist_type,
+	transition_offsets, transition_set_offsets, BlockKind, NodeRef,
 };
 
 // `quercusnode/sequence.h` element input ids (the C++ automerge branch).
@@ -1067,8 +1068,8 @@ pub struct BlockEnableDisableCommand {
 	block: NodeRef,
 	/// New enabled value.
 	new_enabled: bool,
-	/// Enabled value captured at construction, restored by `undo`.
-	old_enabled: bool,
+	/// Enabled and AFV-muted flags captured at construction.
+	old_state: (bool, bool),
 }
 
 impl BlockEnableDisableCommand {
@@ -1076,11 +1077,11 @@ impl BlockEnableDisableCommand {
 	///
 	/// New signature (single-lib): `pub fn new(block: NodeRef, enabled: bool) -> BlockEnableDisableCommand`
 	pub fn new(block: NodeRef, enabled: bool) -> Self {
-		let old_enabled = block_enabled(&block);
+		let old_state = block_enabled_state(&block);
 		Self {
 			block,
 			new_enabled: enabled,
-			old_enabled,
+			old_state,
 		}
 	}
 
@@ -1092,7 +1093,7 @@ impl BlockEnableDisableCommand {
 
 	/// `undo`: restore the old enabled value.
 	pub fn undo(&mut self) {
-		block_set_enabled(&self.block, self.old_enabled);
+		block_set_enabled_state(&self.block, self.old_state);
 	}
 
 	/// Wrap as an quercusundo command value.
