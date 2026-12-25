@@ -432,7 +432,7 @@ dependencies = [
  "regex 1.13.1",
  "rustc-hash 2.1.3",
  "shlex 2.0.1",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2622,8 +2622,6 @@ dependencies = [
 [[package]]
 name = "ocio-sys"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eb7fc9fb0d5b255278fc7b6d68dcc85150fc8b86a9deab85d92246b74016b39"
 dependencies = [
  "cc",
  "cmake",
