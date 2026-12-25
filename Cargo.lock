@@ -2614,8 +2614,6 @@ dependencies = [
 [[package]]
 name = "ocio-rs"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "618c07d5d666139deb1c3032b9de5f6b4ffb3203e102716ad87cacf6455107e6"
 dependencies = [
  "ocio-sys",
  "thiserror 1.0.69",

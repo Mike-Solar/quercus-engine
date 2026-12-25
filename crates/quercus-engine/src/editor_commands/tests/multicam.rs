@@ -923,6 +923,135 @@ fn cut_switch_rewires_only_following_audio_including_on_redo() {
 	quercus_undo::global::clear().unwrap();
 }
 
+fn check_manual_disable(split: bool, disable_host: bool, from_silent: bool) {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "AFV");
+	let angles = [
+		av_angle(&project),
+		av_angle(&project),
+		footage_with_duration(&project, Rational::new(2, 1)),
+	];
+	let clip = create_multicam_sequence(&project, host, &angles, &[0.; 3], "AV")
+		.unwrap()
+		.host_clip;
+	let audio = lock(&project).graph.links_of(clip)[0];
+	let at = Rational::new(1, 1);
+	if from_silent {
+		switch_multicam(&project, clip, 2, false, at).unwrap();
+	}
+	if disable_host {
+		set_blocks_enabled(&project, &[clip, audio], false).unwrap();
+	} else {
+		set_blocks_enabled(&project, &[audio], false).unwrap();
+	}
+	let check = |switched| {
+		let video = multicam_clip_at(&project, host, at).unwrap();
+		assert_eq!(video != clip, split && switched);
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		let linked = graph.links_of(video)[0];
+		assert_eq!(
+			find_input_footage(graph, linked),
+			Some(angles[switched as usize])
+		);
+		assert_eq!(
+			clip_behavior(graph, video).unwrap().core.enabled,
+			!disable_host
+		);
+		assert!(!clip_behavior(graph, linked).unwrap().core.enabled);
+		assert!(!clip_behavior(graph, audio).unwrap().core.enabled);
+	};
+	check(false);
+	switch_multicam(&project, clip, 1, split, at).unwrap();
+	check(true);
+	quercus_undo::global::undo().unwrap();
+	check(false);
+	quercus_undo::global::redo().unwrap();
+	check(true);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn afv_preserves_disabled_pair() {
+	check_manual_disable(false, true, false);
+}
+
+#[test]
+fn afv_preserves_disabled_pair_on_cut() {
+	check_manual_disable(true, true, false);
+}
+
+#[test]
+fn afv_preserves_disabled_audio_only() {
+	check_manual_disable(false, false, false);
+}
+
+#[test]
+fn afv_keeps_disabled_host_silent() {
+	check_manual_disable(false, true, true);
+}
+
+#[test]
+fn afv_manual_disable_survives_silent_angle_and_history() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "AFV");
+	let angles = [
+		av_angle(&project),
+		footage_with_duration(&project, Rational::new(2, 1)),
+		av_angle(&project),
+	];
+	let clip = create_multicam_sequence(&project, host, &angles, &[0.; 3], "AV")
+		.unwrap()
+		.host_clip;
+	let audio = lock(&project).graph.links_of(clip)[0];
+	let switch =
+		|angle| switch_multicam(&project, clip, angle, false, Rational::new(0, 1)).unwrap();
+	let check = |angle, enabled| {
+		assert_eq!(
+			multicam_state(&project, clip).unwrap().current_source,
+			angle
+		);
+		let g = lock(&project);
+		assert!(clip_behavior(&g.graph, clip).unwrap().core.enabled);
+		assert_eq!(
+			clip_behavior(&g.graph, audio).unwrap().core.enabled,
+			enabled
+		);
+	};
+	set_blocks_enabled(&project, &[audio], false).unwrap();
+	switch(1);
+	check(1, false);
+	switch(2);
+	for _ in 0..2 {
+		check(2, false);
+		quercus_undo::global::undo().unwrap();
+		check(1, false);
+		quercus_undo::global::undo().unwrap();
+		check(0, false);
+		quercus_undo::global::redo().unwrap();
+		check(1, false);
+		quercus_undo::global::redo().unwrap();
+	}
+	check(2, false);
+
+	// An explicit disable while already AFV-muted overrides automatic restoration.
+	set_blocks_enabled(&project, &[audio], true).unwrap();
+	switch(1);
+	set_blocks_enabled(&project, &[audio], false).unwrap();
+	switch(0);
+	check(0, false);
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::undo().unwrap();
+	check(1, false);
+	switch(0);
+	check(0, true);
+	quercus_undo::global::clear().unwrap();
+}
+
 #[test]
 fn follow_angle_silences_a_silent_angle_and_restores_audio_on_switch_back() {
 	let _g = test_lock();

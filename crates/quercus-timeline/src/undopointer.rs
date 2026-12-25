@@ -32,15 +32,45 @@ use crate::undocommon::{
 	create_and_run_block_remove_command, create_block_remove_command,
 };
 use crate::util::{
-	BlockKind, NodeRef, block_gap_create, block_in, block_kind, block_length, block_next,
-	block_out, block_previous, block_set_in, block_set_length_and_media_out,
-	block_set_length_keeping_out, block_track, park_block, restore_block, track_append_block,
-	track_insert_block_after, track_insert_block_before, track_length, track_ripple_remove_block,
-	tracklist_track_at, tracklist_track_count,
+	block_gap_create, block_in, block_kind, block_length, block_next, block_out, block_previous,
+	block_range, block_set_in, block_set_length_and_media_out, block_set_range, block_track,
+	clip_media_in, clip_set_media_in, media_in_for_range, park_block, restore_block,
+	track_append_block, track_insert_block_after, track_insert_block_before, track_length,
+	track_ripple_remove_block, tracklist_track_at, tracklist_track_count, BlockKind, NodeRef,
 };
 
 use super::undogeneral::{TimelineAddTrackCommand, TrackReplaceBlockWithGapCommand};
 use super::undoripple::TrackRippleRemoveAreaCommand;
+
+/// Restore the exact original offset instead of applying an inverse speed.
+#[derive(Default)]
+struct TrimSnapshot {
+	range: TimeRange,
+	media_in: Rational,
+}
+
+impl TrimSnapshot {
+	fn trim(&mut self, block: &NodeRef, edge: MovementMode, delta: Rational) {
+		let Some(range) = block_range(block) else {
+			return;
+		};
+		self.range = range;
+		self.media_in = clip_media_in(block);
+		let (start, end) = if edge == MovementMode::TrimIn {
+			(range.in_() + delta, range.out())
+		} else {
+			(range.in_(), range.out() + delta)
+		};
+		let media = media_in_for_range(block, start, end);
+		block_set_range(block, TimeRange::new(start, end));
+		clip_set_media_in(block, media);
+	}
+
+	fn restore(&self, block: &NodeRef) {
+		block_set_range(block, self.range);
+		clip_set_media_in(block, self.media_in);
+	}
+}
 
 /// `BlockTrimCommand` — trim one block, compensating the block directly
 /// adjacent so the rest of the track is unaffected (timelineundopointer.h).
@@ -57,14 +87,15 @@ pub struct BlockTrimCommand {
 	new_length: Rational,
 	/// Trim direction (`mode_`).
 	mode: MovementMode,
+	prepared_: bool,
 	/// Whether `prepare` found the length unchanged, so `redo`/`undo` no-op
 	/// (`doing_nothing_`).
 	doing_nothing_: bool,
 	/// Signed difference `old_length - new_length`; positive when trimming
 	/// shorter (`trim_diff_`).
 	trim_diff_: Rational,
-	/// Block length before the trim (`old_length_`).
-	old_length_: Rational,
+	original: TrimSnapshot,
+	original_adjacent: TrimSnapshot,
 	/// The block to compensate (`adjacent_`).
 	adjacent_: Option<NodeRef>,
 	/// Whether the adjacent block is required for this trim (`needs_adjacent_`).
@@ -96,9 +127,11 @@ impl BlockTrimCommand {
 			block,
 			new_length,
 			mode,
+			prepared_: false,
 			doing_nothing_: false,
 			trim_diff_: Rational::new(0, 1),
-			old_length_: Rational::new(0, 1),
+			original: TrimSnapshot::default(),
+			original_adjacent: TrimSnapshot::default(),
 			adjacent_: None,
 			needs_adjacent_: false,
 			we_created_adjacent_: false,
@@ -125,18 +158,21 @@ impl BlockTrimCommand {
 
 	/// `prepare`: compute the trim delta and whether an adjacent block is needed.
 	pub fn prepare(&mut self) {
-		// Store old length
-		self.old_length_ = block_length(&self.block);
+		if self.prepared_ {
+			return;
+		}
+		self.prepared_ = true;
+		let old_length = block_length(&self.block);
 
 		// If the length isn't changing, set a flag to do nothing
-		if self.old_length_ == self.new_length {
+		if old_length == self.new_length {
 			self.doing_nothing_ = true;
 			return;
 		}
 		self.doing_nothing_ = false;
 
 		// Positive when trimming shorter, negative when trimming longer
-		self.trim_diff_ = self.old_length_ - self.new_length;
+		self.trim_diff_ = old_length - self.new_length;
 
 		// Retrieve our adjacent block (or None if there is none)
 		self.adjacent_ = if self.mode == MovementMode::TrimIn {
@@ -187,17 +223,17 @@ impl BlockTrimCommand {
 
 	/// `redo`: apply the trim, creating/removing the adjacent block as needed.
 	pub fn redo(&mut self) {
+		self.prepare();
 		if self.doing_nothing_ {
 			return;
 		}
 
-		if self.mode == MovementMode::TrimIn {
-			// Trim-in keeps the out fixed and moves the in (media follows).
-			block_set_length_keeping_out(&self.block, self.new_length);
+		let (adjacent_edge, delta) = if self.mode == MovementMode::TrimIn {
+			(MovementMode::TrimOut, self.trim_diff_)
 		} else {
-			// Trim-out keeps the in fixed and moves the out (media untouched).
-			block_set_length_and_media_out(&self.block, self.new_length);
-		}
+			(MovementMode::TrimIn, Rational::new(0, 1) - self.trim_diff_)
+		};
+		self.original.trim(&self.block, self.mode, delta);
 
 		if self.needs_adjacent_ {
 			if self.we_created_adjacent_ {
@@ -225,17 +261,7 @@ impl BlockTrimCommand {
 					}
 				}
 			} else if let Some(adjacent) = &self.adjacent_ {
-				let adjacent_length = block_length(adjacent) + self.trim_diff_;
-
-				if self.mode == MovementMode::TrimIn {
-					// The previous neighbour grows/shrinks at its out edge
-					// to meet the trimmed in point.
-					block_set_length_and_media_out(adjacent, adjacent_length);
-				} else {
-					// The next neighbour grows/shrinks at its in edge to
-					// meet the trimmed out point (its content end anchored).
-					block_set_length_keeping_out(adjacent, adjacent_length);
-				}
+				self.original_adjacent.trim(adjacent, adjacent_edge, delta);
 			}
 		}
 	}
@@ -270,22 +296,11 @@ impl BlockTrimCommand {
 						track_insert_block_after(&self.track, adjacent, Some(&self.block));
 					}
 				} else {
-					let adjacent_length = block_length(adjacent) - self.trim_diff_;
-
-					if self.mode == MovementMode::TrimIn {
-						block_set_length_and_media_out(adjacent, adjacent_length);
-					} else {
-						block_set_length_keeping_out(adjacent, adjacent_length);
-					}
+					self.original_adjacent.restore(adjacent);
 				}
 			}
 		}
-
-		if self.mode == MovementMode::TrimIn {
-			block_set_length_keeping_out(&self.block, self.old_length_);
-		} else {
-			block_set_length_and_media_out(&self.block, self.old_length_);
-		}
+		self.original.restore(&self.block);
 	}
 
 	/// Wrap as an quercusundo command value.
@@ -316,6 +331,8 @@ pub struct TrackSlideCommand {
 	blocks: Vec<NodeRef>,
 	/// Signed movement (`movement_`).
 	movement: Rational,
+	original_in: TrimSnapshot,
+	original_out: TrimSnapshot,
 	/// Whether `prepare` created the in adjacent (`we_created_in_adjacent_`).
 	we_created_in_adjacent_: bool,
 	/// Whether the slide removes the in adjacent (`we_removed_in_adjacent_`).
@@ -353,6 +370,8 @@ impl TrackSlideCommand {
 			track,
 			blocks,
 			movement,
+			original_in: TrimSnapshot::default(),
+			original_out: TrimSnapshot::default(),
 			we_created_in_adjacent_: false,
 			we_removed_in_adjacent_: false,
 			in_adjacent,
@@ -438,7 +457,8 @@ impl TrackSlideCommand {
 				self.we_removed_in_adjacent_ = true;
 			} else {
 				// Simply resize the adjacent
-				block_set_length_and_media_out(adjacent, block_length(adjacent) + self.movement);
+				self.original_in
+					.trim(adjacent, MovementMode::TrimOut, self.movement);
 			}
 		}
 
@@ -471,7 +491,8 @@ impl TrackSlideCommand {
 			} else {
 				// Simply resize the adjacent: its in edge follows the last
 				// sliding block's out, so the content end stays anchored.
-				block_set_length_keeping_out(adjacent, block_length(adjacent) - self.movement);
+				self.original_out
+					.trim(adjacent, MovementMode::TrimIn, self.movement);
 			}
 		}
 	}
@@ -497,8 +518,7 @@ impl TrackSlideCommand {
 				// `blocks` is non-empty when the command was constructed validly
 				track_insert_block_before(&self.track, adjacent, &self.blocks[0]);
 			} else {
-				// Simply resize the adjacent
-				block_set_length_and_media_out(adjacent, block_length(adjacent) - self.movement);
+				self.original_in.restore(adjacent);
 			}
 		}
 
@@ -521,8 +541,7 @@ impl TrackSlideCommand {
 					Some(self.blocks.last().expect("non-empty blocks")),
 				);
 			} else {
-				// Simply resize the adjacent (mirror of the redo).
-				block_set_length_keeping_out(adjacent, block_length(adjacent) + self.movement);
+				self.original_out.restore(adjacent);
 			}
 		}
 	}

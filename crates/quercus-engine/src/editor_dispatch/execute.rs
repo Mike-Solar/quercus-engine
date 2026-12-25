@@ -589,7 +589,7 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			let target = if target_track == 0 {
 				NodeId::INVALID
 			} else {
-				NodeId::from_identity(target_track).unwrap_or(NodeId::INVALID)
+				NodeId::from_identity(target_track).ok_or("Missing target track")?
 			};
 			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
 			many(ops::paste_clips(project, sequence, &items, playhead_ts))
@@ -614,7 +614,7 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			let target = if target_track == 0 {
 				NodeId::INVALID
 			} else {
-				NodeId::from_identity(target_track).unwrap_or(NodeId::INVALID)
+				NodeId::from_identity(target_track).ok_or("Missing target track")?
 			};
 			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
 			many(ops::paste_clips_insert(
