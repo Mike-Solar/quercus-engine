@@ -1336,8 +1336,6 @@ bool quercus_ofx_curveset_push_point(const void* set, int32_t curve, QuercusOfxC
 void quercus_ofx_curveset_release(const void* set);
 int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
-bool quercus_ofx_dialog_bind(void);
-bool quercus_ofx_dialog_pump(void);
 int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, QuercusMessage* buf);
 int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 bool quercus_ofx_gl_acquire(void);

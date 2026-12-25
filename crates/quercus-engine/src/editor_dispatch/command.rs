@@ -243,6 +243,7 @@ pub enum EditCommand {
 	},
 	PasteClips {
 		playhead_ts: i64,
+		target_track: u64,
 	},
 	SetBlocksEnabled {
 		clips: Vec<u64>,
@@ -261,6 +262,7 @@ pub enum EditCommand {
 	},
 	PasteClipsInsert {
 		playhead_ts: i64,
+		target_track: u64,
 	},
 	NestClips {
 		clips: Vec<u64>,
