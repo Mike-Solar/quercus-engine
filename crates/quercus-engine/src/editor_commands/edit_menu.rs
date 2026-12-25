@@ -261,9 +261,9 @@ pub fn paste_clips_insert(
 	Ok(new_ids)
 }
 
-/// Clones clipboard entries and routes clips of the selected media kind to an
-/// unlocked track in the destination sequence. Other media kinds keep their
-/// original relative lanes, and the session clipboard remains unchanged.
+/// Anchors the lowest copied lane of the selected kind at the target track.
+/// Preserve lane spacing and reject unavailable destinations before paste can
+/// clamp them to the last track. Other kinds and the clipboard stay unchanged.
 pub fn retarget_clipboard(
 	p: &ProjectRef,
 	seq: NodeId,
@@ -273,27 +273,45 @@ pub fn retarget_clipboard(
 	if target == NodeId::INVALID {
 		return Ok(items.to_vec());
 	}
-	let (kind, track_index) = {
-		let g = lock(p);
-		let track = track_behavior(&g.graph, target).ok_or("Missing target track")?;
-		if track.locked {
-			return Err("Target track is locked".into());
-		}
-		if track.kind == TrackType::Subtitle {
-			return Err("Cannot paste media onto a subtitle track".into());
-		}
-		let list = track_list_of(&g.graph, seq, track.kind).ok_or("Missing target track list")?;
-		if track.track_list != Some(list) {
-			return Err("Target track belongs to another sequence".into());
-		}
-		let index = track_list_behavior(&g.graph, list)
-			.and_then(|tracks| tracks.tracks.iter().position(|&id| id == target))
-			.ok_or("Missing target track")?;
-		(track.kind, index)
+	let g = lock(p);
+	let track = track_behavior(&g.graph, target).ok_or("Missing target track")?;
+	if track.locked {
+		return Err("Target track is locked".into());
+	}
+	let kind = track.kind;
+	if kind == TrackType::Subtitle {
+		return Err("Cannot paste media onto a subtitle track".into());
+	}
+	let list = track_list_of(&g.graph, seq, kind).ok_or("Missing target track list")?;
+	if track.track_list != Some(list) {
+		return Err("Target track belongs to another sequence".into());
+	}
+	let tracks = &track_list_behavior(&g.graph, list)
+		.ok_or("Missing target track list")?
+		.tracks;
+	let target_index = tracks
+		.iter()
+		.position(|&id| id == target)
+		.ok_or("Missing target track")?;
+	let Some(min_index) = items
+		.iter()
+		.filter(|item| item.kind == kind)
+		.map(|item| item.track_index)
+		.min()
+	else {
+		return Ok(items.to_vec());
 	};
 	let mut result = items.to_vec();
 	for item in result.iter_mut().filter(|item| item.kind == kind) {
-		item.track_index = track_index;
+		let dest_index = target_index
+			.checked_add(item.track_index - min_index)
+			.ok_or("Target track index overflow")?;
+		let &dest = tracks.get(dest_index).ok_or("Not enough target tracks")?;
+		let dest_track = track_behavior(&g.graph, dest).ok_or("Missing target track")?;
+		if dest_track.locked {
+			return Err("Target track is locked".into());
+		}
+		item.track_index = dest_index;
 	}
 	Ok(result)
 }

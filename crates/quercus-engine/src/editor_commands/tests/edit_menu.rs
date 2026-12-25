@@ -410,3 +410,158 @@ fn clipboard_retargets_matching_media_without_mutating_the_original() {
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(media);
 }
+
+fn copy_overlapping_audio(
+	project: &ProjectRef,
+	seq: NodeId,
+	footage: NodeId,
+	lanes: [usize; 2],
+) -> Vec<ClipboardClip> {
+	let clips = lanes.map(|lane| {
+		place_footage_clip(project, seq, footage, TrackType::Audio, lane, 0, 10, 0).unwrap()
+	});
+	copy_clips(project, &clips)
+}
+
+fn check_multitrack_paste(insert: bool) {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, seq, footage, media) = project_with_footage("paste_multitrack");
+	// Copy A2 first so the anchor must be the lowest lane, not the first item.
+	let items = copy_overlapping_audio(&project, seq, footage, [1, 0]);
+	let tail = place_clip(&project, seq, footage, 20, 30);
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	let tracks = track_ids(&lock(&project).graph, seq, TrackType::Audio);
+	quercus_undo::global::clear().unwrap();
+	let before = snapshot(&project, seq).1;
+	let shifted = retarget_clipboard(&project, seq, &items, tracks[2]).unwrap();
+	let pasted = if insert {
+		paste_clips_insert(&project, seq, &shifted, 20)
+	} else {
+		paste_clips(&project, seq, &shifted, 20)
+	}
+	.unwrap();
+	assert_eq!(pasted.len(), 2);
+	let check_placement = || {
+		let g = lock(&project);
+		let tb = sequence_time_base(&g.graph, seq).unwrap();
+		let [a3, a4] = [2, 3].map(|lane| clip_ids(&g.graph, tracks[lane]));
+		assert_eq!(a3.len() + a4.len(), 2, "both clips must survive");
+		assert_eq!(a3, [pasted[1]]);
+		assert_eq!(a4, [pasted[0]]);
+		for &clip in &pasted {
+			let (start, end, _) = clip_range(&g.graph, clip).unwrap();
+			assert_eq!(
+				(rational_to_ts(start, tb), rational_to_ts(end, tb)),
+				(20, 30)
+			);
+			assert_eq!(find_input_footage(&g.graph, clip), Some(footage));
+		}
+		let (start, _, _) = clip_range(&g.graph, tail).unwrap();
+		assert_eq!(rational_to_ts(start, tb), if insert { 30 } else { 20 });
+	};
+	check_placement();
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(snapshot(&project, seq).1, before);
+	quercus_undo::global::redo().unwrap();
+	check_placement();
+	assert_eq!([items[0].track_index, items[1].track_index], [1, 0]);
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
+
+#[test]
+fn multitrack_paste_preserves_overlapping_audio_lanes() {
+	check_multitrack_paste(false);
+}
+
+#[test]
+fn multitrack_paste_insert_preserves_overlapping_audio_lanes() {
+	check_multitrack_paste(true);
+}
+
+#[test]
+fn multitrack_paste_rejects_unavailable_lanes_before_editing() {
+	use crate::editor_dispatch::{EditCommand, execute};
+
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let raw = crate::editor::quercus_editor_new();
+	assert!(!raw.is_null());
+	// SAFETY: the new editor handle transfers one owned Arc reference to us.
+	let editor = unsafe { std::sync::Arc::from_raw(raw) };
+	let project = editor.project();
+	let seq = create_sequence(&project, "Paste targets");
+	let media = media_file("paste_unavailable");
+	let footage = import_footage(&project, &media).unwrap();
+	let mut session = editor.inner.lock().unwrap();
+	session.select_sequence(seq);
+	session.clipboard = copy_overlapping_audio(&project, seq, footage, [1, 0]);
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	let target = track_ids(&lock(&project).graph, seq, TrackType::Audio)[2];
+	let mut reject = |target_track, expected: &str| {
+		let before = snapshot(&project, seq);
+		for command in [
+			EditCommand::PasteClips {
+				playhead_ts: 0,
+				target_track,
+			},
+			EditCommand::PasteClipsInsert {
+				playhead_ts: 0,
+				target_track,
+			},
+		] {
+			let outcome = execute(&mut session, command);
+			assert_eq!(outcome.result.err().as_deref(), Some(expected));
+			assert!(!outcome.committed);
+			assert_eq!(snapshot(&project, seq), before);
+			assert_eq!(session.clipboard[0].track_index, 1);
+			assert_eq!(session.clipboard[1].track_index, 0);
+		}
+	};
+	reject(NodeId::INVALID.identity(), "Missing target track");
+	reject(target.identity(), "Not enough target tracks");
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	let secondary = track_ids(&lock(&project).graph, seq, TrackType::Audio)[3];
+	set_track_locked(&project, secondary, true).unwrap();
+	reject(target.identity(), "Target track is locked");
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
+
+#[test]
+fn multitrack_paste_checks_sidechains_on_the_shifted_lane() {
+	use quercus_node::block::ClipAudioEffect;
+
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, seq, footage, media) = project_with_footage("paste_sparse");
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	add_track(&project, seq, TrackType::Audio).unwrap();
+	let tracks = track_ids(&lock(&project).graph, seq, TrackType::Audio);
+	let mut items = copy_overlapping_audio(&project, seq, footage, [1, 3]);
+	// A2/A4 -> A1/A3 makes A4's sidechain on A3 a self-reference.
+	let mut effect = ClipAudioEffect::new("ducking");
+	effect.sidechain_track = Some(tracks[2]);
+	items[1].state.audio_effects.push(effect);
+	let before = snapshot(&project, seq);
+	let shifted = retarget_clipboard(&project, seq, &items, tracks[0]).unwrap();
+	assert_eq!([shifted[0].track_index, shifted[1].track_index], [0, 2]);
+	assert_eq!(
+		paste_clips(&project, seq, &shifted, 20).unwrap_err(),
+		"The copied sidechain cannot reference its own track"
+	);
+
+	items[1].track_index = usize::MAX;
+	assert_eq!(
+		retarget_clipboard(&project, seq, &items, tracks[2]).unwrap_err(),
+		"Target track index overflow"
+	);
+	assert_eq!(snapshot(&project, seq), before);
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
