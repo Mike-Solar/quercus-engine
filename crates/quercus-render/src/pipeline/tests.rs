@@ -302,6 +302,40 @@ fn service_capacity_can_grow_during_playback() {
 	let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn layered_prefetch_retains_every_tracks_pending_frames() {
+	let _guard = pin_legacy_working_space();
+	let paths: Vec<_> = (0..4)
+		.map(|track| test_clip(&format!("layered_prefetch_{track}")))
+		.collect();
+	let service = DecodeService::new(decode_lru_capacity(paths.len()), always());
+	for frame in 0..4 {
+		for path in &paths {
+			assert!(service.prefetch(request(path, Rational::new(frame, 10))));
+		}
+	}
+	assert!(service.wait_idle());
+	assert_eq!(service.lru_len(), 16);
+	assert_eq!(service.stats().evictions, 0);
+
+	for frame in 0..4 {
+		for path in &paths {
+			service
+				.request(request(path, Rational::new(frame, 10)))
+				.unwrap()
+				.unwrap();
+		}
+	}
+	let stats = service.stats();
+	assert_eq!(stats.lru_hits, 16);
+	assert_eq!(stats.decodes, 16);
+	assert_eq!(stats.evictions, 0);
+	service.shutdown();
+	for path in paths {
+		let _ = std::fs::remove_file(path);
+	}
+}
+
 // ---- M4: priority queues and playback read-ahead --------------------
 
 /// A minimal job for queue-ordering tests (the producer/done are no-ops
