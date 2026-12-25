@@ -62,6 +62,12 @@ fn invariant(graph: &Graph, mut node: NodeId) -> bool {
 			}
 			Some("text3") => {
 				return inputs.is_empty()
+					&& matches!(
+						entry
+							.core
+							.value_at_time("caption_motion_in", -1, Rational::new(0, 1)),
+						NodeValue::None | NodeValue::Combo(0) | NodeValue::Int(0)
+					)
 					&& !matches!(
 						entry.core.value_at_time("caption_design_v1", -1, Rational::new(0, 1)),
 						NodeValue::Text(ref design) if !design.is_empty()
@@ -108,7 +114,7 @@ pub(super) fn render(
 	clip: NodeId,
 	time: Rational,
 ) -> Result<Option<Texture>> {
-	if PREVIEW_HDR.get() == Some(true) {
+	if PREVIEW_HDR.get() == Some(true) || !invariant(graph, clip) {
 		return evaluate_block_frame(graph, traverser, hooks, clip, time);
 	}
 	let size = hooks.frame_size.unwrap_or_default();
@@ -145,11 +151,7 @@ pub(super) fn render(
 	let bytes = (size.0 as usize)
 		.saturating_mul(size.1 as usize)
 		.saturating_mul(16);
-	if bytes > BUDGET
-		|| image.size() != size
-		|| PREVIEW_HDR.get() == Some(true)
-		|| !invariant(graph, clip)
-	{
+	if bytes > BUDGET || image.size() != size || PREVIEW_HDR.get() == Some(true) {
 		return Ok(Some(image));
 	}
 	if let Texture::Cpu(frame) = &image {
@@ -203,6 +205,18 @@ mod tests {
 		let before = graph.render_epoch();
 		graph.connect(title, clip, "tex_in", -1).unwrap();
 		assert_ne!(before, graph.render_epoch());
+		assert!(invariant(&graph, clip));
+		graph.get_mut(title).unwrap().core.set_standard_value(
+			"caption_motion_in",
+			-1,
+			NodeValue::Combo(1),
+		);
+		assert!(!invariant(&graph, clip));
+		graph.get_mut(title).unwrap().core.set_standard_value(
+			"caption_motion_in",
+			-1,
+			NodeValue::Combo(0),
+		);
 		assert!(invariant(&graph, clip));
 		let attached = graph.render_epoch();
 		for n in 0..2 {

@@ -20,6 +20,7 @@ pub mod auxiliary;
 mod captions;
 pub mod multicam;
 pub mod notify;
+pub mod paths;
 pub mod proxy;
 pub mod snapshot;
 pub mod subtitles;

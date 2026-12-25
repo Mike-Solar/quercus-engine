@@ -582,12 +582,18 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				..EditResult::default()
 			})
 		}
-		EditCommand::PasteClips { playhead_ts } => many(ops::paste_clips(
-			project,
-			sequence,
-			&session.clipboard,
+		EditCommand::PasteClips {
 			playhead_ts,
-		)),
+			target_track,
+		} => {
+			let target = if target_track == 0 {
+				NodeId::INVALID
+			} else {
+				NodeId::from_identity(target_track).unwrap_or(NodeId::INVALID)
+			};
+			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
+			many(ops::paste_clips(project, sequence, &items, playhead_ts))
+		}
 		EditCommand::SetBlocksEnabled { clips, enabled } => {
 			empty(ops::set_blocks_enabled(project, &ids(&clips)?, enabled))
 		}
@@ -601,12 +607,23 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			crate::ofx::host::sync_private_data(project, Some(&ids(&clips)?))?;
 			many(ops::duplicate_clips(project, sequence, &ids(&clips)?))
 		}
-		EditCommand::PasteClipsInsert { playhead_ts } => many(ops::paste_clips_insert(
-			project,
-			sequence,
-			&session.clipboard,
+		EditCommand::PasteClipsInsert {
 			playhead_ts,
-		)),
+			target_track,
+		} => {
+			let target = if target_track == 0 {
+				NodeId::INVALID
+			} else {
+				NodeId::from_identity(target_track).unwrap_or(NodeId::INVALID)
+			};
+			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
+			many(ops::paste_clips_insert(
+				project,
+				sequence,
+				&items,
+				playhead_ts,
+			))
+		}
 		EditCommand::NestClips { clips } => {
 			primary(ops::nest_clips(project, sequence, &ids(&clips)?))
 		}

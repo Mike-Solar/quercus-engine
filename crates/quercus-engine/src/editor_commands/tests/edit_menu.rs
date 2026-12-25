@@ -366,3 +366,47 @@ fn paste_remaps_sidechains_and_rejects_unsafe_targets() {
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(media);
 }
+
+#[test]
+fn clipboard_retargets_matching_media_without_mutating_the_original() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, _, footage, media) = project_with_footage("paste_target_track");
+	let destination = create_sequence(&project, "Paste target");
+	add_track(&project, destination, TrackType::Video).unwrap();
+	let dropped = place_footage_clips_linked(
+		&project,
+		destination,
+		footage,
+		&[(TrackType::Video, 0), (TrackType::Audio, 0)],
+		0,
+		10,
+		0,
+	)
+	.unwrap();
+	let items = copy_clips(&project, &dropped);
+	let (video, audio) = {
+		let g = lock(&project);
+		(
+			track_ids(&g.graph, destination, TrackType::Video)[1],
+			track_ids(&g.graph, destination, TrackType::Audio)[1],
+		)
+	};
+
+	let video_items = retarget_clipboard(&project, destination, &items, video).unwrap();
+	assert_eq!(video_items[0].track_index, 1);
+	assert_eq!(video_items[1].track_index, 0);
+	assert_eq!(items[0].track_index, 0);
+	assert_eq!(items[1].track_index, 0);
+	let audio_items = retarget_clipboard(&project, destination, &items, audio).unwrap();
+	assert_eq!(audio_items[0].track_index, 0);
+	assert_eq!(audio_items[1].track_index, 1);
+
+	let pasted = paste_clips(&project, destination, &video_items, 20).unwrap();
+	assert_eq!(clip_track(&lock(&project).graph, pasted[0]), Some(video));
+	set_track_locked(&project, video, true).unwrap();
+	assert!(retarget_clipboard(&project, destination, &items, video).is_err());
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}

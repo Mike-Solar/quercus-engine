@@ -226,7 +226,8 @@ fn title_motion_survives_project_reload_and_changes_rendered_pixels() {
 		assert!(
 			(held.0 - full.0).abs() < 0.01
 				&& (held.1 - full.1).abs() < 0.01
-				&& (held.2 - full.2).abs() < 0.01
+				&& (held.2 - full.2).abs() < 0.01,
+			"held mode {mode}: held={held:?}, full={full:?}, partial={partial:?}"
 		);
 	}
 }
