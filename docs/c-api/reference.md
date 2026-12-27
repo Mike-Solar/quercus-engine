@@ -5,10 +5,10 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2bf1bdd364960c0da069051b2a4705d2340c42cbb3ef32e8fea2cd0f65534979` |
-| Header lines | 1703 |
-| Functions | 824 |
-| Modules | 27 |
+| Header SHA-256 | `b8eae7229fc835da01ad6be3559ec2560ff60d95dd8c7857e3043fdfc5af5b19` |
+| Header lines | 1716 |
+| Functions | 837 |
+| Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
@@ -64,9 +64,10 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
+| [`composition`](#module-composition) | 13 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **824** |
+| **Total** | **837** |
 
 ## Enums (16)
 
@@ -4897,6 +4898,61 @@ void quercus_capture_release(void* handle);
 ```c
 void quercus_capture_stop(void* handle);
 ```
+<a id="module-composition"></a>
+## Module: `composition` (13 functions)
+
+### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_add_ref(const void* handle);
+```
+### `quercus_composition_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_import_aep` — Convert an AEP into UTF-8 JSON with compositions, assets and import warnings.
+```c
+size_t quercus_composition_import_aep(const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_load` — Load a v1 UTF-8 composition document. Invalid documents return None.
+```c
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+```
+### `quercus_composition_player_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_add_ref(const void* handle);
+```
+### `quercus_composition_player_audio` — Mix interleaved stereo at 48 kHz starting at the given sample frame.
+```c
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
+```
+### `quercus_composition_player_backend` — Active compositor name, including CPU fallback.
+```c
+size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_export` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
+```
+### `quercus_composition_player_new` — Bind approved local files by name using UTF-8 JSON and a cache budget up to 1024 MiB.
+```c
+const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_player_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_release(const void* handle);
+```
+### `quercus_composition_player_replace` — Swap preview content and reset the frame cache while retaining GPU pipelines.
+```c
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_release(const void* handle);
+```
 <a id="module-folder"></a>
 ## Module: `folder` (3 functions)
 
@@ -4941,6 +4997,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 752 | 824 |
-| Functions (neutral fallback) | 72 | 824 |
+| Functions (Rust SDK summary) | 758 | 837 |
+| Functions (neutral fallback) | 79 | 837 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

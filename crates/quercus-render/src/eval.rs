@@ -93,6 +93,7 @@ mod audio;
 mod clip_metadata;
 pub(crate) mod static_layers;
 pub(crate) mod preroll;
+pub mod display;
 mod job_hooks;
 
 struct FrameDiagnostics {
@@ -140,7 +141,7 @@ pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
 	checked_plugins(true, render)
 }
 
-fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
 	if PLUGIN_FAILURE.with_borrow(Option::is_some) {
 		return render();
 	}
@@ -197,10 +198,9 @@ fn plugin_failure(type_id: &str, message: impl std::fmt::Display) {
 }
 pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
+pub(crate) use audio::apply_audio_effect;
 #[cfg(test)]
-pub(crate) use audio::{
-	apply_audio_effect, apply_bus_effects, mix_audio_montage, process_clip_audio,
-};
+pub(crate) use audio::{apply_bus_effects, mix_audio_montage, process_clip_audio};
 pub use audio::{audio_samples_byte_len, render_audio_samples, render_audio_samples_into};
 
 pub fn ocio_stub_for(type_id: &str) -> Option<String> {
@@ -4160,7 +4160,7 @@ fn apply_opacity_gpu(
 /// pipeline — GPU-resident on the normal path, a CPU frame on the
 /// worker/no-adapter path). `time` is the sequence time the frame is
 /// rendered at (the C++ node evaluation time).
-fn apply_montage_effect(
+pub(crate) fn apply_montage_effect(
 	src: Texture,
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,
