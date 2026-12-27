@@ -42,7 +42,7 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 | Animation | Scalar and spatial keys, hold and linear modes, approximate Bézier timing. Roving, tangent paths and expressions are not reproduced |
 | Compositing | Normal, add, multiply, screen and adjacent alpha/luma mattes, including inverted modes |
 | Text | UTF-16 story, first recognized font size and simple fill, approximate font and placement |
-| Shapes | First supported filled rectangle or ellipse, approximate paint and placement. Group transforms and complex vector stacks are omitted |
+| Shapes | First group of static Bézier contours with simple fill or stroke, cap, join, miter limit and group translation, or a filled rectangle or ellipse. Complex group transforms and animated styles are omitted |
 | Masks | First closed Bézier shape, inversion and uniform feather. Initial Add, Subtract and Intersect are supported |
 | Effects | RGB invert, static exposure and box approximations of Gaussian Blur 2 and Fast Blur with explicit values. Unknown plugins are omitted with warnings |
 | Other features | Audio, plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |

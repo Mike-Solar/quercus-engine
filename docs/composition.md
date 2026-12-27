@@ -26,7 +26,7 @@ the declared layer dimensions and selects the shared wgpu device when available.
 
 Dividers 1, 2, 4 and 8 round each dimension up. Allocate
 `PreviewBytes(divider)` bytes for .NET. The cache budget (0–1024 MiB) is
-split equally between decoded frames and composited previews. Decoder memory,
+for completed previews. The engine owns the shared footage cache. Decoder memory,
 the current render, lazy artwork and the encoder are separate. For exact
 color management or other stream selection use the raw frame workflow.
 
@@ -124,15 +124,32 @@ Keep input and destination separate. Balance each load or add_ref with release.
 
 ## Composition backend
 
-Preview and export share a compute compositor. The shader samples in
-premultiplied space, applies the inverse affine transform and composites
-straight RGBA8 with opacity, blend modes and track mattes. Exposure and
-saturation run in this pass when the layer has no masks, blur or effect
-stack. Decode, artwork, mask rasterization, explicit effect stacks and
-encoding still use host memory. Each nested scene has a readback.
-Set `QUERCUS_COMPOSITION_BACKEND=cpu` before creating players to force the
-reference backend. Raw rendering remains CPU-only. Call
-`quercus_composition_player_backend` after rendering to detect fallback.
+The host uses the existing player calls. The JSON fields described below
+require no C ABI change. A host can query the active adapter with
+`quercus_composition_player_backend`. Set `QUERCUS_COMPOSITION_BACKEND=cpu`
+before creating players to force the reference backend.
+
+| Stage | Reused Quercus implementation | Composition responsibility |
+| --- | --- | --- |
+| Video and stills | `eval::render_footage_frame` and its CPU staging variant, shared decoder sessions and frame cache | Resolve approved names, select stream and requested preview size |
+| Seeking and sampling | `KeyframeTrack::value_at`, rational time and footage requests | Map layer-local time, parent transforms and source_time, retain finished RGBA8 canvases |
+| Artwork | Text engine, Shape and Unpremult shader jobs | Layout bounds, compound paths and CPU fallback |
+| Effects | Node factory, `RenderEvalHooks`, shader pipeline cache and montage plugin executor | Bind layer inputs and bridge straight RGBA8 to float textures |
+| Sound | Codec audio retrieval and the Volume and Pan nodes | Mix layer spans on a common sample grid |
+| Delivery | Codec encoder factory, H.264 and AAC | Step over standalone scene frames, report progress and publish a new file after flush |
+
+The existing timeline ExportTask expects a viewer node and depends on the
+render crate. The independent player accepts a scene snapshot and offers
+stepped delivery. The host supplies the playback clock and schedules seeks.
+
+On a supported device the shared footage path can return GPU textures.
+ACEScg footage is converted to the v1 sRGB canvas through the existing
+output transform. Nested canvases, track mattes, mask application and
+consecutive native shader jobs stay on the shared device. Texture and
+buffer conversions can copy data within GPU memory. The CPU produces
+vector coverage, text and vector art. Software decode, the v1 alpha-aware
+box filter and CPU plugins can require host pixels. The byte-returning
+preview and the current encoder read the finished canvas on the host.
 
 ## Layer controls
 
@@ -167,6 +184,55 @@ reference backend. Raw rendering remains CPU-only. Call
   Plugin errors fail the render. Temporal dependencies and arbitrary node
   graphs are outside this interface. Only load trusted scene documents
   when plugins are registered. AEP import never forwards arbitrary plugin IDs.
+
+## Native effects
+
+The same `effects` array accepts existing factory IDs. The GPU player
+evaluates their node defaults, shader variants and iteration counts.
+Provide numeric inputs by their original names in `params`, including
+0 or 1 for toggles. Set vector and RGBA inputs in `vectors`.
+
+```json
+[
+  {"type_id":"org.olivevideoeditor.Olive.gamma","params":{"gamma_in":1.2}},
+  {"type_id":"org.olivevideoeditor.Olive.stroke","params":{"radius_in":3},
+   "vectors":{"color_in":[0.1,0.3,0.8,1]}}
+]
+```
+
+Supported suffixes after `org.olivevideoeditor.Olive.` are gamma, invert,
+saturation, edgedetect, sharpen, mirror, flip, mosaicfilter, dilate, erode,
+swirl, whitebalance, wave, ripple, dirblur, blur, chromakey, despill,
+stroke, grade, clamp and opacity. Chroma key needs the host's OCIO
+configuration. Raw rendering and CPU-only players support the short
+filter names plus native clamp and opacity. They report an error for
+GPU-only shader IDs. The short invert form preserves alpha. The short
+blur form retains the v1 edge and alpha rules.
+
+## Compound vector sources
+
+Use this as the layer's `source`. Shapes paint in order. A shape combines
+animated contours with either even-odd or winding fill. Its optional
+transform is the six-element affine matrix [a,b,c,d,tx,ty], mapping x to
+a·x+c·y+tx and y to b·x+d·y+ty. Contours share mask key and handle syntax.
+A stroke can use butt, round or square caps, miter, round or bevel joins,
+a miter_limit, and alternating dash lengths with an offset.
+
+```json
+{"vector":{"size":[128,128],"shapes":[{
+  "contours":[{"keys":[{"time":[0,1],"vertices":[
+    [64,8,0,0,0,0],[120,112,0,0,0,0],[8,112,0,0,0,0]
+  ]}]}],
+  "fill":{"radial":{"center":[64,64],"radius":64,
+    "stops":[[0,[255,200,60,255]],[1,[180,20,40,255]]]}},
+  "stroke":{"brush":{"solid":[20,20,30,255]},"width":3,
+    "cap":"round","join":"round","dash":[8,4]}
+}]}}
+```
+
+A linear brush takes `from`, `to` and the same sorted stops. A stop pairs
+a position in [0,1] with straight RGBA8. The renderer rasterizes paths at
+the requested preview resolution.
 
 ## Verification
 
