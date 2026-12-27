@@ -24,7 +24,7 @@ end-user application, UI and packaging live.
 ## Workspace
 
 All crates except `quercus-engine` and `quercus-engine-rs` are **internal
-implementation details**: they are published only so Cargo can resolve the
+implementation details**: most are published only so Cargo can resolve the
 engine's dependency graph. Do not depend on them directly; their APIs are not
 stable. Use the SDK (or the C ABI) instead.
 
@@ -35,6 +35,7 @@ stable. Use the SDK (or the C ABI) instead.
 | `quercus-audio` | audio backend, processing, waveform |
 | `quercus-undo` | undo/redo command framework |
 | `quercus-node` | project graph, clips, tracks, sequences, serialization |
+| `quercus-composition` | experimental local-only 2D layer sampling (not published) |
 | `quercus-render` | render manager, workers, IPC, OpenGL/CPU rendering |
 | `quercus-ofx-plugin` | OpenFX host and plugin runtime |
 | `quercus-otio` | OpenTimelineIO import/export |

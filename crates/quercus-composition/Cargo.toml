@@ -1,0 +1,11 @@
+[package]
+name = "quercus-composition"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Internal 2D layer composition and animation sampling for Quercus"
+publish = false
+
+[dependencies]
+quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
+quercus-node = { version = "=0.8.0-beta-rc1", path = "../quercus-node" }
