@@ -487,6 +487,8 @@ pub struct RenderEvalHooks {
 	pub layer_progress: Option<f64>,
 	adjustment: Option<AdjustmentInput>,
 	stack: Option<StackSample>,
+	sequence_stack: Option<StackSample>,
+	nested_frame: Option<Texture>,
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +753,33 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		time: Rational,
 		row: &mut NodeValueRow,
 	) -> quercus_node::error::Result<()> {
+		// ClipBlock already mapped the outer time through its trim and speed.
+		// A sequence is a composite source, so evaluate its tracks before
+		// running any effects attached to the outer clip.
+		if let Some(parent) = &self.sequence_stack {
+			if graph
+				.get(node)
+				.and_then(|e| e.behavior.as_any())
+				.is_some_and(|b| b.is::<quercus_node::sequence::SequenceBehavior>())
+			{
+				if parent.depth >= 16 || parent.viewer == node {
+					return Err(quercus_node::error::Error::Failed(
+						"Recursive sequence".into(),
+					));
+				}
+				let nested = StackSample {
+					viewer: node,
+					only_track: None,
+					stop_before: None,
+					captions: None,
+					depth: parent.depth + 1,
+					..parent.clone()
+				};
+				let texture = render_graph_stack(graph, time, self.frame_size.unwrap(), nested)
+					.map_err(|e| quercus_node::error::Error::Failed(e.to_string()))?;
+				self.nested_frame = Some(texture);
+			}
+		}
 		if let Some(input) = self.adjustment.as_mut().filter(|input| input.head == node) {
 			let texture = input
 				.sample(graph, time)
@@ -805,6 +834,10 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		table: &mut NodeValueTable,
 		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) {
+		if let Some(texture) = self.nested_frame.take() {
+			table.push(quercus_node::value::ValueType::Texture, texture_value(texture), None);
+			return;
+		}
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
@@ -3024,6 +3057,7 @@ fn render_graph_stack(
 		return Ok(Texture::wrap_frame(dst));
 	}
 	hooks.project = project_metadata.for_ticket();
+	hooks.sequence_stack = Some(stack.clone());
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and

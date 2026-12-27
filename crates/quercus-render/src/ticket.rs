@@ -1288,3 +1288,139 @@ impl TicketArena {
 
 #[cfg(test)]
 mod tests;
+
+/// Build one audio montage for playback and export. A nested video block owns
+/// its source mix; multicam blocks already have a separately linked recording.
+/// Keep the actual source clip boundaries across successive audio tickets.
+pub fn sequence_mix(
+	graph: &quercus_node::graph::Graph,
+	viewer: quercus_node::id::NodeId,
+	range: TimeRange,
+	direct: impl Fn(quercus_node::id::NodeId, TimeRange) -> (Vec<MontageClip>, Vec<AudioTrackBus>),
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	use quercus_node::{
+		block::ClipBlockBehavior,
+		nodes::multicamnode::MultiCamNode,
+		sequence::SequenceBehavior,
+		track::{TrackBehavior, TrackListBehavior, TrackType},
+	};
+	let behavior = |id| graph.get(id)?.behavior.as_any();
+	let mut clips = Vec::new();
+	let mut buses = Vec::new();
+	// Offset translates local sequence time into the outer timeline.
+	let mut jobs = vec![(viewer, Rational::new(0, 1), None::<TimeRange>, vec![viewer])];
+	while let Some((id, offset, bounds, path)) = jobs.pop() {
+		let Some(seq) = behavior(id).and_then(|b| b.downcast_ref::<SequenceBehavior>()) else {
+			continue;
+		};
+		let mut begin = range.in_();
+		let mut end = range.out();
+		if let Some(span) = &bounds {
+			if begin < span.in_() {
+				begin = span.in_();
+			}
+			if end > span.out() {
+				end = span.out();
+			}
+		}
+		let (mut local, mut tracks) = direct(id, TimeRange::new(begin - offset, end - offset));
+		let rebase = |effect: &mut MontageAudioEffect| {
+			if let Some(AudioSidechainSource::Track(index)) = &mut effect.sidechain {
+				*index += buses.len();
+			}
+		};
+		for clip in &mut local {
+			clip.in_time = clip.in_time + offset;
+			clip.out_time = clip.out_time + offset;
+			if let Some(span) = &bounds {
+				if clip.in_time < span.in_() {
+					clip.media_in = clip.media_in + (span.in_() - clip.in_time);
+					clip.in_time = span.in_();
+				}
+				if clip.out_time > span.out() {
+					clip.out_time = span.out();
+				}
+			}
+			clip.audio_effects.iter_mut().for_each(&rebase);
+		}
+		for bus in &mut tracks {
+			bus.clip_start += clips.len();
+			bus.clip_end += clips.len();
+			bus.effects.iter_mut().for_each(&rebase);
+		}
+		clips.extend(local);
+		buses.extend(tracks);
+		for list in seq
+			.track_lists
+			.iter()
+			.filter_map(|&n| behavior(n)?.downcast_ref::<TrackListBehavior>())
+			.filter(|l| l.kind == TrackType::Video)
+		{
+			for track in list
+				.tracks
+				.iter()
+				.filter_map(|&n| behavior(n)?.downcast_ref::<TrackBehavior>())
+				.filter(|t| !t.muted)
+			{
+				for &block in &track.blocks {
+					let Some(clip) =
+						behavior(block).and_then(|b| b.downcast_ref::<ClipBlockBehavior>())
+					else {
+						continue;
+					};
+					let core = &clip.core;
+					let start = core.in_() + offset;
+					let mut left = start;
+					let mut right = core.out() + offset;
+					if let Some(span) = &bounds {
+						if left < span.in_() {
+							left = span.in_();
+						}
+						if right > span.out() {
+							right = span.out();
+						}
+					}
+					if clip.footage.is_some()
+						|| !core.enabled
+						|| right <= left
+						|| right <= range.in_()
+						|| left >= range.out()
+					{
+						continue;
+					}
+					let Some(head) =
+						graph.connected_output(block, block::clip_input::TEXTURE_INPUT, -1)
+					else {
+						continue;
+					};
+					let mut pending = vec![head];
+					let mut visited = std::collections::HashSet::new();
+					while let Some(node) = pending.pop() {
+						if !visited.insert(node) {
+							continue;
+						}
+						let Some(b) = behavior(node) else { continue };
+						if b.is::<MultiCamNode>() {
+							continue;
+						}
+						if b.is::<SequenceBehavior>() {
+							if !path.contains(&node) && path.len() <= 16 {
+								let mut next = path.clone();
+								next.push(node);
+								jobs.push((
+									node,
+									start - core.media_in,
+									Some(TimeRange::new(left, right)),
+									next,
+								));
+							}
+							break;
+						}
+						pending.extend(graph.upstream(node));
+					}
+				}
+			}
+		}
+	}
+	(clips, buses)
+}

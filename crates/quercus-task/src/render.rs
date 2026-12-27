@@ -670,6 +670,20 @@ impl RenderTask {
 		range_out: Rational,
 	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		quercus_render::ticket::sequence_mix(
+			&guard.graph,
+			sequence,
+			TimeRange::new(range_in, range_out),
+			|id, span| Self::direct_audio(&guard, id, span.in_(), span.out()),
+		)
+	}
+
+	fn direct_audio(
+		guard: &quercus_node::project::Project,
+		sequence: id::NodeId,
+		range_in: Rational,
+		range_out: Rational,
+	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 		let Some(entry) = guard.graph.get(sequence) else {
 			return (Vec::new(), Vec::new());
 		};
