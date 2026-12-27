@@ -305,10 +305,6 @@ impl Gpu {
 		Ok(out)
 	}
 	pub(super) fn pack(&self, tex: &Texture, working: bool) -> Result<Buffer, &'static str> {
-		use quercus_core::{
-			backend::{PackParams, PACK_TRANSFER_SRGB},
-			colormath::{rgb_to_rgb_matrix, OutputColorSpec, PRIMARIES_AP1},
-		};
 		use wgpu::TextureUsages as U;
 		let Texture::Gpu {
 			token,
@@ -336,13 +332,7 @@ impl Gpu {
 				.pack_output(
 					*token,
 					id,
-					&PackParams {
-						matrix: rgb_to_rgb_matrix(
-							PRIMARIES_AP1,
-							OutputColorSpec::default().gamut.primaries(),
-						),
-						transfer: PACK_TRANSFER_SRGB,
-					},
+					&crate::eval::display::pack_params(Default::default()),
 				)
 				.map_err(|_| "GPU color transform")
 				.and_then(|_| self.convert(&buf, id, true));

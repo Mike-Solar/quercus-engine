@@ -90,6 +90,7 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
 mod clip_metadata;
+pub mod display;
 mod job_hooks;
 
 struct FrameDiagnostics {

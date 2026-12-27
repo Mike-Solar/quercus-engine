@@ -54,27 +54,13 @@ impl<'a> Image<'a> {
 		} else {
 			texture.to_frame().map_err(|_| "footage readback")?
 		};
-		let mut data = Vec::with_capacity(bytes(size)?);
-		let stride = f.linesize_bytes();
-		if f.format != quercus_core::PixelFormat::F32
-			|| f.channels != 4
-			|| stride < size[0] as usize * 16
-		{
-			return Err("unexpected footage layout");
-		}
-		for row in f.data.chunks_exact_mut(stride).take(size[1] as usize) {
-			let row = &mut row[..size[0] as usize * 16];
-			if aces {
-				colormath::acescg_to_output_bytes(row, size[0] as usize, Default::default())
-			}
-			data.extend(
-				row.chunks_exact(4)
-					.map(|v| (f32::from_ne_bytes(v.try_into().unwrap()) * 255.).round() as u8),
-			);
-		}
-		if data.len() != bytes(size)? {
-			return Err("short footage");
-		}
+		let mut data = vec![0; bytes(size)?];
+		let working = if aces {
+			colormath::WorkingColorSpace::AcesCg
+		} else {
+			colormath::WorkingColorSpace::SrgbLegacy
+		};
+		crate::eval::display::write_rgba8(&mut f, working, Default::default(), &mut data)?;
 		Ok(Self::Nested(data))
 	}
 
