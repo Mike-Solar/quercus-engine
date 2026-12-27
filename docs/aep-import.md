@@ -42,10 +42,15 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 | Animation | Scalar and spatial keys, hold and linear modes, approximate Bézier timing. Roving, tangent paths and expressions are not reproduced |
 | Compositing | Normal, add, multiply, screen and adjacent alpha/luma mattes, including inverted modes |
 | Text | UTF-16 story, first recognized font size and simple fill, approximate font and placement |
-| Shapes | First group of static Bézier contours with simple fill or stroke, cap, join, miter limit and group translation, or a filled rectangle or ellipse. Complex group transforms and animated styles are omitted |
+| Shapes | Experimental static groups, contours, rounded rectangles, ellipses, stars and polygons with fill or stroke. Rotation, scale, group position and anchor are approximated. No parity claim for operators, fractional points, rounded stars or animated styles |
 | Masks | First closed Bézier shape, inversion and uniform feather. Initial Add, Subtract and Intersect are supported |
 | Effects | RGB invert, static exposure and box approximations of Gaussian Blur 2 and Fast Blur with explicit values. Unknown plugins are omitted with warnings |
 | Other features | Audio, plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
+
+These are conversion paths, not a list of pixel-equivalent AE features.
+Only a comparison of the entire rendered RGBA buffer against a matching AE
+reference can establish an exact frame match. Synthetic fixtures test specific
+values and must not be counted as AE-rendered reference frames.
 
 The label and binding list are informational. Conversion is best effort.
 Opening a project does not certify frame parity. Inspect warnings and compare
@@ -74,4 +79,19 @@ python3 tooling/check_aep_import.py --reference target/debug/libquercus_engine.s
   "$AE_SAMPLES/models/footage/solid_colors.aep" \
   "$AE_SAMPLES/models/property/keyframe_HOLD.aep" \
   "$AE_SAMPLES/models/property/keyframe_linear_2D_position.aep"
+```
+
+### Checking AE-rendered frames
+
+Use `--frames /path/to/manifest.json` with the same checker. Each entry
+identifies one project basename and numeric composition ID. Supply a trusted
+manifest. Only the optional explicit bindings map authorizes file reads.
+The reference must be a full-resolution, straight-alpha RGBA8 byte buffer
+from AE in matching color space, with no row padding. The path is relative
+to the manifest. One different byte, including transparent RGB, fails the
+comparison. Record the AE version, project settings and frame times alongside
+the fixtures. A passing frame establishes only that frame.
+
+```json
+[{"project":"shot.aep","id":16,"size":[100,100],"time":[1,2],"rgba":"shot.rgba","bindings":{}}]
 ```

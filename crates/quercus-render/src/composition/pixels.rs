@@ -1,5 +1,5 @@
 use super::Project;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn project(layers: Value) -> Result<Project, &'static str> {
 	let doc = json!({"version":1,"root":{"size":[2,1],"duration":[4,1],"layers":layers}});
@@ -103,6 +103,9 @@ fn forward_parent_and_cycle_detection() {
 		p.render([0, 1], &[]).unwrap(),
 		[0, 0, 0, 0, 255, 255, 255, 255]
 	);
+	let matrices: Value = serde_json::from_slice(&p.transforms([0, 1]).unwrap()).unwrap();
+	assert_eq!(matrices[0], json!([1, [[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]]));
+	assert!(p.transforms([4, 1]).is_err());
 	parent["parent"] = json!(1);
 	assert!(project(json!([child, parent])).is_err());
 }
@@ -132,7 +135,7 @@ fn subpixel_sampling_ignores_hidden_rgb() {
 
 #[test]
 fn gpu_composition_matches_cpu() {
-	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition");
 		return;
@@ -183,7 +186,7 @@ fn linked_and_looped() {
 
 #[test]
 fn nested_native_stack_stays_on_device() {
-	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition node stack");
 		return;

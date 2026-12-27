@@ -257,3 +257,11 @@ seeking and MP4 export with a new output path.
 ```sh
 dotnet run --project examples/dotnet/Composition.csproj -- testdata/demo.mp4 /tmp/new-output.mp4
 ```
+
+## Canvas editing
+
+Operation 3 of quercus_composition_copy and Composition.Transforms in .NET
+return an array of [layer ID, matrix] pairs in root paint order. Each 2x3
+matrix maps source pixels to composition pixels after applying parents and
+expressions at the requested time. This does not decode media. The existing
+frame request JSON and ABI signatures are unchanged.

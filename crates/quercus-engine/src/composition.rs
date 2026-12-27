@@ -27,7 +27,7 @@ pub unsafe extern "C" fn quercus_composition_load(
 	})
 }
 
-/// Copy normalized JSON (0), frame request JSON (1), or straight RGBA8 (2).
+/// Copy normalized JSON (0), frame request JSON (1), straight RGBA8 (2), or layer transforms (3).
 /// Time is num / den seconds. Returns zero on error. Null or short destinations
 /// return the required capacity without writing. For rendering, supply the
 /// requested frames concatenated in plan order. Size queries skip decoding.
@@ -52,8 +52,12 @@ pub unsafe extern "C" fn quercus_composition_copy(
 	let owned;
 	let bytes = match operation {
 		0 => project.save(),
-		1 => {
-			let Ok(plan) = project.plan([num, den]) else {
+		1 | 3 => {
+			let Ok(plan) = (if operation == 1 {
+				project.plan([num, den])
+			} else {
+				project.transforms([num, den])
+			}) else {
 				return 0;
 			};
 			owned = plan;

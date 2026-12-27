@@ -2,7 +2,7 @@
 //! touches the supplied bytes. Asset paths are hints, never instructions.
 mod styles;
 use super::Project;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 struct Chunk<'a> {
@@ -333,7 +333,7 @@ impl Import<'_> {
 				}
 			} else if let Some(shape) = styles::shape(layer, size) {
 				notes.push(
-					"First shape group only, static geometry and approximate transforms".into(),
+					"Static shape groups. Animated paths, operators and fractional stars approximated".into(),
 				);
 				shape
 			} else if let Some(src) = self.items.get(&sid) {
@@ -454,11 +454,13 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 	let mut import = Import {
 		items: BTreeMap::new(),
 		budget: 250_000,
-		warnings: vec![concat!(
-			"2D import only. Expressions, audio, plugins and cameras omitted. ",
-			"Shapes, masks, effects and text styling are approximate."
-		)
-		.into()],
+		warnings: vec![
+			concat!(
+				"2D import only. Expressions, audio, plugins and cameras omitted. ",
+				"Shapes, masks, effects and text styling are approximate."
+			)
+			.into(),
+		],
 	};
 	tree.items(&mut import.items)?;
 	let mut compositions = vec![];

@@ -184,34 +184,9 @@ impl Pass<'_> {
 		}
 		let device_canvas = self.gpu.map(|g| g.canvas(len));
 		let mut device_matte = None;
-		let mut world = HashMap::new();
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
-		// Resolve parent chains independently of paint order. Compilation
-		// guarantees acyclic references and unique IDs.
-		let by_id: HashMap<_, _> = samples.iter().map(|s| (s.id, s)).collect();
-		let mut chain = Vec::new();
-		for sample in &samples {
-			let mut cursor = Some(sample.id);
-			while let Some(id) = cursor {
-				if world.contains_key(&id) {
-					break;
-				}
-				let node = by_id[&id];
-				chain.push(node);
-				cursor = node.source.parent;
-			}
-			while let Some(node) = chain.pop() {
-				let matrix = node
-					.source
-					.parent
-					.map_or(node.matrix, |id| compose(world[&id], node.matrix));
-				if matrix.iter().flatten().any(|v| !v.is_finite()) {
-					return Err("parent overflow");
-				}
-				world.insert(node.id, matrix);
-			}
-		}
+		let world = world_matrices(&samples)?;
 		for (i, sample) in samples.into_iter().enumerate() {
 			let content = sample.source;
 			let mut matrix = world[&sample.id];
@@ -440,7 +415,48 @@ impl Pass<'_> {
 		Ok(device_canvas.map_or_else(|| Image::Nested(canvas), Image::Device))
 	}
 }
+fn world_matrices(samples: &[Sample<'_, Content>]) -> Result<HashMap<u64, Matrix>, &'static str> {
+	let mut world = HashMap::new();
+	// Resolve parent chains independently of paint order. Compilation
+	// guarantees acyclic references and unique IDs.
+	let by_id: HashMap<_, _> = samples.iter().map(|s| (s.id, s)).collect();
+	let mut chain = Vec::new();
+	for sample in samples {
+		let mut cursor = Some(sample.id);
+		while let Some(id) = cursor {
+			if world.contains_key(&id) {
+				break;
+			}
+			let node = by_id[&id];
+			chain.push(node);
+			cursor = node.source.parent;
+		}
+		while let Some(node) = chain.pop() {
+			let matrix = node
+				.source
+				.parent
+				.map_or(node.matrix, |id| compose(world[&id], node.matrix));
+			if matrix.iter().flatten().any(|v| !v.is_finite()) {
+				return Err("parent overflow");
+			}
+			world.insert(node.id, matrix);
+		}
+	}
+	Ok(world)
+}
+
 impl Project {
+	/// Parent-resolved root layer matrices for editing in canvas coordinates.
+	pub fn transforms(&self, time: Time) -> Result<Vec<u8>, &'static str> {
+		let samples = self
+			.root
+			.sample(seconds(time)?)
+			.map_err(|_| "invalid animation")?;
+		let world = world_matrices(&samples)?;
+		let rows: Vec<_> = samples.iter().map(|s| (s.id, world[&s.id])).collect();
+		serde_json::to_vec(&rows).map_err(|_| "invalid transforms")
+	}
+
 	pub(in crate::composition) fn render_media(
 		&self,
 		time: Rational,
