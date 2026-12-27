@@ -23,7 +23,8 @@ impl Gpu {
 		}
 		let (device, queue) = ctx.device_queue();
 		let limits = device.limits();
-		if limits.max_storage_buffers_per_shader_stage < 3
+		if limits.max_storage_textures_per_shader_stage < 1
+			|| limits.max_storage_buffers_per_shader_stage < 3
 			|| limits.max_compute_invocations_per_workgroup < 64
 			|| limits.max_storage_buffer_binding_size < 64 * 1024 * 1024
 		{
@@ -68,6 +69,44 @@ impl Gpu {
 	}
 	pub(in crate::composition) fn name(&self) -> String {
 		self.ctx.adapter_name().unwrap_or_else(|| "host GPU".into())
+	}
+	// Apply layer-space color and path coverage with the same compositing
+	// pass used for a track matte. Only the coverage map crosses the bus.
+	pub(super) fn layer(
+		&self,
+		image: &Image,
+		size: [u32; 2],
+		color: [f32; 2],
+		mask: Option<(&[u8], bool)>,
+	) -> Result<Buffer, &'static str> {
+		let dst = self.canvas(super::bytes(size)?);
+		let coverage = mask.map(|(pixels, _)| {
+			self.device
+				.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+					label: Some("vector coverage"),
+					contents: pixels,
+					usage: Usage::STORAGE,
+				})
+		});
+		self.draw(
+			&dst,
+			coverage.as_ref(),
+			size,
+			size,
+			image,
+			[[1., 0., 0.], [0., 1., 0.]],
+			1.,
+			color,
+			Blend::Normal,
+			mask.map(|(_, invert)| {
+				if invert {
+					Matte::InvertedAlpha
+				} else {
+					Matte::Alpha
+				}
+			}),
+		)?;
+		Ok(dst)
 	}
 	pub(super) fn canvas(&self, len: usize) -> Buffer {
 		self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -248,6 +287,9 @@ impl Gpu {
 	}
 	pub(super) fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {
 		use wgpu::TextureUsages as U;
+		if w.max(h) > self.device.limits().max_texture_dimension_2d {
+			return Err("GPU texture too large");
+		}
 		let id = self
 			.ctx
 			.create_texture_format(

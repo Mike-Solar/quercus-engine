@@ -233,7 +233,7 @@ fn nested_native_stack_stays_on_device() {
 			}
 			effects.push(fx);
 		}
-		let p = project(json!([{"id":1,"source":{"comp":child},"effects":effects}])).unwrap();
+		let p = project(json!([{"id":1,"source":{"comp":child},"effects":effects,"masks":[{"keys":[{"time":[0,1],"vertices":[[0,0,0,0,0,0],[4,0,0,0,0,0],[4,4,0,0,0,0],[0,4,0,0,0,0]]}]}]}])).unwrap();
 		let reads = gpu.reads.load(std::sync::atomic::Ordering::Relaxed);
 		match p.render_media(Rational::new(0, 1), &mut Media::default(), Some(&gpu), 1) {
 			Ok(frame) => {

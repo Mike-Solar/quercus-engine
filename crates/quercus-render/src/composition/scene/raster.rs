@@ -48,7 +48,12 @@ impl<'a> Image<'a> {
 				return Ok(Self::Device(gpu.pack(&texture, aces)?));
 			}
 		}
-		let mut f = texture.to_frame().map_err(|_| "footage readback")?;
+		let mut texture = texture;
+		let mut f = if let Texture::Cpu(f) = &mut texture {
+			std::mem::replace(f, quercus_core::texture::Frame::new())
+		} else {
+			texture.to_frame().map_err(|_| "footage readback")?
+		};
 		let mut data = Vec::with_capacity(bytes(size)?);
 		let stride = f.linesize_bytes();
 		if f.format != quercus_core::PixelFormat::F32
@@ -261,7 +266,7 @@ impl Pass<'_> {
 					if !render {
 						continue;
 					}
-					(art.size, Image::Shared(art.pixels()))
+					(art.size, art.image(self.gpu)?)
 				}
 				Kind::Solid(size, c) => (*size, Image::Solid(*c)),
 				Kind::Media(size, name) => {
@@ -312,35 +317,26 @@ impl Pass<'_> {
 				continue;
 			}
 			let radius = (sample.blur / self.divider as f64).round() as usize;
-			let fused = self.gpu.is_some()
-				&& radius == 0
-				&& content.effects.is_empty()
-				&& content.masks.is_empty();
-			let image = if !content.masks.is_empty()
-				|| (!fused && (radius > 0 || sample.exposure != 0. || sample.saturation != 1.))
-			{
-				image.host(self.gpu)?
-			} else {
-				image
-			};
-			let color = if fused {
-				[sample.exposure.exp2() as f32, sample.saturation as f32]
-			} else {
-				[1.; 2]
-			};
-			let image =
-				if !fused && (radius > 0 || sample.exposure != 0. || sample.saturation != 1.) {
-					Image::Nested(filter::apply(
-						&image,
+			let mut color = [1.; 2];
+			let mut image = image;
+			if radius > 0 || sample.exposure != 0. || sample.saturation != 1. {
+				if let Some(g) = self.gpu.filter(|_| radius == 0) {
+					let adjustment = [sample.exposure.exp2() as f32, sample.saturation as f32];
+					if content.effects.is_empty() {
+						color = adjustment;
+					} else {
+						image = Image::Device(g.layer(&image, size, adjustment, None)?);
+					}
+				} else {
+					image = Image::Nested(filter::apply(
+						&image.host(self.gpu)?,
 						size,
 						radius,
 						sample.exposure,
 						sample.saturation,
-					))
-				} else {
-					image
-				};
-			let mut image = image;
+					));
+				}
+			}
 			let native = match &content.kind {
 				Kind::Media(s, _) => *s,
 				Kind::Comp(c) => c.size,
@@ -348,8 +344,7 @@ impl Pass<'_> {
 				_ => size,
 			};
 			for m in &content.masks {
-				image =
-					Image::Nested(m.apply(&image, size, native, time - scene.layers[i].start)?);
+				image = m.apply(image, self.gpu, size, native, time - scene.layers[i].start)?;
 			}
 			let image = stack::run(
 				&content.effects,

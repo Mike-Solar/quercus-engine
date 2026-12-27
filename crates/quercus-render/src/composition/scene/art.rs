@@ -64,9 +64,9 @@ impl Artwork {
 						for x in 0..w {
 							let u = (2. * x as f64 + 1.) / w as f64 - 1.;
 							let v = (2. * y as f64 + 1.) / h as f64 - 1.;
-							let edge = (1. - u.hypot(v)) * w.min(h) as f64 / 2.;
+							let edge = (1. - u.hypot(v)) * h as f64 / 2.;
 							alpha[(y * w + x) as usize] =
-								((edge + 0.5).clamp(0., 1.) * 255.).round() as u8;
+								((edge + 1.).clamp(0., 1.) * 255.).round() as u8;
 						}
 					}
 				}
@@ -78,5 +78,51 @@ impl Artwork {
 					.into()
 			})
 			.clone()
+	}
+}
+
+impl Artwork {
+	// The original shape node produces associated color. Its unpremultiply
+	// node restores the straight-alpha contract of the v1 canvas.
+	pub fn image(&self, gpu: Option<&gpu::Gpu>) -> Result<raster::Image<'static>, &'static str> {
+		let Some(gpu) = gpu.filter(|_| self.text.is_none()) else {
+			return Ok(raster::Image::Shared(self.pixels()));
+		};
+		use quercus_node::{handle, jobs::ShaderJobPayload, value::NodeValueRow};
+		let [w, h] = self.size;
+		let [r, g, b, a] = self.rgba.map(|v| v as f64 / 255.);
+		let mut hooks = crate::eval::RenderEvalHooks::new();
+		hooks.frame_size = Some((w as i32, h as i32));
+		let shape = hooks
+			.process_shader_job(&ShaderJobPayload {
+				type_id: "org.olivevideoeditor.Olive.shape".into(),
+				shader_id: "shape".into(),
+				params: NodeValueRow::from([
+					(
+						"color_in".into(),
+						NodeValue::Color([r * a, g * a, b * a, a]),
+					),
+					("type_in".into(), NodeValue::Combo(1)),
+					("size_in".into(), NodeValue::Vec2([w as f64, h as f64])),
+					("pos_in".into(), NodeValue::Vec2([0., 0.])),
+				]),
+				..Default::default()
+			})
+			.ok_or("GPU shape failed")?;
+		let straight = hooks
+			.process_shader_job(&ShaderJobPayload {
+				type_id: "org.olivevideoeditor.Olive.unpremult".into(),
+				effect_input: "tex_in".into(),
+				params: NodeValueRow::from([
+					(
+						"tex_in".into(),
+						NodeValue::Texture(handle::make_owned(shape)),
+					),
+					("unpremult_channel_in".into(), NodeValue::Combo(4)),
+				]),
+				..Default::default()
+			})
+			.ok_or("GPU shape alpha failed")?;
+		Ok(raster::Image::Device(gpu.pack(&straight, false)?))
 	}
 }

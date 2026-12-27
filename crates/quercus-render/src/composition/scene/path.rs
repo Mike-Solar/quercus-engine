@@ -31,13 +31,14 @@ impl Mask {
 		}
 		validate(&self.keys)
 	}
-	pub fn apply(
+	pub fn apply<'a>(
 		&self,
-		image: &raster::Image,
+		image: raster::Image<'a>,
+		gpu: Option<&gpu::Gpu>,
 		size: [u32; 2],
 		native: [u32; 2],
 		time: Rational,
-	) -> Result<Vec<u8>, &'static str> {
+	) -> Result<raster::Image<'a>, &'static str> {
 		let mut pb = PathBuilder::new();
 		append(&mut pb, &self.keys, self.closed, time);
 		let [w, h] = size;
@@ -66,12 +67,20 @@ impl Mask {
 		if r > 0 {
 			mask = filter::apply(&raster::Image::Pixels(&mask), size, r, 0., 1.)
 		}
+		if let Some(g) = gpu {
+			return Ok(raster::Image::Device(g.layer(
+				&image,
+				size,
+				[1.; 2],
+				Some((&mask, self.invert)),
+			)?));
+		}
 		for (j, d) in mask.chunks_exact_mut(4).enumerate() {
 			let a = if self.invert { 255 - d[3] } else { d[3] };
 			d.copy_from_slice(&image.get(j * 4));
 			d[3] = ((u16::from(d[3]) * u16::from(a) + 127) / 255) as u8;
 		}
-		Ok(mask)
+		Ok(raster::Image::Nested(mask))
 	}
 }
 pub(super) fn validate(keys: &[Key]) -> Result<(), &'static str> {
