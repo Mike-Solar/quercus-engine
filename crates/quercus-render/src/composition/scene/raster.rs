@@ -247,6 +247,16 @@ impl Pass<'_> {
 			let t = sample.source_time;
 			let (size, image) = match &content.kind {
 				Kind::Audio(_) | Kind::Null => continue,
+				Kind::Vector(v) => {
+					if !render {
+						continue;
+					}
+					let size = v.size.map(|n| n.div_ceil(self.divider));
+					(
+						size,
+						Image::Nested(v.draw(time - scene.layers[i].start, size)?),
+					)
+				}
 				Kind::Art(art) => {
 					if !render {
 						continue;
@@ -334,6 +344,7 @@ impl Pass<'_> {
 			let native = match &content.kind {
 				Kind::Media(s, _) => *s,
 				Kind::Comp(c) => c.size,
+				Kind::Vector(v) => v.size,
 				_ => size,
 			};
 			for m in &content.masks {

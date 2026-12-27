@@ -251,3 +251,25 @@ fn nested_native_stack_stays_on_device() {
 	}
 	assert!(failed.is_empty(), "{failed:?}");
 }
+
+#[test]
+fn compound_paths_fill_stroke_and_animate() {
+	let rect = |a: i32, b: i32| json!({"time":[0,1],"vertices":[[a,a,0,0,0,0],[b,a,0,0,0,0],[b,b,0,0,0,0],[a,b,0,0,0,0]]});
+	let mut end = rect(7, 9);
+	end["time"] = json!([1, 1]);
+	let stops = json!([[0, [255, 0, 0, 255]], [1, [0, 0, 255, 255]]]);
+	let mut doc = json!({"version":1,"root":{"size":[16,16],"duration":[2,1],"layers":[{"id":1,"source":{"vector":{"size":[16,16],"shapes":[{
+	"contours":[{"keys":[rect(1,15)]},{"keys":[rect(4,12),end]}],"even_odd":true,
+	"fill":{"linear":{"from":[0,0],"to":[16,0],"stops":stops}},
+	"stroke":{"brush":{"radial":{"center":[8,8],"radius":8,"stops":stops}},"width":1,"cap":"round","join":"bevel","dash":[2,1]}
+	}]}}}]}});
+	let p = Project::load(doc.to_string().as_bytes()).unwrap();
+	let f = p.render([0, 1], &[]).unwrap();
+	let at = |x: usize, y: usize| (y * 16 + x) * 4;
+	assert_eq!(f[at(8, 8) + 3], 0);
+	assert!(f[at(2, 8)] > f[at(13, 8)]);
+	assert_eq!(f[at(5, 5) + 3], 0);
+	assert_eq!(p.render([1, 1], &[]).unwrap()[at(5, 5) + 3], 255);
+	doc["root"]["layers"][0]["source"]["vector"]["shapes"][0]["stroke"]["dash"] = json!([0, 0]);
+	assert!(Project::load(doc.to_string().as_bytes()).is_err());
+}

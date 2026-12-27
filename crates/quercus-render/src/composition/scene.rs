@@ -6,6 +6,7 @@ pub(super) mod gpu;
 mod path;
 mod sound;
 mod stack;
+mod vector;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,6 +74,7 @@ struct Item {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
+	Vector(vector::Vector),
 	Audio { name: String },
 	Text(art::Text),
 	Ellipse { size: [u32; 2], rgba: [u8; 4] },
@@ -129,6 +131,7 @@ pub(super) struct Content {
 	matte: Option<Matte>,
 }
 enum Kind {
+	Vector(vector::Vector),
 	Audio(String),
 	Art(art::Artwork),
 	Null,
@@ -211,6 +214,10 @@ impl Scene {
 				}
 			}
 			let kind = match item.source {
+				Source::Vector(v) => {
+					v.validate()?;
+					Kind::Vector(v)
+				}
 				Source::Audio { name } => Kind::Audio(name),
 				Source::Null => Kind::Null,
 				Source::Text(t) => {
