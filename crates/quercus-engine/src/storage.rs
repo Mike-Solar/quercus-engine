@@ -1255,12 +1255,7 @@ pub unsafe extern "C" fn quercus_storage_library_open_at(
 	let Some(uuid) = (unsafe { str_arg(uuid, uuid_len) }) else {
 		return ptr::null_mut();
 	};
-	if uuid.is_empty()
-		|| row_id <= 0
-		|| expected_head < 0
-		|| seq < 0
-		|| seq > expected_head
-	{
+	if uuid.is_empty() || row_id <= 0 || expected_head < 0 || seq < 0 || seq > expected_head {
 		return ptr::null_mut();
 	}
 	let (parsed, backend) = match library_for(uri, uri_len) {

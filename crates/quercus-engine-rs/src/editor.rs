@@ -834,14 +834,18 @@ mod subtitle_roundtrip_tests {
 		assert_eq!(clips.len(), 2);
 		let before = session.captions(seq).unwrap();
 		let after = before.imported(vec![clips[0].cue()], None, "en").unwrap();
-		assert!(session
-			.convert_text(seq, &before, &before, &clips[..1])
-			.is_err());
+		assert!(
+			session
+				.convert_text(seq, &before, &before, &clips[..1])
+				.is_err()
+		);
 		let mut stale = clips[0].clone();
 		stale.text.clear();
-		assert!(session
-			.convert_text(seq, &before, &after, &[stale])
-			.is_err());
+		assert!(
+			session
+				.convert_text(seq, &before, &after, &[stale])
+				.is_err()
+		);
 		session
 			.convert_text(seq, &before, &after, &clips[..1])
 			.unwrap();
@@ -1164,10 +1168,12 @@ mod clip_audio_post_tests {
 		assert_eq!(effects.len(), 1);
 		assert_eq!(effects[0].type_id, "org.olivevideoeditor.Olive.limiter");
 		assert!(effects[0].enabled);
-		assert!(effects[0]
-			.params
-			.iter()
-			.any(|(input, value)| input == "ceiling_db" && (*value + 1.0).abs() < 1e-9));
+		assert!(
+			effects[0]
+				.params
+				.iter()
+				.any(|(input, value)| input == "ceiling_db" && (*value + 1.0).abs() < 1e-9)
+		);
 
 		// The chain is stored in the project settings map and survives a
 		// save/open cycle.
@@ -1183,10 +1189,12 @@ mod clip_audio_post_tests {
 		let persisted = opened.audio_bus_effects();
 		assert_eq!(persisted.len(), 1);
 		assert_eq!(persisted[0].type_id, "org.olivevideoeditor.Olive.limiter");
-		assert!(persisted[0]
-			.params
-			.iter()
-			.any(|(input, value)| input == "ceiling_db" && (*value + 1.0).abs() < 1e-9));
+		assert!(
+			persisted[0]
+				.params
+				.iter()
+				.any(|(input, value)| input == "ceiling_db" && (*value + 1.0).abs() < 1e-9)
+		);
 		let _ = std::fs::remove_file(&path);
 
 		assert!(session.set_audio_bus_effect_enabled(0, false));
@@ -1251,15 +1259,19 @@ mod clip_audio_post_tests {
 		assert_eq!(effects.len(), 2);
 		assert_eq!(effects[0].type_id, "org.olivevideoeditor.Olive.volume");
 		assert!(effects[0].enabled);
-		assert!(effects[0]
-			.params
-			.iter()
-			.any(|(k, v)| k == "volume_in" && (*v - 0.5).abs() < 1e-9));
+		assert!(
+			effects[0]
+				.params
+				.iter()
+				.any(|(k, v)| k == "volume_in" && (*v - 0.5).abs() < 1e-9)
+		);
 		assert_eq!(effects[1].type_id, "org.olivevideoeditor.Olive.limiter");
-		assert!(effects[1]
-			.params
-			.iter()
-			.any(|(k, v)| k == "ceiling_db" && (*v + 2.0).abs() < 1e-9));
+		assert!(
+			effects[1]
+				.params
+				.iter()
+				.any(|(k, v)| k == "ceiling_db" && (*v + 2.0).abs() < 1e-9)
+		);
 
 		// Save and reopen `.ove`: track audio effects persist on the track node.
 		let path = std::env::temp_dir()
