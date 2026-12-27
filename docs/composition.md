@@ -265,3 +265,8 @@ return an array of [layer ID, matrix] pairs in root paint order. Each 2x3
 matrix maps source pixels to composition pixels after applying parents and
 expressions at the requested time. This does not decode media. The existing
 frame request JSON and ABI signatures are unchanged.
+
+Operation 4 and Composition.Properties return the twelve evaluated scalar
+channels per root layer in paint order, including key interpolation and
+expressions. Position, scale, anchor and rotation are local to each layer.
+Sampling does not request footage or create a player.

@@ -17,6 +17,10 @@ fn parent_motion_and_nested_source_time_survive_save() {
  ])).unwrap();
 	let loaded = Project::load(doc.save()).unwrap();
 	assert_eq!(loaded.save(), doc.save());
+	let props: Value = serde_json::from_slice(&loaded.properties([1, 1]).unwrap()).unwrap();
+	assert_eq!(props[0]["x"], 1.0);
+	assert_eq!(props[1]["x"], 0.0);
+	assert_eq!(props[1]["source_time"], 1.5);
 	let plan: Value = serde_json::from_slice(&loaded.plan([1, 1]).unwrap()).unwrap();
 	assert_eq!(
 		plan,

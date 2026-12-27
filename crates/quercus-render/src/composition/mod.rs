@@ -75,6 +75,7 @@ struct Sample<'a, S> {
 	pub source_time: Rational,
 	/// Source to canvas affine matrix, implicit last row [0, 0, 1].
 	pub matrix: [[f64; 3]; 2],
+	local_transform: [f64; 7],
 	pub opacity: f64,
 	pub exposure: f64,
 	pub saturation: f64,
@@ -160,13 +161,13 @@ impl<S> Layer<S> {
 		let y = read(&t.anchor[1], 0.)?;
 		let sx = read(&t.scale[0], 1.)?;
 		let sy = read(&t.scale[1], 1.)?;
-		let (sin, cos) = read(&t.rotation, 0.)?.to_radians().sin_cos();
+		let rotation = read(&t.rotation, 0.)?;
+		let (sin, cos) = rotation.to_radians().sin_cos();
+		let px = read(&t.position[0], 0.)?;
+		let py = read(&t.position[1], 0.)?;
 		// Translate(position) * Rotate * Scale * Translate(-anchor).
 		let (a, b, c, d) = (cos * sx, -sin * sy, sin * sx, cos * sy);
-		let matrix = [
-			[a, b, read(&t.position[0], 0.)? - a * x - b * y],
-			[c, d, read(&t.position[1], 0.)? - c * x - d * y],
-		];
+		let matrix = [[a, b, px - a * x - b * y], [c, d, py - c * x - d * y]];
 		if !matrix.iter().flatten().all(|v| v.is_finite()) {
 			return Err(invalid);
 		}
@@ -187,6 +188,7 @@ impl<S> Layer<S> {
 			saturation: read(&t.saturation, 1.)?.clamp(0., 8.),
 			blur: read(&t.blur, 0.)?.clamp(0., 128.),
 			matrix,
+			local_transform: [px, py, x, y, sx, sy, rotation],
 			opacity: read(&t.opacity, 1.)?.clamp(0., 1.),
 		})
 	}

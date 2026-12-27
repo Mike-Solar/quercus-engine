@@ -446,6 +446,23 @@ fn world_matrices(samples: &[Sample<'_, Content>]) -> Result<HashMap<u64, Matrix
 }
 
 impl Project {
+	/// Evaluated local properties in root paint order, before parenting.
+	pub fn properties(&self, time: Time) -> Result<Vec<u8>, &'static str> {
+		let samples = self
+			.root
+			.sample(seconds(time)?)
+			.map_err(|_| "invalid animation")?;
+		let values: Vec<_> = samples
+			.iter()
+			.map(|s| {
+				let [x, y, ax, ay, sx, sy, rotation] = s.local_transform;
+				serde_json::json!({"x":x,"y":y,"anchor_x":ax,"anchor_y":ay,"scale_x":sx,"scale_y":sy,
+            "rotation":rotation,"opacity":s.opacity,"source_time":s.source_time.to_f64(),
+            "exposure":s.exposure,"saturation":s.saturation,"blur":s.blur})
+			})
+			.collect();
+		serde_json::to_vec(&values).map_err(|_| "invalid samples")
+	}
 	/// Parent-resolved root layer matrices for editing in canvas coordinates.
 	pub fn transforms(&self, time: Time) -> Result<Vec<u8>, &'static str> {
 		let samples = self

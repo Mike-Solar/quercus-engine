@@ -41,6 +41,8 @@ public sealed unsafe partial class Composition : SafeHandle
     public byte[] Plan(int num, int den) => Copy(1, num, den, default);
     /// <summary>JSON pairs of layer ID and source-to-canvas 2x3 matrix.</summary>
     public byte[] Transforms(int num, int den) => Copy(3, num, den, default);
+    /// <summary>Local property values in paint order, including interpolation and expressions.</summary>
+    public byte[] Properties(int num, int den) => Copy(4, num, den, default);
     public byte[] Render(int num, int den, ReadOnlySpan<byte> rgba) => Copy(2, num, den, rgba);
 
     private byte[] Copy(uint operation, int num, int den, ReadOnlySpan<byte> frames)
