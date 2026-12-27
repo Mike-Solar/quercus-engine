@@ -794,6 +794,44 @@ pub fn install_plugin_loader(loader: PluginLoader) {
 	let _ = PLUGIN_LOADER.set(loader);
 }
 
+// Composition slots reference graph identities, not paths. Translate the
+// compact reference table alongside other edges. Keep missing slots offline
+// even when a later load assigns their old numerical ID to different media.
+fn remap_composition_slots(snapshot: &mut String, nodes: &std::collections::HashMap<u64, NodeId>) {
+	let Some((refs, payload)) = snapshot
+		.strip_prefix("slots:")
+		.and_then(|s| s.split_once(':'))
+	else {
+		return;
+	};
+	let mut result = String::with_capacity(snapshot.len());
+	result.push_str("slots:");
+	for (i, old) in refs.split(',').enumerate() {
+		if i != 0 {
+			result.push(',');
+		}
+		match old.parse::<u64>().ok().and_then(|n| nodes.get(&n)) {
+			Some(id) => result.push_str(&id.identity().to_string()),
+			None => result.push('-'),
+		}
+	}
+	result.push(':');
+	result.push_str(payload);
+	*snapshot = result;
+}
+
+#[test]
+fn composition_slots_follow_graph_remapping() {
+	let mut snapshot = "slots:3,0,7,-:unmodified".to_string();
+	let id = NodeId::new(23, 1);
+	let zero = NodeId::new(4, 0);
+	remap_composition_slots(&mut snapshot, &[(3, id), (0, zero)].into_iter().collect());
+	assert_eq!(
+		snapshot,
+		format!("slots:{},{},-,-:unmodified", id.identity(), zero.identity())
+	);
+}
+
 /// Parse the `<project>` body: uuid, nodes, settings. C++ full saves
 /// wrap the data in a container (`<olive><project><project version="1">
 /// ...</project><layout>...</layout></project>` — `// CPP-PARITY:
@@ -852,6 +890,10 @@ fn load_project_body(
 			}
 			_ => reader.skip_current_element(),
 		}
+	}
+
+	if let Some(snapshot) = project.settings.get_mut("oakeffects_v1") {
+		remap_composition_slots(snapshot, &id_map);
 	}
 
 	// Resolve connections.
