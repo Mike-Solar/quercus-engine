@@ -1,5 +1,5 @@
 //! Immutable 2D composition documents.
-use quercus_render::composition::{import_aep, Playback, Project};
+use quercus_render::composition::{Playback, Project, import_aep};
 use std::sync::{Arc, Mutex};
 
 /// Validated standalone composition.
