@@ -3,10 +3,13 @@ use super::*;
 fn scalar(group: &Chunk, key: &str, i: usize) -> Option<f64> {
 	number(group.named(key)?.get(b"cdat")?, i * 8)
 }
-pub(super) fn shape(layer: &Chunk) -> Option<Value> {
+pub(super) fn shape(layer: &Chunk, canvas: [u16; 2]) -> Option<Value> {
 	let root = layer.child(b"tdgp")?.named("ADBE Root Vectors Group")?;
 	let group = root.named("ADBE Vector Group").unwrap_or(root);
 	let content = group.named("ADBE Vectors Group").unwrap_or(group);
+	if let Some(out) = vector(content, group, canvas) {
+		return Some(out);
+	}
 	let (key, kind) = if content.named("ADBE Vector Shape - Rect").is_some() {
 		("Rect", "solid")
 	} else {
@@ -21,18 +24,7 @@ pub(super) fn shape(layer: &Chunk) -> Option<Value> {
 	if size.contains(&0) || u64::from(size[0]) * u64::from(size[1]) > 4096 * 4096 {
 		return None;
 	}
-	let fill = content.named("ADBE Vector Graphic - Fill")?;
-	let mut rgba = [255, 255, 255, 255];
-	if let Some(color) = fill
-		.named("ADBE Vector Fill Color")
-		.and_then(|v| v.get(b"cdat"))
-	{
-		for (i, k) in [1, 2, 3, 0].into_iter().enumerate() {
-			rgba[i] = (number(color, k * 8)? * 255.).round() as u8
-		}
-	}
-	rgba[3] =
-		(rgba[3] as f64 * scalar(fill, "ADBE Vector Fill Opacity", 0).unwrap_or(1.)).round() as u8;
+	let rgba = paint(content, "Fill")?;
 	Some(json!({(kind):{"size":size,"rgba":rgba}}))
 }
 pub(super) fn style(layer: &Chunk) -> Option<(f64, [u8; 4])> {
@@ -69,11 +61,19 @@ pub(super) fn style(layer: &Chunk) -> Option<(f64, [u8; 4])> {
 }
 fn path(group: &Chunk, size: [f64; 2], invert: bool) -> Option<Value> {
 	let shapes = group.named("ADBE Mask Shape")?.child(b"omks")?;
-	let shape = shapes.child(b"shap")?;
-	let h = shape.get(b"shph")?;
-	if h.get(3)? & 8 != 0 {
+	let (vertices, closed) = geometry(shapes, size)?;
+	if !closed {
 		return None;
 	}
+	let feather = scalar(group, "ADBE Mask Feather", 0)
+		.unwrap_or(0.)
+		.clamp(0., 128.);
+	Some(json!({"keys":[{"time":[0,1],"vertices":vertices}],"invert":invert,"feather":feather}))
+}
+fn geometry(shapes: &Chunk, size: [f64; 2]) -> Option<(Vec<[f64; 6]>, bool)> {
+	let shape = shapes.child(b"shap")?;
+	let h = shape.get(b"shph")?;
+	let closed = h.get(3)? & 8 == 0;
 	let data = shape.child(b"list")?.get(b"ldat")?;
 	if data.len() % 24 != 0 || !(2..=4096).contains(&(data.len() / 24)) {
 		return None;
@@ -99,10 +99,74 @@ fn path(group: &Chunk, size: [f64; 2], invert: bool) -> Option<Value> {
 			coord(i + 8, 1)? - y,
 		]);
 	}
-	let feather = scalar(group, "ADBE Mask Feather", 0)
-		.unwrap_or(0.)
-		.clamp(0., 128.);
-	Some(json!({"keys":[{"time":[0,1],"vertices":vertices}],"invert":invert,"feather":feather}))
+	Some((vertices, closed))
+}
+fn paint(content: &Chunk, kind: &str) -> Option<[u8; 4]> {
+	let paint = content.named(&format!("ADBE Vector Graphic - {kind}"))?;
+	let mut rgba = [255; 4];
+	if let Some(data) = paint
+		.named(&format!("ADBE Vector {kind} Color"))
+		.and_then(|v| v.get(b"cdat"))
+	{
+		for (i, k) in [1, 2, 3, 0].into_iter().enumerate() {
+			rgba[i] = (number(data, k * 8)? * 255.).round() as u8;
+		}
+	}
+	rgba[3] = (rgba[3] as f64
+		* scalar(paint, &format!("ADBE Vector {kind} Opacity"), 0).unwrap_or(1.))
+	.round() as u8;
+	Some(rgba)
+}
+fn vector(content: &Chunk, group: &Chunk, canvas: [u16; 2]) -> Option<Value> {
+	let mut contours = vec![];
+	for pair in content
+		.children
+		.windows(2)
+		.filter(|p| p[0].tag == b"tdmn" && string(p[0].data) == "ADBE Vector Shape - Group")
+		.take(64)
+	{
+		let (vertices, closed) =
+			geometry(pair[1].named("ADBE Vector Shape")?.child(b"omks")?, [1.; 2])?;
+		contours.push(json!({"closed":closed,"keys":[{"time":[0,1],"vertices":vertices}]}));
+	}
+	if contours.is_empty() {
+		return None;
+	}
+	let offset = [0, 1].map(|i| {
+		f64::from(canvas[i]) / 2.
+			+ group
+				.named("ADBE Vector Transform Group")
+				.and_then(|g| scalar(g, "ADBE Vector Position", i))
+				.unwrap_or(0.)
+	});
+	let mut shape = json!({"contours":contours,"transform":[1,0,0,1,offset[0],offset[1]]});
+	if let Some(c) = paint(content, "Fill") {
+		shape["fill"] = json!({"solid":c});
+	}
+	if let Some(c) = paint(content, "Stroke") {
+		let stroke = content.named("ADBE Vector Graphic - Stroke")?;
+		let width = scalar(stroke, "ADBE Vector Stroke Width", 0).unwrap_or(2.);
+		let cap = match scalar(stroke, "ADBE Vector Stroke Line Cap", 0).unwrap_or(1.) as u8 {
+			2 => "round",
+			3 => "square",
+			_ => "butt",
+		};
+		let join = match scalar(stroke, "ADBE Vector Stroke Line Join", 0).unwrap_or(1.) as u8 {
+			2 => "round",
+			3 => "bevel",
+			_ => "miter",
+		};
+		let miter = scalar(stroke, "ADBE Vector Stroke Miter Limit", 0)
+			.unwrap_or(4.)
+			.clamp(1., 1000.);
+		if width > 0. {
+			shape["stroke"] = json!({"width":width.clamp(0.01,4096.),"cap":cap,"join":join,"miter_limit":miter,"brush":{"solid":c}});
+		}
+	}
+	if shape["fill"].is_null() && shape["stroke"].is_null() {
+		return None;
+	}
+	Some(json!({"vector":{"size":canvas,"shapes":[shape]}}))
 }
 pub(super) fn apply(layer: &Chunk, result: &mut Value, size: [f64; 2], notes: &mut Vec<String>) {
 	let Some(group) = layer.child(b"tdgp") else {

@@ -331,8 +331,10 @@ impl Import<'_> {
 					notes.push("Unsupported text story".into());
 					json!("null")
 				}
-			} else if let Some(shape) = styles::shape(layer) {
-				notes.push("First filled primitive only, group transforms omitted".into());
+			} else if let Some(shape) = styles::shape(layer, size) {
+				notes.push(
+					"First shape group only, static geometry and approximate transforms".into(),
+				);
 				shape
 			} else if let Some(src) = self.items.get(&sid) {
 				if src.get(b"cdta").is_some() {

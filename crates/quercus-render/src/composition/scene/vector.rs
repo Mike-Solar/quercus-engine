@@ -56,6 +56,8 @@ struct Outline {
 	cap: Cap,
 	#[serde(default)]
 	join: Join,
+	#[serde(default)]
+	miter_limit: Option<f32>,
 }
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +121,9 @@ impl Brush {
 impl Outline {
 	fn style(&self) -> Result<sk::Stroke, &'static str> {
 		if !(0.01..=4096.).contains(&self.width)
+			|| self
+				.miter_limit
+				.is_some_and(|v| !(1.0..=1000.).contains(&v))
 			|| self.dash.len() > 128
 			|| self.dash.iter().any(|x| !(0.1..=1e5).contains(x))
 			|| self.offset.abs() > 1e6
@@ -127,6 +132,7 @@ impl Outline {
 		}
 		Ok(sk::Stroke {
 			width: self.width,
+			miter_limit: self.miter_limit.unwrap_or(4.),
 			line_cap: match self.cap {
 				Cap::Butt => sk::LineCap::Butt,
 				Cap::Round => sk::LineCap::Round,
@@ -142,7 +148,6 @@ impl Outline {
 			} else {
 				Some(sk::StrokeDash::new(self.dash.clone(), self.offset).ok_or("invalid dash")?)
 			},
-			..Default::default()
 		})
 	}
 }
