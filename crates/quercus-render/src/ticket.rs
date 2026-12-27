@@ -258,6 +258,8 @@ pub struct MontageClip {
 	/// right). Applied to the first two output channels; mono output and
 	/// extra channels are unaffected.
 	pub pan: f32,
+	/// Starts a local-clock submix in the retimed suffix of the montage.
+	pub nested_clock: Option<NestedClock>,
 	/// Uncropped clip endpoints on the outer clock for nested fades.
 	pub fade_span: Option<TimeRange>,
 	/// Linear fade-in duration, anchored at the original clip start.
@@ -1291,6 +1293,17 @@ impl TicketArena {
 #[cfg(test)]
 mod tests;
 
+/// Mapping from the parent output clock to an independently mixed child.
+/// Clip and sidechain indices within this group are local to the child.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NestedClock {
+	pub(crate) scale: f64,
+	pub(crate) origin: f64,
+	pub(crate) start: f64,
+	pub(crate) end: f64,
+	pub(crate) first_bus: usize,
+}
+
 /// Build one audio montage for playback and export. A nested video block owns
 /// its source mix; multicam blocks already have a separately linked recording.
 /// Keep the actual source clip boundaries across successive audio tickets.
@@ -1309,9 +1322,17 @@ pub fn sequence_mix(
 	let behavior = |id| graph.get(id)?.behavior.as_any();
 	let mut clips = Vec::new();
 	let mut buses = Vec::new();
-	// Offset translates local sequence time into the outer timeline.
-	let mut jobs = vec![(viewer, Rational::new(0, 1), None::<TimeRange>, vec![viewer])];
-	while let Some((id, offset, bounds, path)) = jobs.pop() {
+	// Local time = (outer - offset) * scale. Unit-speed branches retain
+	// the allocation-free translation path. Retimed groups follow those clips.
+	let mut retimed = Vec::new();
+	let mut jobs = vec![(
+		viewer,
+		Rational::new(0, 1),
+		Rational::new(1, 1),
+		None::<TimeRange>,
+		vec![viewer],
+	)];
+	while let Some((id, offset, scale, bounds, path)) = jobs.pop() {
 		let Some(seq) = behavior(id).and_then(|b| b.downcast_ref::<SequenceBehavior>()) else {
 			continue;
 		};
@@ -1325,17 +1346,34 @@ pub fn sequence_mix(
 				end = span.out();
 			}
 		}
-		let (mut local, mut tracks) = direct(id, TimeRange::new(begin - offset, end - offset));
-		rebase_audio(
-			&mut local,
-			&mut tracks,
-			offset,
-			bounds,
-			clips.len(),
-			buses.len(),
+		let (mut local, mut tracks) = direct(
+			id,
+			TimeRange::new((begin - offset) * scale, (end - offset) * scale),
 		);
-		clips.extend(local);
-		buses.extend(tracks);
+		if scale == Rational::new(1, 1) {
+			rebase_audio(
+				&mut local,
+				&mut tracks,
+				offset,
+				bounds,
+				clips.len(),
+				buses.len(),
+			);
+			clips.extend(local);
+			buses.extend(tracks);
+		} else if let Some(span) = bounds.filter(|_| !local.is_empty()) {
+			retimed.push((
+				local,
+				tracks,
+				NestedClock {
+					scale: scale.to_f64(),
+					origin: offset.to_f64(),
+					start: span.in_().to_f64(),
+					end: span.out().to_f64(),
+					first_bus: 0,
+				},
+			));
+		}
 		for list in seq
 			.track_lists
 			.iter()
@@ -1355,9 +1393,10 @@ pub fn sequence_mix(
 						continue;
 					};
 					let core = &clip.core;
-					let start = core.in_() + offset;
-					let mut left = start;
-					let mut right = core.out() + offset;
+					let start = core.in_() / scale + offset;
+					let stop = core.out() / scale + offset;
+					let mut left = start.min(stop);
+					let mut right = start.max(stop);
 					if let Some(span) = &bounds {
 						if left < span.in_() {
 							left = span.in_();
@@ -1393,9 +1432,19 @@ pub fn sequence_mix(
 							if !path.contains(&node) && path.len() <= 16 {
 								let mut next = path.clone();
 								next.push(node);
+								let speed = if core.reversed {
+									-core.speed
+								} else {
+									core.speed
+								};
+								let child_scale = scale * Rational::from_double(speed);
+								if child_scale.is_null() {
+									break;
+								}
 								jobs.push((
 									node,
-									start - core.media_in,
+									start - core.media_time(core.in_()) / child_scale,
+									child_scale,
 									Some(TimeRange::new(left, right)),
 									next,
 								));
@@ -1407,6 +1456,12 @@ pub fn sequence_mix(
 				}
 			}
 		}
+	}
+	for (mut local, tracks, mut clock) in retimed {
+		clock.first_bus = buses.len();
+		local[0].nested_clock = Some(clock);
+		clips.extend(local);
+		buses.extend(tracks);
 	}
 	(clips, buses)
 }

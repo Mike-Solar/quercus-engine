@@ -580,6 +580,7 @@ fn clip_with_effects(effects: Vec<crate::ticket::MontageEffect>) -> crate::ticke
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
 		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects,
@@ -823,6 +824,7 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
 			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
@@ -2401,6 +2403,7 @@ fn mix_audio_montage_skips_clips_outside_the_range() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
 		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
@@ -2442,6 +2445,7 @@ fn audio_test_clip(
 		pan,
 		fade_in,
 		fade_out,
+		nested_clock: None,
 		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
@@ -2969,6 +2973,7 @@ fn wav_clip(
 	audio_effects: Vec<crate::ticket::MontageAudioEffect>,
 ) -> crate::ticket::MontageClip {
 	crate::ticket::MontageClip {
+		nested_clock: None,
 		fade_span: None,
 		gain_keyframes: Default::default(),
 		filename: wav.filename(),
@@ -4698,6 +4703,7 @@ fn montage_frame_into_rejects_bad_geometry_and_skips_uncovered_clips() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
 			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
@@ -5875,6 +5881,7 @@ fn montage_params_with_effect(
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
 			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: vec![unknown_effect(effect_type_id)],
@@ -6594,6 +6601,7 @@ fn montage_params_for_clip(path: &str) -> crate::ticket::VideoTicketParams {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
 			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
@@ -7730,5 +7738,48 @@ fn nested_audio_crops_the_child_envelope_without_restarting_fades() {
 	super::process_clip_audio(&mut actual, 80, 1, &restored, 80, 10, None);
 	for (sample, reference) in actual.into_iter().zip(expected) {
 		assert!((sample - reference).abs() < 1e-6);
+	}
+}
+
+#[test]
+fn nested_audio_retimes_the_child_mix_after_worker_round_trip() {
+	use crate::ticket::{AudioTicketParams, NestedClock};
+	let rate = 48000;
+	let input: Vec<_> = (0..4800).map(|i| i as f32 / 5000.).collect();
+	let wav = TempWav::write_mono_f32("nested_speed", rate, &input);
+	let t = |i| Rational::new(i, rate as i64);
+	for (scale, origin) in [(2., 0.), (-1., 0.1), (0.5, 0.)] {
+		let mut clip = wav_clip(&wav, t(0), t(4800), vec![]);
+		clip.nested_clock = Some(NestedClock {
+			scale,
+			origin,
+			start: 0.,
+			end: 0.05,
+			first_bus: 0,
+		});
+		let wire = crate::ipc::wire_montage_clip_from(&clip);
+		let params = AudioTicketParams {
+			range: TimeRange::new(t(100), t(2500)),
+			sample_rate: rate as i32,
+			channel_layout: 4,
+			montage: vec![crate::ipc::montage_clip_from(&wire)],
+			..Default::default()
+		};
+		let mut acc = vec![0.; 2400];
+		super::mix_audio_montage(&params, rate as i32, 1, 2400, &mut acc).unwrap();
+		for (i, x) in acc.iter().enumerate() {
+			let n = (i + 100) as f64;
+			let expected = if n >= 2400. {
+				0.
+			} else if scale < 0. {
+				(4799. - n) / 5000.
+			} else {
+				n * scale / 5000.
+			};
+			assert!(
+				(*x as f64 - expected).abs() < 1e-5,
+				"{scale} {i} {x} vs {expected}"
+			);
+		}
 	}
 }

@@ -595,6 +595,7 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						nested_clock: None,
 						fade_span: None,
 						gain_keyframes: audio.gain_keyframes,
 						effects: if until.is_some() {
@@ -748,6 +749,7 @@ impl RenderTask {
 					pan: audio.pan,
 					fade_in: audio.fade_in,
 					fade_out: audio.fade_out,
+					nested_clock: None,
 					fade_span: None,
 					gain_keyframes: audio.gain_keyframes,
 					// Audio clips carry no video effect stack; the

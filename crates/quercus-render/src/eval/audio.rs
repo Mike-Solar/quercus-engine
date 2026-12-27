@@ -1,3 +1,5 @@
+#[path = "retime.rs"]
+mod retime;
 #[path = "routing.rs"]
 mod routing;
 use super::*;
@@ -1161,6 +1163,9 @@ pub(crate) fn mix_audio_montage(
 	total_frames: usize,
 	acc: &mut [f32],
 ) -> Result<()> {
+	if params.montage.iter().any(|c| c.nested_clock.is_some()) {
+		return retime::mix(params, rate, channels, total_frames, acc);
+	}
 	let history = quercus_node::block::track_preroll(
 		params
 			.track_buses
@@ -1314,6 +1319,11 @@ fn mix_audio_window(
 		}
 	}
 
+	finish_mix(params, acc, ch, rate);
+	Ok(())
+}
+
+fn finish_mix(params: &crate::ticket::AudioTicketParams, acc: &mut [f32], ch: usize, rate: i32) {
 	// Master bus: the sequence-level chain runs on the fully mixed
 	// accumulator, then the playback/delivery full-scale clamp.
 	apply_bus_effects(acc, ch, &params.bus_effects, rate as f64);
@@ -1331,7 +1341,6 @@ fn mix_audio_window(
 			*sample = sanitize_f32(*sample);
 		}
 	}
-	Ok(())
 }
 
 /// Apply a master-bus chain to the mixed interleaved accumulator.

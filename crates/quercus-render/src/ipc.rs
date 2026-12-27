@@ -580,6 +580,9 @@ pub struct WireMontageClip {
 	/// omit the field and it defaults to `None` / static gain).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub gain_keyframes: Option<WireEffectAnimation>,
+	/// First clip of a retimed child mix, absent in ordinary tickets.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub nested_clock: Option<crate::ticket::NestedClock>,
 	/// Original nested fade anchors, omitted for ordinary clips.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fade_span: Option<[(i64, i64); 2]>,
@@ -735,6 +738,7 @@ pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageC
 		fade_out_num,
 		fade_out_den,
 		gain_keyframes,
+		nested_clock: clip.nested_clock,
 		fade_span: clip.fade_span.map(|span| {
 			[
 				wire_rational_parts(span.in_()),
@@ -770,6 +774,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 		pan: wire.pan,
 		fade_in: rational_from_wire_parts(wire.fade_in_num, wire.fade_in_den),
 		fade_out: rational_from_wire_parts(wire.fade_out_num, wire.fade_out_den),
+		nested_clock: wire.nested_clock,
 		fade_span: wire.fade_span.map(|[(a, b), (c, d)]| {
 			quercus_core::TimeRange::new(
 				rational_from_wire_parts(a, b),
