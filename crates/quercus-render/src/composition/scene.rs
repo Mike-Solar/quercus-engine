@@ -40,6 +40,8 @@ struct Scene {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	expressions: BTreeMap<String, expression::Expr>,
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	name: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -176,22 +178,14 @@ impl Scene {
 				m.validate()?
 			}
 			let mut t = Transform::default();
+			for (name, e) in &item.expressions {
+				if t.property(name).is_none() || !e.valid(&|id| parents.contains_key(&id)) {
+					return Err("invalid expression");
+				}
+			}
+			t.expressions = item.expressions;
 			for (name, keys) in item.curves {
-				let track = match name.as_str() {
-					"x" => &mut t.position[0],
-					"y" => &mut t.position[1],
-					"anchor_x" => &mut t.anchor[0],
-					"anchor_y" => &mut t.anchor[1],
-					"scale_x" => &mut t.scale[0],
-					"scale_y" => &mut t.scale[1],
-					"rotation" => &mut t.rotation,
-					"opacity" => &mut t.opacity,
-					"source_time" => &mut t.remap,
-					"blur" => &mut t.blur,
-					"exposure" => &mut t.exposure,
-					"saturation" => &mut t.saturation,
-					_ => return Err("unknown property"),
-				};
+				let (track, _) = t.property(&name).ok_or("unknown property")?;
 				for k in keys {
 					let time = seconds(k.time)?;
 					if track.keys().last().is_some_and(|prev| prev.time >= time) {

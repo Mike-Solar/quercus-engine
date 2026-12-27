@@ -175,3 +175,8 @@ fn animated_mask() {
 	.unwrap();
 	assert_eq!(p.render([1, 1], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 255]);
 }
+#[test]
+fn linked_and_looped() {
+	let p=project(json!([{"id":2,"source":"null","curves":{"x":[{"time":[0,1],"value":1}]}},{"id":1,"source":{"solid":{"size":[1,1],"rgba":[255,0,0,255]}},"curves":{"opacity":[{"time":[0,1],"value":0},{"time":[1,1],"value":1}]},"expressions":{"x":{"add":[{"property":[2,"x"]},{"sin":{"constant":0}}]},"opacity":{"loop":1}}}])).unwrap();
+	assert_eq!(p.render([3, 2], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 128]);
+}

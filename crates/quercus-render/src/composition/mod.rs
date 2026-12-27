@@ -17,6 +17,7 @@
 //! Time-based 2D composition planning. Source handles are supplied by the
 //! host, so sampling requires neither a decoder nor a graphics device.
 
+mod expression;
 mod playback;
 mod scene;
 pub use playback::Playback;
@@ -41,6 +42,7 @@ enum Error {
 /// rotation in clockwise degrees (y down), scale and opacity in unit ratios.
 #[derive(Clone, Debug, Default)]
 struct Transform {
+	expressions: std::collections::BTreeMap<String, expression::Expr>,
 	pub anchor: [KeyframeTrack; 2],
 	pub position: [KeyframeTrack; 2],
 	pub scale: [KeyframeTrack; 2],
@@ -138,14 +140,16 @@ impl<S> Composition<S> {
 		if time.is_nan() || time.numerator() < 0 || time >= self.duration {
 			return Err(Error::InvalidTime);
 		}
-		self.layers.iter().map(|layer| layer.at(time)).collect()
+		self.layers
+			.iter()
+			.map(|layer| layer.evaluated(self, time))
+			.collect()
 	}
 }
 impl<S> Layer<S> {
-	fn at(&self, time: Rational) -> Result<Sample<'_, S>, Error> {
+	fn at(&self, time: Rational, t: &Transform) -> Result<Sample<'_, S>, Error> {
 		let layer = self;
 		let local = time - layer.start;
-		let t = &layer.transform;
 		let invalid = Error::InvalidAnimation(layer.id);
 		let read = |track: &KeyframeTrack, default: f64| match track.value_at(local) {
 			None if track.is_empty() => Ok(default),
