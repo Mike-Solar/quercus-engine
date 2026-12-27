@@ -349,6 +349,17 @@ fn nested_native_stack_stays_on_device() {
 		"despill",
 		"stroke",
 		"grade",
+		"dropshadow",
+		"threewaycolor",
+		"colordifferencekey",
+		"colormatrix",
+		"colorcorrect",
+		"tile",
+		"crop",
+		"cornerpin",
+		"ramp",
+		"noise",
+		"checkerboard",
 	] {
 		effects.truncate(2);
 		if !name.is_empty() {
@@ -421,4 +432,137 @@ fn compound_paths_fill_stroke_and_animate() {
 	assert_eq!(p.render([1, 1], &[]).unwrap()[at(5, 5) + 3], 255);
 	doc["root"]["layers"][0]["source"]["vector"]["shapes"][0]["stroke"]["dash"] = json!([0, 0]);
 	assert!(Project::load(doc.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn motion_stack_and_routed_layers() {
+	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("motion graphics");
+		return;
+	};
+	let render = |layers| {
+		project(layers)
+			.unwrap()
+			.render_media(Rational::new(1, 1), &mut Media::default(), Some(&gpu), 1)
+			.unwrap()
+	};
+	let white = solid(1, [255; 4]);
+	let mut upper = solid(2, [0, 0, 0, 255]);
+	for mode in [
+		"normal",
+		"multiply",
+		"screen",
+		"add",
+		"darken",
+		"color_burn",
+		"linear_burn",
+		"darker_color",
+		"lighten",
+		"color_dodge",
+		"linear_dodge",
+		"lighter_color",
+		"overlay",
+		"soft_light",
+		"hard_light",
+		"linear_light",
+		"vivid_light",
+		"pin_light",
+		"hard_mix",
+		"difference",
+		"exclusion",
+		"subtract",
+		"divide",
+		"hue",
+		"saturation",
+		"color",
+		"luminosity",
+		"dissolve",
+		"dancing_dissolve",
+		"classic_color_burn",
+		"classic_color_dodge",
+		"classic_difference",
+		"stencil_alpha",
+		"stencil_luma",
+		"silhouette_alpha",
+		"silhouette_luma",
+		"alpha_add",
+		"luminescent_premul",
+	] {
+		upper["blend"] = json!(mode);
+		let frame = render(json!([white, upper]));
+		assert_eq!(frame.len(), 8);
+		if mode == "difference" {
+			assert_eq!(frame[0], 255);
+		}
+	}
+	let mid = solid(1, [100, 100, 100, 128]);
+	let adj = render(
+		json!([mid,{"id":2,"source":"adjustment","curves":{"exposure":[{"time":[0,1],"value":1}]}}]),
+	);
+	assert!(adj[0] > 130);
+	assert_eq!(adj[3], 128);
+	let mut moving = white.clone();
+	moving["curves"] = json!({"x":[{"value":0,"time":[0,1]},{"value":1,"time":[1,1]}]});
+	moving["shutter"] = json!({"seconds":1,"samples":8});
+	moving["curves"]["x"][0]["value"] = json!(-0.5);
+	moving["curves"]["x"][1]["time"] = json!([2, 1]);
+	moving["curves"]["x"][1]["value"] = json!(1.5);
+	let m = render(json!([moving]));
+	assert!(
+		(120..=135).contains(&m[3]) && (120..=135).contains(&m[7]),
+		"{m:?}"
+	);
+	for name in ["keymix", "merge"] {
+		let mut layer = solid(2, [0, 0, 0, 255]);
+		layer["effects"] = json!([{"type_id":format!("org.olivevideoeditor.Olive.{name}"),"sources":{"blend_in":1}}]);
+		if name == "keymix" {
+			layer["effects"][0]["sources"]["mask_in"] = json!(1);
+		}
+		assert!(project(json!([layer, white])).is_err());
+		let m = render(json!([white, layer]));
+		assert_eq!(m[0], 255, "{name} {m:?}");
+	}
+}
+#[test]
+fn typography_and_shape_operators() {
+	let scene = |src| {
+		Project::load(
+			&serde_json::to_vec(
+				&json!({"version":1,"root":{"size":[96,64],"duration":[2,1],"layers":[{"id":1,"source":src}]}}),
+			)
+			.unwrap(),
+		)
+		.unwrap()
+	};
+	let p = scene(
+		json!({"text":{"size":[96,64],"text":"Test","points":18,"rgba":[255,255,255,255],"animator":{"motion":"Reveal","unit":"Grapheme","duration":1000}}}),
+	);
+	assert_ne!(
+		p.render([0, 1], &[]).unwrap(),
+		p.render([1, 1], &[]).unwrap()
+	);
+	let contour = |x| json!({"keys":[{"time":[0,1],"vertices":[[x,5,0,0,0,0],[x+30,5,0,0,0,0],[x+30,35,0,0,0,0],[x,35,0,0,0,0]]}]});
+	for kind in [
+		"union",
+		"subtract",
+		"intersect",
+		"xor",
+		"round",
+		"repeat",
+		"offset",
+		"zig_zag",
+		"twist",
+		"pucker",
+		"wiggle",
+		"trim",
+	] {
+		let p = scene(
+			json!({"vector":{"size":[96,64],"shapes":[{"contours":[contour(5),contour(25)],"fill":{"solid":[255,255,255,255]},"operators":[{"kind":kind,"count":2,"amount":if kind=="trim"{75}else{3},"x":10}]}]}}),
+		);
+		assert!(
+			p.render([0, 1], &[]).unwrap().iter().any(|c| *c != 0),
+			"{kind}"
+		);
+	}
 }

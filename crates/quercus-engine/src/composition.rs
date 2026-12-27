@@ -1,5 +1,5 @@
 //! Immutable 2D composition documents.
-use quercus_render::composition::{Playback, Project, import_aep};
+use quercus_render::composition::{import_aep, Playback, Project};
 use std::sync::{Arc, Mutex};
 
 /// Validated standalone composition.
@@ -27,7 +27,7 @@ pub unsafe extern "C" fn quercus_composition_load(
 	})
 }
 
-/// Copy normalized JSON (0), frame request JSON (1), straight RGBA8 (2), layer transforms (3), or local properties (4).
+/// Copy normalized JSON (0), frame request JSON (1), straight RGBA8 (2), layer transforms (3), local properties (4), or velocities (5).
 /// Time is num / den seconds. Returns zero on error. Null or short destinations
 /// return the required capacity without writing. For rendering, supply the
 /// requested frames concatenated in plan order. Size queries skip decoding.
@@ -52,9 +52,11 @@ pub unsafe extern "C" fn quercus_composition_copy(
 	let owned;
 	let bytes = match operation {
 		0 => project.save(),
-		1 | 3 | 4 => {
+		1 | 3 | 4 | 5 => {
 			let Ok(plan) = (if operation == 1 {
 				project.plan([num, den])
+			} else if operation == 5 {
+				project.velocities([num, den])
 			} else if operation == 4 {
 				project.properties([num, den])
 			} else {

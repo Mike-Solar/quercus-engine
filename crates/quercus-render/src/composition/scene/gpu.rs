@@ -92,7 +92,8 @@ impl Gpu {
 			[[1., 0., 0.], [0., 1., 0.]],
 			1.,
 			color,
-			Blend::Normal,
+			Blend::Normal as u32,
+			0.,
 			mask.map(|(_, invert)| {
 				if invert {
 					Matte::InvertedAlpha
@@ -157,7 +158,8 @@ impl Gpu {
 		matrix: Matrix,
 		opacity: f64,
 		color: [f32; 2],
-		blend: Blend,
+		blend: u32,
+		clock: f32,
 		matte: Option<Matte>,
 	) -> Result<(), &'static str> {
 		let [[a, b, c], [d, e, f]] = matrix;
@@ -183,12 +185,6 @@ impl Gpu {
 		{
 			return Err("unsupported GPU transform or extent");
 		}
-		let blend = match blend {
-			Blend::Normal => 0,
-			Blend::Multiply => 1,
-			Blend::Screen => 2,
-			Blend::Add => 3,
-		};
 		let matte = match matte {
 			None => 0,
 			Some(Matte::Alpha) => 1,
@@ -208,7 +204,7 @@ impl Gpu {
 			.chain(size)
 			.chain(inv.map(|v| (v as f32).to_bits()))
 			.chain([
-				u32::from(matches!(image, Image::Solid(_))),
+				u32::from(matches!(image, Image::Solid(_))) | (clock.to_bits() << 1),
 				blend,
 				matte,
 				color[1].to_bits(),

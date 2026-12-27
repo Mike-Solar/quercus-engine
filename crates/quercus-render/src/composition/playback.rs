@@ -184,6 +184,7 @@ impl Media {
 }
 /// A playback instance owns decoder positions, decoded frames and at most one export.
 pub struct Playback {
+	disk: Option<disk::Disk>,
 	budget: usize,
 	used: usize,
 	gpu: Option<scene::gpu::Gpu>,
@@ -195,7 +196,7 @@ pub struct Playback {
 impl Playback {
 	/// Paths must be authorized by the host. Scene names alone never open files.
 	pub fn new(project: Arc<Project>, bindings: &[u8], cache_mib: u32) -> Result<Self, String> {
-		if cache_mib > 1024 {
+		if cache_mib & 0x7fffffff > 1024 {
 			return Err("Cache exceeds 1024 MiB".into());
 		}
 		let paths = serde_json::from_slice(bindings).map_err(|e| e.to_string())?;
@@ -208,7 +209,8 @@ impl Playback {
 			gpu,
 			project,
 			used: 0,
-			budget: cache_mib as usize * 1048576,
+			disk: disk::Disk::open(cache_mib),
+			budget: (cache_mib & 0x7fffffff) as usize * 1048576,
 			media: Media {
 				paths,
 				..Media::default()
@@ -228,7 +230,7 @@ impl Playback {
 		if self.job.is_some() {
 			return Err("Export already active".into());
 		}
-		if cache_mib > 1024 {
+		if cache_mib & 0x7fffffff > 1024 {
 			return Err("Cache exceeds 1024 MiB".into());
 		}
 		let paths = serde_json::from_slice(bindings).map_err(|e| e.to_string())?;
@@ -236,10 +238,11 @@ impl Playback {
 			paths,
 			..Media::default()
 		};
+		self.disk = disk::Disk::open(cache_mib);
 		self.project = project;
 		self.frames.clear();
 		self.used = 0;
-		self.budget = cache_mib as usize * 1048576;
+		self.budget = (cache_mib & 0x7fffffff) as usize * 1048576;
 		Ok(())
 	}
 	/// Active compositor, independent of the decoder backend.
@@ -275,15 +278,27 @@ impl Playback {
 			return Ok(hit.1);
 		}
 		// Never retry a failed linear GPU frame through the legacy byte compositor.
-		let pixels: Arc<[u8]> = if target == Target::Preview {
-			self.project
-				.render_media(time, &mut self.media, self.gpu.as_ref(), scale)?
-		} else {
-			let gpu = self.gpu.as_ref().ok_or("Float output requires a GPU")?;
-			self.project
-				.render_target(time, &mut self.media, Some(gpu), scale, target)?
-		}
-		.into();
+		let size = self.project.root.size.map(|v| v.div_ceil(scale));
+		let len = self.len_bytes(divider).ok_or("invalid frame")?;
+		let pixels: Arc<[u8]> =
+			if let Some(hit) = self.disk.as_mut().and_then(|d| d.read(time, divider, len)) {
+				hit
+			} else {
+				let frame = if target == Target::Preview {
+					self.project
+						.render_media(time, &mut self.media, self.gpu.as_ref(), scale)?
+				} else {
+					let gpu = self.gpu.as_ref().ok_or("Float output requires a GPU")?;
+					self.project
+						.render_target(time, &mut self.media, Some(gpu), scale, target)?
+				};
+				if let Some(d) = self.disk.as_mut() {
+					d.write(time, divider, size, frame)
+				} else {
+					frame
+				}
+			}
+			.into();
 		if pixels.len() <= self.budget {
 			while self.used > self.budget - pixels.len() || self.frames.len() >= 256 {
 				self.used -= self.frames.pop_back().unwrap().1.len()

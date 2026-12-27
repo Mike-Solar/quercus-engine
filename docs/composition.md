@@ -114,7 +114,7 @@ Keep input and destination separate. Balance each load or add_ref with release.
 - Additional curves are source_time (absolute seconds, overriding source_in),
   exposure (−16 to 16 stops), saturation (0–8, default 1) and blur (box
   radius in source pixels, 0–128). Exposure and saturation precede blur.
-- Blend is normal by default, multiply, screen or add. Optional matte consumes
+- Legacy byte blends are normal, multiply, screen and add. GPU modes are listed below. Optional matte consumes
   the immediately preceding layer as a canvas-space mask and hides it from
   the main stack. Use alpha, inverted_alpha, luma or inverted_luma. Luma uses
   linear AP1 luminance on GPU (Rec.709 weights in legacy CPU mode),
@@ -213,7 +213,7 @@ Provide numeric inputs by their original names in `params`, including
 Supported suffixes after `org.olivevideoeditor.Olive.` are gamma, invert,
 saturation, edgedetect, sharpen, mirror, flip, mosaicfilter, dilate, erode,
 swirl, whitebalance, wave, ripple, dirblur, blur, chromakey, despill,
-stroke, grade, clamp and opacity. Chroma key needs the host's OCIO
+stroke, grade, clamp, opacity, dropshadow, threewaycolor, colordifferencekey, colormatrix, colorcorrect, tile, crop, cornerpin, ramp, noise, checkerboard, merge and keymix. Chroma key needs the host's OCIO
 configuration. Raw rendering and CPU-only players support the short
 filter names plus native clamp and opacity. They report an error for
 GPU-only shader IDs. The short invert form preserves alpha. The short
@@ -290,3 +290,39 @@ are retained. Cached frames and open readers are discarded even when paths
 match. A failed update or active export leaves the previous snapshot intact.
 The C function returns 1 on success and 0 on failure. Serialize size queries
 and rendering with replacement on the host. Use zero cache for one-pass export.
+
+## Motion graphics extensions to scene v1
+
+- Operation 5 (Composition.Velocities) returns signed raw rates per second
+  in layer order using KeyframeTrack.derivative_at. Driven and unkeyed
+  tracks are absent. Undefined derivatives serialize as null. Operation 4
+  retains its original shape.
+- Scene and layer markers are rational time arrays. Scene work_area is a
+  half-open pair of times for playback. Export retains the scene duration.
+- A layer with source "adjustment" filters the existing canvas. Optional
+  shutter on a regular image layer takes seconds and samples (2 to 32).
+  This samples opacity and the entire parent transform chain around the
+  frame time. The source image, masks and effect stack use center time.
+- GPU blend names in shader order are
+  normal, multiply, screen, add, darken, color_burn, linear_burn, darker_color, lighten, color_dodge, linear_dodge, lighter_color, overlay, soft_light, hard_light, linear_light, vivid_light, pin_light, hard_mix, difference, exclusion, subtract, divide, hue, saturation, color, luminosity, dissolve, dancing_dissolve, classic_color_burn, classic_color_dodge, classic_difference, stencil_alpha, stencil_luma, silhouette_alpha, silhouette_luma, alpha_add, luminescent_premul.
+  These are engine blend operations in linear AP1, without a claim of
+  byte parity to any external application.
+- Effects can have curves keyed by numeric parameter ID in params.
+  The sources object maps input names to earlier layer IDs. Merge requires
+  blend_in. KeyMix also accepts mask_in. The chroma and color difference
+  keyers accept core_in and garbage_in. Inputs are post-effect layer images
+  before transformation, scaled on GPU to the destination layer. Inactive
+  inputs are transparent. Cycles and forward references fail on load.
+- Text accepts spacing, leading and the existing captions animation model
+  in animator. Duration uses milliseconds. Units are Grapheme, Word or Line.
+  Motions are Still, Fade, Slide, Reveal and Highlight. Range is [first,last).
+- Each shape accepts ordered operators. Kind is trim, repeat, union, subtract,
+  intersect, xor, offset, round, wiggle, pucker, twist or zig_zag. Amount can
+  be animated by keys and speed per second. Wiggle uses speed as frequency.
+  Trim uses x and amount as start and end percentages. Repeat uses count,
+  x/y steps and a rotation in degrees. Geometric operations flatten cubics
+  to polylines and require closed contours for boolean and offset operations.
+- The high bit of cache_mib (CompositionPlayer.DiskCacheFlag) opts into
+  Quercus frameio with a 2 GiB / 2048-frame per-snapshot limit under the
+  configured media cache or an absolute OAK_EFFECTS_CACHE_DIR. The low bits
+  retain the 0–1024 MiB memory budget. Replacement drops both cache levels.

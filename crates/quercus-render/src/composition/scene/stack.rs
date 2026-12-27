@@ -14,8 +14,70 @@ pub(super) struct Effect {
 	vectors: BTreeMap<String, Vec<f64>>,
 	#[serde(default)]
 	input: Option<String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub sources: BTreeMap<String, u64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	curves: BTreeMap<String, Vec<Point>>,
+	#[serde(skip)]
+	tracks: BTreeMap<String, KeyframeTrack>,
 }
 impl Effect {
+	pub fn validate(&mut self, earlier: &HashSet<u64>) -> Result<(), &'static str> {
+		for (name, keys) in std::mem::take(&mut self.curves) {
+			if !self.params.contains_key(&name) {
+				return Err("effect key requires a numeric parameter");
+			}
+			compile_keys(self.tracks.entry(name).or_default(), keys)?;
+		}
+		let keyer = matches!(
+			self.type_id.as_str(),
+			"org.olivevideoeditor.Olive.chromakey"
+				| "org.olivevideoeditor.Olive.colordifferencekey"
+		);
+		let keymix = self.type_id == "org.olivevideoeditor.Olive.keymix";
+		let merge = self.type_id == "org.olivevideoeditor.Olive.merge";
+		if self.sources.iter().any(|(name, id)| {
+			!earlier.contains(id)
+				|| !((keymix || merge) && name == "blend_in"
+					|| keymix && name == "mask_in"
+					|| keyer && matches!(name.as_str(), "garbage_in" | "core_in"))
+		}) {
+			return Err("invalid effect input or forward reference");
+		}
+		if self.enabled && (keymix || merge) && !self.sources.contains_key("blend_in") {
+			return Err("missing blend layer");
+		}
+		Ok(())
+	}
+	// The same evaluated values feed built-ins, short forms and plugin jobs.
+	fn sampled(&self, time: Rational) -> Result<Option<Self>, String> {
+		if self.tracks.is_empty() {
+			return Ok(None);
+		}
+		let mut params = self.params.clone();
+		for (name, track) in &self.tracks {
+			if track.is_empty() {
+				continue;
+			}
+			let Some(NodeValue::Float(v)) = track
+				.value_at(time)
+				.filter(|n| matches!(n,NodeValue::Float(v) if v.is_finite()))
+			else {
+				return Err("invalid effect curve".into());
+			};
+			params.insert(name.clone(), v);
+		}
+		Ok(Some(Self {
+			params,
+			type_id: self.type_id.clone(),
+			enabled: self.enabled,
+			vectors: self.vectors.clone(),
+			input: self.input.clone(),
+			sources: self.sources.clone(),
+			curves: BTreeMap::new(),
+			tracks: BTreeMap::new(),
+		}))
+	}
 	fn host(
 		&self,
 		image: &raster::Image,
@@ -148,7 +210,9 @@ impl Effect {
 			"opacity" | "clamp" | "gamma" | "invert" | "saturation" | "edgedetect" | "sharpen"
 			| "mirror" | "flip" | "mosaicfilter" | "dilate" | "erode" | "swirl"
 			| "whitebalance" | "wave" | "ripple" | "dirblur" | "blur" | "chromakey" | "despill"
-			| "stroke" | "grade" => Some(id),
+			| "stroke" | "merge" | "keymix" | "grade" | "dropshadow" | "threewaycolor"
+			| "colordifferencekey" | "colormatrix" | "colorcorrect" | "tile" | "crop"
+			| "cornerpin" | "ramp" | "noise" | "checkerboard" => Some(id),
 			_ => None,
 		}
 	}
@@ -159,6 +223,7 @@ impl Effect {
 		source: Texture,
 		time: Rational,
 		native: [u32; 2],
+		inputs: &BTreeMap<u64, Texture>,
 	) -> Result<Texture, String> {
 		let meta = Factory::global()
 			.find(id)
@@ -204,10 +269,22 @@ impl Effect {
 		let mut hooks = eval::RenderEvalHooks::new();
 		hooks.frame_size = Some(source.size());
 		hooks.sequence_size = Some((native[0] as i32, native[1] as i32));
-		row.insert(
-			core.effect_input.clone(),
-			NodeValue::Texture(handle::make_owned(source)),
-		);
+		for (slot, id) in &self.sources {
+			let tex = inputs
+				.get(id)
+				.ok_or("effect input layer is inactive")?
+				.clone();
+			row.insert(
+				slot.clone(),
+				NodeValue::Texture(handle::make_owned(alpha(tex, true)?)),
+			);
+		}
+		let main = match id {
+			"org.olivevideoeditor.Olive.merge" => "base_in".into(),
+			"org.olivevideoeditor.Olive.keymix" => "tex_in".into(),
+			_ => core.effect_input.clone(),
+		};
+		row.insert(main, NodeValue::Texture(handle::make_owned(source)));
 		let mut table = NodeValueTable::default();
 		behavior.value(&core, &row, time, &mut table);
 		let Some(NodeValue::Texture(h)) = table.get(ValueType::Texture) else {
@@ -228,6 +305,7 @@ impl Effect {
 
 pub(super) fn run<'a>(
 	effects: &[Effect],
+	inputs: &BTreeMap<u64, Texture>,
 	mut image: Image<'a>,
 	size: [u32; 2],
 	native: [u32; 2],
@@ -248,6 +326,8 @@ pub(super) fn run<'a>(
 		return Err("Native shader effects require a supported graphics device".into());
 	}
 	for e in effects.iter().filter(|e| e.enabled) {
+		let sampled = e.sampled(time)?;
+		let e = sampled.as_ref().unwrap_or(e);
 		if let Some(g) = gpu {
 			if matches!(e.type_id.as_str(), "exposure" | "blur" | "saturation") {
 				if let Some(t) = pending.take() {
@@ -289,9 +369,11 @@ pub(super) fn run<'a>(
 					| "org.olivevideoeditor.Olive.clamp"
 					| "org.olivevideoeditor.Olive.blur"
 					| "org.olivevideoeditor.Olive.dirblur"
+					| "org.olivevideoeditor.Olive.keymix"
+					| "org.olivevideoeditor.Olive.merge"
 			);
 			let src = if associated { alpha(src, true)? } else { src };
-			let result = e.shade(id, src, time, native)?;
+			let result = e.shade(id, src, time, native, inputs)?;
 			pending = Some(if associated {
 				alpha(result, false)?
 			} else {
@@ -331,6 +413,9 @@ pub(super) fn blur(
 		params: BTreeMap::from([("method_in".into(), 0.), ("radius_in".into(), radius)]),
 		vectors: BTreeMap::new(),
 		input: None,
+		sources: BTreeMap::new(),
+		curves: BTreeMap::new(),
+		tracks: BTreeMap::new(),
 	};
 	let src = match image {
 		Image::Device(buf) => g.unpack(buf, size)?,
@@ -338,7 +423,7 @@ pub(super) fn blur(
 	};
 	let src = alpha(src, true).map_err(|_| "blur association failed")?;
 	let out = fx
-		.shade(id, src, time, size)
+		.shade(id, src, time, size, &BTreeMap::new())
 		.map_err(|_| "native blur failed")?;
 	let straight = alpha(out, false).map_err(|_| "blur unassociation failed")?;
 	Ok(Image::Device(g.pack(&straight)?))

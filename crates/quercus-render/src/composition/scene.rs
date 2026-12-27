@@ -3,6 +3,7 @@ use super::*;
 mod art;
 mod filter;
 pub(super) mod gpu;
+mod operators;
 mod path;
 mod sound;
 mod stack;
@@ -35,6 +36,10 @@ struct Document {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scene {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	work_area: Option<[Time; 2]>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	markers: Vec<Time>,
 	size: [u32; 2],
 	duration: Time,
 	layers: Vec<Item>,
@@ -42,6 +47,10 @@ struct Scene {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	markers: Vec<Time>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	shutter: Option<Shutter>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	audio: Option<sound::Mix>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -79,18 +88,55 @@ enum Source {
 	Text(art::Text),
 	Ellipse { size: [u32; 2], rgba: [u8; 4] },
 	Null,
+	Adjustment,
 	Solid { size: [u32; 2], rgba: [u8; 4] },
 	Media { size: [u32; 2], name: String },
 	Comp(Scene),
 }
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
+// Discriminants are the shader wire IDs in composite.wgsl. Append only.
+#[repr(u32)]
 enum Blend {
 	#[default]
 	Normal,
 	Multiply,
 	Screen,
 	Add,
+	Darken,
+	ColorBurn,
+	LinearBurn,
+	DarkerColor,
+	Lighten,
+	ColorDodge,
+	LinearDodge,
+	LighterColor,
+	Overlay,
+	SoftLight,
+	HardLight,
+	LinearLight,
+	VividLight,
+	PinLight,
+	HardMix,
+	Difference,
+	Exclusion,
+	Subtract,
+	Divide,
+	Hue,
+	Saturation,
+	Color,
+	Luminosity,
+	Dissolve,
+	DancingDissolve,
+	ClassicColorBurn,
+	ClassicColorDodge,
+	ClassicDifference,
+	StencilAlpha,
+	StencilLuma,
+	SilhouetteAlpha,
+	SilhouetteLuma,
+	AlphaAdd,
+	LuminescentPremul,
 }
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +167,15 @@ enum Mode {
 	Bezier,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shutter {
+	seconds: f64,
+	samples: u32,
+}
+
 pub(super) struct Content {
+	shutter: Option<Shutter>,
 	audio: Option<sound::Mix>,
 	masks: Vec<path::Mask>,
 	effects: Vec<stack::Effect>,
@@ -135,6 +189,7 @@ enum Kind {
 	Audio(String),
 	Art(art::Artwork),
 	Null,
+	Adjustment,
 	Solid([u32; 2], [u8; 4]),
 	Media([u32; 2], String),
 	Comp(Composition<Content>),
@@ -148,6 +203,26 @@ pub(super) fn bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
 	Ok(pixels as usize * 4)
 }
 
+fn compile_keys(track: &mut KeyframeTrack, keys: Vec<Point>) -> Result<(), &'static str> {
+	for k in keys {
+		let time = seconds(k.time)?;
+		if track.keys().last().is_some_and(|prev| prev.time >= time) {
+			return Err("unordered keys");
+		}
+		track.set_key(Keyframe {
+			time,
+			value: NodeValue::Float(k.value),
+			interpolation: match k.mode {
+				Mode::Linear => Interpolation::Linear,
+				Mode::Bezier => Interpolation::Bezier,
+				Mode::Hold => Interpolation::Hold,
+			},
+			bezier_in: k.incoming,
+			bezier_out: k.outgoing,
+		});
+	}
+	Ok(())
+}
 impl Scene {
 	fn compile(
 		self,
@@ -158,10 +233,26 @@ impl Scene {
 			return Err("scene limit exceeded");
 		}
 		bytes(self.size)?;
+		for time in self.markers {
+			seconds(time)?;
+		}
+		if let Some([start, end]) = self.work_area {
+			if seconds(start)?.numerator() < 0 || seconds(end)? <= seconds(start)? {
+				return Err("invalid work area");
+			}
+		}
 		let mut layers = Vec::new();
 		let parents: BTreeMap<_, _> = self.layers.iter().map(|l| (l.id, l.parent)).collect();
 		let mut resolved = HashSet::new();
-		for item in self.layers {
+		let mut earlier = HashSet::new();
+		for mut item in self.layers {
+			for time in item.markers {
+				seconds(time)?;
+			}
+			for effect in &mut item.effects {
+				effect.validate(&earlier)?;
+			}
+			earlier.insert(item.id);
 			if item.matte.is_some() && layers.is_empty() {
 				return Err("missing preceding matte");
 			}
@@ -195,34 +286,22 @@ impl Scene {
 			t.expressions = item.expressions;
 			for (name, keys) in item.curves {
 				let (track, _) = t.property(&name).ok_or("unknown property")?;
-				for k in keys {
-					let time = seconds(k.time)?;
-					if track.keys().last().is_some_and(|prev| prev.time >= time) {
-						return Err("unordered keys");
-					}
-					track.set_key(Keyframe {
-						time,
-						value: NodeValue::Float(k.value),
-						interpolation: match k.mode {
-							Mode::Linear => Interpolation::Linear,
-							Mode::Bezier => Interpolation::Bezier,
-							Mode::Hold => Interpolation::Hold,
-						},
-						bezier_in: k.incoming,
-						bezier_out: k.outgoing,
-					});
-				}
+				compile_keys(track, keys)?;
 			}
 			let kind = match item.source {
-				Source::Vector(v) => {
+				Source::Vector(mut v) => {
 					v.validate()?;
 					Kind::Vector(v)
 				}
 				Source::Audio { name } => Kind::Audio(name),
+				Source::Adjustment => Kind::Adjustment,
 				Source::Null => Kind::Null,
 				Source::Text(t) => {
 					bytes(t.size)?;
-					if t.text.len() > 65536 || !(0.1..=2048.).contains(&t.points) {
+					if !t.style().design_valid()
+						|| t.text.len() > 65536
+						|| !(0.1..=2048.).contains(&t.points)
+					{
 						return Err("invalid text");
 					}
 					Kind::Art(art::Artwork::new(t.size, t.rgba, Some(t)))
@@ -255,9 +334,18 @@ impl Scene {
 					.checked_sub(bytes(a.size)?)
 					.ok_or("artwork budget exceeded")?
 			}
+			if let Some(b) = &item.shutter {
+				if !(2..=32).contains(&b.samples)
+					|| !(0.0..=1.0).contains(&b.seconds)
+					|| matches!(kind, Kind::Adjustment)
+				{
+					return Err("invalid motion shutter");
+				}
+			}
 			layers.push(Layer {
 				id: item.id,
 				source: Content {
+					shutter: item.shutter,
 					audio,
 					kind,
 					effects: item.effects,

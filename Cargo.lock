@@ -1649,6 +1649,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "i_float"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9af6f7e62b5eb45ce06573bbc5c0c56e6f69d462e756395ab433faf0a54a613d"
+dependencies = [
+ "i_key_sort 0.6.0",
+ "serde",
+]
+
+[[package]]
+name = "i_key_sort"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec57d6da855c73d6f89a816aaf1c0b1c42e36afb135bb095178d8d7e06e2824c"
+dependencies = [
+ "rand 0.9.5",
+]
+
+[[package]]
+name = "i_key_sort"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9190f86706ca38ac8add223b2aed8b1330002b5cdbbce28fb58b10914d38fc27"
+
+[[package]]
+name = "i_overlay"
+version = "3.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd37fb725872d2ecba464c20e31fb49c39247fac4e6f8df5ce502b75401486b5"
+dependencies = [
+ "i_float",
+ "i_key_sort 0.5.0",
+ "i_shape",
+ "i_tree",
+]
+
+[[package]]
+name = "i_shape"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cf478fbba4f44e90dbb764a1147a0832044a1fe00dbdd2e135315b07877f457"
+dependencies = [
+ "i_float",
+ "serde",
+]
+
+[[package]]
+name = "i_tree"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3eecd9088d0cf6206b6825d290e26243597f0feca0374d600e1e345d11f48c4d"
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3035,6 +3088,7 @@ version = "0.8.0-beta-rc1"
 dependencies = [
  "cosmic-text",
  "fontdb",
+ "i_overlay",
  "libc",
  "naga",
  "quercus-captions",

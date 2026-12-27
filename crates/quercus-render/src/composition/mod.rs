@@ -17,6 +17,7 @@
 //! Time-based 2D composition planning. Source handles are supplied by the
 //! host, so sampling requires neither a decoder nor a graphics device.
 
+mod disk;
 mod expression;
 mod playback;
 mod scene;

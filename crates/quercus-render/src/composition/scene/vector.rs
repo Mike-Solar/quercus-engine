@@ -10,6 +10,8 @@ pub(super) struct Vector {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Shape {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	operators: Vec<operators::Operator>,
 	contours: Vec<Contour>,
 	#[serde(default)]
 	fill: Option<Brush>,
@@ -152,14 +154,19 @@ impl Outline {
 	}
 }
 impl Vector {
-	pub fn validate(&self) -> Result<(), &'static str> {
+	pub fn validate(&mut self) -> Result<(), &'static str> {
 		bytes(self.size)?;
 		let mut remaining = 4096usize;
 		if self.shapes.is_empty() {
 			return Err("empty vector");
 		}
-		for s in &self.shapes {
-			if s.contours.is_empty()
+		for s in &mut self.shapes {
+			for op in &mut s.operators {
+				op.prepare()?;
+			}
+			if s.operators.len() > 32
+				|| s.operators.iter().any(|o| !o.valid())
+				|| s.contours.is_empty()
 				|| s.fill.is_none() && s.stroke.is_none()
 				|| s.transform.is_some_and(|m| m.iter().any(|v| v.abs() > 1e6))
 			{
@@ -194,6 +201,9 @@ impl Vector {
 				path::append(&mut pb, &c.keys, c.closed, time)
 			}
 			let Some(path) = pb.finish() else { continue };
+			let Some(path) = operators::apply(path, &s.operators, time)? else {
+				continue;
+			};
 			let tr = s.transform.map_or(scale, |[a, b, c, d, x, y]| {
 				scale.pre_concat(sk::Transform::from_row(a, b, c, d, x, y))
 			});

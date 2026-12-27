@@ -13,6 +13,27 @@ pub(super) struct Text {
 	pub points: f64,
 	#[serde(default)]
 	pub font: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub animator: Option<quercus_captions::Animation>,
+	#[serde(default)]
+	pub spacing: f64,
+	#[serde(default = "leading")]
+	pub leading: f64,
+}
+fn leading() -> f64 {
+	1.2
+}
+impl Text {
+	pub fn style(&self) -> quercus_captions::Style {
+		quercus_captions::Style {
+			font: self.font.clone(),
+			rgba: self.rgba,
+			animation: self.animator.clone().unwrap_or_default(),
+			spacing: self.spacing,
+			leading: self.leading,
+			..Default::default()
+		}
+	}
 }
 pub(super) struct Artwork {
 	pub size: [u32; 2],
@@ -84,7 +105,40 @@ impl Artwork {
 impl Artwork {
 	// The original shape node produces associated color. Its unpremultiply
 	// node restores the straight-alpha contract of the v1 canvas.
-	pub fn image(&self, gpu: Option<&gpu::Gpu>) -> Result<raster::Image<'static>, &'static str> {
+	pub fn image(
+		&self,
+		time: Rational,
+		gpu: Option<&gpu::Gpu>,
+	) -> Result<raster::Image<'static>, &'static str> {
+		if let Some(t) = self
+			.text
+			.as_ref()
+			.filter(|t| t.animator.is_some() || t.spacing != 0. || t.leading != leading())
+		{
+			let [w, h] = t.size;
+			let style = t.style();
+			let cue = quercus_captions::Cue::new(0, style.animation.duration, &t.text);
+			let request = TextLayoutRequest {
+				text: t.text.clone(),
+				mode: TextLayoutMode::PlainText,
+				font_family: t.font.clone(),
+				font_size_pt: t.points,
+				dots_per_meter: 3780,
+				wrap_width: w as f64,
+				center_horizontally: false,
+			};
+			let data = crate::textengine::typography::raster(
+				&request,
+				w as f64,
+				None,
+				&cue,
+				&style,
+				(time.to_f64() * 1000.).round() as i64,
+				(w as usize, h as usize),
+				(0., 0.),
+			);
+			return Ok(raster::Image::Nested(data.into_flattened()));
+		}
 		let Some(gpu) = gpu.filter(|_| self.text.is_none()) else {
 			return Ok(raster::Image::Shared(self.pixels()));
 		};

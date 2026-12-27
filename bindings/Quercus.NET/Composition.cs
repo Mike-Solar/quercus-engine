@@ -43,6 +43,8 @@ public sealed unsafe partial class Composition : SafeHandle
     public byte[] Transforms(int num, int den) => Copy(3, num, den, default);
     /// <summary>Local property values in paint order, including interpolation and expressions.</summary>
     public byte[] Properties(int num, int den) => Copy(4, num, den, default);
+    /// <summary>Signed scalar rates for keyed channels in local units per second.</summary>
+    public byte[] Velocities(int num, int den) => Copy(5, num, den, default);
     public byte[] Render(int num, int den, ReadOnlySpan<byte> rgba) => Copy(2, num, den, rgba);
 
     private byte[] Copy(uint operation, int num, int den, ReadOnlySpan<byte> frames)
@@ -102,6 +104,9 @@ public sealed unsafe partial class Composition
 /// <summary>Use one player per playback or export worker.</summary>
 public sealed unsafe partial class CompositionPlayer : SafeHandle
 {
+    /// <summary>OR with the MiB budget for a private, snapshot-scoped disk cache.</summary>
+    public const uint DiskCacheFlag = 1u << 31;
+
     [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_replace")]
     private static partial int ReplaceNative(CompositionPlayer player, Composition scene, byte* json, nuint length, uint cacheMiB);
 

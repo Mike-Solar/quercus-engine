@@ -141,6 +141,7 @@ fn over(dst: &mut [u8], src: [u8; 4], opacity: f64, mode: Blend) {
 			Blend::Multiply => s * d,
 			Blend::Screen => s + d - s * d,
 			Blend::Add => (s + d).min(1.),
+			_ => unreachable!("GPU blend"),
 		};
 		dst[i] = quantize((a * ((1. - b) * s + b * mixed) + (1. - a) * b * d) / alpha);
 	}
@@ -189,6 +190,21 @@ impl Pass<'_> {
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
 		let world = world_matrices(&samples)?;
+		let mut inputs: BTreeMap<u64, (wgpu::Buffer, [u32; 2])> = BTreeMap::new();
+		let mut last_use = BTreeMap::new();
+		for (i, s) in samples.iter().enumerate().filter(|(_, s)| s.visible) {
+			for effect in s.source.effects.iter().filter(|e| e.enabled) {
+				for id in effect.sources.values() {
+					last_use.insert(*id, i);
+				}
+			}
+		}
+		let layer_index: HashMap<_, _> = scene
+			.layers
+			.iter()
+			.enumerate()
+			.map(|(i, l)| (l.id, i))
+			.collect();
 		for (i, sample) in samples.into_iter().enumerate() {
 			let content = sample.source;
 			let mut matrix = world[&sample.id];
@@ -212,9 +228,33 @@ impl Pass<'_> {
 			if !sample.visible {
 				continue;
 			}
+			if render
+				&& self.gpu.is_none()
+				&& (content.shutter.is_some()
+					|| content.blend as u32 > 3
+					|| matches!(content.kind, Kind::Adjustment))
+			{
+				return Err("layer requires GPU composition");
+			}
 			let t = sample.source_time;
 			let (size, image) = match &content.kind {
 				Kind::Audio(_) | Kind::Null => continue,
+				Kind::Adjustment => {
+					if !render {
+						continue;
+					}
+					let input = Image::Device(
+						device_canvas
+							.as_ref()
+							.ok_or("adjustment requires GPU")?
+							.clone(),
+					);
+					let g = self.gpu.unwrap();
+					(
+						canvas_size,
+						Image::Device(g.layer(&input, canvas_size, [1.; 2], None)?),
+					)
+				}
 				Kind::Vector(v) => {
 					if !render {
 						continue;
@@ -229,7 +269,7 @@ impl Pass<'_> {
 					if !render {
 						continue;
 					}
-					(art.size, art.image(self.gpu)?)
+					(art.size, art.image(time - scene.layers[i].start, self.gpu)?)
 				}
 				Kind::Solid(size, c) => (*size, Image::Solid(*c)),
 				Kind::Media(size, name) => {
@@ -310,6 +350,7 @@ impl Pass<'_> {
 				}
 			}
 			let native = match &content.kind {
+				Kind::Adjustment => scene.size,
 				Kind::Media(s, _) => *s,
 				Kind::Comp(c) => c.size,
 				Kind::Vector(v) => v.size,
@@ -318,8 +359,49 @@ impl Pass<'_> {
 			for m in &content.masks {
 				image = m.apply(image, self.gpu, size, native, time - scene.layers[i].start)?;
 			}
+			let mut routed = BTreeMap::new();
+			for id in content
+				.effects
+				.iter()
+				.filter(|e| e.enabled)
+				.flat_map(|e| e.sources.values())
+			{
+				if routed.contains_key(id) {
+					continue;
+				}
+				let g = self.gpu.ok_or("routing requires GPU")?;
+				let Some((buf, extent)) = inputs.get(id) else {
+					routed.insert(*id, g.unpack(&g.canvas(bytes(size)?)?, size)?);
+					continue;
+				};
+				let tex = if *extent == size {
+					g.unpack(buf, size)?
+				} else {
+					let norm = g.canvas(bytes(size)?)?;
+					let [w, h]: [u32; 2] = *extent;
+					g.draw(
+						&norm,
+						None,
+						size,
+						*extent,
+						&Image::Device(buf.clone()),
+						[
+							[size[0] as f64 / w as f64, 0., 0.],
+							[0., size[1] as f64 / h as f64, 0.],
+						],
+						1.,
+						[1.; 2],
+						0,
+						0.,
+						None,
+					)?;
+					g.unpack(&norm, size)?
+				};
+				routed.insert(*id, tex);
+			}
 			let image = stack::run(
 				&content.effects,
+				&routed,
 				image,
 				size,
 				native,
@@ -330,17 +412,33 @@ impl Pass<'_> {
 				self.error = Some(e);
 				"effect failed"
 			})?;
-			// Keep parent coordinates in full-resolution scene space. Only
-			// map into preview space at the point of rasterization.
-			if self.divider != 1 {
-				for (i, row) in matrix.iter_mut().enumerate() {
-					let scale = canvas_size[i] as f64 / scene.size[i] as f64;
-					for j in 0..2 {
-						row[j] *= scale * (native[j] as f64 / size[j] as f64)
-					}
-					row[2] *= scale;
+			// Route post-effect, pre-transform layer textures without readback.
+			for id in routed.keys() {
+				if last_use.get(id) == Some(&i) {
+					inputs.remove(id);
 				}
 			}
+			drop(routed);
+			if last_use.contains_key(&sample.id) {
+				let g = self.gpu.ok_or("multi-input effects require GPU")?;
+				let buf = g.layer(&image, size, color, None)?;
+				inputs.insert(sample.id, (buf, size));
+			}
+			// Keep parent coordinates in full-resolution scene space. Only
+			// map into preview space at the point of rasterization.
+			let scaled = |mut matrix: Matrix| {
+				if self.divider != 1 {
+					for (i, row) in matrix.iter_mut().enumerate() {
+						let scale = canvas_size[i] as f64 / scene.size[i] as f64;
+						for j in 0..2 {
+							row[j] *= scale * (native[j] as f64 / size[j] as f64)
+						}
+						row[2] *= scale;
+					}
+				}
+				matrix
+			};
+			matrix = scaled(matrix);
 			if let Some(gpu) = self.gpu {
 				let dst = if is_mask {
 					device_matte.as_ref()
@@ -348,18 +446,76 @@ impl Pass<'_> {
 					device_canvas.as_ref()
 				}
 				.ok_or("missing GPU target")?;
-				gpu.draw(
-					dst,
-					old_matte.as_ref(),
-					canvas_size,
-					size,
-					&image,
-					matrix,
-					sample.opacity,
-					color,
-					content.blend,
-					content.matte,
-				)?;
+				let clock = time.to_f64() as f32;
+				let mode = content.blend as u32;
+				let identity = [[1., 0., 0.], [0., 1., 0.]];
+				if let Some(shutter) = &content.shutter {
+					// Average premultiplied contributions before applying the track matte and blend.
+					let accum = gpu.canvas(len)?;
+					let source = Image::Device(gpu.layer(&image, size, color, None)?);
+					for j in 0..shutter.samples {
+						let dt =
+							((j as f64 + 0.5) / shutter.samples as f64 - 0.5) * shutter.seconds;
+						let at = Rational::from_double(
+							(time.to_f64() + dt).max(0.).min(scene.duration.to_f64()),
+						);
+						let mut id = Some(sample.id);
+						let mut m = identity;
+						let mut opacity = 0.;
+						while let Some(key) = id {
+							let l = &scene.layers[layer_index[&key]];
+							let sub = l
+								.evaluated(scene, at)
+								.map_err(|_| "invalid shutter sample")?;
+							if key == sample.id && sub.visible {
+								opacity = sub.opacity;
+							}
+							m = compose(sub.matrix, m);
+							id = l.source.parent;
+						}
+						gpu.draw(
+							&accum,
+							None,
+							canvas_size,
+							size,
+							&source,
+							scaled(m),
+							opacity / shutter.samples as f64,
+							[1.; 2],
+							512,
+							clock,
+							None,
+						)?;
+					}
+					gpu.draw(
+						dst,
+						old_matte.as_ref(),
+						canvas_size,
+						canvas_size,
+						&Image::Device(accum),
+						identity,
+						1.,
+						[1.; 2],
+						mode,
+						clock,
+						content.matte,
+					)?;
+				} else {
+					let adjustment = matches!(content.kind, Kind::Adjustment);
+					gpu.draw(
+						dst,
+						old_matte.as_ref(),
+						canvas_size,
+						size,
+						&image,
+						matrix,
+						sample.opacity,
+						color,
+						mode | if adjustment { 256 } else { 0 },
+						clock,
+						content.matte,
+					)?;
+				}
 				continue;
 			}
 			let [[a, b, c], [d, e, f]] = matrix;
@@ -473,6 +629,40 @@ impl Project {
 			})
 			.collect();
 		serde_json::to_vec(&values).map_err(|_| "invalid samples")
+	}
+	/// Signed scalar rates in local units per second. Expressions are excluded.
+	pub fn velocities(&self, time: Time) -> Result<Vec<u8>, &'static str> {
+		let time = seconds(time)?;
+		if time.numerator() < 0 || time >= self.root.duration {
+			return Err("invalid time");
+		}
+		let mut values = Vec::with_capacity(self.root.layers.len());
+		for layer in &self.root.layers {
+			let t = &layer.transform;
+			let at = time - layer.start;
+			let tracks = [
+				("x", &t.position[0]),
+				("y", &t.position[1]),
+				("anchor_x", &t.anchor[0]),
+				("anchor_y", &t.anchor[1]),
+				("scale_x", &t.scale[0]),
+				("scale_y", &t.scale[1]),
+				("rotation", &t.rotation),
+				("opacity", &t.opacity),
+				("blur", &t.blur),
+				("saturation", &t.saturation),
+				("exposure", &t.exposure),
+				("source_time", &t.remap),
+			];
+			let mut velocity = BTreeMap::new();
+			for (name, track) in tracks {
+				if !track.is_empty() && !t.expressions.contains_key(name) {
+					velocity.insert(name, track.derivative_at(at, 0).ok().flatten());
+				}
+			}
+			values.push(velocity);
+		}
+		serde_json::to_vec(&values).map_err(|_| "invalid rates")
 	}
 	/// Parent-resolved root layer matrices for editing in canvas coordinates.
 	pub fn transforms(&self, time: Time) -> Result<Vec<u8>, &'static str> {
