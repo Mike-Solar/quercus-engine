@@ -19,8 +19,8 @@ use common::*;
 use quercus_storage::backend::StorageBackend;
 use quercus_storage::backends::database::migration;
 use quercus_storage::backends::database::{
-	DatabaseBackend,
 	leases::{Action::*, Outcome},
+	DatabaseBackend,
 };
 use quercus_storage::uri::StorageUri;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
@@ -106,9 +106,8 @@ fn exercise(uri: &str, expire: impl FnOnce(i64)) {
 	assert!(delete("Allowed", confirmed).is_err());
 	// Lease ownership, row identity, journal sequence and display name are
 	// checked in the same transaction for both SQLite and PostgreSQL.
-	let rename = |revision, writer| {
-		db.rename_leased(&base, &uuid, "Allowed", "Edited 🎬", revision, writer)
-	};
+	let rename =
+		|revision, writer| db.rename_leased(&base, &uuid, "Allowed", "Edited 🎬", revision, writer);
 	assert!(rename(confirmed, b).is_err());
 	assert!(rename((confirmed.0 + 1, confirmed.1), a).is_err());
 	assert!(rename((confirmed.0, confirmed.1 + 1), a).is_err());

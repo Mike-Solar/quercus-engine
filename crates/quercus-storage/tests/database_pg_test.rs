@@ -42,8 +42,8 @@ use quercus_storage::backends::database::{
 	derive_stats, DatabaseBackend, ProjectStats, KIND_IMPORT, KIND_REDO, SNAPSHOT_KEEP,
 };
 use quercus_storage::error::{
-	QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_E_SCHEMA,
-	QUERCUSSTORAGE_E_NOT_FOUND, QUERCUSSTORAGE_OK,
+	QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_E_NOT_FOUND,
+	QUERCUSSTORAGE_E_SCHEMA, QUERCUSSTORAGE_OK,
 };
 use quercus_storage::nodeutil::project_arc;
 use quercus_storage::registry::Registry;
@@ -78,7 +78,13 @@ fn pg_body(url: &str) -> &str {
 /// Drop the five schema tables.
 fn drop_tables(url: &str) {
 	inspect_pg(url, |conn| async move {
-		for table in ["project_leases", "journal", "snapshots", "settings", "projects"] {
+		for table in [
+			"project_leases",
+			"journal",
+			"snapshots",
+			"settings",
+			"projects",
+		] {
 			conn.execute_raw(sea_orm::Statement::from_string(
 				sea_orm::DatabaseBackend::Postgres,
 				format!("DROP TABLE IF EXISTS {table} CASCADE"),
@@ -119,9 +125,11 @@ fn with_pg_uri(tag: &str, f: impl FnOnce(&str, &str)) {
 fn pg_client_reports_incompatible_schema_without_repairing_it() {
 	with_pg_uri("incompatible_schema", |url, uri| {
 		inspect_pg(url, |conn| async move {
-			conn.execute_unprepared("ALTER TABLE journal ALTER COLUMN new_xml TYPE integer USING NULL::integer")
-				.await
-				.unwrap();
+			conn.execute_unprepared(
+				"ALTER TABLE journal ALTER COLUMN new_xml TYPE integer USING NULL::integer",
+			)
+			.await
+			.unwrap();
 		});
 		let target = StorageUri::parse(uri).unwrap();
 		for _ in 0..2 {
@@ -647,7 +655,11 @@ fn pg_undo_to_any_point() {
 			let l = at0.lock().unwrap();
 			// Loading recreates the two graph endpoints even before the import.
 			assert!(l.graph.endpoints().is_some());
-			assert!(l.graph.node_ids().into_iter().all(|id| l.graph.is_endpoint(id)));
+			assert!(l
+				.graph
+				.node_ids()
+				.into_iter()
+				.all(|id| l.graph.is_endpoint(id)));
 		}
 
 		// Out of range -> E_INVALID.

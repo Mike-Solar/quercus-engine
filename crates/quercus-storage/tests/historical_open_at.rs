@@ -126,7 +126,11 @@ fn checked_open_rejects_incomplete_snapshot() {
 	let revision = backend.library_revision(&uri, &uuid).unwrap();
 	inspect_sqlite(&file, |conn| async move {
 		let mut row = snapshot::Entity::find_by_id(revision)
-			.one(&conn).await.unwrap().unwrap().into_active_model();
+			.one(&conn)
+			.await
+			.unwrap()
+			.unwrap()
+			.into_active_model();
 		row.payload = sea_orm::Set("<project>".into());
 		row.update(&conn).await.unwrap();
 	});

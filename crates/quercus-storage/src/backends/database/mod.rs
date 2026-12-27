@@ -1125,12 +1125,7 @@ impl StorageBackend for DatabaseBackend {
 		seq: i64,
 	) -> Result<CHandle> {
 		let (row_id, expected_head) = expected;
-		if uuid.is_empty()
-			|| row_id <= 0
-			|| expected_head < 0
-			|| seq < 0
-			|| seq > expected_head
-		{
+		if uuid.is_empty() || row_id <= 0 || expected_head < 0 || seq < 0 || seq > expected_head {
 			return Err(Error::Invalid);
 		}
 		let target = parse_target(uri)?;
@@ -1147,7 +1142,8 @@ impl StorageBackend for DatabaseBackend {
 			if (model.id, model.command_seq) != expected {
 				return Err(Error::State);
 			}
-			let (nodes, settings) = replay_state_impl(&tx, model.id, seq, Some(&model.uuid)).await?;
+			let (nodes, settings) =
+				replay_state_impl(&tx, model.id, seq, Some(&model.uuid)).await?;
 			let current = project::Entity::find_by_id(model.id)
 				.one(&tx)
 				.await
@@ -1603,7 +1599,9 @@ async fn replay_state_impl<C: ConnectionTrait>(
 		// the serialized snapshot with its own identity, then let the caller
 		// materialize the current row under its independently checked UUID.
 		if let Some(s) = &snap {
-			let (id, _) = s.payload.strip_prefix("<project version=\"1\"><uuid>")
+			let (id, _) = s
+				.payload
+				.strip_prefix("<project version=\"1\"><uuid>")
 				.and_then(|xml| xml.split_once("</uuid>"))
 				.ok_or(Error::State)?;
 			if id.is_empty() || assemble_xml(id, &nodes, &settings) != s.payload {
