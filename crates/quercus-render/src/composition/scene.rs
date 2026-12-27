@@ -2,6 +2,7 @@
 use super::*;
 mod art;
 mod filter;
+pub(super) mod gpu;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -129,3 +129,31 @@ fn subpixel_sampling_ignores_hidden_rgb() {
 	let out = p.render([0, 1], &[255, 0, 0, 255, 0, 255, 0, 0]).unwrap();
 	assert_eq!(&out[4..], &[255, 0, 0, 128]);
 }
+
+#[test]
+fn gpu_composition_matches_cpu() {
+	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("composition");
+		return;
+	};
+	eprintln!("Composition GPU {}", gpu.name());
+	for blend in ["normal", "multiply", "screen", "add"] {
+		for matte in ["alpha", "inverted_alpha", "luma", "inverted_luma"] {
+			let doc = json!({"version":1,"root":{"size":[45,31],"duration":[2,1],"layers":[
+			{"id":1,"source":{"solid":{"size":[45,31],"rgba":[10,55,220,235]}}},
+			{"id":2,"source":{"ellipse":{"size":[30,29],"rgba":[194,55,221,170]}}},
+			{"id":3,"source":{"solid":{"size":[35,19],"rgba":[208,110,128,192]}},"blend":blend,"matte":matte,"curves":{"rotation":[{"time":[0,1],"value":17.3}],"x":[{"time":[0,1],"value":8.2}],"opacity":[{"time":[0,1],"value":0.73}]}}
+			]}});
+			let p = Project::load(doc.to_string().as_bytes()).unwrap();
+			let cpu = p.render([0, 1], &[]).unwrap();
+			let actual = p
+				.render_media(Rational::new(0, 1), &mut Media::default(), Some(&gpu), 1)
+				.unwrap();
+			assert!(
+				cpu.iter().zip(&actual).all(|(x, y)| x.abs_diff(*y) <= 1),
+				"{blend} {matte}"
+			);
+		}
+	}
+}

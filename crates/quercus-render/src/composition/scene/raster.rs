@@ -112,6 +112,7 @@ fn mask(m: Matte, p: &[u8]) -> f64 {
 	}
 }
 struct Pass<'a> {
+	gpu: Option<&'a gpu::Gpu>,
 	media: Option<&'a mut Media>,
 	error: Option<String>,
 	input: Option<&'a [u8]>,
@@ -128,10 +129,16 @@ impl Pass<'_> {
 		let canvas_size = scene.size().map(|n| n.div_ceil(self.divider));
 		let len = bytes(canvas_size)?;
 		let render = self.input.is_some() || self.media.is_some();
-		let mut canvas = if render { vec![0; len] } else { vec![] };
+		let mut canvas = if render && self.gpu.is_none() {
+			vec![0; len]
+		} else {
+			vec![]
+		};
 		if time.numerator() < 0 || time >= scene.duration {
-			return Ok(canvas);
+			return Ok(if render { vec![0; len] } else { vec![] });
 		}
+		let device_canvas = self.gpu.map(|g| g.canvas(len));
+		let mut device_matte = None;
 		let mut world = HashMap::new();
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
@@ -167,9 +174,13 @@ impl Pass<'_> {
 				.layers
 				.get(i + 1)
 				.is_some_and(|n| n.source.matte.is_some());
+			let old_matte = device_matte.take();
+			if is_mask {
+				device_matte = self.gpu.map(|g| g.canvas(len))
+			}
 			let previous = std::mem::take(&mut matte);
 			let dst = if is_mask {
-				if render {
+				if render && self.gpu.is_none() {
 					matte.resize(len, 0)
 				}
 				&mut matte
@@ -255,6 +266,26 @@ impl Pass<'_> {
 					row[2] *= scale;
 				}
 			}
+			if let Some(gpu) = self.gpu {
+				let dst = if is_mask {
+					device_matte.as_ref()
+				} else {
+					device_canvas.as_ref()
+				}
+				.ok_or("missing GPU target")?;
+				gpu.draw(
+					dst,
+					old_matte.as_ref(),
+					canvas_size,
+					size,
+					&image,
+					matrix,
+					sample.opacity,
+					content.blend,
+					content.matte,
+				)?;
+				continue;
+			}
 			let [[a, b, c], [d, e, f]] = matrix;
 			if matrix == [[1., 0., 0.], [0., 1., 0.]]
 				&& size == canvas_size
@@ -316,6 +347,9 @@ impl Pass<'_> {
 				}
 			}
 		}
+		if let (Some(gpu), Some(buffer)) = (self.gpu, device_canvas) {
+			return gpu.read(&buffer);
+		}
 		Ok(canvas)
 	}
 }
@@ -324,10 +358,12 @@ impl Project {
 		&self,
 		time: Rational,
 		media: &mut Media,
+		gpu: Option<&gpu::Gpu>,
 		divider: u32,
 	) -> Result<Vec<u8>, String> {
 		let mut pass = Pass {
 			input: None,
+			gpu,
 			divider,
 			media: Some(media),
 			error: None,
@@ -349,6 +385,7 @@ impl Project {
 		}
 		let mut pass = Pass {
 			input: frames,
+			gpu: None,
 			divider: 1,
 			media: None,
 			error: None,

@@ -163,6 +163,7 @@ impl Media {
 
 /// A playback instance owns decoder positions, decoded frames and at most one export.
 pub struct Playback {
+	gpu: Option<scene::gpu::Gpu>,
 	project: Arc<Project>,
 	media: Media,
 	frames: VecDeque<((Rational, u32), Arc<[u8]>)>,
@@ -175,7 +176,13 @@ impl Playback {
 			return Err("Cache exceeds 1024 MiB".into());
 		}
 		let paths = serde_json::from_slice(bindings).map_err(|e| e.to_string())?;
+		let gpu = if std::env::var("QUERCUS_COMPOSITION_BACKEND").as_deref() == Ok("cpu") {
+			None
+		} else {
+			scene::gpu::Gpu::new()
+		};
 		Ok(Self {
+			gpu,
 			project,
 			media: Media {
 				paths,
@@ -185,6 +192,13 @@ impl Playback {
 			frames: VecDeque::new(),
 			job: None,
 		})
+	}
+	/// Active compositor, independent of the decoder backend.
+	pub fn backend(&self) -> String {
+		self.gpu
+			.as_ref()
+			.map(|g| g.name())
+			.unwrap_or_else(|| "CPU".into())
 	}
 	/// RGBA byte count for a full, half, quarter or eighth preview.
 	pub fn len_bytes(&self, divider: u32) -> Option<usize> {
@@ -208,9 +222,19 @@ impl Playback {
 			self.frames.push_front(hit.clone());
 			return Ok(hit.1);
 		}
-		let pixels: Arc<[u8]> = self
-			.project
-			.render_media(time, &mut self.media, divider)?
+		let pixels: Arc<[u8]> =
+			match self
+				.project
+				.render_media(time, &mut self.media, self.gpu.as_ref(), divider)
+			{
+				Ok(pixels) => pixels,
+				Err(e) if self.gpu.is_some() && (e.contains("GPU") || e.contains("gpu")) => {
+					self.gpu = None;
+					self.project
+						.render_media(time, &mut self.media, None, divider)?
+				}
+				Err(e) => return Err(e),
+			}
 			.into();
 		if pixels.len() <= self.media.budget {
 			let mut used = self.frames.iter().map(|f| f.1.len()).sum::<usize>();
