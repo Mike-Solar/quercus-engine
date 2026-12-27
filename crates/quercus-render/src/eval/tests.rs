@@ -580,6 +580,7 @@ fn clip_with_effects(effects: Vec<crate::ticket::MontageEffect>) -> crate::ticke
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects,
 		routing: None,
@@ -822,6 +823,7 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
 			routing: None,
@@ -1355,10 +1357,7 @@ fn gpu_chromakey_default_fallback_preserves_skin_and_explicit_tolerances() {
 
 	let render = |rgba: [f32; 4], tolerances: Option<(f64, f64)>| {
 		let mut inputs = NodeValueRow::new();
-		inputs.insert(
-			"tex_in".into(),
-			texture_value(filled_frame((1, 1), rgba)),
-		);
+		inputs.insert("tex_in".into(), texture_value(filled_frame((1, 1), rgba)));
 		if let Some((lower, upper)) = tolerances {
 			inputs.insert("lower_tolerance_in".into(), NodeValue::Float(lower));
 			inputs.insert("upper_tolerance_in".into(), NodeValue::Float(upper));
@@ -2402,6 +2401,7 @@ fn mix_audio_montage_skips_clips_outside_the_range() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
 		routing: None,
@@ -2442,6 +2442,7 @@ fn audio_test_clip(
 		pan,
 		fade_in,
 		fade_out,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
 		routing: None,
@@ -2968,6 +2969,7 @@ fn wav_clip(
 	audio_effects: Vec<crate::ticket::MontageAudioEffect>,
 ) -> crate::ticket::MontageClip {
 	crate::ticket::MontageClip {
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		filename: wav.filename(),
 		stream_index: 0,
@@ -4696,6 +4698,7 @@ fn montage_frame_into_rejects_bad_geometry_and_skips_uncovered_clips() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
 			routing: None,
@@ -5872,6 +5875,7 @@ fn montage_params_with_effect(
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: vec![unknown_effect(effect_type_id)],
 			routing: None,
@@ -6590,6 +6594,7 @@ fn montage_params_for_clip(path: &str) -> crate::ticket::VideoTicketParams {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
 			routing: None,
@@ -7694,4 +7699,36 @@ fn preview_light_scopes_relative_white_and_preserves_outer_state() {
 	});
 	assert!(hdr);
 	assert_eq!(preview_scale(16), 1.0);
+}
+
+#[test]
+fn nested_audio_crops_the_child_envelope_without_restarting_fades() {
+	use quercus_node::keyframe::Interpolation;
+	let t = |n| Rational::new(n, 1);
+	let mut child = audio_test_clip(1., 0., t(2), t(2), vec![]);
+	child.out_time = t(10);
+	for (at, gain) in [(0, 0.2), (10, 0.9)] {
+		child
+			.gain_keyframes
+			.set_key(float_keyframe(t(at), gain, Interpolation::Linear));
+	}
+	let mut nested = child.clone();
+	crate::ticket::rebase_audio(
+		std::slice::from_mut(&mut nested),
+		&mut [],
+		t(7),
+		Some(quercus_core::TimeRange::new(t(8), t(16))),
+		0,
+		0,
+	);
+	let wire = crate::ipc::wire_montage_clip_from(&nested);
+	let restored = crate::ipc::montage_clip_from(&wire);
+	assert_eq!(restored.media_in, t(1));
+	let mut expected = [1.0; 80];
+	let mut actual = expected;
+	super::process_clip_audio(&mut expected, 80, 1, &child, 10, 10, None);
+	super::process_clip_audio(&mut actual, 80, 1, &restored, 80, 10, None);
+	for (sample, reference) in actual.into_iter().zip(expected) {
+		assert!((sample - reference).abs() < 1e-6);
+	}
 }

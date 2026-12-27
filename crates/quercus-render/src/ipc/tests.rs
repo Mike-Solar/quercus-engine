@@ -324,6 +324,7 @@ fn render_batch_wire_roundtrip() {
 					fade_in_den: 4,
 					fade_out_num: 0,
 					fade_out_den: 1,
+					fade_span: None,
 					gain_keyframes: None,
 					routing: None,
 					audio_effects: vec![WireMontageAudioEffect {
@@ -595,6 +596,7 @@ fn render_audio_batch_wire_roundtrip() {
 				fade_in_den: 24,
 				fade_out_num: 0,
 				fade_out_den: 24,
+				fade_span: None,
 				gain_keyframes: None,
 				routing: None,
 				audio_effects: vec![],
@@ -848,6 +850,7 @@ fn audio_keyframes_block_to_wire_json_roundtrip() {
 		pan: audio.pan,
 		fade_in: audio.fade_in,
 		fade_out: audio.fade_out,
+		fade_span: None,
 		gain_keyframes: audio.gain_keyframes,
 		effects: Vec::new(),
 		routing: None,

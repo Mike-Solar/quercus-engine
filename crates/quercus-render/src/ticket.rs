@@ -258,9 +258,11 @@ pub struct MontageClip {
 	/// right). Applied to the first two output channels; mono output and
 	/// extra channels are unaffected.
 	pub pan: f32,
-	/// Linear fade-in duration, anchored at [`Self::in_time`].
+	/// Uncropped clip endpoints on the outer clock for nested fades.
+	pub fade_span: Option<TimeRange>,
+	/// Linear fade-in duration, anchored at the original clip start.
 	pub fade_in: Rational,
-	/// Linear fade-out duration, anchored at [`Self::out_time`].
+	/// Linear fade-out duration, anchored at the original clip end.
 	pub fade_out: Rational,
 	/// Animated clip gain keyframe track (empty when static).
 	pub gain_keyframes: keyframe::KeyframeTrack,
@@ -1324,30 +1326,14 @@ pub fn sequence_mix(
 			}
 		}
 		let (mut local, mut tracks) = direct(id, TimeRange::new(begin - offset, end - offset));
-		let rebase = |effect: &mut MontageAudioEffect| {
-			if let Some(AudioSidechainSource::Track(index)) = &mut effect.sidechain {
-				*index += buses.len();
-			}
-		};
-		for clip in &mut local {
-			clip.in_time = clip.in_time + offset;
-			clip.out_time = clip.out_time + offset;
-			if let Some(span) = &bounds {
-				if clip.in_time < span.in_() {
-					clip.media_in = clip.media_in + (span.in_() - clip.in_time);
-					clip.in_time = span.in_();
-				}
-				if clip.out_time > span.out() {
-					clip.out_time = span.out();
-				}
-			}
-			clip.audio_effects.iter_mut().for_each(&rebase);
-		}
-		for bus in &mut tracks {
-			bus.clip_start += clips.len();
-			bus.clip_end += clips.len();
-			bus.effects.iter_mut().for_each(&rebase);
-		}
+		rebase_audio(
+			&mut local,
+			&mut tracks,
+			offset,
+			bounds,
+			clips.len(),
+			buses.len(),
+		);
 		clips.extend(local);
 		buses.extend(tracks);
 		for list in seq
@@ -1423,4 +1409,44 @@ pub fn sequence_mix(
 		}
 	}
 	(clips, buses)
+}
+
+/// Place child audio on the outer clock without moving fades to crop edges.
+pub(crate) fn rebase_audio(
+	local: &mut [MontageClip],
+	tracks: &mut [AudioTrackBus],
+	offset: Rational,
+	bounds: Option<TimeRange>,
+	clip_base: usize,
+	bus_base: usize,
+) {
+	let rebase = |effect: &mut MontageAudioEffect| {
+		for (_, track) in &mut effect.keyframes {
+			track.translate_time(offset);
+		}
+		if let Some(AudioSidechainSource::Track(index)) = &mut effect.sidechain {
+			*index += bus_base;
+		}
+	};
+	for clip in local {
+		clip.in_time = clip.in_time + offset;
+		clip.out_time = clip.out_time + offset;
+		clip.gain_keyframes.translate_time(offset);
+		if let Some(span) = &bounds {
+			clip.fade_span = Some(TimeRange::new(clip.in_time, clip.out_time));
+			if clip.in_time < span.in_() {
+				clip.media_in = clip.media_in + (span.in_() - clip.in_time);
+				clip.in_time = span.in_();
+			}
+			if clip.out_time > span.out() {
+				clip.out_time = span.out();
+			}
+		}
+		clip.audio_effects.iter_mut().for_each(&rebase);
+	}
+	for bus in tracks {
+		bus.clip_start += clip_base;
+		bus.clip_end += clip_base;
+		bus.effects.iter_mut().for_each(&rebase);
+	}
 }

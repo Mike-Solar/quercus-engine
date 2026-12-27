@@ -240,8 +240,14 @@ fn process_clip_audio_with_resolver(
 	} else {
 		(1.0, 1.0)
 	};
-	let in_time = clip.in_time.to_f64();
-	let out_time = clip.out_time.to_f64();
+	let in_time = clip
+		.fade_span
+		.map_or(clip.in_time, |span| span.in_())
+		.to_f64();
+	let out_time = clip
+		.fade_span
+		.map_or(clip.out_time, |span| span.out())
+		.to_f64();
 	let fade_in = clip.fade_in.to_f64();
 	let fade_out = clip.fade_out.to_f64();
 	let fade_in = if fade_in.is_finite() && fade_in > 0.0 {
