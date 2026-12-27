@@ -16,6 +16,37 @@ use std::ffi::c_void;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_composition_import_aep(
+		data: *const u8,
+		len: usize,
+		dst: *mut u8,
+		capacity: usize,
+	) -> usize;
+	fn quercus_composition_player_new(
+		handle: *const c_void,
+		bindings: *const u8,
+		len: usize,
+		cache_mib: u32,
+	) -> *const c_void;
+	fn quercus_composition_player_release(handle: *const c_void);
+	fn quercus_composition_player_add_ref(handle: *const c_void);
+	fn quercus_composition_player_copy(
+		handle: *const c_void,
+		num: i32,
+		den: i32,
+		divider: u32,
+		dst: *mut u8,
+		capacity: usize,
+	) -> usize;
+	fn quercus_composition_player_export(
+		handle: *const c_void,
+		action: u32,
+		path: *const u8,
+		len: usize,
+		num: i32,
+		den: i32,
+	) -> i32;
+
 	fn quercus_composition_load(data: *const u8, len: usize) -> *const c_void;
 	fn quercus_composition_add_ref(handle: *const c_void);
 	fn quercus_composition_release(handle: *const c_void);
@@ -100,4 +131,104 @@ fn composition_abi_round_trip() {
 		restored.render([0, 1], &[10, 20, 30, 255]).unwrap(),
 		[10, 20, 30, 255]
 	);
+}
+
+/// Convert an AEP into UTF-8 JSON with compositions, assets and import warnings.
+/// No path is accessed. Each `compositions[i].document` can be loaded separately.
+pub fn import_aep(bytes: &[u8]) -> Option<Vec<u8>> {
+	let len = unsafe {
+		quercus_composition_import_aep(bytes.as_ptr(), bytes.len(), std::ptr::null_mut(), 0)
+	};
+	if len == 0 {
+		return None;
+	}
+	let mut result = vec![0; len];
+	(unsafe {
+		quercus_composition_import_aep(bytes.as_ptr(), bytes.len(), result.as_mut_ptr(), len)
+	} == len)
+		.then_some(result)
+}
+/// One media session with bounded frame cache and incremental video export.
+pub struct Player(*const c_void);
+// SAFETY: all native player access is serialized by a mutex.
+unsafe impl Send for Player {}
+impl Drop for Player {
+	fn drop(&mut self) {
+		unsafe { quercus_composition_player_release(self.0) }
+	}
+}
+impl Composition {
+	/// Bind approved local files by name using UTF-8 JSON and a cache budget up to 1024 MiB.
+	pub fn player(&self, bindings: &[u8], cache_mib: u32) -> Option<Player> {
+		let ptr = unsafe {
+			quercus_composition_player_new(self.0, bindings.as_ptr(), bindings.len(), cache_mib)
+		};
+		if ptr.is_null() {
+			None
+		} else {
+			Some(Player(ptr))
+		}
+	}
+}
+impl Player {
+	fn error(&self) -> String {
+		let len =
+			unsafe { quercus_composition_player_copy(self.0, 0, 0, 1, std::ptr::null_mut(), 0) };
+		let mut message = vec![0; len];
+		unsafe { quercus_composition_player_copy(self.0, 0, 0, 1, message.as_mut_ptr(), len) };
+		String::from_utf8_lossy(&message).into_owned()
+	}
+	/// Decode and composite one RGBA8 frame at the requested rational time.
+	pub fn frame(&mut self, [n, d]: [i32; 2]) -> Result<Vec<u8>, String> {
+		self.preview([n, d], 1)
+	}
+	/// Render at a resolution divider of 1, 2, 4 or 8.
+	pub fn preview(&mut self, [n, d]: [i32; 2], divider: u32) -> Result<Vec<u8>, String> {
+		if d <= 0 {
+			return Err("Expected a positive denominator".into());
+		}
+		let len = unsafe {
+			quercus_composition_player_copy(self.0, n, d, divider, std::ptr::null_mut(), 0)
+		};
+		let mut pixels = vec![0; len];
+		if len == 0
+			|| unsafe {
+				quercus_composition_player_copy(self.0, n, d, divider, pixels.as_mut_ptr(), len)
+			} != len
+		{
+			return Err(self.error());
+		}
+		Ok(pixels)
+	}
+	fn command(&mut self, action: u32, path: &str, [n, d]: [i32; 2]) -> Result<u32, String> {
+		let result = unsafe {
+			quercus_composition_player_export(self.0, action, path.as_ptr(), path.len(), n, d)
+		};
+		u32::try_from(result).map_err(|_| self.error())
+	}
+	/// Start a silent H.264 MP4 at a rational frame rate and return the total frame count.
+	pub fn start_export(&mut self, path: &str, fps: [i32; 2]) -> Result<u32, String> {
+		self.command(0, path, fps)
+	}
+	/// Write one frame and return how many remain. Zero signals publication.
+	pub fn advance(&mut self) -> Result<u32, String> {
+		self.command(1, "", [0, 1])
+	}
+	/// Cancel and discard any partial file.
+	pub fn cancel(&mut self) -> Result<(), String> {
+		self.command(2, "", [0, 1]).map(|_| ())
+	}
+}
+#[test]
+fn composition_player_lifetime() {
+	let doc =
+		Composition::load(br#"{"version":1,"root":{"size":[2,1],"duration":[1,1],"layers":[]}}"#)
+			.unwrap();
+	let mut player = doc.player(b"{}", 1).unwrap();
+	drop(doc);
+	assert_eq!(player.frame([0, 1]).unwrap(), [0; 8]);
+	assert!(player.frame([1, 1]).unwrap_err().contains("outside"));
+	assert!(player.advance().is_err());
+	player.cancel().unwrap();
+	assert!(import_aep(b"RIFX").is_none());
 }

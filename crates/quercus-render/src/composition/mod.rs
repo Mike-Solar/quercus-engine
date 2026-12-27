@@ -17,7 +17,11 @@
 //! Time-based 2D composition planning. Source handles are supplied by the
 //! host, so sampling requires neither a decoder nor a graphics device.
 
+mod playback;
 mod scene;
+pub use playback::Playback;
+mod aep;
+pub use aep::import_aep;
 use quercus_core::Rational;
 use quercus_node::{keyframe::KeyframeTrack, value::NodeValue};
 pub use scene::Project;
@@ -42,6 +46,10 @@ struct Transform {
 	pub scale: [KeyframeTrack; 2],
 	pub rotation: KeyframeTrack,
 	pub opacity: KeyframeTrack,
+	pub remap: KeyframeTrack,
+	pub exposure: KeyframeTrack,
+	pub saturation: KeyframeTrack,
+	pub blur: KeyframeTrack,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +74,9 @@ struct Sample<'a, S> {
 	/// Source to canvas affine matrix, implicit last row [0, 0, 1].
 	pub matrix: [[f64; 3]; 2],
 	pub opacity: f64,
+	pub exposure: f64,
+	pub saturation: f64,
+	pub blur: f64,
 }
 
 #[derive(Debug)]
@@ -94,13 +105,14 @@ impl<S> Composition<S> {
 				return Err(Error::InvalidRange(layer.id));
 			}
 			let t = &layer.transform;
-			for track in t
-				.anchor
-				.iter()
-				.chain(&t.position)
-				.chain(&t.scale)
-				.chain([&t.rotation, &t.opacity])
-			{
+			for track in t.anchor.iter().chain(&t.position).chain(&t.scale).chain([
+				&t.rotation,
+				&t.opacity,
+				&t.remap,
+				&t.exposure,
+				&t.saturation,
+				&t.blur,
+			]) {
 				for key in track.keys() {
 					if key.time.is_nan()
 						|| !matches!(key.value, NodeValue::Float(v) if v.is_finite())
@@ -154,11 +166,22 @@ impl<S> Layer<S> {
 		if !matrix.iter().flatten().all(|v| v.is_finite()) {
 			return Err(invalid);
 		}
+		let source_time = if t.remap.is_empty() {
+			layer.source_in + local
+		} else {
+			Rational::from_double(read(&t.remap, 0.)?)
+		};
+		if source_time.is_nan() {
+			return Err(invalid);
+		}
 		Ok(Sample {
 			id: layer.id,
 			source: &layer.source,
 			visible: layer.enabled && layer.start <= time && time < layer.end,
-			source_time: layer.source_in + local,
+			source_time,
+			exposure: read(&t.exposure, 0.)?.clamp(-16., 16.),
+			saturation: read(&t.saturation, 1.)?.clamp(0., 8.),
+			blur: read(&t.blur, 0.)?.clamp(0., 128.),
 			matrix,
 			opacity: read(&t.opacity, 1.)?.clamp(0., 1.),
 		})

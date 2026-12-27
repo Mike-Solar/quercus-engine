@@ -92,3 +92,40 @@ fn invalid_documents_and_times_are_rejected() {
 		assert!(doc.render(time, &[]).is_err())
 	}
 }
+
+#[test]
+fn forward_parent_and_cycle_detection() {
+	let child =
+		json!({"id":1,"parent":2,"source":{"solid":{"size":[1,1],"rgba":[255,255,255,255]}}});
+	let mut parent = json!({"id":2,"source":"null","curves":{"x":[{"time":[0,1],"value":1}]}});
+	let p = project(json!([child, parent])).unwrap();
+	assert_eq!(
+		p.render([0, 1], &[]).unwrap(),
+		[0, 0, 0, 0, 255, 255, 255, 255]
+	);
+	parent["parent"] = json!(1);
+	assert!(project(json!([child, parent])).is_err());
+}
+
+#[test]
+fn animated_effects_and_remap() {
+	let p = project(
+		json!([{"id":1,"source":{"media":{"name":"video","size":[2,1]}},
+ "curves":{"source_time":[{"time":[0,1],"value":2},{"time":[1,1],"value":0}],
+ "blur":[{"time":[0,1],"value":1}],"exposure":[{"time":[0,1],"value":1}]}}]),
+	)
+	.unwrap();
+	let plan: Value = serde_json::from_slice(&p.plan([1, 4]).unwrap()).unwrap();
+	assert_eq!(plan["frames"][0]["time"], json!([3, 2]));
+	let frame = p.render([1, 4], &[0, 0, 255, 0, 100, 0, 0, 255]).unwrap();
+	assert_eq!(frame, [200, 0, 0, 128, 200, 0, 0, 128]);
+}
+
+#[test]
+fn subpixel_sampling_ignores_hidden_rgb() {
+	let p = project(json!([{"id":1,"source":{"media":{"name":"a","size":[2,1]}},
+ "curves":{"x":[{"time":[0,1],"value":0.5}]}}]))
+	.unwrap();
+	let out = p.render([0, 1], &[255, 0, 0, 255, 0, 255, 0, 0]).unwrap();
+	assert_eq!(&out[4..], &[255, 0, 0, 128]);
+}

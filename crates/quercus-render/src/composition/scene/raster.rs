@@ -1,5 +1,7 @@
+use super::super::playback::Media;
 use super::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 fn compose(p: Matrix, m: Matrix) -> Matrix {
 	p.map(|[a, b, c]| {
@@ -11,17 +13,58 @@ fn compose(p: Matrix, m: Matrix) -> Matrix {
 	})
 }
 
-enum Image<'a> {
+pub(super) enum Image<'a> {
 	Solid([u8; 4]),
 	Pixels(&'a [u8]),
 	Nested(Vec<u8>),
+	Shared(Arc<[u8]>),
 }
 impl Image<'_> {
-	fn get(&self, i: usize) -> [u8; 4] {
+	// Interpolate in premultiplied space to prevent colored fringes.
+	fn sample(&self, [w, h]: [u32; 2], u: f64, v: f64) -> [u8; 4] {
+		if let Self::Solid(c) = self {
+			return *c;
+		}
+		let x = (u - 0.5).max(0.);
+		let y = (v - 0.5).max(0.);
+		let i = x as u32;
+		let j = y as u32;
+		let at = |i: u32, j: u32| self.get(((j.min(h - 1) * w + i.min(w - 1)) * 4) as usize);
+		let dx = x.fract();
+		let dy = y.fract();
+		if dx == 0. && dy == 0. {
+			return at(i, j);
+		}
+		let mut rgb = [0.; 3];
+		let mut alpha = 0.;
+		for (p, k) in [
+			(at(i, j), (1. - dx) * (1. - dy)),
+			(at(i + 1, j), dx * (1. - dy)),
+			(at(i, j + 1), (1. - dx) * dy),
+			(at(i + 1, j + 1), dx * dy),
+		] {
+			let a = unit(p[3]) * k;
+			alpha += a;
+			for c in 0..3 {
+				rgb[c] += a * unit(p[c])
+			}
+		}
+		if alpha == 0. {
+			return [0; 4];
+		}
+		[
+			quantize(rgb[0] / alpha),
+			quantize(rgb[1] / alpha),
+			quantize(rgb[2] / alpha),
+			quantize(alpha),
+		]
+	}
+	pub(super) fn get(&self, i: usize) -> [u8; 4] {
 		let data = match self {
 			Self::Solid(c) => return *c,
 			Self::Pixels(d) => *d,
 			Self::Nested(d) => d.as_slice(),
+			Self::Shared(d) => d.as_ref(),
 		};
 		data[i..i + 4].try_into().unwrap()
 	}
@@ -33,6 +76,10 @@ fn quantize(v: f64) -> u8 {
 	(255. * v.clamp(0., 1.)).round() as u8
 }
 fn over(dst: &mut [u8], src: [u8; 4], opacity: f64, mode: Blend) {
+	if src[3] == 255 && opacity == 1. && matches!(mode, Blend::Normal) {
+		dst.copy_from_slice(&src);
+		return;
+	}
 	let a = unit(src[3]) * opacity;
 	if a == 0. {
 		return;
@@ -65,9 +112,12 @@ fn mask(m: Matte, p: &[u8]) -> f64 {
 	}
 }
 struct Pass<'a> {
+	media: Option<&'a mut Media>,
+	error: Option<String>,
 	input: Option<&'a [u8]>,
 	requests: Vec<serde_json::Value>,
 	remaining: usize,
+	divider: u32,
 }
 impl Pass<'_> {
 	fn paint(
@@ -75,8 +125,9 @@ impl Pass<'_> {
 		scene: &Composition<Content>,
 		time: Rational,
 	) -> Result<Vec<u8>, &'static str> {
-		let len = bytes(scene.size())?;
-		let render = self.input.is_some();
+		let canvas_size = scene.size().map(|n| n.div_ceil(self.divider));
+		let len = bytes(canvas_size)?;
+		let render = self.input.is_some() || self.media.is_some();
 		let mut canvas = if render { vec![0; len] } else { vec![] };
 		if time.numerator() < 0 || time >= scene.duration {
 			return Ok(canvas);
@@ -84,16 +135,34 @@ impl Pass<'_> {
 		let mut world = HashMap::new();
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
+		// Resolve parent chains independently of paint order. Compilation
+		// guarantees acyclic references and unique IDs.
+		let by_id: HashMap<_, _> = samples.iter().map(|s| (s.id, s)).collect();
+		let mut chain = Vec::new();
+		for sample in &samples {
+			let mut cursor = Some(sample.id);
+			while let Some(id) = cursor {
+				if world.contains_key(&id) {
+					break;
+				}
+				let node = by_id[&id];
+				chain.push(node);
+				cursor = node.source.parent;
+			}
+			while let Some(node) = chain.pop() {
+				let matrix = node
+					.source
+					.parent
+					.map_or(node.matrix, |id| compose(world[&id], node.matrix));
+				if matrix.iter().flatten().any(|v| !v.is_finite()) {
+					return Err("parent overflow");
+				}
+				world.insert(node.id, matrix);
+			}
+		}
 		for (i, sample) in samples.into_iter().enumerate() {
 			let content = sample.source;
-			let matrix = match content.parent {
-				None => sample.matrix,
-				Some(id) => compose(world[&id], sample.matrix),
-			};
-			if matrix.iter().flatten().any(|v| !v.is_finite()) {
-				return Err("parent overflow");
-			}
-			world.insert(sample.id, matrix);
+			let mut matrix = world[&sample.id];
 			let is_mask = scene
 				.layers
 				.get(i + 1)
@@ -113,10 +182,23 @@ impl Pass<'_> {
 			let t = sample.source_time;
 			let (size, image) = match &content.kind {
 				Kind::Null => continue,
+				Kind::Art(art) => {
+					if !render {
+						continue;
+					}
+					(art.size, Image::Shared(art.pixels()))
+				}
 				Kind::Solid(size, c) => (*size, Image::Solid(*c)),
 				Kind::Media(size, name) => {
 					let count = bytes(*size)?;
-					if let Some(data) = self.input {
+					if let Some(media) = self.media.as_mut() {
+						let scaled = size.map(|v| v.div_ceil(self.divider));
+						let data = media.fetch(name, scaled, t).map_err(|err| {
+							self.error = Some(err);
+							"media failure"
+						})?;
+						(scaled, Image::Shared(data))
+					} else if let Some(data) = self.input {
 						let (head, tail) =
 							data.split_at_checked(count).ok_or("short frame input")?;
 						self.input = Some(tail);
@@ -136,13 +218,64 @@ impl Pass<'_> {
 						.ok_or("nested frame budget exceeded")?;
 					let frame = self.paint(child, t)?;
 					self.remaining += cost;
-					(child.size, Image::Nested(frame))
+					(
+						child.size.map(|v| v.div_ceil(self.divider)),
+						Image::Nested(frame),
+					)
 				}
 			};
 			if !render {
 				continue;
 			}
+			let radius = (sample.blur / self.divider as f64).round() as usize;
+			let image = if radius > 0 || sample.exposure != 0. || sample.saturation != 1. {
+				Image::Nested(filter::apply(
+					&image,
+					size,
+					radius,
+					sample.exposure,
+					sample.saturation,
+				))
+			} else {
+				image
+			};
+			// Keep parent coordinates in full-resolution scene space. Only
+			// map into preview space at the point of rasterization.
+			if self.divider != 1 {
+				let native = match &content.kind {
+					Kind::Media(s, _) => *s,
+					Kind::Comp(c) => c.size,
+					_ => size,
+				};
+				for (i, row) in matrix.iter_mut().enumerate() {
+					let scale = canvas_size[i] as f64 / scene.size[i] as f64;
+					for j in 0..2 {
+						row[j] *= scale * (native[j] as f64 / size[j] as f64)
+					}
+					row[2] *= scale;
+				}
+			}
 			let [[a, b, c], [d, e, f]] = matrix;
+			if matrix == [[1., 0., 0.], [0., 1., 0.]]
+				&& size == canvas_size
+				&& sample.opacity == 1.
+				&& content.matte.is_none()
+				&& matches!(content.blend, Blend::Normal)
+			{
+				match &image {
+					Image::Solid(c) if c[3] == 255 => {
+						for px in dst.chunks_exact_mut(4) {
+							px.copy_from_slice(c)
+						}
+						continue;
+					}
+					Image::Shared(data) if data.chunks_exact(4).all(|p| p[3] == 255) => {
+						dst.copy_from_slice(data);
+						continue;
+					}
+					_ => {}
+				}
+			}
 			let det = a * e - b * d;
 			if !det.is_finite() {
 				return Err("transform overflow");
@@ -150,7 +283,7 @@ impl Pass<'_> {
 			if det == 0. {
 				continue;
 			}
-			let width = scene.size[0] as usize;
+			let width = canvas_size[0] as usize;
 			// Restrict inverse sampling to the transformed source bounds.
 			let bounds = |[p, q, t]: [f64; 3], limit: u32| {
 				let dx = p * f64::from(size[0]);
@@ -159,8 +292,8 @@ impl Pass<'_> {
 				let end = (t + dx.max(0.) + dy.max(0.)).ceil() as usize;
 				start..end.min(limit as usize)
 			};
-			let columns = bounds(matrix[0], scene.size[0]);
-			for row in bounds(matrix[1], scene.size[1]) {
+			let columns = bounds(matrix[0], canvas_size[0]);
+			for row in bounds(matrix[1], canvas_size[1]) {
 				let y = row as f64 + 0.5 - f;
 				for column in columns.clone() {
 					let index = row * width + column;
@@ -176,7 +309,7 @@ impl Pass<'_> {
 						.map_or(1., |m| mask(m, &previous[index * 4..][..4]));
 					over(
 						pixel,
-						image.get(4 * (v as usize * size[0] as usize + u as usize)),
+						image.sample(size, u, v),
 						sample.opacity * alpha,
 						content.blend,
 					);
@@ -187,6 +320,24 @@ impl Pass<'_> {
 	}
 }
 impl Project {
+	pub(in crate::composition) fn render_media(
+		&self,
+		time: Rational,
+		media: &mut Media,
+		divider: u32,
+	) -> Result<Vec<u8>, String> {
+		let mut pass = Pass {
+			input: None,
+			divider,
+			media: Some(media),
+			error: None,
+			requests: vec![],
+			remaining: 384 * 1024 * 1024,
+		};
+		pass.paint(&self.root, time)
+			.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))
+	}
+
 	/// Number of bytes required for the tightly packed straight RGBA8 output.
 	pub fn output_len(&self) -> usize {
 		bytes(self.root.size()).unwrap()
@@ -198,6 +349,9 @@ impl Project {
 		}
 		let mut pass = Pass {
 			input: frames,
+			divider: 1,
+			media: None,
+			error: None,
 			requests: vec![],
 			remaining: 384 * 1024 * 1024,
 		};

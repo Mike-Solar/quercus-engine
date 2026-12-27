@@ -1,9 +1,11 @@
 //! Versioned scene documents and compilation to immutable layer stacks.
 use super::*;
+mod art;
+mod filter;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-mod raster;
+pub(super) mod raster;
 
 type Time = [i32; 2];
 type Matrix = [[f64; 3]; 2];
@@ -35,6 +37,8 @@ struct Scene {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	name: String,
 	id: u64,
 	source: Source,
 	#[serde(default = "visible")]
@@ -57,6 +61,8 @@ struct Item {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
+	Text(art::Text),
+	Ellipse { size: [u32; 2], rgba: [u8; 4] },
 	Null,
 	Solid { size: [u32; 2], rgba: [u8; 4] },
 	Media { size: [u32; 2], name: String },
@@ -100,20 +106,21 @@ enum Mode {
 	Bezier,
 }
 
-struct Content {
+pub(super) struct Content {
 	kind: Kind,
 	parent: Option<u64>,
 	blend: Blend,
 	matte: Option<Matte>,
 }
 enum Kind {
+	Art(art::Artwork),
 	Null,
 	Solid([u32; 2], [u8; 4]),
 	Media([u32; 2], String),
 	Comp(Composition<Content>),
 }
 
-fn bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
+pub(super) fn bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
 	let pixels = u64::from(w) * u64::from(h);
 	if pixels == 0 || pixels > 4096 * 4096 {
 		return Err("invalid frame size");
@@ -122,20 +129,34 @@ fn bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
 }
 
 impl Scene {
-	fn compile(self, depth: u8) -> Result<Composition<Content>, &'static str> {
+	fn compile(
+		self,
+		depth: u8,
+		art_left: &mut usize,
+	) -> Result<Composition<Content>, &'static str> {
 		if depth > 12 || self.layers.len() > 4096 {
 			return Err("scene limit exceeded");
 		}
 		bytes(self.size)?;
 		let mut layers = Vec::new();
-		let mut seen = HashSet::new();
+		let parents: BTreeMap<_, _> = self.layers.iter().map(|l| (l.id, l.parent)).collect();
+		let mut resolved = HashSet::new();
 		for item in self.layers {
-			if item.parent.is_some_and(|id| !seen.contains(&id))
-				|| (item.matte.is_some() && layers.is_empty())
-			{
-				return Err("missing preceding parent or matte");
+			if item.matte.is_some() && layers.is_empty() {
+				return Err("missing preceding matte");
 			}
-			seen.insert(item.id);
+			let mut path = HashSet::new();
+			let mut cursor = Some(item.id);
+			while let Some(id) = cursor {
+				if resolved.contains(&id) {
+					break;
+				}
+				if !path.insert(id) {
+					return Err("parent cycle");
+				}
+				cursor = *parents.get(&id).ok_or("missing parent")?;
+			}
+			resolved.extend(path);
 			let mut t = Transform::default();
 			for (name, keys) in item.curves {
 				let track = match name.as_str() {
@@ -147,6 +168,10 @@ impl Scene {
 					"scale_y" => &mut t.scale[1],
 					"rotation" => &mut t.rotation,
 					"opacity" => &mut t.opacity,
+					"source_time" => &mut t.remap,
+					"blur" => &mut t.blur,
+					"exposure" => &mut t.exposure,
+					"saturation" => &mut t.saturation,
 					_ => return Err("unknown property"),
 				};
 				for k in keys {
@@ -169,7 +194,18 @@ impl Scene {
 			}
 			let kind = match item.source {
 				Source::Null => Kind::Null,
-				Source::Comp(s) => Kind::Comp(s.compile(depth + 1)?),
+				Source::Text(t) => {
+					bytes(t.size)?;
+					if t.text.len() > 65536 || !(0.1..=2048.).contains(&t.points) {
+						return Err("invalid text");
+					}
+					Kind::Art(art::Artwork::new(t.size, t.rgba, Some(t)))
+				}
+				Source::Ellipse { size, rgba } => {
+					bytes(size)?;
+					Kind::Art(art::Artwork::new(size, rgba, None))
+				}
+				Source::Comp(s) => Kind::Comp(s.compile(depth + 1, art_left)?),
 				Source::Solid { size, rgba } => {
 					bytes(size)?;
 					Kind::Solid(size, rgba)
@@ -179,6 +215,11 @@ impl Scene {
 					Kind::Media(size, name)
 				}
 			};
+			if let Kind::Art(a) = &kind {
+				*art_left = art_left
+					.checked_sub(bytes(a.size)?)
+					.ok_or("artwork budget exceeded")?
+			}
 			layers.push(Layer {
 				id: item.id,
 				source: Content {
@@ -201,7 +242,7 @@ impl Scene {
 
 /// A validated version-one composition, independent of playback state.
 pub struct Project {
-	root: Composition<Content>,
+	pub(super) root: Composition<Content>,
 	json: Vec<u8>,
 }
 impl Project {
@@ -213,7 +254,7 @@ impl Project {
 		}
 		let json = serde_json::to_vec(&doc).map_err(|_| "serialization failed")?;
 		Ok(Self {
-			root: doc.root.compile(0)?,
+			root: doc.root.compile(0, &mut (256 * 1024 * 1024))?,
 			json,
 		})
 	}

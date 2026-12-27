@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -53,6 +54,116 @@ public sealed unsafe partial class Composition : SafeHandle
                     throw new InvalidDataException("Composition rendering failed. Check input frames and time.");
             }
             return result;
+        }
+    }
+}
+
+public sealed unsafe partial class Composition
+{
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_import_aep")]
+    private static partial nuint ImportNative(byte* data, nuint length, byte* output, nuint capacity);
+
+    /// <summary>Read binary AEP data. Returns JSON containing scenes, media hints and warnings.</summary>
+    public static byte[] ImportAep(ReadOnlySpan<byte> data)
+    {
+        fixed (byte* input = data)
+        {
+            nuint length = ImportNative(input, (nuint)data.Length, null, 0);
+            if (length == 0) throw new InvalidDataException("Invalid AEP or no supported composition.");
+            var result = new byte[checked((int)length)];
+            fixed (byte* output = result)
+            {
+                if (ImportNative(input, (nuint)data.Length, output, length) != length)
+                    throw new InvalidDataException("Inconsistent AEP import.");
+            }
+            return result;
+        }
+    }
+
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_new")]
+    private static partial nint Bind(Composition scene, byte* json, nuint length, uint cacheMiB);
+
+    /// <summary>Bind approved paths by media name. The player owns its snapshot.</summary>
+    public CompositionPlayer CreatePlayer(ReadOnlySpan<byte> bindings, uint cacheMiB = 128)
+    {
+        fixed (byte* json = bindings)
+        {
+            var pointer = Bind(this, json, (nuint)bindings.Length, cacheMiB);
+            if (pointer == 0) throw new InvalidDataException("Invalid media bindings or cache size.");
+            return new CompositionPlayer(pointer);
+        }
+    }
+}
+
+/// <summary>Use one player per playback or export worker.</summary>
+public sealed unsafe partial class CompositionPlayer : SafeHandle
+{
+    internal CompositionPlayer(nint value) : base(IntPtr.Zero, true) => SetHandle(value);
+    public override bool IsInvalid => handle == IntPtr.Zero;
+
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_release")]
+    private static partial void Release(nint pointer);
+
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_copy")]
+    private static partial nuint Copy(CompositionPlayer player, int n, int d, uint divider, byte* output, nuint length);
+
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_export")]
+    private static partial int Export(CompositionPlayer player, uint action, byte* path, nuint length, int n, int d);
+
+    protected override bool ReleaseHandle()
+    {
+        Release(handle);
+        return true;
+    }
+
+    private IOException Failure()
+    {
+        nuint length = Copy(this, 0, 0, 1, null, 0);
+        var message = new byte[checked((int)length)];
+        fixed (byte* output = message)
+            Copy(this, 0, 0, 1, output, length);
+        return new IOException(System.Text.Encoding.UTF8.GetString(message));
+    }
+
+    public int FrameBytes => PreviewBytes(1);
+    public int PreviewBytes(uint divider) => divider is 1 or 2 or 4 or 8
+        ? checked((int)Copy(this, 0, 1, divider, null, 0))
+        : throw new ArgumentOutOfRangeException(nameof(divider));
+
+    public void Render(int numerator, int denominator, Span<byte> rgba, uint divider = 1)
+    {
+        if (denominator <= 0) throw new ArgumentOutOfRangeException(nameof(denominator));
+        if (rgba.Length != PreviewBytes(divider)) throw new ArgumentException("Expected one RGBA8 canvas.", nameof(rgba));
+        fixed (byte* output = rgba)
+            if (Copy(this, numerator, denominator, divider, output, (nuint)rgba.Length) != (nuint)rgba.Length)
+                throw Failure();
+    }
+
+    /// <summary>Call on a worker thread. The destination must be a new MP4 path.</summary>
+    public void ExportVideo(string path, int fpsNumerator, int fpsDenominator,
+        System.Threading.CancellationToken token = default, IProgress<double>? progress = null)
+    {
+        token.ThrowIfCancellationRequested();
+        var name = System.Text.Encoding.UTF8.GetBytes(path);
+        int total;
+        fixed (byte* p = name)
+            total = Export(this, 0, p, (nuint)name.Length, fpsNumerator, fpsDenominator);
+        if (total < 0) throw Failure();
+        try
+        {
+            int remaining;
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                remaining = Export(this, 1, null, 0, 0, 1);
+                if (remaining < 0) throw Failure();
+                progress?.Report(1.0 - (double)remaining / total);
+            } while (remaining > 0);
+        }
+        catch
+        {
+            Export(this, 2, null, 0, 0, 1);
+            throw;
         }
     }
 }

@@ -1,8 +1,9 @@
 //! Immutable 2D composition documents.
-use quercus_render::composition::Project;
+use quercus_render::composition::{Playback, Project, import_aep};
+use std::sync::{Arc, Mutex};
 
 /// Validated standalone composition.
-pub struct CompositionHandle(Project);
+pub struct CompositionHandle(Arc<Project>);
 crate::export_handle!(
 	CompositionHandle,
 	quercus_composition_add_ref,
@@ -22,7 +23,7 @@ pub unsafe extern "C" fn quercus_composition_load(
 	}
 	let bytes = unsafe { std::slice::from_raw_parts(data, len) };
 	Project::load(bytes).map_or(std::ptr::null(), |p| {
-		crate::handle::into_ffi(CompositionHandle(p))
+		crate::handle::into_ffi(CompositionHandle(Arc::new(p)))
 	})
 }
 
@@ -81,4 +82,156 @@ pub unsafe extern "C" fn quercus_composition_copy(
 		unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) }
 	}
 	bytes.len()
+}
+
+/// Return the required length of a UTF-8 import report. Zero rejects the project.
+/// # Safety
+/// Data must be readable for len bytes. A non-null destination must be
+/// writable for capacity bytes and disjoint from data.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_import_aep(
+	data: *const u8,
+	len: usize,
+	dst: *mut u8,
+	capacity: usize,
+) -> usize {
+	if data.is_null() || len > 128 * 1024 * 1024 {
+		return 0;
+	}
+	let Some(report) = import_aep(unsafe { std::slice::from_raw_parts(data, len) }) else {
+		return 0;
+	};
+	if !dst.is_null() && capacity >= report.len() {
+		unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), dst, report.len()) }
+	}
+	report.len()
+}
+
+struct State {
+	player: Playback,
+	error: String,
+}
+/// Serialized playback state. Independent handles may render concurrently.
+pub struct CompositionPlayer(Mutex<State>);
+crate::export_handle!(
+	CompositionPlayer,
+	quercus_composition_player_add_ref,
+	quercus_composition_player_release
+);
+
+/// Create a player using a UTF-8 JSON object mapping media names to host-selected paths.
+/// # Safety
+/// The handle must be live and bindings readable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_new(
+	handle: *const CompositionHandle,
+	bindings: *const u8,
+	len: usize,
+	cache_mib: u32,
+) -> *const CompositionPlayer {
+	if bindings.is_null() || len > isize::MAX as usize {
+		return std::ptr::null();
+	}
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return std::ptr::null();
+	};
+	let data = unsafe { std::slice::from_raw_parts(bindings, len) };
+	let Ok(player) = Playback::new(h.0.clone(), data, cache_mib) else {
+		return std::ptr::null();
+	};
+	crate::handle::into_ffi(CompositionPlayer(Mutex::new(State {
+		player,
+		error: String::new(),
+	})))
+}
+
+/// Copy RGBA8 pixels at num/den seconds, or the last UTF-8 error when den is zero.
+/// # Safety
+/// The handle must be live. A non-null dst must be writable for capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_copy(
+	handle: *const CompositionPlayer,
+	num: i32,
+	den: i32,
+	divider: u32,
+	dst: *mut u8,
+	capacity: usize,
+) -> usize {
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return 0;
+	};
+	let Ok(mut s) = h.0.lock() else { return 0 };
+	let owned;
+	let data = if den == 0 {
+		s.error.as_bytes()
+	} else {
+		let Some(n) = s.player.len_bytes(divider) else {
+			s.error = "Invalid preview divider".into();
+			return 0;
+		};
+		if dst.is_null() || capacity < n {
+			return n;
+		}
+		if den < 0 {
+			s.error = "Invalid denominator".into();
+			return 0;
+		}
+		match s
+			.player
+			.preview(quercus_core::Rational::new(num.into(), den.into()), divider)
+		{
+			Ok(frame) => {
+				owned = frame;
+				&owned[..]
+			}
+			Err(e) => {
+				s.error = e;
+				return 0;
+			}
+		}
+	};
+	if !dst.is_null() && capacity >= data.len() {
+		unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) }
+	}
+	data.len()
+}
+
+/// Start (0), advance one frame (1) or cancel (2). Returns total frames on
+/// start, remaining frames after advance, zero on cancel, or -1 on error.
+/// # Safety
+/// The handle must be live. On start, path must be readable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_export(
+	handle: *const CompositionPlayer,
+	action: u32,
+	path: *const u8,
+	len: usize,
+	num: i32,
+	den: i32,
+) -> i32 {
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return -1;
+	};
+	let Ok(mut s) = h.0.lock() else { return -1 };
+	let result = match action {
+		0 if !path.is_null() && len <= isize::MAX as usize => {
+			let data = unsafe { std::slice::from_raw_parts(path, len) };
+			std::str::from_utf8(data)
+				.map_err(|e| e.to_string())
+				.and_then(|p| s.player.start(std::path::Path::new(p), [num, den]))
+		}
+		1 => s.player.advance(),
+		2 => {
+			s.player.cancel();
+			Ok(0)
+		}
+		_ => Err("Invalid export request".into()),
+	};
+	match result {
+		Ok(n) => n as i32,
+		Err(e) => {
+			s.error = e;
+			-1
+		}
+	}
 }

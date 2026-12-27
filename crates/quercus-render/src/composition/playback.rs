@@ -1,0 +1,418 @@
+//! Explicit host media bindings, preview cache and stepped video export.
+use super::*;
+use quercus_codec::{
+	decoder::{CodecStream, Decoder, RenderMode, RetrieveVideoParams, K_COLOR_RANGE_DEFAULT},
+	encoder::{create_from_params, Encoder},
+	encodingparams::EncodingParams,
+	ffmpeg::FFmpegDecoder,
+	frame::Frame,
+};
+use quercus_core::{ocioutils, videoparams::VideoParams, PixelFormat, TimeRange};
+use std::{
+	collections::{HashMap, VecDeque},
+	fs,
+	path::{Path, PathBuf},
+	sync::Arc,
+};
+
+struct Reader {
+	decoder: FFmpegDecoder,
+	stream: CodecStream,
+	still: bool,
+}
+impl Drop for Reader {
+	fn drop(&mut self) {
+		let _ = self.decoder.close();
+	}
+}
+impl Reader {
+	fn open(path: &str) -> Result<Self, String> {
+		let file = Path::new(path)
+			.canonicalize()
+			.map_err(|e| format!("Cannot locate {path}: {e}"))?;
+		if !file.is_file() {
+			return Err("Expected a local media file".into());
+		}
+		#[cfg(windows)]
+		let file = PathBuf::from(path);
+		let name = file.to_str().ok_or("Invalid media path")?;
+		let decoder = FFmpegDecoder::new();
+		let info = decoder
+			.probe(name, None)
+			.ok_or_else(|| format!("Cannot probe {name}"))?;
+		let index = (0..info.total_stream_count)
+			.find(|i| info.stream_is_video(*i))
+			.ok_or("No video stream")?;
+		let stream = CodecStream::with_block(name.into(), index as i32, None);
+		decoder
+			.open(&stream)
+			.map_err(|e| format!("Open {name}: {e:?}"))?;
+		let still = matches!(
+			file.extension()
+				.and_then(|s| s.to_str())
+				.unwrap_or("")
+				.to_ascii_lowercase()
+				.as_str(),
+			"png" | "jpeg" | "jpg" | "bmp" | "tif" | "tiff"
+		);
+		Ok(Self {
+			decoder,
+			stream,
+			still,
+		})
+	}
+	fn read(&self, size: [u32; 2], time: Rational) -> Result<Vec<u8>, String> {
+		let f = self
+			.decoder
+			.retrieve_video_frame(&RetrieveVideoParams {
+				stream: self.stream.clone(),
+				time,
+				length: TimeRange::default(),
+				force_range: K_COLOR_RANGE_DEFAULT,
+				is_image_sequence: false,
+				image_sequence_digits: 0,
+				image_sequence_number: 0,
+				mode: RenderMode::Offline,
+				alpha_is_premultiplied: false,
+				target_size: Some((size[0], size[1])),
+			})
+			.map_err(|e| format!("Video decode: {e:?}"))?;
+		if f.format() != PixelFormat::F32
+			|| f.width() != size[0] as i32
+			|| f.height() != size[1] as i32
+		{
+			return Err("Unexpected decoder layout".into());
+		}
+		let mut out = Vec::with_capacity(scene::bytes(size)?);
+		for row in f
+			.data()
+			.ok_or("Empty frame")?
+			.chunks_exact(f.linesize_bytes() as usize)
+			.take(size[1] as usize)
+		{
+			for v in row[..size[0] as usize * 16].chunks_exact(4) {
+				out.push(
+					(f32::from_ne_bytes(v.try_into().unwrap()).clamp(0., 1.) * 255.).round() as u8,
+				)
+			}
+		}
+		if out.len() != scene::bytes(size)? {
+			return Err("Incomplete decoded frame".into());
+		}
+		Ok(out)
+	}
+}
+
+struct Cached {
+	key: (String, [u32; 2], Rational),
+	rgba: Arc<[u8]>,
+}
+#[derive(Default)]
+pub(super) struct Media {
+	paths: HashMap<String, String>,
+	readers: HashMap<String, Reader>,
+	cache: VecDeque<Cached>,
+	budget: usize,
+	used: usize,
+}
+impl Media {
+	pub(super) fn fetch(
+		&mut self,
+		name: &str,
+		size: [u32; 2],
+		time: Rational,
+	) -> Result<Arc<[u8]>, String> {
+		if !self.readers.contains_key(name) {
+			let path = self
+				.paths
+				.get(name)
+				.ok_or_else(|| format!("Unbound media: {name}"))?;
+			let reader = Reader::open(path)?;
+			if self.readers.len() >= 16 {
+				self.readers.clear()
+			}
+			self.readers.insert(name.into(), reader);
+		}
+		let reader = &self.readers[name];
+		let time = if reader.still {
+			Rational::new(0, 1)
+		} else {
+			time
+		};
+		let key = (name.to_owned(), size, time);
+		if let Some(i) = self.cache.iter().position(|f| f.key == key) {
+			let entry = self.cache.remove(i).unwrap();
+			let result = entry.rgba.clone();
+			self.cache.push_front(entry);
+			return Ok(result);
+		}
+		let rgba: Arc<[u8]> = reader.read(size, time)?.into();
+		if rgba.len() <= self.budget {
+			while self.used + rgba.len() > self.budget || self.cache.len() >= 256 {
+				self.used -= self.cache.pop_back().unwrap().rgba.len()
+			}
+			self.used += rgba.len();
+			self.cache.push_front(Cached {
+				key,
+				rgba: rgba.clone(),
+			});
+		}
+		Ok(rgba)
+	}
+}
+
+/// A playback instance owns decoder positions, decoded frames and at most one export.
+pub struct Playback {
+	project: Arc<Project>,
+	media: Media,
+	frames: VecDeque<((Rational, u32), Arc<[u8]>)>,
+	job: Option<Export>,
+}
+impl Playback {
+	/// Paths must be authorized by the host. Scene names alone never open files.
+	pub fn new(project: Arc<Project>, bindings: &[u8], cache_mib: u32) -> Result<Self, String> {
+		if cache_mib > 1024 {
+			return Err("Cache exceeds 1024 MiB".into());
+		}
+		let paths = serde_json::from_slice(bindings).map_err(|e| e.to_string())?;
+		Ok(Self {
+			project,
+			media: Media {
+				paths,
+				budget: cache_mib as usize * 524288,
+				..Media::default()
+			},
+			frames: VecDeque::new(),
+			job: None,
+		})
+	}
+	/// RGBA byte count for a full, half, quarter or eighth preview.
+	pub fn len_bytes(&self, divider: u32) -> Option<usize> {
+		if !matches!(divider, 1 | 2 | 4 | 8) {
+			return None;
+		}
+		scene::bytes(self.project.root.size.map(|v| v.div_ceil(divider))).ok()
+	}
+	/// Render at full resolution.
+	pub fn frame(&mut self, time: Rational) -> Result<Arc<[u8]>, String> {
+		self.preview(time, 1)
+	}
+	/// Scale decoding and rasterization before compositing.
+	pub fn preview(&mut self, time: Rational, divider: u32) -> Result<Arc<[u8]>, String> {
+		self.len_bytes(divider).ok_or("Invalid preview divider")?;
+		if time.is_nan() || time.numerator() < 0 || time >= self.project.root.duration {
+			return Err("Time outside composition".into());
+		}
+		if let Some(i) = self.frames.iter().position(|f| f.0 == (time, divider)) {
+			let hit = self.frames.remove(i).unwrap();
+			self.frames.push_front(hit.clone());
+			return Ok(hit.1);
+		}
+		let pixels: Arc<[u8]> = self
+			.project
+			.render_media(time, &mut self.media, divider)?
+			.into();
+		if pixels.len() <= self.media.budget {
+			let mut used = self.frames.iter().map(|f| f.1.len()).sum::<usize>();
+			while used + pixels.len() > self.media.budget || self.frames.len() >= 256 {
+				used -= self.frames.pop_back().unwrap().1.len()
+			}
+			self.frames.push_front(((time, divider), pixels.clone()))
+		}
+		Ok(pixels)
+	}
+	/// Begin writing a new silent MP4. Existing files are never replaced.
+	pub fn start(&mut self, path: &Path, fps: [i32; 2]) -> Result<u32, String> {
+		if self.job.is_some() {
+			return Err("Export already active".into());
+		}
+		let job = Export::new(
+			path,
+			fps,
+			self.project.root.size,
+			self.project.root.duration,
+		)?;
+		let count = job.count;
+		self.job = Some(job);
+		Ok(count)
+	}
+	/// Render one frame. Returns the remaining frame count. Failure discards the partial file.
+	pub fn advance(&mut self) -> Result<u32, String> {
+		let mut job = self.job.take().ok_or("No active export")?;
+		let time = Rational::new(
+			i64::from(job.index) * i64::from(job.fps[1]),
+			job.fps[0].into(),
+		);
+		let data = self.frame(time)?;
+		job.write(time, &data)?;
+		let left = job.count - job.index;
+		if left > 0 {
+			self.job = Some(job)
+		} else {
+			job.finish()?
+		}
+		Ok(left)
+	}
+	/// Discard a partial export.
+	pub fn cancel(&mut self) {
+		self.job = None
+	}
+}
+struct Export {
+	encoder: Arc<dyn Encoder>,
+	temp: PathBuf,
+	dest: PathBuf,
+	index: u32,
+	count: u32,
+	fps: [i32; 2],
+	frame: Frame,
+}
+impl Drop for Export {
+	fn drop(&mut self) {
+		let _ = self.encoder.close();
+		let _ = fs::remove_file(&self.temp);
+	}
+}
+impl Export {
+	fn new(path: &Path, fps: [i32; 2], size: [u32; 2], duration: Rational) -> Result<Self, String> {
+		let [n, d] = fps;
+		if n <= 0 || d <= 0 || i64::from(n) > 240 * i64::from(d) || size.iter().any(|x| x % 2 != 0)
+		{
+			return Err("Expected even dimensions and 0 < fps <= 240".into());
+		}
+		let count = (i128::from(duration.numerator()) * i128::from(n)
+			+ i128::from(duration.denominator()) * i128::from(d)
+			- 1)
+			/ (i128::from(duration.denominator()) * i128::from(d));
+		if !(1..=i32::MAX as i128).contains(&count) {
+			return Err("Invalid export length".into());
+		}
+		if path.exists() || path.extension().and_then(|e| e.to_str()) != Some("mp4") {
+			return Err("Choose a new .mp4 path".into());
+		}
+		let dest = std::env::current_dir()
+			.map_err(|e| e.to_string())?
+			.join(path);
+		let temp = dest.with_file_name(format!(".quercus-{}.mp4", uuid::Uuid::new_v4()));
+		let name = temp.to_str().ok_or("Expected UTF-8 path")?.as_bytes();
+		let mut p = EncodingParams::default();
+		if name.len() >= p.filename.len() {
+			return Err("Path too long".into());
+		}
+		p.filename[..name.len()].copy_from_slice(name);
+		p.format = 2;
+		p.video_enabled = 1;
+		p.video_codec = 1;
+		p.video_width = size[0] as i32;
+		p.video_height = size[1] as i32;
+		p.video_time_base_num = d;
+		p.video_time_base_den = n;
+		p.video_pixel_format = PixelFormat::F32;
+		p.video_pixel_aspect_num = 1;
+		p.video_pixel_aspect_den = 1;
+		let encoder = create_from_params(&p).ok_or("H.264 unavailable")?;
+		let params = VideoParams::new_basic(
+			p.video_width,
+			p.video_height,
+			ocioutils::PixelFormat::from_code(PixelFormat::F32 as i32),
+			4,
+			1,
+			1,
+			0,
+			1,
+		);
+		let mut frame = Frame::with_params(params);
+		frame.allocate().map_err(|e| format!("Allocate: {e:?}"))?;
+		let job = Self {
+			encoder,
+			temp,
+			dest,
+			index: 0,
+			count: count as u32,
+			fps,
+			frame,
+		};
+		job.encoder
+			.configure(&p)
+			.and_then(|_| job.encoder.open())
+			.map_err(|e| format!("Open encoder: {e:?}"))?;
+		Ok(job)
+	}
+	fn write(&mut self, time: Rational, rgba: &[u8]) -> Result<(), String> {
+		let stride = self.frame.linesize_bytes() as usize;
+		let width = self.frame.width() as usize;
+		self.frame.timestamp = time;
+		for (row, src) in self
+			.frame
+			.data_mut()
+			.ok_or("Missing pixels")?
+			.chunks_exact_mut(stride)
+			.zip(rgba.chunks_exact(width * 4))
+		{
+			for (dst, p) in row.chunks_exact_mut(16).zip(src.chunks_exact(4)) {
+				for k in 0..4 {
+					let value = if k == 3 {
+						1.
+					} else {
+						f32::from(p[k]) * f32::from(p[3]) / 65025.
+					};
+					dst[k * 4..k * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+				}
+			}
+		}
+		self.encoder
+			.write_video(&self.frame)
+			.map_err(|e| format!("Encode: {e:?}"))?;
+		self.index += 1;
+		Ok(())
+	}
+	fn finish(&self) -> Result<(), String> {
+		self.encoder
+			.flush()
+			.map_err(|e| format!("Finalize: {e:?}"))?;
+		fs::hard_link(&self.temp, &self.dest).map_err(|e| format!("Publish MP4: {e}"))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn decode_scrub_cancel_and_reopen_export() {
+		let json=br#"{"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[{"id":1,"source":{"media":{"size":[128,72],"name":"clip"}}}]}}"#;
+		let project = Arc::new(Project::load(json).unwrap());
+		let bindings = serde_json::json!({"clip":concat!(env!("CARGO_MANIFEST_DIR"),"/../../testdata/demo.mp4")});
+		let mut p = Playback::new(project.clone(), bindings.to_string().as_bytes(), 8).unwrap();
+		let first = p.frame(Rational::new(0, 1)).unwrap();
+		assert_eq!(
+			p.preview(Rational::new(0, 1), 4).unwrap().len(),
+			32 * 18 * 4
+		);
+		let next = p.frame(Rational::new(3, 10)).unwrap();
+		assert_ne!(&first[..], &next[..]);
+		assert!(Arc::ptr_eq(&first, &p.frame(Rational::new(0, 1)).unwrap()));
+		let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		fs::create_dir(&dir).unwrap();
+		let path = dir.join("demo.mp4");
+		assert_eq!(p.start(&path, [10, 1]).unwrap(), 5);
+		assert_eq!(p.advance().unwrap(), 4);
+		p.cancel();
+		assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+		p.start(&path, [10, 1]).unwrap();
+		for i in (0..5).rev() {
+			assert_eq!(p.advance().unwrap(), i)
+		}
+		assert!(p.start(&path, [10, 1]).is_err());
+		let read = Reader::open(path.to_str().unwrap()).unwrap();
+		let pixels = read.read([128, 72], Rational::new(0, 1)).unwrap();
+		assert!(pixels.chunks_exact(4).any(|p| p[0] > 16));
+		drop(read);
+		fs::remove_file(path).unwrap();
+		fs::remove_dir(dir).unwrap();
+		let mut offline = Playback::new(project, b"{}", 0).unwrap();
+		assert!(offline
+			.frame(Rational::new(0, 1))
+			.unwrap_err()
+			.contains("clip"));
+	}
+}
