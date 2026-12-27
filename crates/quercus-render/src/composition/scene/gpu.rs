@@ -18,7 +18,7 @@ pub(in crate::composition) struct Gpu {
 impl Gpu {
 	pub(in crate::composition) fn new() -> Option<Self> {
 		let ctx = GpuContext::shared()?;
-		if ctx.device_lost() || !ctx.is_gpu() {
+		if ctx.device_lost() || !ctx.is_gpu() || ctx.is_software_adapter() {
 			return None;
 		}
 		let (device, queue) = ctx.device_queue();
