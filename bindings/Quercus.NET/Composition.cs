@@ -181,6 +181,18 @@ public sealed unsafe partial class CompositionPlayer : SafeHandle
                 throw Failure();
     }
 
+    /// <summary>Opaque F32 display RGB over black, in sRGB or BT.2020/PQ. Alpha is unused.</summary>
+    public void RenderDisplay(int numerator, int denominator, Span<float> rgba, uint divider = 1, bool pq = false)
+    {
+        if (denominator <= 0) throw new ArgumentOutOfRangeException(nameof(denominator));
+        if (rgba.Length != PreviewBytes(divider)) throw new ArgumentException("Expected one RGBA F32 canvas.", nameof(rgba));
+        uint request = divider | (pq ? 0x200u : 0x100u);
+        nuint bytes = (nuint)rgba.Length * sizeof(float);
+        fixed (float* output = rgba)
+            if (Copy(this, numerator, denominator, request, (byte*)output, bytes) != bytes)
+                throw Failure();
+    }
+
     /// <summary>Call on a worker thread. The destination must be a new MP4 path.</summary>
     public void ExportVideo(string path, int fpsNumerator, int fpsDenominator,
         System.Threading.CancellationToken token = default, IProgress<double>? progress = null)

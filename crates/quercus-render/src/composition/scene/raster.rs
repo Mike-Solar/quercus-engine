@@ -1,4 +1,5 @@
 use super::super::playback::Media;
+use super::super::playback::Target;
 use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,14 +22,14 @@ pub(super) enum Image<'a> {
 	Shared(Arc<[u8]>),
 }
 impl<'a> Image<'a> {
-	pub(super) fn host(self, gpu: Option<&gpu::Gpu>) -> Result<Self, &'static str> {
+	fn output(
+		self,
+		gpu: Option<&gpu::Gpu>,
+		size: [u32; 2],
+		target: Target,
+	) -> Result<Vec<u8>, &'static str> {
 		match self {
-			Self::Device(b) => Ok(Self::Nested(gpu.ok_or("missing GPU")?.read(&b)?)),
-			other => Ok(other),
-		}
-	}
-	fn output(self, gpu: Option<&gpu::Gpu>) -> Result<Vec<u8>, &'static str> {
-		match self.host(gpu)? {
+			Self::Device(buf) => gpu.ok_or("missing GPU")?.deliver(&buf, size, target),
 			Self::Nested(data) => Ok(data),
 			_ => Err("invalid canvas"),
 		}
@@ -44,9 +45,10 @@ impl<'a> Image<'a> {
 			return Err("unexpected footage size");
 		}
 		if let Some(gpu) = gpu {
-			if matches!(texture, Texture::Gpu { .. }) {
-				return Ok(Self::Device(gpu.pack(&texture, aces)?));
+			if !aces {
+				return Err("composition requires ACEScg footage");
 			}
+			return Ok(Self::Device(gpu.pack(&texture)?));
 		}
 		let mut texture = texture;
 		let mut f = if let Texture::Cpu(f) = &mut texture {
@@ -182,7 +184,7 @@ impl Pass<'_> {
 		if time.numerator() < 0 || time >= scene.duration {
 			return Ok(Image::Nested(if render { vec![0; len] } else { vec![] }));
 		}
-		let device_canvas = self.gpu.map(|g| g.canvas(len));
+		let device_canvas = self.gpu.map(|g| g.canvas(len)).transpose()?;
 		let mut device_matte = None;
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
@@ -196,7 +198,7 @@ impl Pass<'_> {
 				.is_some_and(|n| n.source.matte.is_some());
 			let old_matte = device_matte.take();
 			if is_mask {
-				device_matte = self.gpu.map(|g| g.canvas(len))
+				device_matte = self.gpu.map(|g| g.canvas(len)).transpose()?
 			}
 			let previous = std::mem::take(&mut matte);
 			let dst = if is_mask {
@@ -281,16 +283,25 @@ impl Pass<'_> {
 			let mut color = [1.; 2];
 			let mut image = image;
 			if radius > 0 || sample.exposure != 0. || sample.saturation != 1. {
-				if let Some(g) = self.gpu.filter(|_| radius == 0) {
+				if let Some(g) = self.gpu {
 					let adjustment = [sample.exposure.exp2() as f32, sample.saturation as f32];
-					if content.effects.is_empty() {
+					if radius == 0 && content.effects.is_empty() {
 						color = adjustment;
 					} else {
 						image = Image::Device(g.layer(&image, size, adjustment, None)?);
+						if radius > 0 {
+							image = stack::blur(
+								g,
+								&image,
+								size,
+								radius as f64,
+								time - scene.layers[i].start,
+							)?;
+						}
 					}
 				} else {
 					image = Image::Nested(filter::apply(
-						&image.host(self.gpu)?,
+						&image,
 						size,
 						radius,
 						sample.exposure,
@@ -481,6 +492,16 @@ impl Project {
 		gpu: Option<&gpu::Gpu>,
 		divider: u32,
 	) -> Result<Vec<u8>, String> {
+		self.render_target(time, media, gpu, divider, Target::Preview)
+	}
+	pub(in crate::composition) fn render_target(
+		&self,
+		time: Rational,
+		media: &mut Media,
+		gpu: Option<&gpu::Gpu>,
+		divider: u32,
+		target: Target,
+	) -> Result<Vec<u8>, String> {
 		let mut pass = Pass {
 			input: None,
 			gpu,
@@ -491,7 +512,7 @@ impl Project {
 			remaining: 384 * 1024 * 1024,
 		};
 		pass.paint(&self.root, time)
-			.and_then(|v| v.output(gpu))
+			.and_then(|v| v.output(gpu, self.root.size.map(|v| v.div_ceil(divider)), target))
 			.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))
 	}
 
@@ -519,7 +540,7 @@ impl Project {
 				&serde_json::json!({"size":self.root.size,"frames":pass.requests}),
 			)
 			.map_err(|_| "invalid plan"),
-			Some([]) => output.output(None),
+			Some([]) => output.output(None, self.root.size, Target::Preview),
 			Some(_) => Err("excess frame data"),
 		}
 	}

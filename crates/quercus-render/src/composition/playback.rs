@@ -15,6 +15,28 @@ use std::{
 	sync::Arc,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+	Preview,
+	SdrFloat,
+	PqFloat,
+	Video,
+}
+impl Target {
+	fn parse(request: u32) -> Option<(Self, u32)> {
+		let scale = request & 255;
+		if !matches!(scale, 1 | 2 | 4 | 8) {
+			return None;
+		}
+		let target = match request >> 8 {
+			0 => Self::Preview,
+			1 => Self::SdrFloat,
+			2 => Self::PqFloat,
+			_ => return None,
+		};
+		Some((target, scale))
+	}
+}
 struct Reader {
 	decoder: FFmpegDecoder,
 	stream: CodecStream,
@@ -229,10 +251,13 @@ impl Playback {
 	}
 	/// RGBA byte count for a full, half, quarter or eighth preview.
 	pub fn len_bytes(&self, divider: u32) -> Option<usize> {
-		if !matches!(divider, 1 | 2 | 4 | 8) {
-			return None;
-		}
-		scene::bytes(self.project.root.size.map(|v| v.div_ceil(divider))).ok()
+		let (target, scale) = Target::parse(divider)?;
+		let len = scene::bytes(self.project.root.size.map(|v| v.div_ceil(scale))).ok()?;
+		Some(if target == Target::Preview {
+			len
+		} else {
+			len * 4
+		})
 	}
 	/// Render at full resolution.
 	pub fn frame(&mut self, time: Rational) -> Result<Arc<[u8]>, String> {
@@ -240,7 +265,7 @@ impl Playback {
 	}
 	/// Scale decoding and rasterization before compositing.
 	pub fn preview(&mut self, time: Rational, divider: u32) -> Result<Arc<[u8]>, String> {
-		self.len_bytes(divider).ok_or("Invalid preview divider")?;
+		let (target, scale) = Target::parse(divider).ok_or("Invalid preview divider")?;
 		if time.is_nan() || time.numerator() < 0 || time >= self.project.root.duration {
 			return Err("Time outside composition".into());
 		}
@@ -249,20 +274,16 @@ impl Playback {
 			self.frames.push_front(hit.clone());
 			return Ok(hit.1);
 		}
-		let pixels: Arc<[u8]> =
-			match self
-				.project
-				.render_media(time, &mut self.media, self.gpu.as_ref(), divider)
-			{
-				Ok(pixels) => pixels,
-				Err(e) if self.gpu.is_some() && (e.contains("GPU") || e.contains("gpu")) => {
-					self.gpu = None;
-					self.project
-						.render_media(time, &mut self.media, None, divider)?
-				}
-				Err(e) => return Err(e),
-			}
-			.into();
+		// Never retry a failed linear GPU frame through the legacy byte compositor.
+		let pixels: Arc<[u8]> = if target == Target::Preview {
+			self.project
+				.render_media(time, &mut self.media, self.gpu.as_ref(), scale)?
+		} else {
+			let gpu = self.gpu.as_ref().ok_or("Float output requires a GPU")?;
+			self.project
+				.render_target(time, &mut self.media, Some(gpu), scale, target)?
+		}
+		.into();
 		if pixels.len() <= self.budget {
 			while self.used > self.budget - pixels.len() || self.frames.len() >= 256 {
 				self.used -= self.frames.pop_back().unwrap().1.len()
@@ -307,8 +328,15 @@ impl Playback {
 			i64::from(job.index) * i64::from(job.fps[1]),
 			job.fps[0].into(),
 		);
-		let data = self.frame(time)?;
-		job.write(time, &data)?;
+		if let Some(g) = self.gpu.as_ref() {
+			let data =
+				self.project
+					.render_target(time, &mut self.media, Some(g), 1, Target::Video)?;
+			job.write(time, &data, true)?;
+		} else {
+			let data = self.frame(time)?;
+			job.write(time, &data, false)?;
+		}
 		let left = job.count - job.index;
 		if let Some(mut pos) = job.audio_pos {
 			let duration = (self.project.root.duration.to_f64() * 48000.).round() as i64;
@@ -437,18 +465,27 @@ impl Export {
 			.map_err(|e| format!("Open encoder: {e:?}"))?;
 		Ok(job)
 	}
-	fn write(&mut self, time: Rational, rgba: &[u8]) -> Result<(), String> {
+	fn write(&mut self, time: Rational, rgba: &[u8], float: bool) -> Result<(), String> {
 		let stride = self.frame.linesize_bytes() as usize;
 		let width = self.frame.width() as usize;
+		let pixel = if float { 16 } else { 4 };
+		if rgba.len() != width * self.frame.height() as usize * pixel {
+			return Err("invalid export buffer".into());
+		}
 		self.frame.timestamp = time;
 		for (row, src) in self
 			.frame
 			.data_mut()
 			.ok_or("Missing pixels")?
 			.chunks_exact_mut(stride)
-			.zip(rgba.chunks_exact(width * 4))
+			.zip(rgba.chunks_exact(width * pixel))
 		{
-			for (dst, p) in row.chunks_exact_mut(16).zip(src.chunks_exact(4)) {
+			for (dst, p) in row.chunks_exact_mut(16).zip(src.chunks_exact(pixel)) {
+				if float {
+					dst[..12].copy_from_slice(&p[..12]);
+					dst[12..].copy_from_slice(&1f32.to_ne_bytes());
+					continue;
+				}
 				for k in 0..4 {
 					let value = if k == 3 {
 						1.

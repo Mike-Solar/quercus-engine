@@ -137,8 +137,129 @@ fn subpixel_sampling_ignores_hidden_rgb() {
 	assert_eq!(&out[4..], &[255, 0, 0, 128]);
 }
 
+fn linear_rgb(rgb: [u8; 3]) -> [f32; 3] {
+	use quercus_core::colormath::*;
+	let [r, g, b] = rgb.map(|c| c as f32 / 255.);
+	let mut px = [r, g, b, 1.];
+	decode_to_acescg(&mut px, SourcePrimaries::Bt709, SourceTransfer::SdrGamma);
+	[px[0], px[1], px[2]]
+}
+fn srgb(rgb: [f32; 3], a: f32) -> [u8; 4] {
+	let mut px = [rgb[0], rgb[1], rgb[2], a];
+	quercus_core::colormath::acescg_to_output(&mut px, Default::default());
+	px.map(|v| (255. * v).round() as u8)
+}
+
+// Independent reference for the rotated rectangle and elliptical matte below.
+// The legacy byte renderer is intentionally not a linear-light reference.
+fn linear_reference(blend: &str, matte: &str) -> Vec<u8> {
+	let y = |c: [f32; 3]| 0.27222872 * c[0] + 0.67408177 * c[1] + 0.05368952 * c[2];
+	let d = linear_rgb([10, 55, 220]);
+	let m = linear_rgb([194, 55, 221]);
+	let raw = linear_rgb([208, 110, 128]);
+	let s = raw.map(|c| (y(raw) * 0.3 + c * 0.7) * 0.25f32.exp2());
+	let (sin, cos) = 17.3f32.to_radians().sin_cos();
+	let mut result = Vec::new();
+	for row in 0..31 {
+		for col in 0..45 {
+			let x = col as f32 + 0.5;
+			let v = row as f32 + 0.5;
+			let u = (x - 8.2) * cos + v * sin;
+			let t = v * cos - (x - 8.2) * sin;
+			if !(0.0..35.).contains(&u) || !(0.0..19.).contains(&t) {
+				result.extend([10, 55, 220, 235]);
+				continue;
+			}
+			let dist = (x / 15. - 1.).hypot(v / 14.5 - 1.);
+			let mut coverage = if col < 30 && row < 29 {
+				((1. - dist) * 14.5 + 1.).clamp(0., 1.) * 170. / 255.
+			} else {
+				0.
+			};
+			if matte.ends_with("luma") {
+				coverage *= y(m);
+			}
+			if matte.starts_with("inverted") {
+				coverage = 1. - coverage;
+			}
+			let sa = 192. / 255. * 0.73 * coverage;
+			let da = 235. / 255.;
+			let a = sa + da * (1. - sa);
+			let rgb = std::array::from_fn(|i| {
+				let (x, b) = (s[i], d[i]);
+				let mix = match blend {
+					"multiply" => x * b,
+					"add" => x + b,
+					"screen" => x + b - x * b,
+					_ => x,
+				};
+				(sa * (1. - da) * x + sa * da * mix + (1. - sa) * da * b) / a
+			});
+			result.extend(srgb(rgb, a));
+		}
+	}
+	result
+}
 #[test]
-fn gpu_composition_matches_cpu() {
+fn gpu_linear_light_and_output_boundaries() {
+	use super::{playback::Media, scene::gpu::Gpu, Playback, Rational};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("linear composition");
+		return;
+	};
+	let p = project(json!([
+		solid(1, [0, 0, 0, 255]),
+		solid(2, [255, 255, 255, 128])
+	]))
+	.unwrap();
+	let time = Rational::new(0, 1);
+	let render = |p: &Project| {
+		p.render_media(time, &mut Media::default(), Some(&gpu), 1)
+			.unwrap()
+	};
+	assert_eq!(&render(&p)[..4], &[188, 188, 188, 255]);
+	let p = std::sync::Arc::new(p);
+	let mut player = Playback::new(p.clone(), b"{}", 1).unwrap();
+	let sdr = player.preview(time, 0x101).unwrap();
+	let pq = player.preview(time, 0x201).unwrap();
+	assert_eq!(sdr.len(), 32);
+	assert_ne!(sdr, pq);
+	let red = |p: &[u8]| f32::from_le_bytes(p[..4].try_into().unwrap());
+	assert!((red(&sdr) - quercus_core::colormath::srgb_oetf(128. / 255.)).abs() < 0.0001);
+	assert_eq!(player.frame(time).unwrap()[0], 188);
+	let video = p
+		.render_target(
+			time,
+			&mut Media::default(),
+			Some(&gpu),
+			1,
+			super::playback::Target::Video,
+		)
+		.unwrap();
+	assert!((red(&video) - red(&sdr)).abs() < 0.0001);
+	let mut bright = solid(1, [191, 135, 97, 255]);
+	bright["curves"] = json!({"exposure":[{"time":[0,1],"value":5}]});
+	let child = json!({"size":[1,1],"duration":[1,1],"layers":[bright]});
+	let p = project(
+		json!([{"id":2,"source":{"comp":child},"curves":{"exposure":[{"time":[0,1],"value":-5}]}}]),
+	)
+	.unwrap();
+	assert_eq!(&render(&p)[..4], &[191, 135, 97, 255]);
+	let child = json!({"size":[1,1],"duration":[1,1],"layers":[solid(1,[255,255,255,255]),{"id":2,"source":{"solid":{"size":[1,1],"rgba":[255,255,255,255]}},"blend":"add"}]});
+	let p = project(
+		json!([{"id":3,"source":{"comp":child},"curves":{"exposure":[{"time":[0,1],"value":-1}]}}]),
+	)
+	.unwrap();
+	let mut layer = solid(1, [128, 128, 128, 255]);
+	layer["effects"] = json!([{"type_id":"exposure","params":{"stops":5}},{"type_id":"exposure","params":{"stops":-5}}]);
+	assert_eq!(
+		&render(&project(json!([layer])).unwrap())[..4],
+		&[128, 128, 128, 255]
+	);
+	assert_eq!(render(&p)[0], 255);
+}
+#[test]
+fn gpu_composition_matches_linear_reference() {
 	use super::{playback::Media, scene::gpu::Gpu, Rational};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition");
@@ -153,13 +274,17 @@ fn gpu_composition_matches_cpu() {
 			{"id":3,"source":{"solid":{"size":[35,19],"rgba":[208,110,128,192]}},"blend":blend,"matte":matte,"curves":{"exposure":[{"time":[0,1],"value":0.25}],"saturation":[{"time":[0,1],"value":0.7}],"rotation":[{"time":[0,1],"value":17.3}],"x":[{"time":[0,1],"value":8.2}],"opacity":[{"time":[0,1],"value":0.73}]}}
 			]}});
 			let p = Project::load(doc.to_string().as_bytes()).unwrap();
-			let cpu = p.render([0, 1], &[]).unwrap();
+			let cpu = linear_reference(blend, matte);
 			let actual = p
 				.render_media(Rational::new(0, 1), &mut Media::default(), Some(&gpu), 1)
 				.unwrap();
 			assert!(
 				cpu.iter().zip(&actual).all(|(x, y)| x.abs_diff(*y) <= 1),
-				"{blend} {matte}"
+				"{blend} {matte} {:?}",
+				cpu.iter()
+					.zip(&actual)
+					.enumerate()
+					.find(|(_, (a, b))| a.abs_diff(**b) > 1)
 			);
 		}
 	}
@@ -254,11 +379,20 @@ fn nested_native_stack_stays_on_device() {
 					reads + 1,
 					"{name}"
 				);
-				if name == "opacity" {
-					assert_eq!(&frame[..4], &[245, 235, 225, 128]);
-				}
-				if name.is_empty() {
-					assert_eq!(&frame[..4], &[245, 235, 225, 255]);
+				if name == "opacity" || name.is_empty() {
+					let expected = srgb(
+						linear_rgb([10, 20, 30]).map(|x| 1. - x),
+						if name == "opacity" { 0.5 } else { 1. },
+					);
+					// Shader arithmetic can land on either side of a UNORM half step.
+					assert!(
+						frame[..4]
+							.iter()
+							.zip(expected)
+							.all(|(x, y)| x.abs_diff(y) <= 1),
+						"{name}: {:?}",
+						&frame[..4]
+					);
 				}
 			}
 			Err(e) => failed.push((name, e)),

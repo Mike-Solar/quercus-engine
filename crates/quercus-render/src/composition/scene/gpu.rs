@@ -1,4 +1,5 @@
 //! Compute compositor on the engine's shared device.
+use super::super::playback::Target;
 use super::{raster::Image, Blend, Matrix, Matte};
 use quercus_core::backend::GpuContext;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ impl Gpu {
 		});
 		let dummy = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 			label: None,
-			contents: &[0; 4],
+			contents: &[0; 16],
 			usage: Usage::STORAGE,
 		});
 		let bridge = device.create_shader_module(wgpu::include_wgsl!("bridge.wgsl"));
@@ -79,15 +80,9 @@ impl Gpu {
 		color: [f32; 2],
 		mask: Option<(&[u8], bool)>,
 	) -> Result<Buffer, &'static str> {
-		let dst = self.canvas(super::bytes(size)?);
-		let coverage = mask.map(|(pixels, _)| {
-			self.device
-				.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-					label: Some("vector coverage"),
-					contents: pixels,
-					usage: Usage::STORAGE,
-				})
-		});
+		let dst = self.canvas(super::bytes(size)?)?;
+		// Path rasterizers supply coverage, not encoded color.
+		let coverage = mask.map(|(pixels, _)| self.upload_encoded(pixels, true));
 		self.draw(
 			&dst,
 			coverage.as_ref(),
@@ -108,13 +103,48 @@ impl Gpu {
 		)?;
 		Ok(dst)
 	}
-	pub(super) fn canvas(&self, len: usize) -> Buffer {
-		self.device.create_buffer(&wgpu::BufferDescriptor {
-			label: Some("composition canvas"),
-			size: len as u64,
+	// The public RGBA8 byte count is also the number of float channels.
+	pub(super) fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
+		let size = self.check_size(channels)?;
+		Ok(self.device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("composition ACEScg canvas"),
+			size,
 			usage: Usage::STORAGE | Usage::COPY_SRC,
 			mapped_at_creation: false,
-		})
+		}))
+	}
+	fn check_size(&self, channels: usize) -> Result<u64, &'static str> {
+		let bytes = channels as u64 * 4;
+		let limits = self.device.limits();
+		if bytes > limits.max_storage_buffer_binding_size as u64 || bytes > limits.max_buffer_size {
+			return Err("composition exceeds float storage binding limit");
+		}
+		Ok(bytes)
+	}
+	// Encoded host artwork enters the working space once, before sampling.
+	// Decode host inputs using the engine's existing color math.
+	fn upload_encoded(&self, pixels: &[u8], mask: bool) -> Buffer {
+		let mut dst = vec![0u8; pixels.len() * 4];
+		{
+			for (v, out) in pixels.iter().zip(dst.chunks_exact_mut(4)) {
+				out.copy_from_slice(&(*v as f32 / 255.).to_le_bytes());
+			}
+			if !mask {
+				use quercus_core::colormath::*;
+				decode_to_acescg_bytes(
+					&mut dst,
+					pixels.len() / 4,
+					SourcePrimaries::Bt709,
+					SourceTransfer::SdrGamma,
+				);
+			}
+		}
+		self.device
+			.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some("composition source"),
+				contents: &dst,
+				usage: Usage::STORAGE,
+			})
 	}
 	#[allow(clippy::too_many_arguments)]
 	pub(super) fn draw(
@@ -197,7 +227,8 @@ impl Gpu {
 		let src = if let Image::Device(b) = image {
 			b
 		} else {
-			uploaded = upload(pixels, Usage::STORAGE);
+			self.check_size(pixels.len())?;
+			uploaded = self.upload_encoded(pixels, false);
 			&uploaded
 		};
 		let params = upload(&bytes, Usage::UNIFORM);
@@ -223,32 +254,6 @@ impl Gpu {
 		}
 		self.queue.submit([encoder.finish()]);
 		Ok(())
-	}
-	pub(super) fn read(&self, buf: &Buffer) -> Result<Vec<u8>, &'static str> {
-		#[cfg(test)]
-		self.reads
-			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let out = self.device.create_buffer(&wgpu::BufferDescriptor {
-			label: Some("composition readback"),
-			size: buf.size(),
-			usage: Usage::MAP_READ | Usage::COPY_DST,
-			mapped_at_creation: false,
-		});
-		let mut encoder = self.device.create_command_encoder(&Default::default());
-		encoder.copy_buffer_to_buffer(buf, 0, &out, 0, buf.size());
-		self.queue.submit([encoder.finish()]);
-		let (tx, rx) = std::sync::mpsc::channel();
-		out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-			let _ = tx.send(r);
-		});
-		if !self.ctx.wait_idle_for(std::time::Duration::from_secs(10))
-			|| !matches!(rx.try_recv(), Ok(Ok(())))
-		{
-			return Err("GPU readback failed");
-		}
-		let result = out.slice(..).get_mapped_range().to_vec();
-		out.unmap();
-		Ok(result)
 	}
 }
 
@@ -304,43 +309,107 @@ impl Gpu {
 		self.convert(buf, id, false)?;
 		Ok(out)
 	}
-	pub(super) fn pack(&self, tex: &Texture, working: bool) -> Result<Buffer, &'static str> {
-		use wgpu::TextureUsages as U;
-		let Texture::Gpu {
-			token,
-			width,
-			height,
-			..
-		} = tex
-		else {
-			return Err("expected GPU texture");
-		};
-		let buf = self.canvas((*width as usize) * (*height as usize) * 4);
-		if working {
-			let id = self
-				.ctx
-				.create_texture_format(
-					*width,
-					*height,
-					1,
-					wgpu::TextureFormat::Rgba8Unorm,
-					U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
-				)
-				.map_err(|_| "GPU pack allocation")?;
-			let result = self
-				.ctx
-				.pack_output(
-					*token,
-					id,
-					&crate::eval::display::pack_params(Default::default()),
-				)
-				.map_err(|_| "GPU color transform")
-				.and_then(|_| self.convert(&buf, id, true));
-			self.ctx.destroy_texture(id);
-			result?;
-		} else {
-			self.convert(&buf, *token, true)?
+	// Media and node outputs already carry scene-linear working values.
+	pub(super) fn pack(&self, tex: &Texture) -> Result<Buffer, &'static str> {
+		let (w, h) = tex.size();
+		let channels = super::bytes([w as u32, h as u32])?;
+		if tex.format() != PixelFormat::F32 {
+			return Err("expected working F32 texture");
 		}
-		Ok(buf)
+		match tex {
+			Texture::Planar(_) => Err("unresolved planar source"),
+			Texture::Gpu { token, .. } => {
+				let buf = self.canvas(channels)?;
+				self.convert(&buf, *token, true)?;
+				Ok(buf)
+			}
+			Texture::Cpu(f) => {
+				self.check_size(channels)?;
+				let width = w as usize * 16;
+				let stride = f.linesize_bytes();
+				if f.format != PixelFormat::F32
+					|| f.channels != 4
+					|| stride < width
+					|| f.data.len() / stride < h as usize
+				{
+					return Err("expected RGBA F32 frame");
+				}
+				let tight: Vec<u8>;
+				let data = if stride == width {
+					&f.data[..width * h as usize]
+				} else {
+					tight = f
+						.data
+						.chunks_exact(stride)
+						.take(h as usize)
+						.flat_map(|r| r[..width].iter().copied())
+						.collect();
+					&tight[..]
+				};
+				Ok(self
+					.device
+					.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+						label: Some("float media"),
+						contents: data,
+						usage: Usage::STORAGE,
+					}))
+			}
+		}
+	}
+
+	// Only the root reaches an output transform. Preview is straight RGBA8.
+	// Opaque video composites on black in linear light before encoding.
+	pub(super) fn deliver(
+		&self,
+		buf: &Buffer,
+		size: [u32; 2],
+		target: Target,
+	) -> Result<Vec<u8>, &'static str> {
+		let tex = self.unpack(buf, size)?;
+		let float = target != Target::Preview;
+		let tex = if float {
+			super::stack::alpha(tex, true).map_err(|_| "video alpha conversion failed")?
+		} else {
+			tex
+		};
+		let Texture::Gpu { token, .. } = &tex else {
+			return Err("expected device canvas");
+		};
+		let spec = match target {
+			Target::Video => quercus_core::color::pipeline_output_spec(),
+			Target::PqFloat => {
+				quercus_core::colormath::OutputColorSpec::from_settings("bt2020", "pq")
+			}
+			_ => Default::default(),
+		};
+		let params = crate::eval::display::pack_params(spec);
+		let [w, h] = size;
+		#[cfg(test)]
+		self.reads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let frame = self
+			.ctx
+			.pack_output_cpu(
+				*token,
+				w as i32,
+				h as i32,
+				if float { 16 } else { 8 },
+				&params,
+			)
+			.map_err(|_| "composition output transform failed")?;
+		let row = w as usize * if float { 16 } else { 4 };
+		let stride = frame.linesize_bytes();
+		if stride < row || frame.data.len() / stride < h as usize {
+			return Err("short output frame");
+		}
+		if stride == row && frame.data.len() == row * h as usize {
+			return Ok(frame.data);
+		}
+		Ok(frame
+			.data
+			.chunks_exact(stride)
+			.take(h as usize)
+			.flat_map(|r| r[..row].iter().copied())
+			.collect())
 	}
 }

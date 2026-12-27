@@ -46,22 +46,10 @@ impl Effect {
 			_ => {}
 		}
 		let src = upload(image, size, time, true)?;
-		let fx = MontageEffect {
-			type_id: self.type_id.clone(),
-			enabled: true,
-			params: self
-				.params
-				.iter()
-				.map(|(k, v)| (k.clone(), NodeValue::Float(*v)))
-				.collect(),
-			metadata: Default::default(),
-			project: Default::default(),
-			effect_input_id: Some(self.input.clone().unwrap_or_else(|| "Source".into())),
-		};
-		let out = eval::checked_plugins(false, || {
-			eval::apply_montage_effect(src, &fx, time).to_frame()
-		})
-		.map_err(|e| e.to_string())?;
+		let out = self
+			.plugin(src, time)?
+			.to_frame()
+			.map_err(|e| e.to_string())?;
 		let stride = out.linesize_bytes();
 		if out.format != PixelFormat::F32
 			|| out.channels != 4
@@ -84,7 +72,25 @@ impl Effect {
 		}
 		Ok(result)
 	}
+
+	fn plugin(&self, src: Texture, time: Rational) -> Result<Texture, String> {
+		let fx = MontageEffect {
+			type_id: self.type_id.clone(),
+			enabled: true,
+			params: self
+				.params
+				.iter()
+				.map(|(k, v)| (k.clone(), NodeValue::Float(*v)))
+				.collect(),
+			metadata: Default::default(),
+			project: Default::default(),
+			effect_input_id: Some(self.input.clone().unwrap_or_else(|| "Source".into())),
+		};
+		eval::checked_plugins(false, || Ok(eval::apply_montage_effect(src, &fx, time)))
+			.map_err(|e| e.to_string())
+	}
 }
+
 fn upload(
 	image: &raster::Image,
 	size: [u32; 2],
@@ -242,13 +248,40 @@ pub(super) fn run<'a>(
 		return Err("Native shader effects require a supported graphics device".into());
 	}
 	for e in effects.iter().filter(|e| e.enabled) {
-		if let (Some(g), Some(id)) = (gpu, e.native()) {
+		if let Some(g) = gpu {
+			if matches!(e.type_id.as_str(), "exposure" | "blur" | "saturation") {
+				if let Some(t) = pending.take() {
+					image = finish(t, gpu, size)?;
+				}
+				let param = |key: &str, d| e.params.get(key).copied().unwrap_or(d);
+				image = match e.type_id.as_str() {
+					"blur" => blur(g, &image, size, param("radius", 0.).clamp(0., 128.), time)?,
+					"exposure" => Image::Device(g.layer(
+						&image,
+						size,
+						[param("stops", 0.).clamp(-16., 16.).exp2() as f32, 1.],
+						None,
+					)?),
+					_ => Image::Device(g.layer(
+						&image,
+						size,
+						[1., param("factor", 1.).clamp(0., 8.) as f32],
+						None,
+					)?),
+				};
+				continue;
+			}
 			let src = match pending.take() {
 				Some(t) => t,
 				None => match &image {
 					Image::Device(buf) => g.unpack(buf, size)?,
-					_ => upload(&image, size, time, false)?,
+					_ => g.unpack(&g.layer(&image, size, [1.; 2], None)?, size)?,
 				},
+			};
+			let Some(id) = e.native() else {
+				let result = e.plugin(alpha(src, true)?, time)?;
+				pending = Some(alpha(result, false)?);
+				continue;
 			};
 			let associated = matches!(
 				id,
@@ -268,7 +301,7 @@ pub(super) fn run<'a>(
 			if let Some(t) = pending.take() {
 				image = finish(t, gpu, size)?;
 			}
-			image = image.host(gpu)?;
+
 			image = Image::Nested(e.host(&image, size, time)?);
 		}
 	}
@@ -278,11 +311,37 @@ pub(super) fn run<'a>(
 	Ok(image)
 }
 fn finish(tex: Texture, gpu: Option<&gpu::Gpu>, size: [u32; 2]) -> Result<Image<'static>, String> {
-	if let (Some(g), Texture::Gpu { .. }) = (gpu, &tex) {
-		Ok(Image::Device(g.pack(&tex, false)?))
-	} else {
-		Ok(Image::texture(tex, gpu, size, false)?)
+	if tex.size() != (size[0] as i32, size[1] as i32) {
+		return Err("unexpected effect size".into());
 	}
+	Ok(Image::Device(gpu.ok_or("missing GPU")?.pack(&tex)?))
+}
+
+pub(super) fn blur(
+	g: &gpu::Gpu,
+	image: &Image,
+	size: [u32; 2],
+	radius: f64,
+	time: Rational,
+) -> Result<Image<'static>, &'static str> {
+	let id = "org.olivevideoeditor.Olive.blur";
+	let fx = Effect {
+		enabled: true,
+		type_id: id.into(),
+		params: BTreeMap::from([("method_in".into(), 0.), ("radius_in".into(), radius)]),
+		vectors: BTreeMap::new(),
+		input: None,
+	};
+	let src = match image {
+		Image::Device(buf) => g.unpack(buf, size)?,
+		_ => g.unpack(&g.layer(image, size, [1.; 2], None)?, size)?,
+	};
+	let src = alpha(src, true).map_err(|_| "blur association failed")?;
+	let out = fx
+		.shade(id, src, time, size)
+		.map_err(|_| "native blur failed")?;
+	let straight = alpha(out, false).map_err(|_| "blur unassociation failed")?;
+	Ok(Image::Device(g.pack(&straight)?))
 }
 
 /// Adapt straight canvas color to the existing premultiplied node contract.

@@ -117,7 +117,8 @@ Keep input and destination separate. Balance each load or add_ref with release.
 - Blend is normal by default, multiply, screen or add. Optional matte consumes
   the immediately preceding layer as a canvas-space mask and hides it from
   the main stack. Use alpha, inverted_alpha, luma or inverted_luma. Luma uses
-  weights 0.2126, 0.7152 and 0.0722 multiplied by alpha before inversion.
+  linear AP1 luminance on GPU (Rec.709 weights in legacy CPU mode),
+  multiplied by alpha and bounded to coverage before inversion.
 - Limits are 4096 layers per scene, 12 nested levels, 16,777,216 pixels per
   image and a conservative 384 MiB ancestor frame budget. Plan discards
   inactive layers. Transparent or offscreen active media may still be requested.
@@ -132,9 +133,9 @@ before creating players to force the reference backend.
 | Stage | Reused Quercus implementation | Composition responsibility |
 | --- | --- | --- |
 | Video and stills | `eval::render_footage_frame` and its CPU staging variant, shared decoder sessions and frame cache | Resolve approved names, select stream and requested preview size |
-| Seeking and sampling | `KeyframeTrack::value_at`, rational time and footage requests | Map layer-local time, parent transforms and source_time, retain finished RGBA8 canvases |
+| Seeking and sampling | `KeyframeTrack::value_at`, rational time and footage requests | Map layer-local time, parent transforms and source_time, cache finished frames by time, resolution and output encoding |
 | Artwork | Text engine, Shape and Unpremult shader jobs | Layout bounds, compound paths and CPU fallback |
-| Effects | Node factory, `RenderEvalHooks`, shader pipeline cache and montage plugin executor | Bind layer inputs and bridge straight RGBA8 to float textures |
+| Effects | Node factory, `RenderEvalHooks`, shader pipeline cache and montage plugin executor | Bind layer inputs and bridge straight linear float buffers to float textures |
 | Sound | Codec audio retrieval and the Volume and Pan nodes | Mix layer spans on a common sample grid |
 | Delivery | Codec encoder factory, H.264 and AAC | Step over standalone scene frames, report progress and publish a new file after flush |
 
@@ -142,14 +143,23 @@ The existing timeline ExportTask expects a viewer node and depends on the
 render crate. The independent player accepts a scene snapshot and offers
 stepped delivery. The host supplies the playback clock and schedules seeks.
 
-On a supported device the shared footage path can return GPU textures.
-ACEScg footage is converted to the v1 sRGB canvas through the existing
-output transform. Nested canvases, track mattes, mask application and
-consecutive native shader jobs stay on the shared device. Texture and
-buffer conversions can copy data within GPU memory. The CPU produces
-vector coverage, text and vector art. Software decode, the v1 alpha-aware
-box filter and CPU plugins can require host pixels. The byte-returning
-preview and the current encoder read the finished canvas on the host.
+GPU composition uses straight scene-linear ACEScg RGBA F32 buffers. Media
+already enters in the engine working space. Solid and raster artwork colors
+are sRGB, converted on input. Masks are coverage. Sampling and associated
+effects multiply by alpha in linear light. Nested scenes, exposure, blur,
+matte and native effects stay in float until the root output transform.
+Text, vector rasterization and mask coverage still originate as byte rasters.
+The GPU storage binding limit also applies to each 16-byte-per-pixel surface.
+The legacy raw RGBA8 render function and CPU reference retain byte semantics.
+An error on a GPU player no longer silently retries in byte space.
+
+For `quercus_composition_player_copy`, the low byte of divider selects 1, 2,
+4 or 8. The default returns straight sRGB RGBA8. OR with 0x100 for sRGB F32
+or 0x200 for BT.2020 PQ F32 (GPU only). These display targets composite RGB
+on black before transfer, and ignore alpha at presentation. Query the byte
+count with the same flags. The .NET wrapper exposes RenderDisplay. The
+native GPU export path separately packs F32 delivery samples directly
+for the encoder and does not consume the preview cache.
 
 ## Layer controls
 

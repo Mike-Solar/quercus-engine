@@ -90,7 +90,10 @@ impl Artwork {
 		};
 		use quercus_node::{jobs::ShaderJobPayload, value::NodeValueRow};
 		let [w, h] = self.size;
-		let [r, g, b, a] = self.rgba.map(|v| v as f64 / 255.);
+		use quercus_core::colormath::*;
+		let mut color = self.rgba.map(|v| v as f32 / 255.);
+		decode_to_acescg(&mut color, SourcePrimaries::Bt709, SourceTransfer::SdrGamma);
+		let [r, g, b, a] = color.map(f64::from);
 		let mut hooks = crate::eval::RenderEvalHooks::new();
 		hooks.frame_size = Some((w as i32, h as i32));
 		let shape = hooks
@@ -110,6 +113,6 @@ impl Artwork {
 			})
 			.ok_or("GPU shape failed")?;
 		let straight = stack::alpha(shape, false)?;
-		Ok(raster::Image::Device(gpu.pack(&straight, false)?))
+		Ok(raster::Image::Device(gpu.pack(&straight)?))
 	}
 }
