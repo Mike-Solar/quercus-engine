@@ -251,6 +251,15 @@ impl Pass<'_> {
 				image
 			};
 			let mut image = image;
+			for m in &content.masks {
+				let native = match &content.kind {
+					Kind::Media(s, _) => *s,
+					Kind::Comp(c) => c.size,
+					_ => size,
+				};
+				image =
+					Image::Nested(m.apply(&image, size, native, time - scene.layers[i].start)?);
+			}
 			for effect in &content.effects {
 				if effect.enabled {
 					image = Image::Nested(

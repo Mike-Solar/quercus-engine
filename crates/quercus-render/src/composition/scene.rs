@@ -3,6 +3,7 @@ use super::*;
 mod art;
 mod filter;
 pub(super) mod gpu;
+mod path;
 mod stack;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ struct Scene {
 struct Item {
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	name: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	masks: Vec<path::Mask>,
 	id: u64,
 	source: Source,
 	#[serde(default = "visible")]
@@ -111,6 +114,7 @@ enum Mode {
 }
 
 pub(super) struct Content {
+	masks: Vec<path::Mask>,
 	effects: Vec<stack::Effect>,
 	kind: Kind,
 	parent: Option<u64>,
@@ -164,6 +168,12 @@ impl Scene {
 			resolved.extend(path);
 			if item.effects.len() > 64 {
 				return Err("too many effects");
+			}
+			if item.masks.len() > 64 {
+				return Err("mask limit");
+			}
+			for m in &item.masks {
+				m.validate()?
 			}
 			let mut t = Transform::default();
 			for (name, keys) in item.curves {
@@ -233,6 +243,7 @@ impl Scene {
 				source: Content {
 					kind,
 					effects: item.effects,
+					masks: item.masks,
 					parent: item.parent,
 					blend: item.blend,
 					matte: item.matte,

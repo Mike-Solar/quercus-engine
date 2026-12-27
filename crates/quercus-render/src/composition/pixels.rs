@@ -166,3 +166,12 @@ fn ordered_effects() {
 		&[155, 255, 245, 64]
 	);
 }
+#[test]
+fn animated_mask() {
+	let keys=[0,2].map(|x|json!({"time":[x,1],"vertices":[[x,0,0,0,0,0],[x+1,0,0,0,0,0],[x+1,1,0,0,0,0],[x,1,0,0,0,0]]}));
+	let p = project(
+		json!([{"id":1,"source":{"solid":{"size":[2,1],"rgba":[255,0,0,255]}},"masks":[{"keys":keys}]}]),
+	)
+	.unwrap();
+	assert_eq!(p.render([1, 1], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 255]);
+}
