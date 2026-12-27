@@ -30,6 +30,12 @@ unsafe extern "C" {
 	) -> *const c_void;
 	fn quercus_composition_player_release(handle: *const c_void);
 	fn quercus_composition_player_add_ref(handle: *const c_void);
+	fn quercus_composition_player_audio(
+		handle: *const c_void,
+		start: i64,
+		dst: *mut f32,
+		capacity: usize,
+	) -> usize;
 	fn quercus_composition_player_copy(
 		handle: *const c_void,
 		num: i32,
@@ -171,6 +177,17 @@ impl Composition {
 	}
 }
 impl Player {
+	/// Mix interleaved stereo at 48 kHz starting at the given sample frame.
+	pub fn audio(&mut self, start: i64, dst: &mut [f32]) -> Result<(), String> {
+		let n =
+			unsafe { quercus_composition_player_audio(self.0, start, dst.as_mut_ptr(), dst.len()) };
+		if n == 0 || n != dst.len() {
+			Err(self.error())
+		} else {
+			Ok(())
+		}
+	}
+
 	fn error(&self) -> String {
 		let len =
 			unsafe { quercus_composition_player_copy(self.0, 0, 0, 1, std::ptr::null_mut(), 0) };

@@ -125,6 +125,17 @@ public sealed unsafe partial class CompositionPlayer : SafeHandle
         return new IOException(System.Text.Encoding.UTF8.GetString(message));
     }
 
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_audio")]
+    private static partial nuint Mix(CompositionPlayer player, long start, float* dst, nuint capacity);
+
+    /// <summary>Mix up to ten seconds of interleaved stereo at 48 kHz.</summary>
+    public void Audio(long startSample, Span<float> stereo)
+    {
+        fixed (float* dst = stereo)
+            if (Mix(this, startSample, dst, (nuint)stereo.Length) == 0)
+                throw Failure();
+    }
+
     public int FrameBytes => PreviewBytes(1);
     public int PreviewBytes(uint divider) => divider is 1 or 2 or 4 or 8
         ? checked((int)Copy(this, 0, 1, divider, null, 0))

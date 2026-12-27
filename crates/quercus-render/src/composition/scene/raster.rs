@@ -192,7 +192,7 @@ impl Pass<'_> {
 			}
 			let t = sample.source_time;
 			let (size, image) = match &content.kind {
-				Kind::Null => continue,
+				Kind::Audio(_) | Kind::Null => continue,
 				Kind::Art(art) => {
 					if !render {
 						continue;

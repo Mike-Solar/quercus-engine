@@ -235,3 +235,33 @@ pub unsafe extern "C" fn quercus_composition_player_export(
 		}
 	}
 }
+
+/// Mix interleaved 48 kHz stereo. Returns the float count or zero on error.
+/// # Safety
+/// Handle must be live and dst writable for capacity aligned floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_audio(
+	handle: *const CompositionPlayer,
+	start: i64,
+	dst: *mut f32,
+	capacity: usize,
+) -> usize {
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return 0;
+	};
+	let Ok(mut s) = h.0.lock() else { return 0 };
+	if dst.is_null() || capacity % 2 != 0 {
+		s.error = "Invalid audio buffer".into();
+		return 0;
+	}
+	match s.player.audio(start, capacity / 2) {
+		Ok(samples) => {
+			unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr(), dst, capacity) };
+			capacity
+		}
+		Err(e) => {
+			s.error = e;
+			0
+		}
+	}
+}

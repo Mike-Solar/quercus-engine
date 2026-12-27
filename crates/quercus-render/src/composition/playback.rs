@@ -27,6 +27,9 @@ impl Drop for Reader {
 }
 impl Reader {
 	fn open(path: &str) -> Result<Self, String> {
+		Self::stream(path, false)
+	}
+	fn stream(path: &str, audio: bool) -> Result<Self, String> {
 		let file = Path::new(path)
 			.canonicalize()
 			.map_err(|e| format!("Cannot locate {path}: {e}"))?;
@@ -41,8 +44,14 @@ impl Reader {
 			.probe(name, None)
 			.ok_or_else(|| format!("Cannot probe {name}"))?;
 		let index = (0..info.total_stream_count)
-			.find(|i| info.stream_is_video(*i))
-			.ok_or("No video stream")?;
+			.find(|i| {
+				if audio {
+					info.stream_is_audio(*i)
+				} else {
+					info.stream_is_video(*i)
+				}
+			})
+			.ok_or("Requested stream not found")?;
 		let stream = CodecStream::with_block(name.into(), index as i32, None);
 		decoder
 			.open(&stream)
@@ -109,6 +118,7 @@ struct Cached {
 }
 #[derive(Default)]
 pub(super) struct Media {
+	audio: HashMap<String, Reader>,
 	paths: HashMap<String, String>,
 	readers: HashMap<String, Reader>,
 	cache: VecDeque<Cached>,
@@ -116,6 +126,39 @@ pub(super) struct Media {
 	used: usize,
 }
 impl Media {
+	pub(super) fn samples(
+		&mut self,
+		name: &str,
+		start: i64,
+		len: usize,
+	) -> Result<Vec<f32>, String> {
+		use quercus_codec::decoder::RetrieveAudioStatus;
+		if !self.audio.contains_key(name) {
+			let path = self
+				.paths
+				.get(name)
+				.ok_or_else(|| format!("Unbound audio: {name}"))?;
+			let reader = Reader::stream(path, true)?;
+			if self.audio.len() >= 16 {
+				self.audio.clear()
+			}
+			self.audio.insert(name.into(), reader);
+		}
+		let mut data = vec![0.; len];
+		let range = TimeRange::new(
+			Rational::new(start, 48000),
+			Rational::new(start + (len / 2) as i64, 48000),
+		);
+		let status = self.audio[name]
+			.decoder
+			.retrieve_audio(&mut data, &range, 48000, 3)
+			.map_err(|e| format!("Audio decode: {e:?}"))?;
+		match status {
+			RetrieveAudioStatus::Success | RetrieveAudioStatus::InvalidRange => Ok(data),
+			_ => Err(format!("Audio: {status:?}")),
+		}
+	}
+
 	pub(super) fn fetch(
 		&mut self,
 		name: &str,
@@ -245,7 +288,21 @@ impl Playback {
 		}
 		Ok(pixels)
 	}
-	/// Begin writing a new silent MP4. Existing files are never replaced.
+	/// Interleaved stereo at 48 kHz. Start and count are per-channel sample frames.
+	pub fn audio(&mut self, start: i64, count: usize) -> Result<Vec<f32>, String> {
+		if !(0..=i64::MAX / 2).contains(&start) || !(1..=480000).contains(&count) {
+			return Err("Invalid audio range".into());
+		}
+		let mut out = vec![0.; count * 2];
+		self.project
+			.root
+			.mix(&mut self.media, start, &mut out, [1.; 2])?;
+		for v in &mut out {
+			*v = v.clamp(-1., 1.)
+		}
+		Ok(out)
+	}
+	/// Begin writing a new MP4. Existing files are never replaced.
 	pub fn start(&mut self, path: &Path, fps: [i32; 2]) -> Result<u32, String> {
 		if self.job.is_some() {
 			return Err("Export already active".into());
@@ -255,6 +312,7 @@ impl Playback {
 			fps,
 			self.project.root.size,
 			self.project.root.duration,
+			self.project.root.audible(),
 		)?;
 		let count = job.count;
 		self.job = Some(job);
@@ -270,6 +328,26 @@ impl Playback {
 		let data = self.frame(time)?;
 		job.write(time, &data)?;
 		let left = job.count - job.index;
+		if let Some(mut pos) = job.audio_pos {
+			let duration = (self.project.root.duration.to_f64() * 48000.).round() as i64;
+			let target = if left == 0 {
+				duration
+			} else {
+				((job.index as i128 * 48000 * job.fps[1] as i128 / job.fps[0] as i128) as i64)
+					.min(duration)
+					/ 1024
+					* 1024
+			};
+			while pos < target {
+				let n = (target - pos).min(32768) as usize;
+				let data = self.audio(pos, n)?;
+				job.encoder
+					.write_audio(&data, n as i32)
+					.map_err(|e| format!("Audio encode: {e:?}"))?;
+				pos += n as i64;
+			}
+			job.audio_pos = Some(pos);
+		}
 		if left > 0 {
 			self.job = Some(job)
 		} else {
@@ -283,6 +361,7 @@ impl Playback {
 	}
 }
 struct Export {
+	audio_pos: Option<i64>,
 	encoder: Arc<dyn Encoder>,
 	temp: PathBuf,
 	dest: PathBuf,
@@ -298,7 +377,13 @@ impl Drop for Export {
 	}
 }
 impl Export {
-	fn new(path: &Path, fps: [i32; 2], size: [u32; 2], duration: Rational) -> Result<Self, String> {
+	fn new(
+		path: &Path,
+		fps: [i32; 2],
+		size: [u32; 2],
+		duration: Rational,
+		audio: bool,
+	) -> Result<Self, String> {
 		let [n, d] = fps;
 		if n <= 0 || d <= 0 || i64::from(n) > 240 * i64::from(d) || size.iter().any(|x| x % 2 != 0)
 		{
@@ -326,6 +411,13 @@ impl Export {
 		p.filename[..name.len()].copy_from_slice(name);
 		p.format = 2;
 		p.video_enabled = 1;
+		if audio {
+			p.audio_enabled = 1;
+			p.audio_codec = 12;
+			p.audio_sample_rate = 48000;
+			p.audio_channel_layout = 3;
+			p.audio_sample_format = quercus_core::SampleFormat::F32;
+		}
 		p.video_codec = 1;
 		p.video_width = size[0] as i32;
 		p.video_height = size[1] as i32;
@@ -348,6 +440,7 @@ impl Export {
 		let mut frame = Frame::with_params(params);
 		frame.allocate().map_err(|e| format!("Allocate: {e:?}"))?;
 		let job = Self {
+			audio_pos: audio.then_some(0),
 			encoder,
 			temp,
 			dest,
@@ -403,10 +496,38 @@ mod tests {
 	use super::*;
 	#[test]
 	fn decode_scrub_cancel_and_reopen_export() {
-		let json=br#"{"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[{"id":1,"source":{"media":{"size":[128,72],"name":"clip"}}}]}}"#;
+		let json=br#"{"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[{"id":1,"source_in":[1,1],"audio":{"pan":-1},"source":{"audio":{"name":"tone"}}},{"id":2,"source":{"media":{"size":[128,72],"name":"clip"}}}]}}"#;
 		let project = Arc::new(Project::load(json).unwrap());
-		let bindings = serde_json::json!({"clip":concat!(env!("CARGO_MANIFEST_DIR"),"/../../testdata/demo.mp4")});
+		let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		fs::create_dir(&dir).unwrap();
+		let wav = dir.join("pulse.wav");
+		let mut data = b"RIFF".to_vec();
+		let len = 96000u32 * 2;
+		data.extend((len + 36).to_le_bytes());
+		data.extend(b"WAVEfmt ");
+		data.extend(16u32.to_le_bytes());
+		data.extend([1, 0, 1, 0]);
+		data.extend(48000u32.to_le_bytes());
+		data.extend(96000u32.to_le_bytes());
+		data.extend([2, 0, 16, 0]);
+		data.extend(b"data");
+		data.extend(len.to_le_bytes());
+		for i in 0..96000 {
+			data.extend(
+				if i >= 48000 && i % 100 == 0 {
+					12000i16
+				} else {
+					0
+				}
+				.to_le_bytes(),
+			);
+		}
+		fs::write(&wav, data).unwrap();
+		let bindings = serde_json::json!({"tone":wav,"clip":concat!(env!("CARGO_MANIFEST_DIR"),"/../../testdata/demo.mp4")});
 		let mut p = Playback::new(project.clone(), bindings.to_string().as_bytes(), 8).unwrap();
+		let samples = p.audio(0, 24000).unwrap();
+		assert!(samples.chunks_exact(2).any(|p| p[0].abs() > 0.0001));
+		assert!(samples.chunks_exact(2).all(|p| p[1] == 0.));
 		let first = p.frame(Rational::new(0, 1)).unwrap();
 		assert_eq!(
 			p.preview(Rational::new(0, 1), 4).unwrap().len(),
@@ -415,23 +536,24 @@ mod tests {
 		let next = p.frame(Rational::new(3, 10)).unwrap();
 		assert_ne!(&first[..], &next[..]);
 		assert!(Arc::ptr_eq(&first, &p.frame(Rational::new(0, 1)).unwrap()));
-		let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-		fs::create_dir(&dir).unwrap();
 		let path = dir.join("demo.mp4");
 		assert_eq!(p.start(&path, [10, 1]).unwrap(), 5);
 		assert_eq!(p.advance().unwrap(), 4);
 		p.cancel();
-		assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 		p.start(&path, [10, 1]).unwrap();
 		for i in (0..5).rev() {
 			assert_eq!(p.advance().unwrap(), i)
 		}
 		assert!(p.start(&path, [10, 1]).is_err());
+		Reader::stream(path.to_str().unwrap(), true).unwrap();
 		let read = Reader::open(path.to_str().unwrap()).unwrap();
 		let pixels = read.read([128, 72], Rational::new(0, 1)).unwrap();
 		assert!(pixels.chunks_exact(4).any(|p| p[0] > 16));
 		drop(read);
 		fs::remove_file(path).unwrap();
+		drop(p);
+		fs::remove_file(wav).unwrap();
 		fs::remove_dir(dir).unwrap();
 		let mut offline = Playback::new(project, b"{}", 0).unwrap();
 		assert!(offline

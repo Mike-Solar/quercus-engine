@@ -4,6 +4,7 @@ mod art;
 mod filter;
 pub(super) mod gpu;
 mod path;
+mod sound;
 mod stack;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ struct Scene {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	audio: Option<sound::Mix>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	expressions: BTreeMap<String, expression::Expr>,
 	#[serde(default, skip_serializing_if = "String::is_empty")]
@@ -70,6 +73,7 @@ struct Item {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
+	Audio { name: String },
 	Text(art::Text),
 	Ellipse { size: [u32; 2], rgba: [u8; 4] },
 	Null,
@@ -116,6 +120,7 @@ enum Mode {
 }
 
 pub(super) struct Content {
+	audio: Option<sound::Mix>,
 	masks: Vec<path::Mask>,
 	effects: Vec<stack::Effect>,
 	kind: Kind,
@@ -124,6 +129,7 @@ pub(super) struct Content {
 	matte: Option<Matte>,
 }
 enum Kind {
+	Audio(String),
 	Art(art::Artwork),
 	Null,
 	Solid([u32; 2], [u8; 4]),
@@ -205,6 +211,7 @@ impl Scene {
 				}
 			}
 			let kind = match item.source {
+				Source::Audio { name } => Kind::Audio(name),
 				Source::Null => Kind::Null,
 				Source::Text(t) => {
 					bytes(t.size)?;
@@ -227,6 +234,15 @@ impl Scene {
 					Kind::Media(size, name)
 				}
 			};
+			let audio = item
+				.audio
+				.or_else(|| matches!(kind, Kind::Audio(_)).then(sound::Mix::default));
+			if let Some(m) = &audio {
+				m.validate()?;
+				if !matches!(kind, Kind::Media(..) | Kind::Audio(_) | Kind::Comp(_)) {
+					return Err("invalid audio source");
+				}
+			}
 			if let Kind::Art(a) = &kind {
 				*art_left = art_left
 					.checked_sub(bytes(a.size)?)
@@ -235,6 +251,7 @@ impl Scene {
 			layers.push(Layer {
 				id: item.id,
 				source: Content {
+					audio,
 					kind,
 					effects: item.effects,
 					masks: item.masks,

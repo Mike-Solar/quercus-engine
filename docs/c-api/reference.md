@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `57f53541ee5d494af87af3acf911d81534066bc48385015f76f830a51518feec` |
-| Header lines | 1674 |
-| Functions | 798 |
+| Header SHA-256 | `54fb8e2da23809b7aaee87b7a117acf9d645ec5de7019f9581c5835ecf6f69be` |
+| Header lines | 1675 |
+| Functions | 799 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -60,13 +60,13 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`storage`](#module-storage) | 28 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
-| [`composition`](#module-composition) | 10 |
+| [`composition`](#module-composition) | 11 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **798** |
+| **Total** | **799** |
 
 ## Enums (16)
 
@@ -4711,7 +4711,7 @@ bool quercus_thumbnail_info(const void* thumbnail, ThumbnailInfo* out);
 void quercus_thumbnail_release(const void* thumbnail);
 ```
 <a id="module-composition"></a>
-## Module: `composition` (10 functions)
+## Module: `composition` (11 functions)
 
 ### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4732,6 +4732,10 @@ const void* quercus_composition_load(const uint8_t* data, size_t len);
 ### `quercus_composition_player_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
 void quercus_composition_player_add_ref(const void* handle);
+```
+### `quercus_composition_player_audio` — Mix interleaved stereo at 48 kHz starting at the given sample frame.
+```c
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
 ```
 ### `quercus_composition_player_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4834,6 +4838,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 722 | 798 |
-| Functions (neutral fallback) | 76 | 798 |
+| Functions (Rust SDK summary) | 723 | 799 |
+| Functions (neutral fallback) | 76 | 799 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
