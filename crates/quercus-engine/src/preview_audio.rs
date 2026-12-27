@@ -248,6 +248,16 @@ fn audio_montage(
 	sequence: NodeId,
 	range: TimeRange,
 ) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	quercus_render::ticket::sequence_mix(&project.graph, sequence, range, |id, span| {
+		direct_audio(project, id, span)
+	})
+}
+
+fn direct_audio(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 	let Some(sequence) = project
 		.graph
 		.get(sequence)
