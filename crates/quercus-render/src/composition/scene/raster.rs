@@ -14,12 +14,65 @@ fn compose(p: Matrix, m: Matrix) -> Matrix {
 }
 
 pub(super) enum Image<'a> {
+	Device(wgpu::Buffer),
 	Solid([u8; 4]),
 	Pixels(&'a [u8]),
 	Nested(Vec<u8>),
 	Shared(Arc<[u8]>),
 }
-impl Image<'_> {
+impl<'a> Image<'a> {
+	pub(super) fn host(self, gpu: Option<&gpu::Gpu>) -> Result<Self, &'static str> {
+		match self {
+			Self::Device(b) => Ok(Self::Nested(gpu.ok_or("missing GPU")?.read(&b)?)),
+			other => Ok(other),
+		}
+	}
+	fn output(self, gpu: Option<&gpu::Gpu>) -> Result<Vec<u8>, &'static str> {
+		match self.host(gpu)? {
+			Self::Nested(data) => Ok(data),
+			_ => Err("invalid canvas"),
+		}
+	}
+	pub(super) fn texture(
+		texture: quercus_core::texture::Texture,
+		gpu: Option<&gpu::Gpu>,
+		size: [u32; 2],
+		aces: bool,
+	) -> Result<Self, &'static str> {
+		use quercus_core::{colormath, texture::Texture};
+		if texture.size() != (size[0] as i32, size[1] as i32) {
+			return Err("unexpected footage size");
+		}
+		if let Some(gpu) = gpu {
+			if matches!(texture, Texture::Gpu { .. }) {
+				return Ok(Self::Device(gpu.pack(&texture, aces)?));
+			}
+		}
+		let mut f = texture.to_frame().map_err(|_| "footage readback")?;
+		let mut data = Vec::with_capacity(bytes(size)?);
+		let stride = f.linesize_bytes();
+		if f.format != quercus_core::PixelFormat::F32
+			|| f.channels != 4
+			|| stride < size[0] as usize * 16
+		{
+			return Err("unexpected footage layout");
+		}
+		for row in f.data.chunks_exact_mut(stride).take(size[1] as usize) {
+			let row = &mut row[..size[0] as usize * 16];
+			if aces {
+				colormath::acescg_to_output_bytes(row, size[0] as usize, Default::default())
+			}
+			data.extend(
+				row.chunks_exact(4)
+					.map(|v| (f32::from_ne_bytes(v.try_into().unwrap()) * 255.).round() as u8),
+			);
+		}
+		if data.len() != bytes(size)? {
+			return Err("short footage");
+		}
+		Ok(Self::Nested(data))
+	}
+
 	// Interpolate in premultiplied space to prevent colored fringes.
 	fn sample(&self, [w, h]: [u32; 2], u: f64, v: f64) -> [u8; 4] {
 		if let Self::Solid(c) = self {
@@ -61,6 +114,7 @@ impl Image<'_> {
 	}
 	pub(super) fn get(&self, i: usize) -> [u8; 4] {
 		let data = match self {
+			Self::Device(_) => unreachable!("GPU image must be materialized before CPU sampling"),
 			Self::Solid(c) => return *c,
 			Self::Pixels(d) => *d,
 			Self::Nested(d) => d.as_slice(),
@@ -125,7 +179,7 @@ impl Pass<'_> {
 		&mut self,
 		scene: &Composition<Content>,
 		time: Rational,
-	) -> Result<Vec<u8>, &'static str> {
+	) -> Result<Image<'static>, &'static str> {
 		let canvas_size = scene.size().map(|n| n.div_ceil(self.divider));
 		let len = bytes(canvas_size)?;
 		let render = self.input.is_some() || self.media.is_some();
@@ -135,7 +189,7 @@ impl Pass<'_> {
 			vec![]
 		};
 		if time.numerator() < 0 || time >= scene.duration {
-			return Ok(if render { vec![0; len] } else { vec![] });
+			return Ok(Image::Nested(if render { vec![0; len] } else { vec![] }));
 		}
 		let device_canvas = self.gpu.map(|g| g.canvas(len));
 		let mut device_matte = None;
@@ -204,11 +258,23 @@ impl Pass<'_> {
 					let count = bytes(*size)?;
 					if let Some(media) = self.media.as_mut() {
 						let scaled = size.map(|v| v.div_ceil(self.divider));
-						let data = media.fetch(name, scaled, t).map_err(|err| {
-							self.error = Some(err);
-							"media failure"
-						})?;
-						(scaled, Image::Shared(data))
+						let data =
+							media
+								.fetch(name, scaled, t, self.gpu.is_some())
+								.map_err(|err| {
+									self.error = Some(err);
+									"media failure"
+								})?;
+						(
+							scaled,
+							Image::texture(
+								data,
+								self.gpu,
+								scaled,
+								quercus_core::color::pipeline_working_space()
+									== quercus_core::colormath::WorkingColorSpace::AcesCg,
+							)?,
+						)
 					} else if let Some(data) = self.input {
 						let (head, tail) =
 							data.split_at_checked(count).ok_or("short frame input")?;
@@ -229,10 +295,7 @@ impl Pass<'_> {
 						.ok_or("nested frame budget exceeded")?;
 					let frame = self.paint(child, t)?;
 					self.remaining += cost;
-					(
-						child.size.map(|v| v.div_ceil(self.divider)),
-						Image::Nested(frame),
-					)
+					(child.size.map(|v| v.div_ceil(self.divider)), frame)
 				}
 			};
 			if !render {
@@ -243,6 +306,13 @@ impl Pass<'_> {
 				&& radius == 0
 				&& content.effects.is_empty()
 				&& content.masks.is_empty();
+			let image = if !content.masks.is_empty()
+				|| (!fused && (radius > 0 || sample.exposure != 0. || sample.saturation != 1.))
+			{
+				image.host(self.gpu)?
+			} else {
+				image
+			};
 			let color = if fused {
 				[sample.exposure.exp2() as f32, sample.saturation as f32]
 			} else {
@@ -261,35 +331,30 @@ impl Pass<'_> {
 					image
 				};
 			let mut image = image;
+			let native = match &content.kind {
+				Kind::Media(s, _) => *s,
+				Kind::Comp(c) => c.size,
+				_ => size,
+			};
 			for m in &content.masks {
-				let native = match &content.kind {
-					Kind::Media(s, _) => *s,
-					Kind::Comp(c) => c.size,
-					_ => size,
-				};
 				image =
 					Image::Nested(m.apply(&image, size, native, time - scene.layers[i].start)?);
 			}
-			for effect in &content.effects {
-				if effect.enabled {
-					image = Image::Nested(
-						effect
-							.run(&image, size, time - scene.layers[i].start)
-							.map_err(|e| {
-								self.error = Some(e);
-								"effect failed"
-							})?,
-					);
-				}
-			}
+			let image = stack::run(
+				&content.effects,
+				image,
+				size,
+				native,
+				time - scene.layers[i].start,
+				self.gpu,
+			)
+			.map_err(|e| {
+				self.error = Some(e);
+				"effect failed"
+			})?;
 			// Keep parent coordinates in full-resolution scene space. Only
 			// map into preview space at the point of rasterization.
 			if self.divider != 1 {
-				let native = match &content.kind {
-					Kind::Media(s, _) => *s,
-					Kind::Comp(c) => c.size,
-					_ => size,
-				};
 				for (i, row) in matrix.iter_mut().enumerate() {
 					let scale = canvas_size[i] as f64 / scene.size[i] as f64;
 					for j in 0..2 {
@@ -380,10 +445,7 @@ impl Pass<'_> {
 				}
 			}
 		}
-		if let (Some(gpu), Some(buffer)) = (self.gpu, device_canvas) {
-			return gpu.read(&buffer);
-		}
-		Ok(canvas)
+		Ok(device_canvas.map_or_else(|| Image::Nested(canvas), Image::Device))
 	}
 }
 impl Project {
@@ -404,6 +466,7 @@ impl Project {
 			remaining: 384 * 1024 * 1024,
 		};
 		pass.paint(&self.root, time)
+			.and_then(|v| v.output(gpu))
 			.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))
 	}
 
@@ -431,7 +494,7 @@ impl Project {
 				&serde_json::json!({"size":self.root.size,"frames":pass.requests}),
 			)
 			.map_err(|_| "invalid plan"),
-			Some([]) => Ok(output),
+			Some([]) => output.output(None),
 			Some(_) => Err("excess frame data"),
 		}
 	}

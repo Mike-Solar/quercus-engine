@@ -46,7 +46,6 @@ impl Composition<Content> {
 		media: &mut Media,
 		start: i64,
 		out: &mut [f32],
-		gain: [f32; 2],
 	) -> Result<(), String> {
 		for layer in &self.layers {
 			let c = &layer.source;
@@ -64,28 +63,56 @@ impl Composition<Content> {
 			}
 			let source = tick(layer.source_in) + begin - origin;
 			let dst = &mut out[(begin - start) as usize * 2..(end - start) as usize * 2];
-			let levels = if let Some(m) = mix {
-				let v = 10f32.powf(m.gain_db / 20.);
-				[
-					gain[0] * v * (1. - m.pan.max(0.)),
-					gain[1] * v * (1. + m.pan.min(0.)),
-				]
-			} else {
-				gain
-			};
-			match &c.kind {
-				Kind::Comp(child) => child.mix(media, source, dst, levels)?,
+			let mut data = match &c.kind {
+				Kind::Comp(child) => {
+					if !child.audible() {
+						continue;
+					}
+					let mut data = vec![0.; dst.len()];
+					child.mix(media, source, &mut data)?;
+					data
+				}
 				Kind::Media(_, name) | Kind::Audio(name) if mix.is_some() => {
 					let skip = ((-source).max(0) as usize).min(dst.len() / 2) * 2;
 					if skip == dst.len() {
 						continue;
 					}
-					let data = media.samples(name, source.max(0), dst.len() - skip)?;
-					for (j, (d, v)) in dst[skip..].iter_mut().zip(data).enumerate() {
-						*d += v * levels[j % 2]
+					let mut data = media.samples(name, source.max(0), dst.len() - skip)?;
+					if skip > 0 {
+						data.resize(dst.len(), 0.);
+						data.rotate_right(skip)
+					}
+					data
+				}
+				_ => continue,
+			};
+			if let Some(m) = mix {
+				use quercus_node::block::*;
+				let frames = data.len() / 2;
+				for (id, key, value, default) in [
+					(
+						AUDIO_EFFECT_VOLUME_TYPE_ID,
+						AUDIO_VOLUME_INPUT,
+						10f64.powf(m.gain_db as f64 / 20.),
+						1.,
+					),
+					(AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_PAN_INPUT, m.pan as f64, 0.),
+				] {
+					if value != default {
+						let effect = crate::ticket::MontageAudioEffect {
+							type_id: id.into(),
+							enabled: true,
+							params: vec![(key.into(), NodeValue::Float(value))],
+							..Default::default()
+						};
+						crate::eval::apply_audio_effect(
+							&mut data, frames, 2, &effect, 48000., None,
+						);
 					}
 				}
-				_ => {}
+			}
+			for (d, v) in dst.iter_mut().zip(data) {
+				*d += v
 			}
 		}
 		Ok(())

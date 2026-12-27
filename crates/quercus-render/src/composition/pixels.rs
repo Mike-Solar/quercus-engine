@@ -180,3 +180,74 @@ fn linked_and_looped() {
 	let p=project(json!([{"id":2,"source":"null","curves":{"x":[{"time":[0,1],"value":1}]}},{"id":1,"source":{"solid":{"size":[1,1],"rgba":[255,0,0,255]}},"curves":{"opacity":[{"time":[0,1],"value":0},{"time":[1,1],"value":1}]},"expressions":{"x":{"add":[{"property":[2,"x"]},{"sin":{"constant":0}}]},"opacity":{"loop":1}}}])).unwrap();
 	assert_eq!(p.render([3, 2], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 128]);
 }
+
+#[test]
+fn nested_native_stack_stays_on_device() {
+	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("composition node stack");
+		return;
+	};
+	let mut effects = vec![
+		json!({"type_id":"invert"}),
+		json!({"type_id":"org.olivevideoeditor.Olive.gamma","params":{"gamma_in":1.0}}),
+	];
+	let child = json!({"size":[4,4],"duration":[1,1],"layers":[{"id":2,"source":{"solid":{"size":[4,4],"rgba":[10,20,30,255]}}}]});
+	let mut failed = vec![];
+	let ocio = quercus_core::color::set_up_default_config().is_ok();
+	for name in [
+		"",
+		"saturation",
+		"edgedetect",
+		"sharpen",
+		"mirror",
+		"flip",
+		"mosaicfilter",
+		"dilate",
+		"erode",
+		"swirl",
+		"whitebalance",
+		"wave",
+		"ripple",
+		"dirblur",
+		"blur",
+		"chromakey",
+		"despill",
+		"stroke",
+		"grade",
+	] {
+		effects.truncate(2);
+		if !name.is_empty() {
+			let mut fx = json!({"type_id":format!("org.olivevideoeditor.Olive.{name}")});
+			if matches!(name, "blur" | "dilate" | "erode") {
+				fx["params"] = json!({"radius_in":1.});
+			}
+			if name == "dirblur" {
+				fx["params"] = json!({"amount_in":1.});
+			}
+			if name == "chromakey" {
+				if !ocio {
+					continue;
+				}
+				fx["vectors"] = json!({"color_key":[0.,1.,0.,1.]});
+			}
+			effects.push(fx);
+		}
+		let p = project(json!([{"id":1,"source":{"comp":child},"effects":effects}])).unwrap();
+		let reads = gpu.reads.load(std::sync::atomic::Ordering::Relaxed);
+		match p.render_media(Rational::new(0, 1), &mut Media::default(), Some(&gpu), 1) {
+			Ok(frame) => {
+				assert_eq!(
+					gpu.reads.load(std::sync::atomic::Ordering::Relaxed),
+					reads + 1,
+					"{name}"
+				);
+				if name.is_empty() {
+					assert_eq!(&frame[..4], &[245, 235, 225, 255]);
+				}
+			}
+			Err(e) => failed.push((name, e)),
+		}
+	}
+	assert!(failed.is_empty(), "{failed:?}");
+}

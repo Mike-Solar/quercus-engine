@@ -1,7 +1,7 @@
 //! Explicit host media bindings, preview cache and stepped video export.
 use super::*;
 use quercus_codec::{
-	decoder::{CodecStream, Decoder, RenderMode, RetrieveVideoParams, K_COLOR_RANGE_DEFAULT},
+	decoder::{CodecStream, Decoder},
 	encoder::{create_from_params, Encoder},
 	encodingparams::EncodingParams,
 	ffmpeg::FFmpegDecoder,
@@ -53,9 +53,11 @@ impl Reader {
 			})
 			.ok_or("Requested stream not found")?;
 		let stream = CodecStream::with_block(name.into(), index as i32, None);
-		decoder
-			.open(&stream)
-			.map_err(|e| format!("Open {name}: {e:?}"))?;
+		if audio {
+			decoder
+				.open(&stream)
+				.map_err(|e| format!("Open {name}: {e:?}"))?;
+		}
 		let still = matches!(
 			file.extension()
 				.and_then(|s| s.to_str())
@@ -70,60 +72,32 @@ impl Reader {
 			still,
 		})
 	}
-	fn read(&self, size: [u32; 2], time: Rational) -> Result<Vec<u8>, String> {
-		let f = self
-			.decoder
-			.retrieve_video_frame(&RetrieveVideoParams {
-				stream: self.stream.clone(),
-				time,
-				length: TimeRange::default(),
-				force_range: K_COLOR_RANGE_DEFAULT,
-				is_image_sequence: false,
-				image_sequence_digits: 0,
-				image_sequence_number: 0,
-				mode: RenderMode::Offline,
-				alpha_is_premultiplied: false,
-				target_size: Some((size[0], size[1])),
-			})
-			.map_err(|e| format!("Video decode: {e:?}"))?;
-		if f.format() != PixelFormat::F32
-			|| f.width() != size[0] as i32
-			|| f.height() != size[1] as i32
-		{
-			return Err("Unexpected decoder layout".into());
-		}
-		let mut out = Vec::with_capacity(scene::bytes(size)?);
-		for row in f
-			.data()
-			.ok_or("Empty frame")?
-			.chunks_exact(f.linesize_bytes() as usize)
-			.take(size[1] as usize)
-		{
-			for v in row[..size[0] as usize * 16].chunks_exact(4) {
-				out.push(
-					(f32::from_ne_bytes(v.try_into().unwrap()).clamp(0., 1.) * 255.).round() as u8,
-				)
-			}
-		}
-		if out.len() != scene::bytes(size)? {
-			return Err("Incomplete decoded frame".into());
-		}
-		Ok(out)
+	fn read(
+		&self,
+		size: [u32; 2],
+		time: Rational,
+		gpu: bool,
+	) -> Result<quercus_core::texture::Texture, String> {
+		let decode = if gpu {
+			crate::eval::render_footage_frame
+		} else {
+			crate::eval::render_footage_frame_staged
+		};
+		decode(
+			self.stream.filename(),
+			self.stream.stream(),
+			time,
+			(size[0] as i32, size[1] as i32),
+			PixelFormat::F32,
+		)
+		.map_err(|e| format!("Video decode: {e}"))
 	}
-}
-
-struct Cached {
-	key: (String, [u32; 2], Rational),
-	rgba: Arc<[u8]>,
 }
 #[derive(Default)]
 pub(super) struct Media {
 	audio: HashMap<String, Reader>,
 	paths: HashMap<String, String>,
 	readers: HashMap<String, Reader>,
-	cache: VecDeque<Cached>,
-	budget: usize,
-	used: usize,
 }
 impl Media {
 	pub(super) fn samples(
@@ -164,7 +138,8 @@ impl Media {
 		name: &str,
 		size: [u32; 2],
 		time: Rational,
-	) -> Result<Arc<[u8]>, String> {
+		gpu: bool,
+	) -> Result<quercus_core::texture::Texture, String> {
 		if !self.readers.contains_key(name) {
 			let path = self
 				.paths
@@ -182,30 +157,12 @@ impl Media {
 		} else {
 			time
 		};
-		let key = (name.to_owned(), size, time);
-		if let Some(i) = self.cache.iter().position(|f| f.key == key) {
-			let entry = self.cache.remove(i).unwrap();
-			let result = entry.rgba.clone();
-			self.cache.push_front(entry);
-			return Ok(result);
-		}
-		let rgba: Arc<[u8]> = reader.read(size, time)?.into();
-		if rgba.len() <= self.budget {
-			while self.used + rgba.len() > self.budget || self.cache.len() >= 256 {
-				self.used -= self.cache.pop_back().unwrap().rgba.len()
-			}
-			self.used += rgba.len();
-			self.cache.push_front(Cached {
-				key,
-				rgba: rgba.clone(),
-			});
-		}
-		Ok(rgba)
+		reader.read(size, time, gpu)
 	}
 }
-
 /// A playback instance owns decoder positions, decoded frames and at most one export.
 pub struct Playback {
+	budget: usize,
 	gpu: Option<scene::gpu::Gpu>,
 	project: Arc<Project>,
 	media: Media,
@@ -227,9 +184,9 @@ impl Playback {
 		Ok(Self {
 			gpu,
 			project,
+			budget: cache_mib as usize * 1048576,
 			media: Media {
 				paths,
-				budget: cache_mib as usize * 524288,
 				..Media::default()
 			},
 			frames: VecDeque::new(),
@@ -279,9 +236,9 @@ impl Playback {
 				Err(e) => return Err(e),
 			}
 			.into();
-		if pixels.len() <= self.media.budget {
+		if pixels.len() <= self.budget {
 			let mut used = self.frames.iter().map(|f| f.1.len()).sum::<usize>();
-			while used + pixels.len() > self.media.budget || self.frames.len() >= 256 {
+			while used + pixels.len() > self.budget || self.frames.len() >= 256 {
 				used -= self.frames.pop_back().unwrap().1.len()
 			}
 			self.frames.push_front(((time, divider), pixels.clone()))
@@ -294,9 +251,7 @@ impl Playback {
 			return Err("Invalid audio range".into());
 		}
 		let mut out = vec![0.; count * 2];
-		self.project
-			.root
-			.mix(&mut self.media, start, &mut out, [1.; 2])?;
+		self.project.root.mix(&mut self.media, start, &mut out)?;
 		for v in &mut out {
 			*v = v.clamp(-1., 1.)
 		}
@@ -548,7 +503,12 @@ mod tests {
 		assert!(p.start(&path, [10, 1]).is_err());
 		Reader::stream(path.to_str().unwrap(), true).unwrap();
 		let read = Reader::open(path.to_str().unwrap()).unwrap();
-		let pixels = read.read([128, 72], Rational::new(0, 1)).unwrap();
+		let pixels = read
+			.read([128, 72], Rational::new(0, 1), false)
+			.unwrap()
+			.to_frame()
+			.unwrap()
+			.data;
 		assert!(pixels.chunks_exact(4).any(|p| p[0] > 16));
 		drop(read);
 		fs::remove_file(path).unwrap();

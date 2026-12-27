@@ -194,10 +194,9 @@ fn plugin_failure(type_id: &str, message: impl std::fmt::Display) {
 }
 pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
+pub(crate) use audio::apply_audio_effect;
 #[cfg(test)]
-pub(crate) use audio::{
-	apply_audio_effect, apply_bus_effects, mix_audio_montage, process_clip_audio,
-};
+pub(crate) use audio::{apply_bus_effects, mix_audio_montage, process_clip_audio};
 pub use audio::{audio_samples_byte_len, render_audio_samples, render_audio_samples_into};
 
 pub fn ocio_stub_for(type_id: &str) -> Option<String> {

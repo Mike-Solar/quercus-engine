@@ -10,11 +10,13 @@ pub(super) struct Effect {
 	type_id: String,
 	#[serde(default)]
 	params: BTreeMap<String, f64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	vectors: BTreeMap<String, Vec<f64>>,
 	#[serde(default)]
 	input: Option<String>,
 }
 impl Effect {
-	pub fn run(
+	fn host(
 		&self,
 		image: &raster::Image,
 		size: [u32; 2],
@@ -43,25 +45,7 @@ impl Effect {
 			}
 			_ => {}
 		}
-		let mut frame = eval::generate_frame(time, (w as i32, h as i32), PixelFormat::F32)
-			.map_err(|e| e.to_string())?;
-		let stride = frame.linesize_bytes();
-		for (y, row) in frame
-			.data
-			.chunks_exact_mut(stride)
-			.take(h as usize)
-			.enumerate()
-		{
-			for (x, p) in row.chunks_exact_mut(16).take(w as usize).enumerate() {
-				let rgba = image.get((y * w as usize + x) * 4);
-				let a = rgba[3] as f32 / 255.;
-				for (i, c) in p.chunks_exact_mut(4).enumerate() {
-					c.copy_from_slice(
-						&if i == 3 { a } else { a * rgba[i] as f32 / 255. }.to_le_bytes(),
-					)
-				}
-			}
-		}
+		let src = upload(image, size, time, true)?;
 		let fx = MontageEffect {
 			type_id: self.type_id.clone(),
 			enabled: true,
@@ -75,7 +59,7 @@ impl Effect {
 			effect_input_id: Some(self.input.clone().unwrap_or_else(|| "Source".into())),
 		};
 		let out = eval::checked_plugins(false, || {
-			eval::apply_montage_effect(Texture::Cpu(frame), &fx, time).to_frame()
+			eval::apply_montage_effect(src, &fx, time).to_frame()
 		})
 		.map_err(|e| e.to_string())?;
 		let stride = out.linesize_bytes();
@@ -99,5 +83,185 @@ impl Effect {
 			}
 		}
 		Ok(result)
+	}
+}
+fn upload(
+	image: &raster::Image,
+	size: [u32; 2],
+	time: Rational,
+	premult: bool,
+) -> Result<Texture, String> {
+	let [w, h] = size;
+	let mut frame = eval::generate_frame(time, (w as i32, h as i32), PixelFormat::F32)
+		.map_err(|e| e.to_string())?;
+	let stride = frame.linesize_bytes();
+	for (y, row) in frame
+		.data
+		.chunks_exact_mut(stride)
+		.take(h as usize)
+		.enumerate()
+	{
+		for (x, p) in row.chunks_exact_mut(16).take(w as usize).enumerate() {
+			let rgba = image.get((y * w as usize + x) * 4);
+			let a = rgba[3] as f32 / 255.;
+			for (i, c) in p.chunks_exact_mut(4).enumerate() {
+				c.copy_from_slice(
+					&if i == 3 {
+						a
+					} else {
+						let v = rgba[i] as f32 / 255.;
+						if premult {
+							a * v
+						} else {
+							v
+						}
+					}
+					.to_le_bytes(),
+				)
+			}
+		}
+	}
+	Ok(Texture::Cpu(frame))
+}
+
+use quercus_node::{
+	factory::Factory,
+	handle, jobs,
+	value::{NodeValueRow, NodeValueTable, ValueType},
+};
+use raster::Image;
+
+impl Effect {
+	fn native(&self) -> Option<&str> {
+		let id = match self.type_id.as_str() {
+			"invert" => "org.olivevideoeditor.Olive.invert",
+			"saturation" => "org.olivevideoeditor.Olive.saturation",
+			other => other,
+		};
+		match id.strip_prefix("org.olivevideoeditor.Olive.")? {
+			"gamma" | "invert" | "saturation" | "edgedetect" | "sharpen" | "mirror" | "flip"
+			| "mosaicfilter" | "dilate" | "erode" | "swirl" | "whitebalance" | "wave"
+			| "ripple" | "dirblur" | "blur" | "chromakey" | "despill" | "stroke" | "grade" => Some(id),
+			_ => None,
+		}
+	}
+
+	fn shade(
+		&self,
+		id: &str,
+		source: Texture,
+		time: Rational,
+		native: [u32; 2],
+	) -> Result<Texture, String> {
+		let meta = Factory::global()
+			.find(id)
+			.ok_or_else(|| format!("Unregistered node {id}"))?;
+		let (core, behavior) = (meta.create)();
+		let mut row = NodeValueRow::new();
+		for input in &core.inputs {
+			if input.value_type != ValueType::Texture {
+				row.insert(input.id.clone(), core.value_at_time(&input.id, -1, time));
+			}
+		}
+		if self.type_id == "invert" {
+			row.insert("invert_a_in".into(), NodeValue::Boolean(false));
+		}
+		for (k, v) in &self.params {
+			let name = if self.type_id == "saturation" && k == "factor" {
+				"saturation_in"
+			} else {
+				k
+			};
+			let input = core
+				.get_input(name)
+				.ok_or_else(|| format!("Unknown {id} parameter {k}"))?;
+			if !matches!(
+				input.value_type,
+				ValueType::Boolean | ValueType::Int | ValueType::Float | ValueType::Combo
+			) {
+				return Err(format!("Expected a scalar input for {k}"));
+			}
+			row.insert(name.into(), input.default.with_scalar(input.value_type, *v));
+		}
+		for (k, v) in &self.vectors {
+			let ty = core.input_data_type(k);
+			let value = match (ty, v.as_slice()) {
+				(Some(ValueType::Vec2), [x, y]) => NodeValue::Vec2([*x, *y]),
+				(Some(ValueType::Vec3), [x, y, z]) => NodeValue::Vec3([*x, *y, *z]),
+				(Some(ValueType::Vec4), [x, y, z, w]) => NodeValue::Vec4([*x, *y, *z, *w]),
+				(Some(ValueType::Color), [r, g, b, a]) => NodeValue::Color([*r, *g, *b, *a]),
+				_ => return Err(format!("Invalid vector input {k} for {id}")),
+			};
+			row.insert(k.clone(), value);
+		}
+		let mut hooks = eval::RenderEvalHooks::new();
+		hooks.frame_size = Some(source.size());
+		hooks.sequence_size = Some((native[0] as i32, native[1] as i32));
+		row.insert(
+			core.effect_input.clone(),
+			NodeValue::Texture(handle::make_owned(source)),
+		);
+		let mut table = NodeValueTable::default();
+		behavior.value(&core, &row, time, &mut table);
+		let Some(NodeValue::Texture(h)) = table.get(ValueType::Texture) else {
+			return Err(format!("{id} has no texture output"));
+		};
+		// The selected built-in returns an owned job or the input texture on bypass.
+		if let Some(job) = unsafe { jobs::shader_job(h) } {
+			hooks
+				.process_shader_job(job)
+				.ok_or_else(|| format!("Could not render native node {id}"))
+		} else {
+			unsafe { handle::get_checked::<Texture>(h) }
+				.cloned()
+				.ok_or_else(|| format!("Invalid output from {id}"))
+		}
+	}
+}
+
+pub(super) fn run<'a>(
+	effects: &[Effect],
+	mut image: Image<'a>,
+	size: [u32; 2],
+	native: [u32; 2],
+	time: Rational,
+	gpu: Option<&gpu::Gpu>,
+) -> Result<Image<'a>, String> {
+	let mut pending = None;
+	if gpu.is_none()
+		&& effects
+			.iter()
+			.any(|e| e.enabled && e.native().is_some() && e.type_id.starts_with("org."))
+	{
+		return Err("Native shader effects require a supported graphics device".into());
+	}
+	for e in effects.iter().filter(|e| e.enabled) {
+		if let (Some(g), Some(id)) = (gpu, e.native()) {
+			let src = match pending.take() {
+				Some(t) => t,
+				None => match &image {
+					Image::Device(buf) => g.unpack(buf, size)?,
+					_ => upload(&image, size, time, false)?,
+				},
+			};
+			pending = Some(e.shade(id, src, time, native)?);
+		} else {
+			if let Some(t) = pending.take() {
+				image = finish(t, gpu, size)?;
+			}
+			image = image.host(gpu)?;
+			image = Image::Nested(e.host(&image, size, time)?);
+		}
+	}
+	if let Some(t) = pending {
+		image = finish(t, gpu, size)?
+	}
+	Ok(image)
+}
+fn finish(tex: Texture, gpu: Option<&gpu::Gpu>, size: [u32; 2]) -> Result<Image<'static>, String> {
+	if let (Some(g), Texture::Gpu { .. }) = (gpu, &tex) {
+		Ok(Image::Device(g.pack(&tex, false)?))
+	} else {
+		Ok(Image::texture(tex, gpu, size, false)?)
 	}
 }

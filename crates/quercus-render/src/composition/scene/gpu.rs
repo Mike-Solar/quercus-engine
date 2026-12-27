@@ -10,6 +10,10 @@ pub(in crate::composition) struct Gpu {
 	queue: Arc<wgpu::Queue>,
 	pipeline: wgpu::ComputePipeline,
 	dummy: Buffer,
+	pack: wgpu::ComputePipeline,
+	unpack: wgpu::ComputePipeline,
+	#[cfg(test)]
+	pub(in crate::composition) reads: std::sync::atomic::AtomicUsize,
 }
 impl Gpu {
 	pub(in crate::composition) fn new() -> Option<Self> {
@@ -39,7 +43,22 @@ impl Gpu {
 			contents: &[0; 4],
 			usage: Usage::STORAGE,
 		});
+		let bridge = device.create_shader_module(wgpu::include_wgsl!("bridge.wgsl"));
+		let compile = |entry| {
+			device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+				label: Some("Composition texture conversion"),
+				layout: None,
+				module: &bridge,
+				entry_point: Some(entry),
+				compilation_options: Default::default(),
+				cache: None,
+			})
+		};
 		Some(Self {
+			pack: compile("pack"),
+			unpack: compile("unpack"),
+			#[cfg(test)]
+			reads: Default::default(),
 			ctx,
 			device,
 			queue,
@@ -109,6 +128,7 @@ impl Gpu {
 			Some(Matte::InvertedLuma) => 4,
 		};
 		let pixels: &[u8] = match image {
+			Image::Device(_) => &[],
 			Image::Solid(c) => c,
 			Image::Pixels(p) => p,
 			Image::Nested(p) => p,
@@ -134,9 +154,15 @@ impl Gpu {
 					usage,
 				})
 		};
-		let src = upload(pixels, Usage::STORAGE);
+		let uploaded;
+		let src = if let Image::Device(b) = image {
+			b
+		} else {
+			uploaded = upload(pixels, Usage::STORAGE);
+			&uploaded
+		};
 		let params = upload(&bytes, Usage::UNIFORM);
-		let entries: Vec<_> = [&src, dst, previous.unwrap_or(&self.dummy), &params]
+		let entries: Vec<_> = [src, dst, previous.unwrap_or(&self.dummy), &params]
 			.into_iter()
 			.enumerate()
 			.map(|(i, b)| wgpu::BindGroupEntry {
@@ -160,6 +186,9 @@ impl Gpu {
 		Ok(())
 	}
 	pub(super) fn read(&self, buf: &Buffer) -> Result<Vec<u8>, &'static str> {
+		#[cfg(test)]
+		self.reads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let out = self.device.create_buffer(&wgpu::BufferDescriptor {
 			label: Some("composition readback"),
 			size: buf.size(),
@@ -181,5 +210,105 @@ impl Gpu {
 		let result = out.slice(..).get_mapped_range().to_vec();
 		out.unmap();
 		Ok(result)
+	}
+}
+
+use quercus_core::{texture::Texture, PixelFormat};
+impl Gpu {
+	fn convert(&self, buf: &Buffer, token: u64, pack: bool) -> Result<(), &'static str> {
+		let tex = self
+			.ctx
+			.texture_handle(token)
+			.ok_or("missing GPU texture")?;
+		let view = tex.create_view(&Default::default());
+		let pipeline = if pack { &self.pack } else { &self.unpack };
+		let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: None,
+			layout: &pipeline.get_bind_group_layout(0),
+			entries: &[
+				wgpu::BindGroupEntry {
+					binding: 0,
+					resource: buf.as_entire_binding(),
+				},
+				wgpu::BindGroupEntry {
+					binding: if pack { 1 } else { 2 },
+					resource: wgpu::BindingResource::TextureView(&view),
+				},
+			],
+		});
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		{
+			let mut pass = encoder.begin_compute_pass(&Default::default());
+			pass.set_pipeline(pipeline);
+			pass.set_bind_group(0, &group, &[]);
+			pass.dispatch_workgroups(tex.width().div_ceil(8), tex.height().div_ceil(8), 1);
+		}
+		self.queue.submit([encoder.finish()]);
+		Ok(())
+	}
+	pub(super) fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {
+		use wgpu::TextureUsages as U;
+		let id = self
+			.ctx
+			.create_texture_format(
+				w as i32,
+				h as i32,
+				1,
+				wgpu::TextureFormat::Rgba32Float,
+				U::STORAGE_BINDING | U::TEXTURE_BINDING | U::COPY_SRC,
+			)
+			.map_err(|_| "GPU unpack allocation")?;
+		let out = Texture::gpu(self.ctx.clone(), id, w as i32, h as i32, PixelFormat::F32);
+		self.convert(buf, id, false)?;
+		Ok(out)
+	}
+	pub(super) fn pack(&self, tex: &Texture, working: bool) -> Result<Buffer, &'static str> {
+		use quercus_core::{
+			backend::{PackParams, PACK_TRANSFER_SRGB},
+			colormath::{rgb_to_rgb_matrix, OutputColorSpec, PRIMARIES_AP1},
+		};
+		use wgpu::TextureUsages as U;
+		let Texture::Gpu {
+			token,
+			width,
+			height,
+			..
+		} = tex
+		else {
+			return Err("expected GPU texture");
+		};
+		let buf = self.canvas((*width as usize) * (*height as usize) * 4);
+		if working {
+			let id = self
+				.ctx
+				.create_texture_format(
+					*width,
+					*height,
+					1,
+					wgpu::TextureFormat::Rgba8Unorm,
+					U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+				)
+				.map_err(|_| "GPU pack allocation")?;
+			let result = self
+				.ctx
+				.pack_output(
+					*token,
+					id,
+					&PackParams {
+						matrix: rgb_to_rgb_matrix(
+							PRIMARIES_AP1,
+							OutputColorSpec::default().gamut.primaries(),
+						),
+						transfer: PACK_TRANSFER_SRGB,
+					},
+				)
+				.map_err(|_| "GPU color transform")
+				.and_then(|_| self.convert(&buf, id, true));
+			self.ctx.destroy_texture(id);
+			result?;
+		} else {
+			self.convert(&buf, *token, true)?
+		}
+		Ok(buf)
 	}
 }
