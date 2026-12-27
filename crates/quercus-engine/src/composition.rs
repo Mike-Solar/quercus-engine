@@ -265,3 +265,23 @@ pub unsafe extern "C" fn quercus_composition_player_audio(
 		}
 	}
 }
+
+/// Return the byte length of the current UTF-8 compositor name, copying if it fits.
+/// # Safety
+/// Handle must be live. A non-null dst must be writable for capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_backend(
+	handle: *const CompositionPlayer,
+	dst: *mut u8,
+	capacity: usize,
+) -> usize {
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return 0;
+	};
+	let Ok(s) = h.0.lock() else { return 0 };
+	let name = s.player.backend();
+	if !dst.is_null() && capacity >= name.len() {
+		unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len()) }
+	}
+	name.len()
+}

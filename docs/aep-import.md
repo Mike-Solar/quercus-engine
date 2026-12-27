@@ -41,8 +41,11 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 | Transform | Position including separated dimensions, anchor, scale, Z rotation and opacity |
 | Animation | Scalar and spatial keys, hold and linear modes, approximate Bézier timing. Roving, tangent paths and expressions are not reproduced |
 | Compositing | Normal, add, multiply, screen and adjacent alpha/luma mattes, including inverted modes |
-| Text | First recognizable plain UTF-16 story, approximate placement and default styling |
-| Other features | Audio, masks, vector contents, plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
+| Text | UTF-16 story, first recognized font size and simple fill, approximate font and placement |
+| Shapes | First supported filled rectangle or ellipse, approximate paint and placement. Group transforms and complex vector stacks are omitted |
+| Masks | First closed Bézier shape, inversion and uniform feather. Initial Add, Subtract and Intersect are supported |
+| Effects | RGB invert, static exposure and box approximations of Gaussian Blur 2 and Fast Blur with explicit values. Unknown plugins are omitted with warnings |
+| Other features | Audio, plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
 
 The label and binding list are informational. Conversion is best effort.
 Opening a project does not certify frame parity. Inspect warnings and compare

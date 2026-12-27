@@ -30,6 +30,11 @@ unsafe extern "C" {
 	) -> *const c_void;
 	fn quercus_composition_player_release(handle: *const c_void);
 	fn quercus_composition_player_add_ref(handle: *const c_void);
+	fn quercus_composition_player_backend(
+		handle: *const c_void,
+		dst: *mut u8,
+		capacity: usize,
+	) -> usize;
 	fn quercus_composition_player_audio(
 		handle: *const c_void,
 		start: i64,
@@ -177,6 +182,14 @@ impl Composition {
 	}
 }
 impl Player {
+	/// Active compositor name, including CPU fallback.
+	pub fn backend(&self) -> String {
+		let n = unsafe { quercus_composition_player_backend(self.0, std::ptr::null_mut(), 0) };
+		let mut bytes = vec![0; n];
+		let written = unsafe { quercus_composition_player_backend(self.0, bytes.as_mut_ptr(), n) };
+		bytes.truncate(written);
+		String::from_utf8_lossy(&bytes).into_owned()
+	}
 	/// Mix interleaved stereo at 48 kHz starting at the given sample frame.
 	pub fn audio(&mut self, start: i64, dst: &mut [f32]) -> Result<(), String> {
 		let n =
@@ -242,6 +255,11 @@ fn composition_player_lifetime() {
 		Composition::load(br#"{"version":1,"root":{"size":[2,1],"duration":[1,1],"layers":[]}}"#)
 			.unwrap();
 	let mut player = doc.player(b"{}", 1).unwrap();
+	assert!(!player.backend().is_empty());
+	let mut stereo = [1.; 32];
+	player.audio(0, &mut stereo).unwrap();
+	assert_eq!(stereo, [0.; 32]);
+	assert!(player.audio(0, &mut stereo[..3]).is_err());
 	drop(doc);
 	assert_eq!(player.frame([0, 1]).unwrap(), [0; 8]);
 	assert!(player.frame([1, 1]).unwrap_err().contains("outside"));

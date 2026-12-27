@@ -239,17 +239,27 @@ impl Pass<'_> {
 				continue;
 			}
 			let radius = (sample.blur / self.divider as f64).round() as usize;
-			let image = if radius > 0 || sample.exposure != 0. || sample.saturation != 1. {
-				Image::Nested(filter::apply(
-					&image,
-					size,
-					radius,
-					sample.exposure,
-					sample.saturation,
-				))
+			let fused = self.gpu.is_some()
+				&& radius == 0
+				&& content.effects.is_empty()
+				&& content.masks.is_empty();
+			let color = if fused {
+				[sample.exposure.exp2() as f32, sample.saturation as f32]
 			} else {
-				image
+				[1.; 2]
 			};
+			let image =
+				if !fused && (radius > 0 || sample.exposure != 0. || sample.saturation != 1.) {
+					Image::Nested(filter::apply(
+						&image,
+						size,
+						radius,
+						sample.exposure,
+						sample.saturation,
+					))
+				} else {
+					image
+				};
 			let mut image = image;
 			for m in &content.masks {
 				let native = match &content.kind {
@@ -303,6 +313,7 @@ impl Pass<'_> {
 					&image,
 					matrix,
 					sample.opacity,
+					color,
 					content.blend,
 					content.matte,
 				)?;

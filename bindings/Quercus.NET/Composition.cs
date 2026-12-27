@@ -125,6 +125,22 @@ public sealed unsafe partial class CompositionPlayer : SafeHandle
         return new IOException(System.Text.Encoding.UTF8.GetString(message));
     }
 
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_backend")]
+    private static partial nuint Name(CompositionPlayer player, byte* dst, nuint capacity);
+
+    public string Backend
+    {
+        get
+        {
+            var bytes = new byte[checked((int)Name(this, null, 0))];
+            fixed (byte* dst = bytes)
+            {
+                int length = checked((int)Name(this, dst, (nuint)bytes.Length));
+                return System.Text.Encoding.UTF8.GetString(bytes, 0, length);
+            }
+        }
+    }
+
     [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_audio")]
     private static partial nuint Mix(CompositionPlayer player, long start, float* dst, nuint capacity);
 

@@ -68,6 +68,7 @@ impl Gpu {
 		image: &Image<'_>,
 		matrix: Matrix,
 		opacity: f64,
+		color: [f32; 2],
 		blend: Blend,
 		matte: Option<Matte>,
 	) -> Result<(), &'static str> {
@@ -84,7 +85,7 @@ impl Gpu {
 			-d / det,
 			a / det,
 			(d * c - a * f) / det,
-			0.,
+			color[0] as f64,
 		];
 		if !det.is_finite()
 			|| inv.iter().any(|v| !(*v as f32).is_finite())
@@ -117,7 +118,12 @@ impl Gpu {
 			.into_iter()
 			.chain(size)
 			.chain(inv.map(|v| (v as f32).to_bits()))
-			.chain([u32::from(matches!(image, Image::Solid(_))), blend, matte, 0])
+			.chain([
+				u32::from(matches!(image, Image::Solid(_))),
+				blend,
+				matte,
+				color[1].to_bits(),
+			])
 			.flat_map(u32::to_le_bytes)
 			.collect();
 		let upload = |contents: &[u8], usage| {

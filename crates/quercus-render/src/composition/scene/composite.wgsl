@@ -10,13 +10,20 @@ struct Params {
 @group(0) @binding(2) var<storage, read> matte: array<u32>;
 @group(0) @binding(3) var<uniform> p: Params;
 
+fn adjust(c: vec4<f32>) -> vec4<f32> {
+    let saturation=bitcast<f32>(p.flags.w);
+    if saturation==1.0 && p.y.w==1.0 {return c;}
+    let y=dot(c.rgb,vec3<f32>(0.2126,0.7152,0.0722));
+    let rgb=mix(vec3<f32>(y),c.rgb,saturation)*p.y.w;
+    return unpack4x8unorm(pack4x8unorm(vec4<f32>(rgb,c.a)));
+}
 fn texel(pos: vec2<u32>) -> vec4<f32> {
     let xy = min(pos, p.dims.zw - vec2<u32>(1));
-    let c = unpack4x8unorm(source[xy.y*p.dims.z+xy.x]);
+    let c = adjust(unpack4x8unorm(source[xy.y*p.dims.z+xy.x]));
     return vec4<f32>(c.rgb*c.a, c.a);
 }
 fn sample_rgba(uv: vec2<f32>) -> vec4<f32> {
-    if p.flags.x != 0u { return unpack4x8unorm(source[0]); }
+    if p.flags.x != 0u { return adjust(unpack4x8unorm(source[0])); }
     let pos = max(uv-vec2<f32>(0.5), vec2<f32>(0.0));
     let ij = vec2<u32>(pos);
     let f = fract(pos);

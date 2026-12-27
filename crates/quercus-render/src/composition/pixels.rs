@@ -143,7 +143,7 @@ fn gpu_composition_matches_cpu() {
 			let doc = json!({"version":1,"root":{"size":[45,31],"duration":[2,1],"layers":[
 			{"id":1,"source":{"solid":{"size":[45,31],"rgba":[10,55,220,235]}}},
 			{"id":2,"source":{"ellipse":{"size":[30,29],"rgba":[194,55,221,170]}}},
-			{"id":3,"source":{"solid":{"size":[35,19],"rgba":[208,110,128,192]}},"blend":blend,"matte":matte,"curves":{"rotation":[{"time":[0,1],"value":17.3}],"x":[{"time":[0,1],"value":8.2}],"opacity":[{"time":[0,1],"value":0.73}]}}
+			{"id":3,"source":{"solid":{"size":[35,19],"rgba":[208,110,128,192]}},"blend":blend,"matte":matte,"curves":{"exposure":[{"time":[0,1],"value":0.25}],"saturation":[{"time":[0,1],"value":0.7}],"rotation":[{"time":[0,1],"value":17.3}],"x":[{"time":[0,1],"value":8.2}],"opacity":[{"time":[0,1],"value":0.73}]}}
 			]}});
 			let p = Project::load(doc.to_string().as_bytes()).unwrap();
 			let cpu = p.render([0, 1], &[]).unwrap();

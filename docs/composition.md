@@ -13,12 +13,14 @@ are opaque identifiers. Only bind local files explicitly chosen by the host.
 Use separate players for preview and export and run decoding off the UI thread.
 A player retains its document. After an edit or relink, replace the player to
 invalidate its cache. Playback decodes the first video stream, resizes it to
-the declared layer dimensions and uses the same CPU compositor as raw rendering.
+the declared layer dimensions and selects the shared wgpu device when available.
 
 | Operation | Rust SDK | Quercus.NET |
 | --- | --- | --- |
 | Open player | `Composition::player` | `Composition.CreatePlayer` |
 | Sample | `Player::preview([num, den], divider)` | `CompositionPlayer.Render(num, den, span, divider)` |
+| Active compositor | `Player::backend()` | `CompositionPlayer.Backend` |
+| Stereo preview | `Player::audio(start, buffer)` | `CompositionPlayer.Audio(start, buffer)` |
 | Deliver MP4 | `start_export`, `advance`, `cancel` | `ExportVideo` with cancellation and progress |
 | Read binary AE data | `composition::import_aep` | `Composition.ImportAep` |
 
@@ -32,7 +34,7 @@ The export path must be a **new** .mp4 file on a filesystem supporting hard
 links. The encoder writes a temporary sibling, flushes it and publishes the
 completed file without overwriting an existing destination. Dropping the
 player or cancelling between frames removes the partial file. H.264 output
-is video only, full size, even dimensions, black behind transparency. The
+is full size, even dimensions, black behind transparency. The
 positive frame rate is supplied as a fraction up to 240 fps. Output contains
 ceil(duration × fps) frames, starting at zero.
 
@@ -119,6 +121,52 @@ Keep input and destination separate. Balance each load or add_ref with release.
 - Limits are 4096 layers per scene, 12 nested levels, 16,777,216 pixels per
   image and a conservative 384 MiB ancestor frame budget. Plan discards
   inactive layers. Transparent or offscreen active media may still be requested.
+
+## Composition backend
+
+Preview and export share a compute compositor. The shader samples in
+premultiplied space, applies the inverse affine transform and composites
+straight RGBA8 with opacity, blend modes and track mattes. Exposure and
+saturation run in this pass when the layer has no masks, blur or effect
+stack. Decode, artwork, mask rasterization, explicit effect stacks and
+encoding still use host memory. Each nested scene has a readback.
+Set `QUERCUS_COMPOSITION_BACKEND=cpu` before creating players to force the
+reference backend. Raw rendering remains CPU-only. Call
+`quercus_composition_player_backend` after rendering to detect fallback.
+
+## Layer controls
+
+- Add `"audio":{"gain_db":-6,"pan":0.25,"mute":false}` to a media layer
+  to mix its first audio stream. Use `"source":{"audio":{"name":"voice"}}`
+  for an audio-only layer. Nested scene controls apply to their whole mix.
+  Start, end and source_in are rounded on the 48 kHz grid. Video time remapping
+  does not change audio speed. Gain defaults to 0 dB and pan to center.
+  Playback sums channels and clips to ±1. The C function
+  `quercus_composition_player_audio` takes a start sample frame and an even
+  float count for interleaved stereo (up to ten seconds). MP4 includes AAC
+  only when an audio source is enabled.
+- Expressions replace a scalar curve at sample time. For example
+  `"expressions":{"x":{"add":[{"property":[2,"x"]},{"mul":[{"constant":10},{"sin":"time"}]}]},"opacity":{"loop":2}}`.
+  Time is local seconds. Trigonometry uses radians. Available operations
+  are add, mul, sin, cos, constant, time, value, loop and property. Loop
+  wraps the underlying curve at the supplied period. Property reads another
+  raw curve in its own local time, excluding source_time. Links never
+  recurse into other expressions. There is no script interpreter.
+- Draw paths on solids or clip any source using `masks`. For example
+  `"masks":[{"keys":[{"time":[0,1],"vertices":[[0,0,0,0,0,0],[100,0,0,0,0,50],[0,100,50,0,0,0]]}],"feather":2}]`.
+  Each vertex stores x, y and relative incoming and outgoing control pairs.
+  Ordered keys with matching topology interpolate linearly. Closed paths
+  use even-odd fill. Positive stroke width selects an outline and allows
+  closed=false. Feather is a box radius. Invert reverses coverage. Masks
+  multiply alpha in order after curve effects and before the effect stack.
+- Use `"effects":[{"type_id":"invert"},{"type_id":"org.olivevideoeditor.Olive.opacity","params":{"opacity_in":0.5}}]`.
+  Entries run in order. Set enabled=false for bypass. Local filters include
+  invert, blur (radius), saturation (factor) and exposure (stops). Native
+  montage clamp and opacity and installed single-input OpenFX filters use
+  F32 RGBA, static numeric params and an optional input name (default Source).
+  Plugin errors fail the render. Temporal dependencies and arbitrary node
+  graphs are outside this interface. Only load trusted scene documents
+  when plugins are registered. AEP import never forwards arbitrary plugin IDs.
 
 ## Verification
 

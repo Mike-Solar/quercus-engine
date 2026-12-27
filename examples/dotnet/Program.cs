@@ -41,7 +41,7 @@ if (args.Length >= 2)
 {
     using var video = Composition.Load("""
     {"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[
-      {"id":1,"source":{"media":{"name":"clip","size":[128,72]}}},
+      {"id":1,"audio":{},"source":{"media":{"name":"clip","size":[128,72]}}},
       {"id":2,"source":{"ellipse":{"size":[24,24],"rgba":[200,32,16,220]}},
        "curves":{"x":[{"time":[0,1],"value":0},{"time":[1,2],"value":100}]}},
       {"id":3,"source":{"text":{"size":[120,36],"text":"Oak","points":14,"rgba":[255,255,255,255]}}}
@@ -49,6 +49,8 @@ if (args.Length >= 2)
     """u8);
     var bindings = JsonSerializer.SerializeToUtf8Bytes(new { clip = args[0] });
     using var player = video.CreatePlayer(bindings, 8);
+    Console.WriteLine($"Compositor {player.Backend}");
+    player.Audio(0, new float[4096]);
     var small = new byte[player.PreviewBytes(4)];
     if (small.Length != 32 * 18 * 4) throw new Exception("Incorrect quarter-resolution size.");
     player.Render(0, 1, small, 4);
