@@ -1,5 +1,5 @@
 use super::Project;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn project(layers: Value) -> Result<Project, &'static str> {
 	let doc = json!({"version":1,"root":{"size":[2,1],"duration":[4,1],"layers":layers}});
@@ -135,7 +135,7 @@ fn subpixel_sampling_ignores_hidden_rgb() {
 
 #[test]
 fn gpu_composition_matches_cpu() {
-	use super::{Rational, playback::Media, scene::gpu::Gpu};
+	use super::{playback::Media, scene::gpu::Gpu, Rational};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition");
 		return;
@@ -186,7 +186,7 @@ fn linked_and_looped() {
 
 #[test]
 fn nested_native_stack_stays_on_device() {
-	use super::{Rational, playback::Media, scene::gpu::Gpu};
+	use super::{playback::Media, scene::gpu::Gpu, Rational};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition node stack");
 		return;
