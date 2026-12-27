@@ -2932,14 +2932,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quercus-composition"
-version = "0.8.0-beta-rc1"
-dependencies = [
- "quercus-core",
- "quercus-node",
-]
-
-[[package]]
 name = "quercus-core"
 version = "0.8.0-beta-rc1"
 dependencies = [

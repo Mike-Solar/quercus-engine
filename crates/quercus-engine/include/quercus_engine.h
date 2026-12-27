@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 788 functions. */
+/* 63 POD structs, 16 enums, 792 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1005,6 +1005,10 @@ void quercus_codec_retrieve_params_set_time(void* p, Rational time);
 void quercus_codec_task_set_submit_cb(TaskSubmitFn cb, void* userdata);
 int32_t quercus_codec_task_submit(const QuercusCodecTaskRequest* req);
 bool quercus_codec_task_submit_is_registered(void);
+void quercus_composition_add_ref(const void* handle);
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+void quercus_composition_release(const void* handle);
 void quercus_core_cancelatom_add_ref(const void* this_);
 void quercus_core_cancelatom_cancel(const void* this_);
 bool quercus_core_cancelatom_heard_cancel(const void* this_);

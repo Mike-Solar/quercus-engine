@@ -21,10 +21,12 @@ The split keeps the engine reusable by other frontends (C/C++ through the C
 ABI, Rust through the SDK) while Oak Video Editor remains the place where the
 end-user application, UI and packaging live.
 
+See [standalone 2D compositions](docs/composition.md) for layer animation, frame requests and CPU compositing.
+
 ## Workspace
 
 All crates except `quercus-engine` and `quercus-engine-rs` are **internal
-implementation details**: most are published only so Cargo can resolve the
+implementation details**: they are published only so Cargo can resolve the
 engine's dependency graph. Do not depend on them directly; their APIs are not
 stable. Use the SDK (or the C ABI) instead.
 
@@ -35,8 +37,7 @@ stable. Use the SDK (or the C ABI) instead.
 | `quercus-audio` | audio backend, processing, waveform |
 | `quercus-undo` | undo/redo command framework |
 | `quercus-node` | project graph, clips, tracks, sequences, serialization |
-| `quercus-composition` | experimental local-only 2D layer sampling (not published) |
-| `quercus-render` | render manager, workers, IPC, OpenGL/CPU rendering |
+| `quercus-render` | 2D composition, render manager, workers, IPC, OpenGL/CPU rendering |
 | `quercus-ofx-plugin` | OpenFX host and plugin runtime |
 | `quercus-otio` | OpenTimelineIO import/export |
 | `quercus-storage` | project storage backends |

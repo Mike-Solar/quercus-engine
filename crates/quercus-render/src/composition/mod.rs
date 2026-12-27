@@ -17,12 +17,14 @@
 //! Time-based 2D composition planning. Source handles are supplied by the
 //! host, so sampling requires neither a decoder nor a graphics device.
 
+mod scene;
 use quercus_core::Rational;
 use quercus_node::{keyframe::KeyframeTrack, value::NodeValue};
+pub use scene::Project;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+enum Error {
 	InvalidCanvas,
 	InvalidTime,
 	DuplicateId(u64),
@@ -34,7 +36,7 @@ pub enum Error {
 /// Empty tracks use the identity transform. Coordinates are in pixels,
 /// rotation in clockwise degrees (y down), scale and opacity in unit ratios.
 #[derive(Clone, Debug, Default)]
-pub struct Transform {
+struct Transform {
 	pub anchor: [KeyframeTrack; 2],
 	pub position: [KeyframeTrack; 2],
 	pub scale: [KeyframeTrack; 2],
@@ -43,7 +45,7 @@ pub struct Transform {
 }
 
 #[derive(Clone, Debug)]
-pub struct Layer<S> {
+struct Layer<S> {
 	pub id: u64,
 	pub source: S,
 	pub enabled: bool,
@@ -56,9 +58,10 @@ pub struct Layer<S> {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct Sample<'a, S> {
+struct Sample<'a, S> {
 	pub id: u64,
 	pub source: &'a S,
+	pub visible: bool,
 	pub source_time: Rational,
 	/// Source to canvas affine matrix, implicit last row [0, 0, 1].
 	pub matrix: [[f64; 3]; 2],
@@ -66,7 +69,7 @@ pub struct Sample<'a, S> {
 }
 
 #[derive(Debug)]
-pub struct Composition<S> {
+struct Composition<S> {
 	size: [u32; 2],
 	duration: Rational,
 	layers: Vec<Layer<S>>,
@@ -74,7 +77,7 @@ pub struct Composition<S> {
 
 impl<S> Composition<S> {
 	/// Layers are stored in paint order (background first).
-	pub fn new(size: [u32; 2], duration: Rational, layers: Vec<Layer<S>>) -> Result<Self, Error> {
+	fn new(size: [u32; 2], duration: Rational, layers: Vec<Layer<S>>) -> Result<Self, Error> {
 		if size.contains(&0) || duration.is_nan() || duration.numerator() <= 0 {
 			return Err(Error::InvalidCanvas);
 		}
@@ -114,50 +117,51 @@ impl<S> Composition<S> {
 		})
 	}
 
-	pub fn size(&self) -> [u32; 2] {
+	fn size(&self) -> [u32; 2] {
 		self.size
 	}
 
 	/// Sample at arbitrary subframe precision, without rounding to a frame rate.
-	pub fn sample(&self, time: Rational) -> Result<Vec<Sample<'_, S>>, Error> {
+	fn sample(&self, time: Rational) -> Result<Vec<Sample<'_, S>>, Error> {
 		if time.is_nan() || time.numerator() < 0 || time >= self.duration {
 			return Err(Error::InvalidTime);
 		}
-		self.layers
-			.iter()
-			.filter(|l| l.enabled && l.start <= time && time < l.end)
-			.map(|layer| {
-				let local = time - layer.start;
-				let t = &layer.transform;
-				let invalid = Error::InvalidAnimation(layer.id);
-				let read = |track: &KeyframeTrack, default: f64| match track.value_at(local) {
-					None if track.is_empty() => Ok(default),
-					Some(NodeValue::Float(v)) if v.is_finite() => Ok(v),
-					_ => Err(invalid),
-				};
-				let x = read(&t.anchor[0], 0.)?;
-				let y = read(&t.anchor[1], 0.)?;
-				let sx = read(&t.scale[0], 1.)?;
-				let sy = read(&t.scale[1], 1.)?;
-				let (sin, cos) = read(&t.rotation, 0.)?.to_radians().sin_cos();
-				// Translate(position) * Rotate * Scale * Translate(-anchor).
-				let (a, b, c, d) = (cos * sx, -sin * sy, sin * sx, cos * sy);
-				let matrix = [
-					[a, b, read(&t.position[0], 0.)? - a * x - b * y],
-					[c, d, read(&t.position[1], 0.)? - c * x - d * y],
-				];
-				if !matrix.iter().flatten().all(|v| v.is_finite()) {
-					return Err(invalid);
-				}
-				Ok(Sample {
-					id: layer.id,
-					source: &layer.source,
-					source_time: layer.source_in + local,
-					matrix,
-					opacity: read(&t.opacity, 1.)?.clamp(0., 1.),
-				})
-			})
-			.collect()
+		self.layers.iter().map(|layer| layer.at(time)).collect()
+	}
+}
+impl<S> Layer<S> {
+	fn at(&self, time: Rational) -> Result<Sample<'_, S>, Error> {
+		let layer = self;
+		let local = time - layer.start;
+		let t = &layer.transform;
+		let invalid = Error::InvalidAnimation(layer.id);
+		let read = |track: &KeyframeTrack, default: f64| match track.value_at(local) {
+			None if track.is_empty() => Ok(default),
+			Some(NodeValue::Float(v)) if v.is_finite() => Ok(v),
+			_ => Err(invalid),
+		};
+		let x = read(&t.anchor[0], 0.)?;
+		let y = read(&t.anchor[1], 0.)?;
+		let sx = read(&t.scale[0], 1.)?;
+		let sy = read(&t.scale[1], 1.)?;
+		let (sin, cos) = read(&t.rotation, 0.)?.to_radians().sin_cos();
+		// Translate(position) * Rotate * Scale * Translate(-anchor).
+		let (a, b, c, d) = (cos * sx, -sin * sy, sin * sx, cos * sy);
+		let matrix = [
+			[a, b, read(&t.position[0], 0.)? - a * x - b * y],
+			[c, d, read(&t.position[1], 0.)? - c * x - d * y],
+		];
+		if !matrix.iter().flatten().all(|v| v.is_finite()) {
+			return Err(invalid);
+		}
+		Ok(Sample {
+			id: layer.id,
+			source: &layer.source,
+			visible: layer.enabled && layer.start <= time && time < layer.end,
+			source_time: layer.source_in + local,
+			matrix,
+			opacity: read(&t.opacity, 1.)?.clamp(0., 1.),
+		})
 	}
 }
 
@@ -193,12 +197,19 @@ mod tests {
 		let mut hidden = layer(3);
 		hidden.enabled = false;
 		let comp = Composition::new([1920, 1080], s(4), vec![layer(7), hidden, layer(2)]).unwrap();
-		assert!(comp.sample(s(0)).unwrap().is_empty());
+		assert!(comp.sample(s(0)).unwrap().iter().all(|s| !s.visible));
 		let samples = comp.sample(s(1)).unwrap();
-		assert_eq!(samples.iter().map(|v| v.id).collect::<Vec<_>>(), [7, 2]);
+		assert_eq!(
+			samples
+				.iter()
+				.filter(|s| s.visible)
+				.map(|v| v.id)
+				.collect::<Vec<_>>(),
+			[7, 2]
+		);
 		assert_eq!(samples[0].matrix, [[1., 0., 0.], [0., 1., 0.]]);
 		assert_eq!(samples[0].opacity, 1.);
-		assert!(comp.sample(s(3)).unwrap().is_empty());
+		assert!(comp.sample(s(3)).unwrap().iter().all(|s| !s.visible));
 		for time in [s(-1), s(4), Rational::default()] {
 			assert_eq!(comp.sample(time), Err(Error::InvalidTime));
 		}
@@ -241,3 +252,6 @@ mod tests {
 		assert_eq!(build(vec![l]), Error::InvalidAnimation(3));
 	}
 }
+
+#[cfg(test)]
+mod pixels;

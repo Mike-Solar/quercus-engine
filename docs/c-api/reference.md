@@ -5,10 +5,10 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `38c43ffbac68852cf6e9be4d4d9f52964c91d7dbd6995e89267eb0092d4c709e` |
-| Header lines | 1664 |
-| Functions | 788 |
-| Modules | 26 |
+| Header SHA-256 | `4d48276bbcc1e42728b5076e1ab0e7bde7210bf6420e3435be8eb4a16dbe4fd5` |
+| Header lines | 1668 |
+| Functions | 792 |
+| Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
@@ -60,12 +60,13 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`storage`](#module-storage) | 28 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
+| [`composition`](#module-composition) | 4 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **788** |
+| **Total** | **792** |
 
 ## Enums (16)
 
@@ -4709,6 +4710,25 @@ bool quercus_thumbnail_info(const void* thumbnail, ThumbnailInfo* out);
 ```c
 void quercus_thumbnail_release(const void* thumbnail);
 ```
+<a id="module-composition"></a>
+## Module: `composition` (4 functions)
+
+### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_add_ref(const void* handle);
+```
+### `quercus_composition_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_load` — Load a v1 UTF-8 composition document. Invalid documents return None.
+```c
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+```
+### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_release(const void* handle);
+```
 <a id="module-waveform"></a>
 ## Module: `waveform` (4 functions)
 
@@ -4790,6 +4810,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 719 | 788 |
-| Functions (neutral fallback) | 69 | 788 |
+| Functions (Rust SDK summary) | 720 | 792 |
+| Functions (neutral fallback) | 72 | 792 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
