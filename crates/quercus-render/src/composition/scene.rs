@@ -3,6 +3,7 @@ use super::*;
 mod art;
 mod filter;
 pub(super) mod gpu;
+mod stack;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +57,8 @@ struct Item {
 	blend: Blend,
 	#[serde(default)]
 	matte: Option<Matte>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	effects: Vec<stack::Effect>,
 	#[serde(default)]
 	curves: BTreeMap<String, Vec<Point>>,
 }
@@ -108,6 +111,7 @@ enum Mode {
 }
 
 pub(super) struct Content {
+	effects: Vec<stack::Effect>,
 	kind: Kind,
 	parent: Option<u64>,
 	blend: Blend,
@@ -158,6 +162,9 @@ impl Scene {
 				cursor = *parents.get(&id).ok_or("missing parent")?;
 			}
 			resolved.extend(path);
+			if item.effects.len() > 64 {
+				return Err("too many effects");
+			}
 			let mut t = Transform::default();
 			for (name, keys) in item.curves {
 				let track = match name.as_str() {
@@ -225,6 +232,7 @@ impl Scene {
 				id: item.id,
 				source: Content {
 					kind,
+					effects: item.effects,
 					parent: item.parent,
 					blend: item.blend,
 					matte: item.matte,

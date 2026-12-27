@@ -250,6 +250,19 @@ impl Pass<'_> {
 			} else {
 				image
 			};
+			let mut image = image;
+			for effect in &content.effects {
+				if effect.enabled {
+					image = Image::Nested(
+						effect
+							.run(&image, size, time - scene.layers[i].start)
+							.map_err(|e| {
+								self.error = Some(e);
+								"effect failed"
+							})?,
+					);
+				}
+			}
 			// Keep parent coordinates in full-resolution scene space. Only
 			// map into preview space at the point of rasterization.
 			if self.divider != 1 {

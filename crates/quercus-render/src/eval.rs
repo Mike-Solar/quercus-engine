@@ -137,7 +137,7 @@ pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
 	checked_plugins(true, render)
 }
 
-fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
 	if PLUGIN_FAILURE.with_borrow(Option::is_some) {
 		return render();
 	}
@@ -3947,7 +3947,7 @@ fn apply_opacity_gpu(
 /// pipeline — GPU-resident on the normal path, a CPU frame on the
 /// worker/no-adapter path). `time` is the sequence time the frame is
 /// rendered at (the C++ node evaluation time).
-fn apply_montage_effect(
+pub(crate) fn apply_montage_effect(
 	src: Texture,
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,

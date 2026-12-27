@@ -157,3 +157,12 @@ fn gpu_composition_matches_cpu() {
 		}
 	}
 }
+#[test]
+fn ordered_effects() {
+	let mut l = solid(1, [100, 0, 10, 128]);
+	l["effects"] = json!([{"type_id":"invert"},{"type_id":"missing","enabled":false},{"type_id":"org.olivevideoeditor.Olive.opacity","params":{"opacity_in":0.5}}]);
+	assert_eq!(
+		&project(json!([l])).unwrap().render([0, 1], &[]).unwrap()[..4],
+		&[155, 255, 245, 64]
+	);
+}
