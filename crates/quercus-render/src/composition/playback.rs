@@ -2,12 +2,12 @@
 use super::*;
 use quercus_codec::{
 	decoder::{CodecStream, Decoder},
-	encoder::{Encoder, create_from_params},
+	encoder::{create_from_params, Encoder},
 	encodingparams::EncodingParams,
 	ffmpeg::FFmpegDecoder,
 	frame::Frame,
 };
-use quercus_core::{PixelFormat, TimeRange, ocioutils, videoparams::VideoParams};
+use quercus_core::{ocioutils, videoparams::VideoParams, PixelFormat, TimeRange};
 use std::{
 	collections::{HashMap, VecDeque},
 	fs,
@@ -554,11 +554,9 @@ mod tests {
 		fs::remove_file(wav).unwrap();
 		fs::remove_dir(dir).unwrap();
 		let mut offline = Playback::new(project, b"{}", 0).unwrap();
-		assert!(
-			offline
-				.frame(Rational::new(0, 1))
-				.unwrap_err()
-				.contains("clip")
-		);
+		assert!(offline
+			.frame(Rational::new(0, 1))
+			.unwrap_err()
+			.contains("clip"));
 	}
 }
