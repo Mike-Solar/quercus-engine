@@ -139,9 +139,10 @@ impl Effect {
 			other => other,
 		};
 		match id.strip_prefix("org.olivevideoeditor.Olive.")? {
-			"gamma" | "invert" | "saturation" | "edgedetect" | "sharpen" | "mirror" | "flip"
-			| "mosaicfilter" | "dilate" | "erode" | "swirl" | "whitebalance" | "wave"
-			| "ripple" | "dirblur" | "blur" | "chromakey" | "despill" | "stroke" | "grade" => Some(id),
+			"opacity" | "clamp" | "gamma" | "invert" | "saturation" | "edgedetect" | "sharpen"
+			| "mirror" | "flip" | "mosaicfilter" | "dilate" | "erode" | "swirl"
+			| "whitebalance" | "wave" | "ripple" | "dirblur" | "blur" | "chromakey" | "despill"
+			| "stroke" | "grade" => Some(id),
 			_ => None,
 		}
 	}
@@ -229,10 +230,15 @@ pub(super) fn run<'a>(
 ) -> Result<Image<'a>, String> {
 	let mut pending = None;
 	if gpu.is_none()
-		&& effects
-			.iter()
-			.any(|e| e.enabled && e.native().is_some() && e.type_id.starts_with("org."))
-	{
+		&& effects.iter().any(|e| {
+			e.enabled
+				&& e.native().is_some()
+				&& e.type_id.starts_with("org.")
+				&& !matches!(
+					e.type_id.as_str(),
+					"org.olivevideoeditor.Olive.opacity" | "org.olivevideoeditor.Olive.clamp"
+				)
+		}) {
 		return Err("Native shader effects require a supported graphics device".into());
 	}
 	for e in effects.iter().filter(|e| e.enabled) {
@@ -244,7 +250,20 @@ pub(super) fn run<'a>(
 					_ => upload(&image, size, time, false)?,
 				},
 			};
-			pending = Some(e.shade(id, src, time, native)?);
+			let associated = matches!(
+				id,
+				"org.olivevideoeditor.Olive.opacity"
+					| "org.olivevideoeditor.Olive.clamp"
+					| "org.olivevideoeditor.Olive.blur"
+					| "org.olivevideoeditor.Olive.dirblur"
+			);
+			let src = if associated { alpha(src, true)? } else { src };
+			let result = e.shade(id, src, time, native)?;
+			pending = Some(if associated {
+				alpha(result, false)?
+			} else {
+				result
+			});
 		} else {
 			if let Some(t) = pending.take() {
 				image = finish(t, gpu, size)?;
@@ -264,4 +283,27 @@ fn finish(tex: Texture, gpu: Option<&gpu::Gpu>, size: [u32; 2]) -> Result<Image<
 	} else {
 		Ok(Image::texture(tex, gpu, size, false)?)
 	}
+}
+
+/// Adapt straight canvas color to the existing premultiplied node contract.
+pub(super) fn alpha(texture: Texture, multiply: bool) -> Result<Texture, &'static str> {
+	let (id, channel) = if multiply {
+		("premult", "premult_channel_in")
+	} else {
+		("unpremult", "unpremult_channel_in")
+	};
+	eval::RenderEvalHooks::new()
+		.process_shader_job(&jobs::ShaderJobPayload {
+			type_id: format!("org.olivevideoeditor.Olive.{id}"),
+			effect_input: "tex_in".into(),
+			params: NodeValueRow::from([
+				(
+					"tex_in".into(),
+					NodeValue::Texture(handle::make_owned(texture)),
+				),
+				(channel.into(), NodeValue::Combo(4)),
+			]),
+			..Default::default()
+		})
+		.ok_or("alpha conversion failed")
 }

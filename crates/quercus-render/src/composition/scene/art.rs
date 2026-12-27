@@ -88,7 +88,7 @@ impl Artwork {
 		let Some(gpu) = gpu.filter(|_| self.text.is_none()) else {
 			return Ok(raster::Image::Shared(self.pixels()));
 		};
-		use quercus_node::{handle, jobs::ShaderJobPayload, value::NodeValueRow};
+		use quercus_node::{jobs::ShaderJobPayload, value::NodeValueRow};
 		let [w, h] = self.size;
 		let [r, g, b, a] = self.rgba.map(|v| v as f64 / 255.);
 		let mut hooks = crate::eval::RenderEvalHooks::new();
@@ -109,20 +109,7 @@ impl Artwork {
 				..Default::default()
 			})
 			.ok_or("GPU shape failed")?;
-		let straight = hooks
-			.process_shader_job(&ShaderJobPayload {
-				type_id: "org.olivevideoeditor.Olive.unpremult".into(),
-				effect_input: "tex_in".into(),
-				params: NodeValueRow::from([
-					(
-						"tex_in".into(),
-						NodeValue::Texture(handle::make_owned(shape)),
-					),
-					("unpremult_channel_in".into(), NodeValue::Combo(4)),
-				]),
-				..Default::default()
-			})
-			.ok_or("GPU shape alpha failed")?;
+		let straight = stack::alpha(shape, false)?;
 		Ok(raster::Image::Device(gpu.pack(&straight, false)?))
 	}
 }

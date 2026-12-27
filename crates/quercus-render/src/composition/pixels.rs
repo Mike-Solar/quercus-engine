@@ -197,6 +197,8 @@ fn nested_native_stack_stays_on_device() {
 	let ocio = quercus_core::color::set_up_default_config().is_ok();
 	for name in [
 		"",
+		"opacity",
+		"clamp",
 		"saturation",
 		"edgedetect",
 		"sharpen",
@@ -222,6 +224,9 @@ fn nested_native_stack_stays_on_device() {
 			if matches!(name, "blur" | "dilate" | "erode") {
 				fx["params"] = json!({"radius_in":1.});
 			}
+			if name == "opacity" {
+				fx["params"] = json!({"opacity_in":0.5});
+			}
 			if name == "dirblur" {
 				fx["params"] = json!({"amount_in":1.});
 			}
@@ -242,6 +247,9 @@ fn nested_native_stack_stays_on_device() {
 					reads + 1,
 					"{name}"
 				);
+				if name == "opacity" {
+					assert_eq!(&frame[..4], &[245, 235, 225, 128]);
+				}
 				if name.is_empty() {
 					assert_eq!(&frame[..4], &[245, 235, 225, 255]);
 				}
