@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `1ed6bbc5b40ea8c503dddd0396690ead79fc3d02e1668eb0efeb71b18f2a1db2` |
-| Header lines | 1677 |
-| Functions | 801 |
+| Header SHA-256 | `35ee31b952a3c7eff531715e0763b78df6c80c0f1b9b234afca57a105c9597a1` |
+| Header lines | 1690 |
+| Functions | 814 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 119 |
+| [`editor`](#module-editor) | 120 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 105 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 35 |
-| [`storage`](#module-storage) | 28 |
+| [`storage`](#module-storage) | 40 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`composition`](#module-composition) | 13 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **801** |
+| **Total** | **814** |
 
 ## Enums (16)
 
@@ -2031,7 +2031,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (119 functions)
+## Module: `editor` (120 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2412,6 +2412,10 @@ bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, 
 ### `quercus_editor_save` — Saves through the storage backend selected by the path extension.
 ```c
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
+```
+### `quercus_editor_save_to_bytes` — Captures OVE bytes for a recovery file or a copy, including editor markers and work area. Leaves the save target and dirty flag intact.
+```c
+int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
 ```
 ### `quercus_editor_set_audio_bus_effect_enabled` — Enable or disable one entry of the current sequence's master-bus effect chain, as one undo row.
 ```c
@@ -4482,7 +4486,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (28 functions)
+## Module: `storage` (40 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4499,6 +4503,10 @@ int32_t quercus_storage_backend_name_at(int32_t index, uint8_t* buf, size_t buf_
 ### `quercus_storage_backend_scheme_at` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
 int32_t quercus_storage_backend_scheme_at(int32_t index, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_close_sqlite_copy` — Close the cached connection for an exclusively owned SQLite copy.
+```c
+int32_t quercus_storage_close_sqlite_copy(const uint8_t* uri, size_t uri_len);
 ```
 ### `quercus_storage_default_library_uri` — The configured default library URI (`None` when storage is disabled).
 ```c
@@ -4532,6 +4540,18 @@ int64_t quercus_storage_library_created_at(const uint8_t* uri, size_t uri_len, i
 ```c
 int32_t quercus_storage_library_delete(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len);
 ```
+### `quercus_storage_library_delete_at` — Delete the backed-up row only while its identity, name and revision still match.
+```c
+int32_t quercus_storage_library_delete_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, int64_t row, int64_t sequence);
+```
+### `quercus_storage_library_delete_if_named` — Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+```c
+int32_t quercus_storage_library_delete_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len);
+```
+### `quercus_storage_library_details_json` — Fetch one project’s manager statistics and modification time on demand.
+```c
+int32_t quercus_storage_library_details_json(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_storage_library_duplicate` — Copies the library row `uuid` into a new row with a fresh uuid.
 ```c
 int32_t quercus_storage_library_duplicate(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
@@ -4552,6 +4572,14 @@ int32_t quercus_storage_library_footage_count(const uint8_t* uri, size_t uri_len
 ```c
 int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const uint8_t* file_uri, size_t file_uri_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
 ```
+### `quercus_storage_library_lease` — Acquire (0), renew (1) or release (2) a 90 second database writer lease.
+```c
+int64_t quercus_storage_library_lease(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len, const uint8_t* owner, size_t owner_len, int32_t operation, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_library_list_json` — List UUIDs, names and `modified_at` timestamps (Unix seconds) as JSON in backend order.
+```c
+int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_storage_library_modified_at` — Lists the project rows of the library at `uri`.
 ```c
 int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, int32_t index);
@@ -4560,9 +4588,33 @@ int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, 
 ```c
 int32_t quercus_storage_library_name_at(const uint8_t* uri, size_t uri_len, int32_t index, uint8_t* buf, size_t buf_len);
 ```
+### `quercus_storage_library_open_at` — Read a retained library revision only if the row and head still match.
+```c
+void* quercus_storage_library_open_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected_head, int64_t seq);
+```
 ### `quercus_storage_library_rename` — Renames the library row `uuid` at `uri` to `new_name`.
 ```c
 int32_t quercus_storage_library_rename(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* new_name, size_t new_name_len);
+```
+### `quercus_storage_library_rename_if_named` — Rename only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+```c
+int32_t quercus_storage_library_rename_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len);
+```
+### `quercus_storage_library_rename_leased` — Rename the current library row without releasing its writer lease or changing its journal revision.
+```c
+int32_t quercus_storage_library_rename_leased(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len, int64_t row, int64_t sequence, const uint8_t* session, size_t session_len);
+```
+### `quercus_storage_library_revision` — Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.
+```c
+int64_t quercus_storage_library_revision(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t* row_id);
+```
+### `quercus_storage_library_save_at` — Save a matching project at the expected revision, returning the resulting revision or a negative storage error. A stale or deleted row returns E_STATE and must not be retried with a refreshed token.
+```c
+int64_t quercus_storage_library_save_at(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected);
+```
+### `quercus_storage_library_save_leased` — Save at the specified row and journal revision only if the writer lease is still valid.
+```c
+int64_t quercus_storage_library_save_leased(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len);
 ```
 ### `quercus_storage_library_supported` — Whether the backend claiming `uri` implements the project-library operations (`projects/create/delete/rename/duplicate/import/export`).
 ```c
@@ -4846,6 +4898,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 725 | 801 |
-| Functions (neutral fallback) | 76 | 801 |
+| Functions (Rust SDK summary) | 738 | 814 |
+| Functions (neutral fallback) | 76 | 814 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
