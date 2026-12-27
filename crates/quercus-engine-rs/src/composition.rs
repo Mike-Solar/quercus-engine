@@ -28,6 +28,13 @@ unsafe extern "C" {
 		len: usize,
 		cache_mib: u32,
 	) -> *const c_void;
+	fn quercus_composition_player_replace(
+		handle: *const c_void,
+		scene: *const c_void,
+		bindings: *const u8,
+		len: usize,
+		cache_mib: u32,
+	) -> i32;
 	fn quercus_composition_player_release(handle: *const c_void);
 	fn quercus_composition_player_add_ref(handle: *const c_void);
 	fn quercus_composition_player_backend(
@@ -182,6 +189,18 @@ impl Composition {
 	}
 }
 impl Player {
+	/// Swap preview content and reset the frame cache while retaining GPU pipelines.
+	pub fn replace(&mut self, scene: &Composition, bindings: &[u8], cache_mib: u32) -> bool {
+		unsafe {
+			quercus_composition_player_replace(
+				self.0,
+				scene.0,
+				bindings.as_ptr(),
+				bindings.len(),
+				cache_mib,
+			) == 1
+		}
+	}
 	/// Active compositor name, including CPU fallback.
 	pub fn backend(&self) -> String {
 		let n = unsafe { quercus_composition_player_backend(self.0, std::ptr::null_mut(), 0) };

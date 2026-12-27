@@ -102,6 +102,17 @@ public sealed unsafe partial class Composition
 /// <summary>Use one player per playback or export worker.</summary>
 public sealed unsafe partial class CompositionPlayer : SafeHandle
 {
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_player_replace")]
+    private static partial int ReplaceNative(CompositionPlayer player, Composition scene, byte* json, nuint length, uint cacheMiB);
+
+    /// <summary>Keep GPU pipelines, discard cached frames and media readers. Reject during export.</summary>
+    public void Replace(Composition scene, ReadOnlySpan<byte> bindings, uint cacheMiB = 128)
+    {
+        fixed (byte* json = bindings)
+            if (ReplaceNative(this, scene, json, (nuint)bindings.Length, cacheMiB) != 1)
+                throw Failure();
+    }
+
     internal CompositionPlayer(nint value) : base(IntPtr.Zero, true) => SetHandle(value);
     public override bool IsInvalid => handle == IntPtr.Zero;
 

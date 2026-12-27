@@ -151,6 +151,38 @@ pub unsafe extern "C" fn quercus_composition_player_new(
 	})))
 }
 
+/// Replace the preview snapshot and bindings atomically. Returns 1 on success.
+/// A running export or invalid arguments leave the current snapshot intact.
+/// # Safety
+/// Both handles must be live and bindings readable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_replace(
+	handle: *const CompositionPlayer,
+	scene: *const CompositionHandle,
+	bindings: *const u8,
+	len: usize,
+	cache_mib: u32,
+) -> i32 {
+	if bindings.is_null() || len > isize::MAX as usize {
+		return 0;
+	}
+	let (Some(h), Some(project)) = (unsafe { handle.as_ref() }, unsafe { scene.as_ref() }) else {
+		return 0;
+	};
+	let Ok(mut state) = h.0.lock() else { return 0 };
+	let data = unsafe { std::slice::from_raw_parts(bindings, len) };
+	match state.player.replace(project.0.clone(), data, cache_mib) {
+		Ok(()) => {
+			state.error.clear();
+			1
+		}
+		Err(error) => {
+			state.error = error;
+			0
+		}
+	}
+}
+
 /// Copy RGBA8 pixels at num/den seconds, or the last UTF-8 error when den is zero.
 /// # Safety
 /// The handle must be live. A non-null dst must be writable for capacity bytes.

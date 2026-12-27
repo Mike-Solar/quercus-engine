@@ -2,12 +2,12 @@
 use super::*;
 use quercus_codec::{
 	decoder::{CodecStream, Decoder},
-	encoder::{create_from_params, Encoder},
+	encoder::{Encoder, create_from_params},
 	encodingparams::EncodingParams,
 	ffmpeg::FFmpegDecoder,
 	frame::Frame,
 };
-use quercus_core::{ocioutils, videoparams::VideoParams, PixelFormat, TimeRange};
+use quercus_core::{PixelFormat, TimeRange, ocioutils, videoparams::VideoParams};
 use std::{
 	collections::{HashMap, VecDeque},
 	fs,
@@ -163,6 +163,7 @@ impl Media {
 /// A playback instance owns decoder positions, decoded frames and at most one export.
 pub struct Playback {
 	budget: usize,
+	used: usize,
 	gpu: Option<scene::gpu::Gpu>,
 	project: Arc<Project>,
 	media: Media,
@@ -184,6 +185,7 @@ impl Playback {
 		Ok(Self {
 			gpu,
 			project,
+			used: 0,
 			budget: cache_mib as usize * 1048576,
 			media: Media {
 				paths,
@@ -192,6 +194,31 @@ impl Playback {
 			frames: VecDeque::new(),
 			job: None,
 		})
+	}
+	/// Replace a preview snapshot without rebuilding GPU pipelines. Drop every
+	/// media reader, even when the new bindings reuse a path or media ID.
+	pub fn replace(
+		&mut self,
+		project: Arc<Project>,
+		bindings: &[u8],
+		cache_mib: u32,
+	) -> Result<(), String> {
+		if self.job.is_some() {
+			return Err("Export already active".into());
+		}
+		if cache_mib > 1024 {
+			return Err("Cache exceeds 1024 MiB".into());
+		}
+		let paths = serde_json::from_slice(bindings).map_err(|e| e.to_string())?;
+		self.media = Media {
+			paths,
+			..Media::default()
+		};
+		self.project = project;
+		self.frames.clear();
+		self.used = 0;
+		self.budget = cache_mib as usize * 1048576;
+		Ok(())
 	}
 	/// Active compositor, independent of the decoder backend.
 	pub fn backend(&self) -> String {
@@ -237,10 +264,10 @@ impl Playback {
 			}
 			.into();
 		if pixels.len() <= self.budget {
-			let mut used = self.frames.iter().map(|f| f.1.len()).sum::<usize>();
-			while used + pixels.len() > self.budget || self.frames.len() >= 256 {
-				used -= self.frames.pop_back().unwrap().1.len()
+			while self.used > self.budget - pixels.len() || self.frames.len() >= 256 {
+				self.used -= self.frames.pop_back().unwrap().1.len()
 			}
+			self.used += pixels.len();
 			self.frames.push_front(((time, divider), pixels.clone()))
 		}
 		Ok(pixels)
@@ -491,8 +518,19 @@ mod tests {
 		let next = p.frame(Rational::new(3, 10)).unwrap();
 		assert_ne!(&first[..], &next[..]);
 		assert!(Arc::ptr_eq(&first, &p.frame(Rational::new(0, 1)).unwrap()));
+		assert_eq!(p.used, first.len() * 2 + 32 * 18 * 4);
+		assert!(p.replace(project.clone(), b"bad", 0).is_err());
+		assert!(Arc::ptr_eq(&first, &p.frame(Rational::new(0, 1)).unwrap()));
+		p.replace(project.clone(), bindings.to_string().as_bytes(), 0)
+			.unwrap();
+		assert_eq!(p.used, 0);
+		assert!(p.media.readers.is_empty() && p.frames.is_empty());
+		let fresh = p.frame(Rational::new(0, 1)).unwrap();
+		assert!(!Arc::ptr_eq(&first, &fresh));
+		assert!(p.frames.is_empty());
 		let path = dir.join("demo.mp4");
 		assert_eq!(p.start(&path, [10, 1]).unwrap(), 5);
+		assert!(p.replace(project.clone(), b"{}", 0).is_err());
 		assert_eq!(p.advance().unwrap(), 4);
 		p.cancel();
 		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -516,9 +554,11 @@ mod tests {
 		fs::remove_file(wav).unwrap();
 		fs::remove_dir(dir).unwrap();
 		let mut offline = Playback::new(project, b"{}", 0).unwrap();
-		assert!(offline
-			.frame(Rational::new(0, 1))
-			.unwrap_err()
-			.contains("clip"));
+		assert!(
+			offline
+				.frame(Rational::new(0, 1))
+				.unwrap_err()
+				.contains("clip")
+		);
 	}
 }

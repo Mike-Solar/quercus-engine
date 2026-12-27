@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `4a9ce574ee78c6bf0e3f60bb77d13bd8b8c741239f5871f9635f42f869e38ebf` |
-| Header lines | 1676 |
-| Functions | 800 |
+| Header SHA-256 | `1ed6bbc5b40ea8c503dddd0396690ead79fc3d02e1668eb0efeb71b18f2a1db2` |
+| Header lines | 1677 |
+| Functions | 801 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -60,13 +60,13 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`storage`](#module-storage) | 28 |
 | [`task`](#module-task) | 23 |
 | [`thumbnail`](#module-thumbnail) | 4 |
-| [`composition`](#module-composition) | 12 |
+| [`composition`](#module-composition) | 13 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **800** |
+| **Total** | **801** |
 
 ## Enums (16)
 
@@ -4711,7 +4711,7 @@ bool quercus_thumbnail_info(const void* thumbnail, ThumbnailInfo* out);
 void quercus_thumbnail_release(const void* thumbnail);
 ```
 <a id="module-composition"></a>
-## Module: `composition` (12 functions)
+## Module: `composition` (13 functions)
 
 ### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4756,6 +4756,10 @@ const void* quercus_composition_player_new(const void* handle, const uint8_t* bi
 ### `quercus_composition_player_release` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
 void quercus_composition_player_release(const void* handle);
+```
+### `quercus_composition_player_replace` — Swap preview content and reset the frame cache while retaining GPU pipelines.
+```c
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
 ```
 ### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4842,6 +4846,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 724 | 800 |
-| Functions (neutral fallback) | 76 | 800 |
+| Functions (Rust SDK summary) | 725 | 801 |
+| Functions (neutral fallback) | 76 | 801 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

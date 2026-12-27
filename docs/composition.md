@@ -270,3 +270,13 @@ Operation 4 and Composition.Properties return the twelve evaluated scalar
 channels per root layer in paint order, including key interpolation and
 expressions. Position, scale, anchor and rotation are local to each layer.
 Sampling does not request footage or create a player.
+
+### Preview snapshot replacement
+
+Use `quercus_composition_player_replace` (Rust `Player::replace`, .NET
+`CompositionPlayer.Replace`) to install a validated composition, authorized
+media bindings and a 0–1024 MiB budget on an existing player. GPU pipelines
+are retained. Cached frames and open readers are discarded even when paths
+match. A failed update or active export leaves the previous snapshot intact.
+The C function returns 1 on success and 0 on failure. Serialize size queries
+and rendering with replacement on the host. Use zero cache for one-pass export.
