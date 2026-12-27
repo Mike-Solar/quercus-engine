@@ -17,6 +17,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 pub mod audio;
 pub mod auxiliary;
+pub mod import;
 mod captions;
 pub mod multicam;
 pub mod notify;

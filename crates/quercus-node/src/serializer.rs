@@ -863,19 +863,8 @@ fn load_project_body(
 				.ok();
 		}
 	}
-	// Context references, like links, use file identities until all nodes exist.
-	for node in project.graph.node_ids() {
-		if let Some(entry) = project.graph.get_mut(node) {
-			entry.core.context_positions.retain_mut(|(context, _, _)| {
-				if let Some(id) = id_map.get(&context.identity()) {
-					*context = *id;
-					true
-				} else {
-					false
-				}
-			});
-		}
-	}
+	let nodes = project.graph.node_ids();
+	resolve_positions(&mut project.graph, &nodes, &id_map);
 	// Resolve links (the writer emits one entry per direction; linking
 	// is symmetric so each pair resolves to the same edge).
 	for (a, b) in links {
@@ -909,11 +898,11 @@ fn load_project_body(
 
 	// Rebuild the timeline structure: the custom segments carry packed
 	// references that only resolve now that every node is live.
-	resolve_timeline_refs(&mut project.graph, &id_map);
+	resolve_timeline_refs(&mut project.graph, &nodes, &id_map);
 	validate_caption_ids(&project.graph)?;
 	// Fold C++ `child_in` connections into the folder children and
 	// reattach each child to its bin folder.
-	resolve_folder_children(&mut project.graph, &id_map);
+	resolve_folder_children(&mut project.graph, &nodes, &id_map);
 
 	// Migration for projects saved before the endpoints existed (or whose
 	// file omitted them): create whatever is missing and default-wire the
@@ -1284,7 +1273,11 @@ fn load_immediate(
 /// C++ files use arbitrary pointer values). Unresolvable references are
 /// dropped. Track kinds missing from the custom segment (C++ files)
 /// are derived from the sequence `track_in_%1` connection.
-fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u64, NodeId>) {
+fn resolve_timeline_refs(
+	graph: &mut Graph,
+	nodes: &[NodeId],
+	id_map: &std::collections::HashMap<u64, NodeId>,
+) {
 	let resolve = |id: &NodeId| id_map.get(&id.identity()).copied();
 	let remap_effects = |effects: &mut [crate::block::ClipAudioEffect]| {
 		for effect in effects {
@@ -1294,7 +1287,7 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 		}
 	};
 
-	for id in graph.node_ids() {
+	for &id in nodes {
 		let entry = match graph.get_mut(id) {
 			Some(e) => e,
 			None => continue,
@@ -1367,7 +1360,7 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 	// (`track_in_0` = video, `track_in_1` = audio, `track_in_2` =
 	// subtitle — `// CPP-PARITY: sequence.h`).
 	let mut kind_fixes: Vec<(NodeId, crate::track::TrackType)> = Vec::new();
-	for id in graph.node_ids() {
+	for &id in nodes {
 		let is_track = graph
 			.get(id)
 			.map(|e| {
@@ -1408,7 +1401,7 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 	// fires no connect events at load, so the behavior state is synced
 	// here (also re-applies the `sequence_type_in` unhide of the C++
 	// `InputConnectedEvent`).
-	for id in graph.node_ids() {
+	for &id in nodes {
 		let seq = graph.connected_output(id, crate::nodes::multicamnode::SEQUENCE_INPUT, -1);
 		if seq.is_none() {
 			continue;
@@ -1438,8 +1431,12 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 /// display name (C++ `Folder::Name()` returns the label). Each child's
 /// `bin_folder` is then set to its folder. Non-folder nodes are untouched;
 /// returns `()` and cannot fail.
-fn resolve_folder_children(graph: &mut Graph, id_map: &std::collections::HashMap<u64, NodeId>) {
-	for id in graph.node_ids() {
+fn resolve_folder_children(
+	graph: &mut Graph,
+	nodes: &[NodeId],
+	id_map: &std::collections::HashMap<u64, NodeId>,
+) {
+	for &id in nodes {
 		let is_folder = graph
 			.get(id)
 			.map(|e| e.behavior.type_id() == "org.olivevideoeditor.Olive.folder")
@@ -1636,7 +1633,11 @@ mod tests {
 	#[test]
 	fn restored_vertices_replace_factory_defaults() {
 		for name in ["mask", "polygon"] {
-			let create = || crate::factory::Factory::global().create_any(&format!("org.olivevideoeditor.Olive.{name}")).unwrap();
+			let create = || {
+				crate::factory::Factory::global()
+					.create_any(&format!("org.olivevideoeditor.Olive.{name}"))
+					.unwrap()
+			};
 			let (mut core, _) = create();
 			let edited = match core.input_data_type("points_in") {
 				Some(ValueType::Vec4) => NodeValue::Vec4([1., -100., 0., 0.]),
@@ -1717,4 +1718,64 @@ fn validate_caption_ids(graph: &Graph) -> crate::error::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+fn resolve_positions(
+	graph: &mut Graph,
+	nodes: &[NodeId],
+	id_map: &std::collections::HashMap<u64, NodeId>,
+) {
+	// Context references, like links, use file identities until all nodes exist.
+	for &node in nodes {
+		if let Some(entry) = graph.get_mut(node) {
+			entry.core.context_positions.retain_mut(|(context, _, _)| {
+				if let Some(id) = id_map.get(&context.identity()) {
+					*context = *id;
+					true
+				} else {
+					false
+				}
+			});
+		}
+	}
+}
+
+/// Drain an isolated project into fresh slots. The destination owns its graph
+/// endpoints and undo reservations. Only rewrite references on imported nodes:
+/// the same packed identities can mean different things in the two graphs.
+pub fn import_graph(
+	graph: &mut Graph,
+	source: &mut Graph,
+) -> std::collections::HashMap<u64, NodeId> {
+	let edges = source.output_connections_all();
+	let mut links = Vec::new();
+	let mut map = std::collections::HashMap::new();
+	let mut nodes = Vec::new();
+	for old in source.node_ids() {
+		if source.is_endpoint(old) {
+			continue;
+		}
+		let Some(mut entry) = source.take_node(old) else {
+			continue;
+		};
+		links.extend(entry.core.links.drain(..).map(|other| (old, other)));
+		entry.core.bin_folder = None;
+		let id = graph.add_node(entry.core, entry.behavior);
+		map.insert(old.identity(), id);
+		nodes.push(id);
+	}
+	for (from, to, key, index) in edges {
+		if let (Some(&a), Some(&b)) = (map.get(&from.identity()), map.get(&to.identity())) {
+			let _ = graph.connect(a, b, &key, index);
+		}
+	}
+	for (from, to) in links {
+		if let (Some(&a), Some(&b)) = (map.get(&from.identity()), map.get(&to.identity())) {
+			graph.link(a, b);
+		}
+	}
+	resolve_positions(graph, &nodes, &map);
+	resolve_timeline_refs(graph, &nodes, &map);
+	resolve_folder_children(graph, &nodes, &map);
+	map
 }
