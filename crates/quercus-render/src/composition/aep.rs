@@ -1,5 +1,6 @@
 //! Read-only subset of the big-endian Egg! container. The importer only
 //! touches the supplied bytes. Asset paths are hints, never instructions.
+mod styles;
 use super::Project;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -55,6 +56,10 @@ fn chunks<'a>(mut b: &'a [u8], depth: u8, left: &mut usize) -> Option<Vec<Chunk<
 					| b"tdbs"
 					| b"list"
 					| b"btds"
+					| b"om-s"
+					| b"omks"
+					| b"shap"
+					| b"sspc"
 			) {
 				children = chunks(data, depth + 1, left)?
 			}
@@ -123,9 +128,6 @@ fn curves(
 	let Some(group) = layer.child(b"tdgp") else {
 		return Some(tracks);
 	};
-	if group.named("ADBE Effect Parade").is_some() || group.named("ADBE Mask Parade").is_some() {
-		notes.push("Effect and mask groups are not evaluated".into())
-	}
 	let Some(transform) = group.named("ADBE Transform Group") else {
 		return Some(tracks);
 	};
@@ -322,12 +324,16 @@ impl Import<'_> {
 				json!("null")
 			} else if d[131] == 3 {
 				if let Some(text) = story(layer) {
-					notes.push("Plain text only, approximate font, style and baseline".into());
-					json!({"text":{"size":[size[0].min(2048),size[1].min(256)],"text":text,"rgba":[255,255,255,255],"points":24.0}})
+					notes.push("First text style only, approximate font and baseline".into());
+					let (points, rgba) = styles::style(layer).unwrap_or((24., [255; 4]));
+					json!({"text":{"size":[size[0].min(2048),size[1].min(256)],"text":text,"rgba":rgba,"points":points}})
 				} else {
 					notes.push("Unsupported text story".into());
 					json!("null")
 				}
+			} else if let Some(shape) = styles::shape(layer) {
+				notes.push("First filled primitive only, group transforms omitted".into());
+				shape
 			} else if let Some(src) = self.items.get(&sid) {
 				if src.get(b"cdta").is_some() {
 					json!({"comp":self.scene(sid,stack)?})
@@ -393,6 +399,7 @@ impl Import<'_> {
 			};
 			let mut result = json!({"id":lid,"name":label,"source":source,"start":stamp(start)?,"end":stamp(end)?,
  "enabled":d[39]&1!=0,"source_in":stamp(source_in)?,"blend":blend,"curves":tracks});
+			styles::apply(layer, &mut result, src, &mut notes);
 			if d[38] & 6 != 0 {
 				notes.push("Adjustment or 3D layer simplified to 2D".into())
 			}
@@ -446,8 +453,8 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 		items: BTreeMap::new(),
 		budget: 250_000,
 		warnings: vec![concat!(
-			"2D import only. Expressions, audio, plugins, masks, cameras, ",
-			"shape contents and text styling are not evaluated."
+			"2D import only. Expressions, audio, plugins and cameras omitted. ",
+			"Shapes, masks, effects and text styling are approximate."
 		)
 		.into()],
 	};
@@ -496,14 +503,14 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+	pub(super) fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
 		let mut bytes = [&tag[..], &(data.len() as u32).to_be_bytes(), data].concat();
 		if data.len() % 2 == 1 {
 			bytes.push(0)
 		}
 		bytes
 	}
-	fn group(tag: &[u8; 4], children: Vec<Vec<u8>>) -> Vec<u8> {
+	pub(super) fn group(tag: &[u8; 4], children: Vec<Vec<u8>>) -> Vec<u8> {
 		chunk(b"LIST", &[&tag[..], &children.concat()].concat())
 	}
 	fn put(data: &mut [u8], i: usize, v: u32) {
@@ -618,4 +625,42 @@ mod tests {
 		bad[8] = 0;
 		assert!(import_aep(&bad).is_none());
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_translation_is_allowlisted() {
+	use tests::{chunk, group};
+	let params = group(
+		b"tdgp",
+		vec![
+			chunk(b"tdmn", b"ADBE Gaussian Blur 2-0001"),
+			group(b"tdbs", vec![chunk(b"cdat", &4f64.to_be_bytes())]),
+		],
+	);
+	let effects = group(
+		b"tdgp",
+		vec![
+			chunk(b"tdmn", b"ADBE Gaussian Blur 2"),
+			group(b"sspc", vec![params]),
+			chunk(b"tdmn", b"com.unknown.plugin"),
+			group(b"sspc", vec![]),
+		],
+	);
+	let bytes = group(
+		b"Layr",
+		vec![group(
+			b"tdgp",
+			vec![chunk(b"tdmn", b"ADBE Effect Parade"), effects],
+		)],
+	);
+	let tree = chunks(&bytes, 0, &mut 50).unwrap();
+	let mut result = json!({});
+	let mut notes = vec![];
+	styles::apply(&tree[0], &mut result, [100.; 2], &mut notes);
+	assert_eq!(
+		result["effects"],
+		json!([{"type_id":"blur","params":{"radius":4.0}}])
+	);
+	assert!(notes.last().unwrap().contains("omitted"));
 }
