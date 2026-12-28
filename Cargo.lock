@@ -3083,6 +3083,7 @@ dependencies = [
 name = "quercus-render"
 version = "0.8.0-beta-rc1"
 dependencies = [
+ "base64 0.22.1",
  "cosmic-text",
  "fontdb",
  "i_overlay",

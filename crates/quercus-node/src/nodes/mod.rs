@@ -31,6 +31,7 @@ mod colorcorrect;
 mod colordifferencekey;
 mod colormatrix;
 pub mod compositesource;
+mod composition;
 mod compressor;
 mod cornerpindistortnode;
 mod cropdistortnode;
@@ -209,6 +210,7 @@ pub fn register_all() {
 	gate::register(&mut meta);
 	ducking::register(&mut meta);
 	basiclight::register(&mut meta);
+	composition::register(&mut meta);
 
 	// Quercus-only virtual graph endpoints (see
 	// [`graphendpoints`](crate::nodes::graphendpoints)). No C++ menu

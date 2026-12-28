@@ -612,3 +612,18 @@ mod tests {
 			.contains("clip"));
 	}
 }
+
+impl Playback {
+	pub(super) fn timeline_frame(
+		&mut self,
+		time: Rational,
+	) -> Result<quercus_core::texture::Texture, String> {
+		self.project.timeline_texture(
+			time,
+			&mut self.media,
+			self.gpu
+				.as_ref()
+				.ok_or("GPU unavailable for composition clip")?,
+		)
+	}
+}

@@ -742,3 +742,36 @@ impl Project {
 		self.run(time, Some(frames))
 	}
 }
+
+impl Project {
+	// Keep the canvas on the shared GPU. No display transform or byte packing.
+	pub(in crate::composition) fn timeline_texture(
+		&self,
+		time: Rational,
+		media: &mut Media,
+		gpu: &gpu::Gpu,
+	) -> Result<quercus_core::texture::Texture, String> {
+		let size = self.root.size;
+		let mut pass = Pass {
+			input: None,
+			gpu: Some(gpu),
+			divider: 1,
+			media: Some(media),
+			error: None,
+			requests: vec![],
+			remaining: 384 * 1024 * 1024,
+		};
+		let buffer = if time.numerator() < 0 || time >= self.root.duration {
+			gpu.canvas(bytes(size)?)?
+		} else {
+			let image = pass
+				.paint(&self.root, time)
+				.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))?;
+			let Image::Device(buffer) = image else {
+				return Err("GPU composition required".into());
+			};
+			buffer
+		};
+		Ok(gpu.unpack(&buffer, size)?)
+	}
+}

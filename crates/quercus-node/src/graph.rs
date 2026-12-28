@@ -63,6 +63,8 @@ pub struct Edge {
 
 /// The node graph. Nodes are owned here, exclusively.
 pub struct Graph {
+	// Shared by frozen render snapshots, never read through the live project lock.
+	compositions: Option<std::sync::Arc<str>>,
 	render_epoch: OnceLock<u64>,
 	entries: Vec<NodeEntry>,
 	free_list: Vec<u32>,
@@ -109,6 +111,18 @@ pub fn register_node_lifecycle(callback: Arc<LifecycleCallback>) {
 }
 
 impl Graph {
+	/// The host composition document associated with this exact graph revision.
+	pub fn compositions(&self) -> Option<&str> {
+		self.compositions.as_deref()
+	}
+
+	/// Refresh derived render state after load, edit, undo or redo.
+	pub fn set_compositions(&mut self, data: Option<&str>) {
+		self.compositions = data.map(Into::into);
+		self.render_epoch.take();
+	}
+
+
 	/// Identity of this immutable graph state. A project can be reopened at the
 	/// same address with identical node IDs. Never use either as a cache key alone.
 	pub fn render_epoch(&self) -> u64 {
@@ -121,6 +135,7 @@ impl Graph {
 	pub fn new() -> Self {
 		Graph {
 			render_epoch: OnceLock::new(),
+			compositions: None,
 			entries: Vec::new(),
 			free_list: Vec::new(),
 			reserved: Vec::new(),
@@ -180,6 +195,7 @@ impl Graph {
 				vacant: entry.vacant,
 			});
 		}
+		self.compositions.clone_from(&source.compositions);
 		self.render_epoch = OnceLock::from(source.render_epoch());
 		self.edges.clone_from(&source.edges);
 		self.input_names.clone_from(&source.input_names);

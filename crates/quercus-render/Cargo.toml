@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+base64 = "0.22.1"
 quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
 # Direct Rust calls (single-lib unification): the decode bridge calls
 # quercuscodec's ffi, the node bridge calls quercusnode's ffi. Both directions

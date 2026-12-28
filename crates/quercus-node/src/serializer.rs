@@ -894,6 +894,7 @@ fn load_project_body(
 
 	if let Some(snapshot) = project.settings.get_mut("oakeffects_v1") {
 		remap_composition_slots(snapshot, &id_map);
+		project.graph.set_compositions(Some(snapshot));
 	}
 
 	// Resolve connections.

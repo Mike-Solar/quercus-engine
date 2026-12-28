@@ -20,6 +20,7 @@
 mod disk;
 mod expression;
 mod playback;
+pub(crate) mod timeline;
 mod scene;
 pub use playback::Playback;
 mod aep;

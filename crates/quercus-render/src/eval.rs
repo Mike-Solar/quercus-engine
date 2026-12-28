@@ -753,6 +753,21 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		time: Rational,
 		row: &mut NodeValueRow,
 	) -> quercus_node::error::Result<()> {
+		if let Some(entry) = graph
+			.get(node)
+			.filter(|e| e.behavior.type_id() == "org.oakvideoeditor.composition")
+		{
+			let NodeValue::Text(ref key) = entry.core.standard_value("scene_id", -1) else {
+				return Err(quercus_node::error::Error::Failed(
+					"Missing scene key".into(),
+				));
+			};
+			self.nested_frame = Some(
+				crate::composition::timeline::sample(graph, key, time)
+					.map_err(quercus_node::error::Error::Failed)?,
+			);
+			return Ok(());
+		}
 		// ClipBlock already mapped the outer time through its trim and speed.
 		// A sequence is a composite source, so evaluate its tracks before
 		// running any effects attached to the outer clip.
@@ -1173,6 +1188,7 @@ fn decoders() -> std::sync::MutexGuard<
 pub fn release_cached_decoders() {
 	preroll::drain();
 	static_layers::clear();
+	crate::composition::timeline::clear();
 	// Close FFmpeg handles outside the cache mutex.
 	let frames = std::mem::take(&mut *decoded_frames());
 	let retired = std::mem::take(&mut *decoders());

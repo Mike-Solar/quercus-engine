@@ -104,6 +104,7 @@ const EXPECTED_ORDER: &[&str] = &[
 	"org.olivevideoeditor.Olive.gate",
 	"org.olivevideoeditor.Olive.ducking",
 	"org.olivevideoeditor.Olive.basiclight",
+	"org.oakvideoeditor.composition",
 	// Quercus-only virtual graph endpoints (no C++ counterpart; appended
 	// after the C++ menu order by `nodes::register_all`, hidden from
 	// every create menu).

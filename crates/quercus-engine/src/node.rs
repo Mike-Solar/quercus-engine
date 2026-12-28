@@ -4938,6 +4938,7 @@ pub unsafe extern "C" fn quercus_project_edit_composition(
 				return;
 			};
 			let mut p = inner.lock().unwrap_or_else(|e| e.into_inner());
+			p.graph.set_compositions(snapshot.as_deref());
 			if let Some(ref data) = snapshot {
 				p.settings.insert(KEY.into(), data.clone());
 			} else {
