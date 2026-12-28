@@ -333,3 +333,16 @@ and rendering with replacement on the host. Use zero cache for one-pass export.
   Quercus frameio with a 2 GiB / 2048-frame per-snapshot limit under the
   configured media cache or an absolute OAK_EFFECTS_CACHE_DIR. The low bits
   retain the 0–1024 MiB memory budget. Replacement drops both cache levels.
+
+### Composition graph ports
+
+A visual layer may publish a unique, nonzero u64 `graph_output` distinct from
+all layer IDs in its composition. Later layers can read that port via
+`"source":{"branch":{"layer":101}}` or by passing 101 in an effect's
+`sources` map. Branch port 0 means unplugged. Reading a layer ID directly
+in the effect map retains the original pre-transform behavior. Graph ports
+carry a canvas-sized GPU image after effects, transform, opacity and matte,
+before blending against the background. A branch reads the current composition
+time. It does not duplicate sound. Set `node_only` to omit the layer from
+direct output while keeping its consumers and adjacent track matte working.
+Optional `graph_position` stores editor coordinates [x,y] in graph space.

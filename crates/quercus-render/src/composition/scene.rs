@@ -47,6 +47,12 @@ struct Scene {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	graph_position: Option<[f64; 2]>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	graph_output: Option<u64>,
+	#[serde(default)]
+	node_only: bool,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	markers: Vec<Time>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +89,7 @@ struct Item {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
+	Branch { layer: u64 },
 	Vector(vector::Vector),
 	Audio { name: String },
 	Text(art::Text),
@@ -175,6 +182,8 @@ struct Shutter {
 }
 
 pub(super) struct Content {
+	graph_output: Option<u64>,
+	node_only: bool,
 	shutter: Option<Shutter>,
 	audio: Option<sound::Mix>,
 	masks: Vec<path::Mask>,
@@ -185,6 +194,7 @@ pub(super) struct Content {
 	matte: Option<Matte>,
 }
 enum Kind {
+	Branch(u64),
 	Vector(vector::Vector),
 	Audio(String),
 	Art(art::Artwork),
@@ -245,12 +255,24 @@ impl Scene {
 		let parents: BTreeMap<_, _> = self.layers.iter().map(|l| (l.id, l.parent)).collect();
 		let mut resolved = HashSet::new();
 		let mut earlier = HashSet::new();
+		let mut ports = HashSet::new();
 		for mut item in self.layers {
 			for time in item.markers {
 				seconds(time)?;
 			}
 			for effect in &mut item.effects {
 				effect.validate(&earlier)?;
+			}
+			if let Source::Branch { layer } = &item.source {
+				if *layer != 0 && !ports.contains(layer) {
+					return Err("missing branch output or cycle");
+				}
+			}
+			if let Some(port) = item.graph_output {
+				if port == 0 || parents.contains_key(&port) || !ports.insert(port) {
+					return Err("duplicate graph output");
+				}
+				earlier.insert(port);
 			}
 			earlier.insert(item.id);
 			if item.matte.is_some() && layers.is_empty() {
@@ -289,6 +311,7 @@ impl Scene {
 				compile_keys(track, keys)?;
 			}
 			let kind = match item.source {
+				Source::Branch { layer } => Kind::Branch(layer),
 				Source::Vector(mut v) => {
 					v.validate()?;
 					Kind::Vector(v)
@@ -355,6 +378,8 @@ impl Scene {
 			layers.push(Layer {
 				id: item.id,
 				source: Content {
+					graph_output: item.graph_output,
+					node_only: item.node_only,
 					shutter: item.shutter,
 					audio,
 					kind,

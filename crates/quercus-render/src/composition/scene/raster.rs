@@ -191,10 +191,31 @@ impl Pass<'_> {
 		let world = world_matrices(&samples)?;
 		let mut inputs: BTreeMap<u64, (wgpu::Buffer, [u32; 2])> = BTreeMap::new();
 		let mut last_use = BTreeMap::new();
-		for (i, s) in samples.iter().enumerate().filter(|(_, s)| s.visible) {
+		// Walk backwards from visible outputs. Planning and rendering must
+		// skip the same disconnected sources, including packed frame inputs.
+		let mut needed = vec![false; samples.len()];
+		for (i, s) in samples.iter().enumerate().rev().filter(|(_, s)| s.visible) {
+			let mask = scene
+				.layers
+				.get(i + 1)
+				.is_some_and(|l| l.source.matte.is_some());
+			if s.source.node_only
+				&& !mask
+				&& !last_use.contains_key(&s.id)
+				&& !s
+					.source
+					.graph_output
+					.is_some_and(|id| last_use.contains_key(&id))
+			{
+				continue;
+			}
+			needed[i] = true;
+			if let Kind::Branch(id) = &s.source.kind {
+				last_use.entry(*id).or_insert(i);
+			}
 			for effect in s.source.effects.iter().filter(|e| e.enabled) {
 				for id in effect.sources.values() {
-					last_use.insert(*id, i);
+					last_use.entry(*id).or_insert(i);
 				}
 			}
 		}
@@ -224,7 +245,7 @@ impl Pass<'_> {
 			} else {
 				&mut canvas
 			};
-			if !sample.visible {
+			if !needed[i] {
 				continue;
 			}
 			if render
@@ -238,6 +259,15 @@ impl Pass<'_> {
 			let t = sample.source_time;
 			let (size, image) = match &content.kind {
 				Kind::Audio(_) | Kind::Null => continue,
+				Kind::Branch(id) => {
+					if !render {
+						continue;
+					}
+					let Some((buffer, _)) = inputs.get(id) else {
+						continue;
+					};
+					(canvas_size, Image::Device(buffer.clone()))
+				}
 				Kind::Adjustment => {
 					if !render {
 						continue;
@@ -349,7 +379,7 @@ impl Pass<'_> {
 				}
 			}
 			let native = match &content.kind {
-				Kind::Adjustment => scene.size,
+				Kind::Adjustment | Kind::Branch(_) => scene.size,
 				Kind::Media(s, _) => *s,
 				Kind::Comp(c) => c.size,
 				Kind::Vector(v) => v.size,
@@ -418,6 +448,11 @@ impl Pass<'_> {
 				}
 			}
 			drop(routed);
+			if let Kind::Branch(id) = &content.kind {
+				if last_use.get(id) == Some(&i) {
+					inputs.remove(id);
+				}
+			}
 			if last_use.contains_key(&sample.id) {
 				let g = self.gpu.ok_or("multi-input effects require GPU")?;
 				let buf = g.layer(&image, size, color, None)?;
@@ -438,15 +473,27 @@ impl Pass<'_> {
 				matrix
 			};
 			matrix = scaled(matrix);
+			let port = content.graph_output.filter(|id| last_use.contains_key(id));
+			if content.node_only && port.is_none() && !is_mask {
+				continue;
+			}
 			if let Some(gpu) = self.gpu {
-				let dst = if is_mask {
+				let canvas_target = if is_mask {
 					device_matte.as_ref()
 				} else {
 					device_canvas.as_ref()
 				}
 				.ok_or("missing GPU target")?;
 				let clock = time.to_f64() as f32;
-				let mode = content.blend as u32;
+				// Graph consumers see the isolated, transformed layer, including
+				// shutter and matte, before its blend with the scene background.
+				let isolated = port.map(|_| gpu.canvas(len)).transpose()?;
+				let dst = isolated.as_ref().unwrap_or(canvas_target);
+				let mode = if port.is_some() {
+					0
+				} else {
+					content.blend as u32
+				};
 				let identity = [[1., 0., 0.], [0., 1., 0.]];
 				if let Some(shutter) = &content.shutter {
 					// Average premultiplied contributions before applying the track matte and blend.
@@ -510,12 +557,33 @@ impl Pass<'_> {
 						matrix,
 						sample.opacity,
 						color,
-						mode | if adjustment { 256 } else { 0 },
+						mode | if adjustment && port.is_none() { 256 } else { 0 },
 						clock,
 						content.matte,
 					)?;
 				}
+				if let (Some(id), Some(buf)) = (port, isolated) {
+					if !content.node_only || is_mask {
+						gpu.draw(
+							canvas_target,
+							None,
+							canvas_size,
+							canvas_size,
+							&Image::Device(buf.clone()),
+							identity,
+							1.,
+							[1.; 2],
+							content.blend as u32,
+							clock,
+							None,
+						)?;
+					}
+					inputs.insert(id, (buf, canvas_size));
+				}
 				continue;
+			}
+			if port.is_some() {
+				return Err("node routing requires GPU");
 			}
 			let [[a, b, c], [d, e, f]] = matrix;
 			if matrix == [[1., 0., 0.], [0., 1., 0.]]

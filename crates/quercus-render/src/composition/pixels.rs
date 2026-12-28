@@ -566,3 +566,33 @@ fn typography_and_shape_operators() {
 		);
 	}
 }
+
+#[test]
+fn branch_ports_are_unique_and_topological() {
+	let mut source = solid(1, [255, 0, 0, 255]);
+	source["graph_output"] = json!(101);
+	source["node_only"] = json!(true);
+	let mut branch = json!({"id":2,"source":{"branch":{"layer":101}},"graph_position":[42.0,10.0]});
+	let doc = project(json!([source,branch])).unwrap();
+	assert_eq!(Project::load(doc.save()).unwrap().save(), doc.save());
+	assert!(project(json!([branch,source])).is_err());
+	branch["graph_output"] = json!(101);
+	assert!(project(json!([source,branch])).is_err());
+	branch["graph_output"] = json!(1);
+	assert!(project(json!([source,branch])).is_err());
+	branch["graph_output"] = json!(102);
+	branch["source"]["branch"]["layer"] = json!(0);
+	assert!(project(json!([source,branch])).is_ok());
+}
+
+#[test]
+fn disconnected_branch_skips_media_until_a_consumer_is_visible() {
+	let doc = project(json!([
+		{"id":1,"node_only":true,"graph_output":10,"source":{"media":{"name":"clip","size":[1,1]}}},
+		{"id":2,"node_only":true,"graph_output":20,"source":{"branch":{"layer":10}}},
+		{"id":3,"start":[1,1],"source":{"branch":{"layer":20}}}
+	])).unwrap();
+	let plan = |t| serde_json::from_slice::<Value>(&doc.plan([t, 1]).unwrap()).unwrap();
+	assert_eq!(plan(0)["frames"], json!([]));
+	assert_eq!(plan(1)["frames"][0]["name"], "clip");
+}
