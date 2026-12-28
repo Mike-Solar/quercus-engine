@@ -797,7 +797,7 @@ pub fn install_plugin_loader(loader: PluginLoader) {
 // Composition slots reference graph identities, not paths. Translate the
 // compact reference table alongside other edges. Keep missing slots offline
 // even when a later load assigns their old numerical ID to different media.
-fn remap_composition_slots(snapshot: &mut String, nodes: &std::collections::HashMap<u64, NodeId>) {
+pub(crate) fn remap_composition_slots(snapshot: &mut String, nodes: &std::collections::HashMap<u64, NodeId>) {
 	let Some((refs, payload)) = snapshot
 		.strip_prefix("slots:")
 		.and_then(|s| s.split_once(':'))
