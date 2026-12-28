@@ -214,6 +214,8 @@ impl NodeBehavior for ColorBarsNode {
 			params,
 			iterative_input: String::new(),
 		}));
+		// The output table retains its own reference to the generator job.
+		let _owner = crate::value::NodeValue::Texture(job);
 		generatorwithmerge::GeneratorWithMerge::push_mergable_job(inputs, job, table);
 	}
 

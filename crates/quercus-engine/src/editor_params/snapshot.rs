@@ -119,8 +119,17 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 	let revision = global::index().unwrap_or(0);
 	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 	let entry = guard.graph.get(node)?;
-	let behavior = &entry.behavior;
-	let core = &entry.core;
+	Some(describe(&entry.core, &*entry.behavior, revision, |id| {
+		guard.graph.connected_output(node, id, -1)
+	}))
+}
+
+pub(super) fn describe(
+	core: &quercus_node::node::NodeCore,
+	behavior: &dyn quercus_node::node::NodeBehavior,
+	revision: i64,
+	connected: impl Fn(&str) -> Option<NodeId>,
+) -> ParamSnapshot {
 	let params = core
 		.inputs
 		.iter()
@@ -149,7 +158,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 				})
 				.collect();
 			if input.value_type == ValueType::Texture {
-				if let Some(source) = guard.graph.connected_output(node, &input.id, -1) {
+				if let Some(source) = connected(&input.id) {
 					properties.push(ParamProperty {
 						key: "ofx_mask_source".into(),
 						value: ParamValue {
@@ -245,7 +254,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 			}
 		})
 		.collect();
-	Some(ParamSnapshot { revision, params })
+	ParamSnapshot { revision, params }
 }
 
 #[cfg(test)]

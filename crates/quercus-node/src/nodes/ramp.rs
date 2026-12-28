@@ -169,6 +169,8 @@ impl NodeBehavior for RampNode {
 			params,
 			iterative_input: String::new(),
 		}));
+		// The output table retains its own reference to the generator job.
+		let _owner = crate::value::NodeValue::Texture(job);
 		generatorwithmerge::GeneratorWithMerge::push_mergable_job(inputs, job, table);
 	}
 
@@ -364,6 +366,21 @@ mod tests {
 			payload.params.get(COLOR1_INPUT),
 			Some(&NodeValue::Color([1.0, 1.0, 1.0, 1.0]))
 		);
+	}
+
+	#[test]
+	fn dropping_ramp_releases_base_texture() {
+		let (core, behavior) = create();
+		let base = std::sync::Arc::new(());
+		{
+			let inputs = NodeValueRow::from([(
+				BASE_INPUT.to_string(),
+				NodeValue::Texture(crate::handle::make_owned(base.clone())),
+			)]);
+			let mut table = NodeValueTable::default();
+			behavior.value(&core, &inputs, Rational::new(0, 1), &mut table);
+		}
+		assert_eq!(std::sync::Arc::strong_count(&base), 1);
 	}
 
 	#[test]

@@ -532,3 +532,48 @@ pub unsafe extern "C" fn quercus_editor_params_value_text_at(
 		.map(|text| copy_str_out(text, buf, buf_len))
 		.unwrap_or(-1)
 }
+
+/// Inspect a registered built-in using the graph inspector's snapshot format.
+/// No project, temporary graph node, or undo transaction is required.
+///
+/// # Safety
+/// The input must point to len readable bytes. Release with quercus_editor_params_release.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_params_defaults(
+	id: *const u8,
+	len: usize,
+) -> *mut EditorParamHandle {
+	let Some(name) = (unsafe { str_arg(id, len) }) else {
+		return std::ptr::null_mut();
+	};
+	let Some(meta) = quercus_node::factory::Factory::global().find(name) else {
+		return std::ptr::null_mut();
+	};
+	let (core, behavior) = (meta.create)();
+	let snapshot = super::snapshot::describe(&core, &*behavior, 0, |_| None);
+	crate::handle::into_ffi(EditorParamHandle { snapshot }) as *mut EditorParamHandle
+}
+
+#[cfg(test)]
+mod default_tests {
+	use super::*;
+
+	#[test]
+	fn ramp_defaults_without_project() {
+		let name = b"org.olivevideoeditor.Olive.ramp";
+		unsafe {
+			let handle = quercus_editor_params_defaults(name.as_ptr(), name.len());
+			assert!(!handle.is_null());
+			let params = &(*handle).snapshot.params;
+			for id in ["color0_in", "color1_in", "point0_in", "point1_in"] {
+				assert!(
+					params
+						.iter()
+						.any(|p| p.input_id == id && !p.values.is_empty())
+				);
+			}
+			quercus_editor_params_release(handle);
+			assert!(quercus_editor_params_defaults(name.as_ptr(), 2).is_null());
+		}
+	}
+}

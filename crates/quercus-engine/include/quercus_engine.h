@@ -1236,6 +1236,7 @@ int32_t quercus_editor_params_property_text_at(const void* params, int32_t param
 void quercus_editor_params_release(const void* params);
 int64_t quercus_editor_params_revision(const void* params);
 void* quercus_editor_params_snapshot(void* session, uint64_t node);
+void* quercus_editor_params_defaults(const uint8_t* id, size_t len);
 int32_t quercus_editor_params_track_element_at(const void* params, int32_t param, int32_t index);
 bool quercus_editor_params_value_at(const void* params, int32_t param, int32_t element, ValueRaw* out);
 int32_t quercus_editor_params_value_element_at(const void* params, int32_t param, int32_t index);
