@@ -28,6 +28,8 @@ pub unsafe extern "C" fn quercus_composition_load(
 }
 
 /// Copy normalized JSON (0), frame request JSON (1), straight RGBA8 (2), layer transforms (3), local properties (4), or velocities (5).
+/// Operation 6 accepts a little-endian u32 layer index in frames and returns
+/// six little-endian u32 values (ink x, y, width, height, natural width, height).
 /// Time is num / den seconds. Returns zero on error. Null or short destinations
 /// return the required capacity without writing. For rendering, supply the
 /// requested frames concatenated in plan order. Size queries skip decoding.
@@ -65,6 +67,20 @@ pub unsafe extern "C" fn quercus_composition_copy(
 				return 0;
 			};
 			owned = plan;
+			&owned
+		}
+		6 => {
+			if frame_len != 4 || frames.is_null() {
+				return 0;
+			}
+			let index = u32::from_le_bytes(unsafe { frames.cast::<[u8; 4]>().read() });
+			if dst.is_null() || capacity < 24 {
+				return 24;
+			}
+			let Ok(bounds) = project.text_bounds(index as usize, [num, den]) else {
+				return 0;
+			};
+			owned = bounds.into_iter().flat_map(u32::to_le_bytes).collect();
 			&owned
 		}
 		2 => {

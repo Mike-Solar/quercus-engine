@@ -45,6 +45,15 @@ public sealed unsafe partial class Composition : SafeHandle
     public byte[] Properties(int num, int den) => Copy(4, num, den, default);
     /// <summary>Signed scalar rates for keyed channels in local units per second.</summary>
     public byte[] Velocities(int num, int den) => Copy(5, num, den, default);
+    /// <summary>Source-local ink rectangle followed by unwrapped layout dimensions.</summary>
+    public (int X, int Y, int Width, int Height, int LayoutWidth, int LayoutHeight) TextBounds(int index, int num, int den)
+    {
+        Span<byte> input = stackalloc byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(input, index);
+        var data = Copy(6, num, den, input);
+        int Read(int at) => System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(at * 4));
+        return (Read(0), Read(1), Read(2), Read(3), Read(4), Read(5));
+    }
     public byte[] Render(int num, int den, ReadOnlySpan<byte> rgba) => Copy(2, num, den, rgba);
 
     private byte[] Copy(uint operation, int num, int den, ReadOnlySpan<byte> frames)

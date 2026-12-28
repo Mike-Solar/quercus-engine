@@ -24,6 +24,18 @@ fn leading() -> f64 {
 	1.2
 }
 impl Text {
+	fn request(&self, wrap_width: f64) -> TextLayoutRequest {
+		TextLayoutRequest {
+			text: self.text.clone(),
+			mode: TextLayoutMode::PlainText,
+			font_family: self.font.clone(),
+			font_size_pt: self.points,
+			dots_per_meter: 3780,
+			wrap_width,
+			center_horizontally: false,
+		}
+	}
+
 	pub fn style(&self) -> quercus_captions::Style {
 		quercus_captions::Style {
 			font: self.font.clone(),
@@ -56,15 +68,7 @@ impl Artwork {
 				let [w, h] = self.size;
 				let mut alpha = vec![0u8; (w * h) as usize];
 				if let Some(t) = &self.text {
-					let request = TextLayoutRequest {
-						text: t.text.clone(),
-						mode: TextLayoutMode::PlainText,
-						font_family: t.font.clone(),
-						font_size_pt: t.points,
-						dots_per_meter: 3780,
-						wrap_width: w as f64,
-						center_horizontally: false,
-					};
+					let request = t.request(w as f64);
 					let transform = TextRenderTransform {
 						scale: 1.,
 						..Default::default()
@@ -118,15 +122,7 @@ impl Artwork {
 			let [w, h] = t.size;
 			let style = t.style();
 			let cue = quercus_captions::Cue::new(0, style.animation.duration, &t.text);
-			let request = TextLayoutRequest {
-				text: t.text.clone(),
-				mode: TextLayoutMode::PlainText,
-				font_family: t.font.clone(),
-				font_size_pt: t.points,
-				dots_per_meter: 3780,
-				wrap_width: w as f64,
-				center_horizontally: false,
-			};
+			let request = t.request(w as f64);
 			let data = crate::textengine::typography::raster(
 				&request,
 				w as f64,
@@ -168,5 +164,52 @@ impl Artwork {
 			.ok_or("GPU shape failed")?;
 		let straight = stack::alpha(shape, false)?;
 		Ok(raster::Image::Device(gpu.pack(&straight)?))
+	}
+}
+
+impl Project {
+	/// Local ink rectangle and unwrapped layout dimensions, before layer effects.
+	pub fn text_bounds(&self, index: usize, time: Time) -> Result<[u32; 6], &'static str> {
+		let layer = self.root.layers.get(index).ok_or("invalid layer")?;
+		let Kind::Art(art) = &layer.source.kind else {
+			return Err("not artwork");
+		};
+		let text = art.text.as_ref().ok_or("not text")?;
+		let natural = crate::textengine::measure(&text.request(0.));
+		let image = art.image(seconds(time)? - layer.start, None)?;
+		let pixels: &[u8] = match &image {
+			raster::Image::Shared(data) => data,
+			raster::Image::Nested(data) => data,
+			_ => return Err("unexpected text image"),
+		};
+		let [w, h] = art.size;
+		let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+		for (y, row) in pixels.chunks_exact(w as usize * 4).enumerate() {
+			let mut samples = row.chunks_exact(4);
+			if let Some(x) = samples.position(|p| p[3] != 0) {
+				left = left.min(x as u32);
+				right = right.max(
+					samples
+						.rposition(|p| p[3] != 0)
+						.map_or(x + 1, |last| x + 2 + last) as u32,
+				);
+				top = top.min(y as u32);
+				bottom = y as u32 + 1;
+			}
+		}
+		if bottom == 0 {
+			left = 0;
+			top = 0;
+			right = (text.points.ceil() as u32).clamp(1, w);
+			bottom = (natural.height.ceil() as u32).max(right).min(h);
+		}
+		Ok([
+			left,
+			top,
+			right - left,
+			bottom - top,
+			natural.width.ceil() as u32,
+			natural.height.ceil() as u32,
+		])
 	}
 }
