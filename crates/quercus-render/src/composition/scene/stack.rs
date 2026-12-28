@@ -11,6 +11,8 @@ pub(super) struct Effect {
 	#[serde(default)]
 	params: BTreeMap<String, f64>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	param_types: BTreeMap<String, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	vectors: BTreeMap<String, Vec<f64>>,
 	#[serde(default)]
 	input: Option<String>,
@@ -71,6 +73,7 @@ impl Effect {
 			params,
 			type_id: self.type_id.clone(),
 			enabled: self.enabled,
+			param_types: self.param_types.clone(),
 			vectors: self.vectors.clone(),
 			input: self.input.clone(),
 			sources: self.sources.clone(),
@@ -142,7 +145,15 @@ impl Effect {
 			params: self
 				.params
 				.iter()
-				.map(|(k, v)| (k.clone(), NodeValue::Float(*v)))
+				.map(|(k, v)| {
+					let value = match self.param_types.get(k).map(String::as_str) {
+						Some("int") => NodeValue::Int(v.round() as i64),
+						Some("bool") => NodeValue::Boolean(*v != 0.),
+						Some("choice") => NodeValue::Combo(v.round() as i64),
+						_ => NodeValue::Float(*v),
+					};
+					(k.clone(), value)
+				})
 				.collect(),
 			metadata: Default::default(),
 			project: Default::default(),
@@ -411,6 +422,7 @@ pub(super) fn blur(
 		enabled: true,
 		type_id: id.into(),
 		params: BTreeMap::from([("method_in".into(), 0.), ("radius_in".into(), radius)]),
+		param_types: BTreeMap::new(),
 		vectors: BTreeMap::new(),
 		input: None,
 		sources: BTreeMap::new(),
