@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 842 functions. */
+/* 63 POD structs, 16 enums, 843 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1169,6 +1169,7 @@ bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, i
 int32_t quercus_editor_clip_audio_effect_keys(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, KeyframeRaw* out, size_t capacity);
 bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, double* out);
 bool quercus_editor_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t* out_track);
+void* quercus_editor_clip_audio_keyframes_snapshot(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len);
 bool quercus_editor_clip_audio_state(const void* session, uint64_t clip, QuercusClipAudioState* out);
 int32_t quercus_editor_clip_media_filename(const void* session, uint64_t clip, uint8_t* buf, size_t buf_len);
 bool quercus_editor_clip_sync_info(const void* session, uint64_t clip, ClipSyncInfo* out);
