@@ -20,8 +20,8 @@
 mod disk;
 mod expression;
 mod playback;
-pub(crate) mod timeline;
 mod scene;
+pub(crate) mod timeline;
 pub use playback::Playback;
 mod aep;
 pub use aep::import_aep;
@@ -37,6 +37,13 @@ enum Error {
 	DuplicateId(u64),
 	InvalidRange(u64),
 	InvalidAnimation(u64),
+}
+
+// Translate(position) * Rotate * Scale * Translate(-anchor).
+fn affine([px, py, x, y, sx, sy, rotation]: [f64; 7]) -> [[f64; 3]; 2] {
+	let (sin, cos) = rotation.to_radians().sin_cos();
+	let (a, b, c, d) = (cos * sx, -sin * sy, sin * sx, cos * sy);
+	[[a, b, px - a * x - b * y], [c, d, py - c * x - d * y]]
 }
 
 /// Component tracks use seconds relative to the layer's in point.
@@ -164,12 +171,9 @@ impl<S> Layer<S> {
 		let sx = read(&t.scale[0], 1.)?;
 		let sy = read(&t.scale[1], 1.)?;
 		let rotation = read(&t.rotation, 0.)?;
-		let (sin, cos) = rotation.to_radians().sin_cos();
 		let px = read(&t.position[0], 0.)?;
 		let py = read(&t.position[1], 0.)?;
-		// Translate(position) * Rotate * Scale * Translate(-anchor).
-		let (a, b, c, d) = (cos * sx, -sin * sy, sin * sx, cos * sy);
-		let matrix = [[a, b, px - a * x - b * y], [c, d, py - c * x - d * y]];
+		let matrix = affine([px, py, x, y, sx, sy, rotation]);
 		if !matrix.iter().flatten().all(|v| v.is_finite()) {
 			return Err(invalid);
 		}

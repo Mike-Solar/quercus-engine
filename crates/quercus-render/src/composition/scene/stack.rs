@@ -340,12 +340,52 @@ pub(super) fn run<'a>(
 		let sampled = e.sampled(time)?;
 		let e = sampled.as_ref().unwrap_or(e);
 		if let Some(g) = gpu {
-			if matches!(e.type_id.as_str(), "exposure" | "blur" | "saturation") {
+			if matches!(
+				e.type_id.as_str(),
+				"exposure" | "blur" | "saturation" | "org.olivevideoeditor.Olive.transform"
+			) {
 				if let Some(t) = pending.take() {
 					image = finish(t, gpu, size)?;
 				}
 				let param = |key: &str, d| e.params.get(key).copied().unwrap_or(d);
 				image = match e.type_id.as_str() {
+					"org.olivevideoeditor.Olive.transform" => {
+						// Independent stack transform, in full-resolution source pixels.
+						let x = native[0] as f64 / 2. + param("anchor_x", 0.);
+						let y = native[1] as f64 / 2. + param("anchor_y", 0.);
+						let mut matrix = affine([
+							x + param("x", 0.),
+							y + param("y", 0.),
+							x,
+							y,
+							param("scale_x", 100.) / 100.,
+							param("scale_y", 100.) / 100.,
+							param("rotation", 0.),
+						]);
+						let ratio = [
+							size[0] as f64 / native[0] as f64,
+							size[1] as f64 / native[1] as f64,
+						];
+						for i in 0..2 {
+							matrix[i][2] *= ratio[i];
+							matrix[i][1 - i] *= ratio[i] / ratio[1 - i];
+						}
+						let dst = g.canvas(bytes(size)?)?;
+						g.draw(
+							&dst,
+							None,
+							size,
+							size,
+							&image,
+							matrix,
+							(param("opacity", 100.) / 100.).clamp(0., 1.),
+							[1.; 2],
+							0,
+							time.to_f64() as f32,
+							None,
+						)?;
+						Image::Device(dst)
+					}
 					"blur" => blur(g, &image, size, param("radius", 0.).clamp(0., 128.), time)?,
 					"exposure" => Image::Device(g.layer(
 						&image,
