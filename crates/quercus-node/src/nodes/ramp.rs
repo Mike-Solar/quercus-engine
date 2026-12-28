@@ -62,10 +62,9 @@ pub struct RampNode;
 ///
 /// The gradient parameter `t` is the projection of the pixel onto the
 /// `point0_in -> point1_in` axis: `t = dot(px - point0, d) / dot(d, d)`
-/// with `d = point1 - point0`, exactly the upstream ramp function. `t`
-/// is not clamped, so values outside the `[0, 1]` span extrapolate the
-/// gradient past the endpoint colors (the upstream linear type does the
-/// same); a degenerate axis (`point0 == point1`) leaves `t = 0`.
+/// Hold endpoint colors outside the segment. Clamp only the interpolation
+/// weight so scene-linear HDR components remain intact. Coincident points
+/// use the first color. The merge shader consumes premultiplied RGBA.
 ///
 /// Pixel space: `ove_texcoord * resolution_in - resolution_in * 0.5`,
 /// i.e. the center-origin pixel coordinates used by
@@ -86,10 +85,11 @@ void main(void) {
 
     float t = 0.0;
     if (norm2 > 0.0) {
-        t = dot(px - point0_in, d) / norm2;
+        t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);
     }
 
-    frag_color = color0_in * (1.0 - t) + color1_in * t;
+    vec4 color = mix(color0_in, color1_in, t);
+    frag_color = vec4(color.rgb * color.a, color.a);
 }
 "#;
 
@@ -419,7 +419,7 @@ mod tests {
 		assert!(code.contains("uniform vec4 color0_in;"));
 		assert!(code.contains("uniform vec4 color1_in;"));
 		assert!(code.contains("uniform vec2 resolution_in;"));
-		assert!(code.contains("t = dot(px - point0_in, d) / norm2;"));
+		assert!(code.contains("t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);"));
 		assert!(!code.contains("switch"));
 		assert!(n
 			.shader_code("mrg")

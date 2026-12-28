@@ -469,7 +469,7 @@ fn is_linear_clip_audio_effect(type_id: &str) -> bool {
 }
 
 /// Find the sequence whose track lists contain `clip`, if any.
-fn owning_sequence_of(project: &Project, clip: NodeId) -> Option<NodeId> {
+pub(crate) fn owning_sequence_of(project: &Project, clip: NodeId) -> Option<NodeId> {
 	for id in project.graph.node_ids() {
 		let Some(seq) = project
 			.graph

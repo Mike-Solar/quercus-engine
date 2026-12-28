@@ -618,7 +618,7 @@ pub(crate) fn insert_impl(
 			upstream,
 			quercus_ofx_plugin::host::current_project_metadata().frame_rate,
 		);
-		let Some((core, behavior)) = quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
+		let Some((mut core, behavior)) = quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
 			Factory::global().create_any(type_id)
 		}) else {
 			if Factory::global().find_dynamic(type_id).is_some() {
@@ -630,6 +630,21 @@ pub(crate) fn insert_impl(
 		};
 		if core.effect_input.is_empty() {
 			return Err("node type has no effect input; cannot be chained".to_string());
+		}
+		// Set the span only at insertion; loading a saved node keeps its own endpoints.
+		if type_id == "org.olivevideoeditor.Olive.ramp" {
+			let width = crate::preview_audio::owning_sequence_of(&g, host)
+				.and_then(|id| g.graph.get(id))
+				.and_then(|entry| entry.behavior.as_any())
+				.and_then(|b| b.downcast_ref::<quercus_node::sequence::SequenceBehavior>())
+				.and_then(|sequence| sequence.video_params.first())
+				.map(|v| v.width)
+				.unwrap_or_default();
+			if width > 0 {
+				let half = f64::from(width) / 2.;
+				core.set_standard_value("point0_in", -1, NodeValue::Vec2([-half, 0.]));
+				core.set_standard_value("point1_in", -1, NodeValue::Vec2([half, 0.]));
+			}
 		}
 		let new_input = core.effect_input.clone();
 		let entry = quercus_node::graph::NodeEntry {

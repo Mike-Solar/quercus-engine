@@ -272,3 +272,29 @@ fn position_off_frame_is_transparent() {
 		}
 	}
 }
+
+#[test]
+fn ramp_holds_colors_and_premultiplies_across_the_frame() {
+	if !gpu() {
+		eprintln!("no adapter; skipping");
+		return;
+	}
+	let mut row = NodeValueRow::new();
+	row.insert("point0_in".into(), NodeValue::Vec2([-12., -8.]));
+	row.insert("point1_in".into(), NodeValue::Vec2([12., 8.]));
+	row.insert("color0_in".into(), NodeValue::Color([1., 1., 0., 1.]));
+	row.insert("color1_in".into(), NodeValue::Color([0., 0., 1., 0.5]));
+	let frame = eval_node_row(RAMP, row, Some((96, 64)));
+	for y in 0..64 {
+		for x in 0..96 {
+			let t =
+				(((x as f32 - 47.5) * 24. + (y as f32 - 31.5) * 16.) / 832. + 0.5).clamp(0., 1.);
+			let a = 1. - t * 0.5;
+			assert_pixel(
+				pixel_at(&frame, x, y),
+				[(1. - t) * a, (1. - t) * a, t * a, a],
+				"ramp",
+			);
+		}
+	}
+}

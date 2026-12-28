@@ -417,6 +417,7 @@ pub(super) fn run<'a>(
 			let associated = matches!(
 				id,
 				"org.olivevideoeditor.Olive.opacity"
+					| "org.olivevideoeditor.Olive.ramp"
 					| "org.olivevideoeditor.Olive.clamp"
 					| "org.olivevideoeditor.Olive.blur"
 					| "org.olivevideoeditor.Olive.dirblur"
