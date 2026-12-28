@@ -346,3 +346,4 @@ before blending against the background. A branch reads the current composition
 time. It does not duplicate sound. Set `node_only` to omit the layer from
 direct output while keeping its consumers and adjacent track matte working.
 Optional `graph_position` stores editor coordinates [x,y] in graph space.
+The composition itself can store the final output card position in `graph_output_position` as [x,y], even with no layers.

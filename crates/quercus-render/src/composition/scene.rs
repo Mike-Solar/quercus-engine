@@ -37,6 +37,8 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Scene {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	graph_output_position: Option<[f64; 2]>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	work_area: Option<[Time; 2]>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	markers: Vec<Time>,
