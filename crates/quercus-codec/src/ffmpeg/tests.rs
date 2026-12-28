@@ -580,13 +580,14 @@ fn convert_rgba8_to_f32_maps_unorm_channels() {
 #[test]
 fn export_codec_mapping_covers_every_code() {
 	use ffmpeg::codec::Id;
-	let cases: [(i32, Id); 15] = [
+	let cases: [(i32, Id); 16] = [
 		(0, Id::DNXHD),
 		(1, Id::H264),
 		(2, Id::H264),
 		(3, Id::HEVC),
 		(6, Id::PRORES),
 		(7, Id::CFHD),
+		(9, Id::VP9),
 		(10, Id::MPEG2VIDEO),
 		(11, Id::MP3),
 		(12, Id::AAC),
@@ -600,7 +601,7 @@ fn export_codec_mapping_covers_every_code() {
 	for (code, id) in cases {
 		assert_eq!(export_codec_to_id(code), Some(id), "code {code}");
 	}
-	for code in [4, 5, 8, 9, 19, -1, 99] {
+	for code in [4, 5, 8, 19, -1, 99] {
 		assert_eq!(export_codec_to_id(code), None, "unknown code {code}");
 	}
 }
@@ -627,6 +628,10 @@ fn default_encoder_formats_per_codec() {
 	));
 	assert!(matches!(
 		default_sample_format_for_codec(Id::MP3),
+		Sample::F32(SampleType::Planar)
+	));
+	assert!(matches!(
+		default_sample_format_for_codec(Id::OPUS),
 		Sample::F32(SampleType::Packed)
 	));
 	assert!(matches!(

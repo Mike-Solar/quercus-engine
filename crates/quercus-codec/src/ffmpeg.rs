@@ -4414,6 +4414,7 @@ fn export_codec_to_id(codec: i32) -> Option<ffmpeg::codec::Id> {
 		3 => Some(ffmpeg::codec::Id::HEVC),        // H265
 		6 => Some(ffmpeg::codec::Id::PRORES),      // ProRes
 		7 => Some(ffmpeg::codec::Id::CFHD),        // CineForm
+		9 => Some(ffmpeg::codec::Id::VP9),         // VP9
 		10 => Some(ffmpeg::codec::Id::MPEG2VIDEO), // MP2
 		11 => Some(ffmpeg::codec::Id::MP3),        // MP3
 		12 => Some(ffmpeg::codec::Id::AAC),        // AAC
@@ -4436,11 +4437,13 @@ fn is_ffmpeg_format(format: i32) -> bool {
 /// The pixel format an encoder should be opened with when
 /// `EncodingParams::video_pix_fmt` is empty.
 ///
-/// ProRes and DNxHD — both 10-bit 4:2:2 codecs — get `YUV422P10LE`; every
+/// ProRes, CineForm and DNxHD get `YUV422P10LE`; every
 /// other codec gets 8-bit 4:2:0 (`YUV420P`).
 fn default_pixel_format_for_codec(codec: ffmpeg::codec::Id) -> Pixel {
 	match codec {
-		ffmpeg::codec::Id::PRORES | ffmpeg::codec::Id::DNXHD => Pixel::YUV422P10LE,
+		ffmpeg::codec::Id::PRORES | ffmpeg::codec::Id::DNXHD | ffmpeg::codec::Id::CFHD => {
+			Pixel::YUV422P10LE
+		}
 		_ => Pixel::YUV420P,
 	}
 }
@@ -4448,14 +4451,14 @@ fn default_pixel_format_for_codec(codec: ffmpeg::codec::Id) -> Pixel {
 /// The sample format an encoder should be opened with when
 /// `EncodingParams` does not force one.
 ///
-/// PCM keeps its conventional packed 16-bit layout, MP3 uses packed f32,
-/// FLAC planar 16-bit, and every other codec planar f32 — the format the
+/// PCM and FLAC use packed 16-bit samples, libopus uses packed f32,
+/// and libmp3lame, Vorbis and AAC use planar f32 — the format the
 /// audio resampler is configured to produce in `EncoderState::open`.
 fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 	match codec {
 		ffmpeg::codec::Id::PCM_S16LE => Sample::I16(SampleType::Packed),
 		ffmpeg::codec::Id::FLAC => Sample::I16(SampleType::Packed),
-		ffmpeg::codec::Id::MP3 => Sample::F32(SampleType::Packed),
+		ffmpeg::codec::Id::OPUS => Sample::F32(SampleType::Packed),
 		_ => Sample::F32(SampleType::Planar),
 	}
 }
