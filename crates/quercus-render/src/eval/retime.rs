@@ -15,7 +15,7 @@ pub(super) fn mix(
 		.montage
 		.iter()
 		.enumerate()
-		.filter_map(|(i, c)| c.nested_clock.map(|clock| (i, clock)));
+		.filter_map(|(i, c)| c.nested_clock.as_ref().map(|clock| (i, clock)));
 	let ch = channels.max(1) as usize;
 	let mut first = 0;
 	let mut bus = 0;
@@ -58,25 +58,31 @@ pub(super) fn mix(
 
 fn resample(
 	p: &mut AudioTicketParams,
-	clock: NestedClock,
+	clock: &NestedClock,
 	rate: i32,
 	ch: usize,
 	frames: usize,
 	acc: &mut [f32],
 ) -> Result<()> {
 	let hz = f64::from(rate);
+	let native_hz = if clock.composition.is_some() {
+		48000.
+	} else {
+		hz
+	};
+	let ratio = clock.scale * native_hz / hz;
 	let base = round_sample(p.range.in_(), rate as u32);
 	let boundary = |s: f64| ((s * hz).round() as i64).saturating_sub(base).max(0) as usize;
 	let mut pos = boundary(clock.start);
 	let end = boundary(clock.end).min(frames);
 	// Reverse the half-open sample interval, starting with its last sample.
 	let source = |i: usize| {
-		(base as f64 + i as f64 - clock.origin * hz) * clock.scale
+		(base as f64 + i as f64 - clock.origin * hz) * ratio
 			- if clock.scale < 0. { 1. } else { 0. }
 	};
 	// Bound scratch space independently of the playback multiplier and export length.
 	while pos < end {
-		let count = (end - pos).min(1 + (65535.0 / clock.scale.abs().max(1.)) as usize);
+		let count = (end - pos).min(1 + (65535.0 / ratio.abs().max(1.)) as usize);
 		let a = source(pos);
 		let b = source(pos + count - 1);
 		if !a.is_finite() || !b.is_finite() || a.abs().max(b.abs()) > i64::MAX as f64 / 2. {
@@ -93,7 +99,11 @@ fn resample(
 			Rational::new(high, rate as i64),
 		);
 		let mut buf = vec![0.; len * ch];
-		mix_audio_montage(p, rate, ch as i32, len, &mut buf)?;
+		if let Some(source) = &clock.composition {
+			crate::composition::timeline::mix(source, low, ch, &mut buf).map_err(Error::Failed)?;
+		} else {
+			mix_audio_montage(p, rate, ch as i32, len, &mut buf)?;
+		}
 		for i in pos..pos + count {
 			let at = source(i) - low as f64;
 			let f = at.fract() as f32;

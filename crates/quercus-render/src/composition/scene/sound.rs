@@ -63,28 +63,71 @@ impl Composition<Content> {
 			}
 			let source = tick(layer.source_in) + begin - origin;
 			let dst = &mut out[(begin - start) as usize * 2..(end - start) as usize * 2];
-			let mut data = match &c.kind {
-				Kind::Comp(child) => {
-					if !child.audible() {
-						continue;
+			if !matches!(&c.kind,Kind::Comp(child) if child.audible())
+				&& !(mix.is_some() && matches!(&c.kind, Kind::Media(..) | Kind::Audio(_)))
+			{
+				continue;
+			}
+			let mut fetch = |at: i64, len: usize| -> Result<Vec<f32>, String> {
+				let mut data = vec![0.; len * 2];
+				match &c.kind {
+					Kind::Comp(child) => child.mix(media, at, &mut data)?,
+					Kind::Media(_, name) | Kind::Audio(name) => {
+						let skip = at.saturating_neg().max(0) as usize;
+						if skip < len {
+							data[skip * 2..].copy_from_slice(&media.samples(
+								name,
+								at.max(0),
+								(len - skip) * 2,
+							)?)
+						}
 					}
-					let mut data = vec![0.; dst.len()];
-					child.mix(media, source, &mut data)?;
-					data
+					_ => {}
 				}
-				Kind::Media(_, name) | Kind::Audio(name) if mix.is_some() => {
-					let skip = ((-source).max(0) as usize).min(dst.len() / 2) * 2;
-					if skip == dst.len() {
-						continue;
+				Ok(data)
+			};
+			let mut data = if layer.transform.remap.is_empty() {
+				fetch(source, dst.len() / 2)?
+			} else {
+				// Read the same source_time curve as the picture. Use absolute
+				// sample indices, so chunk boundaries cannot reset the clock.
+				let mut data = vec![0.; dst.len()];
+				let mut offset = 0;
+				while offset < data.len() / 2 {
+					let mut lo = f64::INFINITY;
+					let mut hi = f64::NEG_INFINITY;
+					let mut positions = Vec::new();
+					for i in offset..(data.len() / 2).min(offset + 8192) {
+						let t = Rational::new(begin - origin + i as i64, 48000);
+						let Some(NodeValue::Float(seconds)) = layer.transform.remap.value_at(t)
+						else {
+							return Err("Invalid audio clock".into());
+						};
+						let pos = seconds * 48000.;
+						if !pos.is_finite() || pos.abs() > i64::MAX as f64 / 4. {
+							return Err("Audio time outside range".into());
+						}
+						if hi.max(pos) - lo.min(pos) > 65536. {
+							break;
+						}
+						lo = lo.min(pos);
+						hi = hi.max(pos);
+						positions.push(pos);
 					}
-					let mut data = media.samples(name, source.max(0), dst.len() - skip)?;
-					if skip > 0 {
-						data.resize(dst.len(), 0.);
-						data.rotate_right(skip)
+					let first = lo.floor() as i64;
+					let samples = fetch(first, (hi.floor() as i64 - first + 2) as usize)?;
+					for pos in positions {
+						let x = pos - first as f64;
+						let j = x.floor() as usize * 2;
+						let f = x.fract() as f32;
+						for k in 0..2 {
+							data[2 * offset + k] =
+								samples[j + k] * (1. - f) + samples[j + k + 2] * f
+						}
+						offset += 1;
 					}
-					data
 				}
-				_ => continue,
+				data
 			};
 			if let Some(m) = mix {
 				use quercus_node::block::*;

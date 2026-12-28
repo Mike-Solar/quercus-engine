@@ -7751,6 +7751,7 @@ fn nested_audio_retimes_the_child_mix_after_worker_round_trip() {
 	for (scale, origin) in [(2., 0.), (-1., 0.1), (0.5, 0.)] {
 		let mut clip = wav_clip(&wav, t(0), t(4800), vec![]);
 		clip.nested_clock = Some(NestedClock {
+			composition: None,
 			scale,
 			origin,
 			start: 0.,
@@ -7782,4 +7783,69 @@ fn nested_audio_retimes_the_child_mix_after_worker_round_trip() {
 			);
 		}
 	}
+}
+
+#[test]
+fn composition_audio_retimes_trimmed_samples_across_worker_chunks() {
+    use crate::ticket::{AudioTicketParams, NestedClock};
+    let input: Vec<_> = (0..9600).map(|i| i as f32 / 10000.).collect();
+    let wav = TempWav::write_mono_f32("effects_audio", 48000, &input);
+    let t = |i| Rational::new(i, 48000);
+    let document = r#"{"version":1,"root":{"duration":[1,5],"size":[64,32],"layers":[{"id":1,"source":{"audio":{"name":"a"}},"source_in":[1,100]}]}}"#;
+    let source = serde_json::from_value(
+        serde_json::json!({"document":document,"paths":{"a":wav.filename()}}),
+    )
+    .unwrap();
+    let render = |scale: f64, origin: f64, start: i64, end: i64, rate: i32| {
+        let mut clip = wav_clip(&wav, t(0), t(9600), vec![]);
+        clip.nested_clock = Some(NestedClock {
+            composition: Some(std::sync::Arc::clone(&source)),
+            scale,
+            origin,
+            start: 0.01,
+            end: 0.06,
+            first_bus: 0,
+        });
+        let wire = crate::ipc::wire_montage_clip_from(&clip);
+        let params = AudioTicketParams {
+            range: TimeRange::new(
+                Rational::new(start, rate as i64),
+                Rational::new(end, rate as i64),
+            ),
+            sample_rate: rate,
+            channel_layout: 3,
+            montage: vec![crate::ipc::montage_clip_from(&wire)],
+            ..Default::default()
+        };
+        let n = (end - start) as usize;
+        let mut acc = vec![0.; 2 * n];
+        super::mix_audio_montage(&params, rate, 2, n, &mut acc).unwrap();
+        acc
+    };
+    let reference = render(1., 0., 0, 3200, 48000);
+    let step = reference[2000] / 1480.;
+    assert!(step > 0.00001);
+    for rate in [48000, 44100] {
+        for (scale, origin) in [(1., -0.01), (2., 0.), (0.5, 0.), (-1., 0.12)] {
+            let full = render(scale, origin, 0, 3200, rate);
+            let mut split = render(scale, origin, 0, 913, rate);
+            split.extend(render(scale, origin, 913, 3200, rate));
+            for i in 0..3200 {
+                let time = i as f64 / rate as f64;
+                let pos =
+                    (time - origin) * scale * 48000. + 480. - if scale < 0. { 1. } else { 0. };
+                let expected = if (0.01..0.06).contains(&time) {
+                    pos as f32 * step
+                } else {
+                    0.
+                };
+                assert!(
+                    (full[2 * i] - expected).abs() < 1e-5,
+                    "{rate} {scale} {i}: {} vs {expected}",
+                    full[2 * i]
+                );
+                assert!((split[2 * i] - full[2 * i]).abs() < 1e-6);
+            }
+        }
+    }
 }

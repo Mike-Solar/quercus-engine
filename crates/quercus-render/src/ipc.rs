@@ -738,7 +738,7 @@ pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageC
 		fade_out_num,
 		fade_out_den,
 		gain_keyframes,
-		nested_clock: clip.nested_clock,
+		nested_clock: clip.nested_clock.clone(),
 		fade_span: clip.fade_span.map(|span| {
 			[
 				wire_rational_parts(span.in_()),
@@ -774,7 +774,7 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 		pan: wire.pan,
 		fade_in: rational_from_wire_parts(wire.fade_in_num, wire.fade_in_den),
 		fade_out: rational_from_wire_parts(wire.fade_out_num, wire.fade_out_den),
-		nested_clock: wire.nested_clock,
+		nested_clock: wire.nested_clock.clone(),
 		fade_span: wire.fade_span.map(|[(a, b), (c, d)]| {
 			quercus_core::TimeRange::new(
 				rational_from_wire_parts(a, b),

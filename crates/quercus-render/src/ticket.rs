@@ -1295,8 +1295,10 @@ mod tests;
 
 /// Mapping from the parent output clock to an independently mixed child.
 /// Clip and sidechain indices within this group are local to the child.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NestedClock {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) composition: Option<std::sync::Arc<crate::composition::timeline::Source>>,
 	pub(crate) scale: f64,
 	pub(crate) origin: f64,
 	pub(crate) start: f64,
@@ -1366,6 +1368,7 @@ pub fn sequence_mix(
 				local,
 				tracks,
 				NestedClock {
+					composition: None,
 					scale: scale.to_f64(),
 					origin: offset.to_f64(),
 					start: span.in_().to_f64(),
@@ -1374,6 +1377,9 @@ pub fn sequence_mix(
 				},
 			));
 		}
+		// Composition sound lives on a video block. An explicitly soloed
+		// audio track excludes this implicit source from the sequence mix.
+		let solo = quercus_node::track::any_audio_track_solo(graph, &seq.track_lists);
 		for list in seq
 			.track_lists
 			.iter()
@@ -1423,6 +1429,58 @@ pub fn sequence_mix(
 					while let Some(node) = pending.pop() {
 						if !visited.insert(node) {
 							continue;
+						}
+						if graph.get(node).is_some_and(|e| {
+							e.behavior.type_id() == "org.oakvideoeditor.composition"
+						}) {
+							if solo {
+								break;
+							}
+							let Some(source) = crate::composition::timeline::sound(graph, node)
+							else {
+								break;
+							};
+							let speed = if core.reversed {
+								-core.speed
+							} else {
+								core.speed
+							};
+							let child_scale = scale * Rational::from_double(speed);
+							if child_scale.is_null() {
+								break;
+							}
+							let zero = Rational::new(0, 1);
+							let local = MontageClip {
+								filename: String::new(),
+								stream_index: 0,
+								in_time: zero,
+								out_time: core.length(),
+								media_in: zero,
+								routing: None,
+								gain: 1.,
+								pan: 0.,
+								fade_span: None,
+								fade_in: zero,
+								fade_out: zero,
+								gain_keyframes: keyframe::KeyframeTrack::new(),
+								effects: Vec::new(),
+								audio_effects: Vec::new(),
+								nested_clock: None,
+							};
+							retimed.push((
+								vec![local],
+								Vec::new(),
+								NestedClock {
+									composition: Some(source),
+									scale: child_scale.to_f64(),
+									origin: (start - core.media_time(core.in_()) / child_scale)
+										.to_f64(),
+									start: left.to_f64(),
+									end: right.to_f64(),
+									first_bus: 0,
+								},
+							));
+							break;
 						}
 						let Some(b) = behavior(node) else { continue };
 						if b.is::<MultiCamNode>() {

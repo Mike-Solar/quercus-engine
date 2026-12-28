@@ -122,6 +122,9 @@ pub(super) struct Media {
 	readers: HashMap<String, Reader>,
 }
 impl Media {
+	pub(super) fn from_paths(paths: HashMap<String, String>) -> Self {
+		Self { paths, ..Self::default() }
+	}
 	pub(super) fn samples(
 		&mut self,
 		name: &str,
