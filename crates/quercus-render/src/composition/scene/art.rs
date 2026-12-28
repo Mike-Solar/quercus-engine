@@ -19,14 +19,55 @@ pub(super) struct Text {
 	pub spacing: f64,
 	#[serde(default = "leading")]
 	pub leading: f64,
+	#[serde(default)]
+	pub align: u8,
+	#[serde(default)]
+	pub valign: u8,
+	#[serde(default = "regular")]
+	pub weight: u16,
+	#[serde(default)]
+	pub italic: bool,
+	#[serde(default)]
+	pub underline: bool,
+	#[serde(default)]
+	pub appearance: quercus_captions::Appearance,
+	#[serde(default)]
+	pub args: Option<Vec<String>>,
+	#[serde(default)]
+	pub auto_size: Option<bool>,
+	#[serde(default)]
+	pub outline_enabled: Option<bool>,
+	#[serde(default)]
+	pub glow_enabled: Option<bool>,
+}
+fn regular() -> u16 {
+	400
 }
 fn leading() -> f64 {
 	1.2
 }
 impl Text {
+	fn styled(&self) -> bool {
+		self.animator.is_some()
+			|| self.spacing != 0.
+			|| self.leading != leading()
+			|| self.align != 0
+			|| self.valign != 0
+			|| self.weight != 400
+			|| self.italic
+			|| self.underline
+			|| self.style().effects != Default::default()
+	}
+	fn inset(&self, style: &quercus_captions::Style) -> f64 {
+		crate::textengine::typography::extent(style, self.points / 0.75)
+	}
+
 	fn request(&self, wrap_width: f64) -> TextLayoutRequest {
 		TextLayoutRequest {
-			text: self.text.clone(),
+			text: match &self.args {
+				Some(args) => quercus_node::nodes::TextGeneratorV3::format_string(&self.text, args),
+				None => self.text.clone(),
+			},
 			mode: TextLayoutMode::PlainText,
 			font_family: self.font.clone(),
 			font_size_pt: self.points,
@@ -37,7 +78,18 @@ impl Text {
 	}
 
 	pub fn style(&self) -> quercus_captions::Style {
+		let mut effects = self.appearance.clone();
+		if self.outline_enabled == Some(false) {
+			effects.stroke = 0.;
+		}
+		if self.glow_enabled == Some(false) {
+			effects.glow = 0.;
+		}
 		quercus_captions::Style {
+			effects,
+			weight: self.weight,
+			italic: self.italic,
+			underline: self.underline,
 			font: self.font.clone(),
 			rgba: self.rgba,
 			animation: self.animator.clone().unwrap_or_default(),
@@ -114,26 +166,48 @@ impl Artwork {
 		time: Rational,
 		gpu: Option<&gpu::Gpu>,
 	) -> Result<raster::Image<'static>, &'static str> {
-		if let Some(t) = self
-			.text
-			.as_ref()
-			.filter(|t| t.animator.is_some() || t.spacing != 0. || t.leading != leading())
-		{
+		if let Some(t) = self.text.as_ref().filter(|t| t.styled()) {
+			let animated = t
+				.animator
+				.as_ref()
+				.is_some_and(|a| a.motion != quercus_captions::Motion::Still);
+			if let Some(pixels) = self.pixels.get().filter(|_| !animated) {
+				return Ok(raster::Image::Shared(pixels.clone()));
+			}
 			let [w, h] = t.size;
 			let style = t.style();
-			let cue = quercus_captions::Cue::new(0, style.animation.duration, &t.text);
-			let request = t.request(w as f64);
+			let inset = t.inset(&style);
+			let request = t.request((w as f64 - 2. * inset).max(1.));
+			let cue = quercus_captions::Cue::new(0, style.animation.duration, &request.text);
+			use cosmic_text::Align;
+			let align = match t.align {
+				1 => Some(Align::Center),
+				2 => Some(Align::Right),
+				_ => None,
+			};
+			let mut y = inset;
+			if t.valign != 0 {
+				let (_, height, _) =
+					crate::textengine::typography::dimensions(&request, align, &cue, &style);
+				y += (h as f64 - 2. * inset - height).max(0.) * t.valign as f64 / 2.;
+			}
 			let data = crate::textengine::typography::raster(
 				&request,
 				w as f64,
-				None,
+				align,
 				&cue,
 				&style,
 				(time.to_f64() * 1000.).round() as i64,
 				(w as usize, h as usize),
-				(0., 0.),
+				(inset, y),
 			);
-			return Ok(raster::Image::Nested(data.into_flattened()));
+			let data = data.into_flattened();
+			if animated {
+				return Ok(raster::Image::Nested(data));
+			}
+			return Ok(raster::Image::Shared(
+				self.pixels.get_or_init(|| data.into()).clone(),
+			));
 		}
 		let Some(gpu) = gpu.filter(|_| self.text.is_none()) else {
 			return Ok(raster::Image::Shared(self.pixels()));
@@ -175,7 +249,18 @@ impl Project {
 			return Err("not artwork");
 		};
 		let text = art.text.as_ref().ok_or("not text")?;
-		let natural = crate::textengine::measure(&text.request(0.));
+		let (width, height) = if text.styled() {
+			let mut style = text.style();
+			style.wrap = false;
+			let request = text.request(16384.);
+			let cue = quercus_captions::Cue::new(0, style.animation.duration, &request.text);
+			let (w, h, _) = crate::textengine::typography::dimensions(&request, None, &cue, &style);
+			let extra = 2. * text.inset(&style);
+			(w + extra, h + extra)
+		} else {
+			let natural = crate::textengine::measure(&text.request(0.));
+			(natural.width, natural.height)
+		};
 		let image = art.image(seconds(time)? - layer.start, None)?;
 		let pixels: &[u8] = match &image {
 			raster::Image::Shared(data) => data,
@@ -201,15 +286,15 @@ impl Project {
 			left = 0;
 			top = 0;
 			right = (text.points.ceil() as u32).clamp(1, w);
-			bottom = (natural.height.ceil() as u32).max(right).min(h);
+			bottom = (height.ceil() as u32).max(right).min(h);
 		}
 		Ok([
 			left,
 			top,
 			right - left,
 			bottom - top,
-			natural.width.ceil() as u32,
-			natural.height.ceil() as u32,
+			width.ceil() as u32,
+			height.ceil() as u32,
 		])
 	}
 }

@@ -52,14 +52,14 @@ impl Reader {
 		Self::stream(path, false)
 	}
 	fn stream(path: &str, audio: bool) -> Result<Self, String> {
-		let file = Path::new(path)
-			.canonicalize()
+		let mapped = quercus_core::pathmapping::resolve_path(Path::new(path));
+		let file = mapped.canonicalize()
 			.map_err(|e| format!("Cannot locate {path}: {e}"))?;
 		if !file.is_file() {
 			return Err("Expected a local media file".into());
 		}
 		#[cfg(windows)]
-		let file = PathBuf::from(path);
+		let file = mapped;
 		let name = file.to_str().ok_or("Invalid media path")?;
 		let decoder = FFmpegDecoder::new();
 		let info = decoder

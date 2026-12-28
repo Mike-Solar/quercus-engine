@@ -299,7 +299,17 @@ impl Scene {
 				Source::Text(t) => {
 					bytes(t.size)?;
 					if !t.style().design_valid()
+						|| t.align > 2
+						|| t.valign > 2
 						|| t.text.len() > 65536
+						|| t.args.as_ref().is_some_and(|args| {
+							let max = args.iter().map(String::len).max().unwrap_or(0);
+							args.len() > 1024
+								|| t.text
+									.len()
+									.saturating_add(t.text.matches('%').count().saturating_mul(max))
+									> 65536
+						})
 						|| !(0.1..=2048.).contains(&t.points)
 					{
 						return Err("invalid text");

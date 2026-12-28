@@ -22,7 +22,9 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 ```
 
 1. Present `warnings` and the list of `compositions`. Each entry contains
-   id, name, fps and a standalone document. Use the item ID to disambiguate
+   id, name, fps, a standalone document and a `referenced` flag. The flag
+   tells the host whether another layer refers to that composition. A host
+   can offer unreferenced compositions first. Use the item ID to disambiguate
    duplicate names. A rejected composition is listed in warnings.
 2. Open the selected `document` with the [composition API](composition.md).
    Retain the import report with the converted scene. The frame rate lives
@@ -45,7 +47,8 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 | Shapes | Experimental static groups, contours, rounded rectangles, ellipses, stars and polygons with fill or stroke. Rotation, scale, group position and anchor are approximated. No parity claim for operators, fractional points, rounded stars or animated styles |
 | Masks | First closed Bézier shape, inversion and uniform feather. Initial Add, Subtract and Intersect are supported |
 | Effects | RGB invert, static exposure and box approximations of Gaussian Blur 2 and Fast Blur with explicit values. Unknown plugins are omitted with warnings |
-| Other features | Audio, plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
+| Audio | External WAV layers can be bound as audio. Embedded sound and AE audio effects are omitted |
+| Other features | Plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
 
 These are conversion paths, not a list of pixel-equivalent AE features.
 Only a comparison of the entire rendered RGBA buffer against a matching AE

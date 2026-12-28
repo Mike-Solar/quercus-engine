@@ -313,6 +313,13 @@ and rendering with replacement on the host. Use zero cache for one-pass export.
   keyers accept core_in and garbage_in. Inputs are post-effect layer images
   before transformation, scaled on GPU to the destination layer. Inactive
   inputs are transparent. Cycles and forward references fail on load.
+- Text accepts horizontal `align` (0 left, 1 center, 2 right) and `valign`
+  (0 top, 1 middle, 2 bottom) inside the given pixel size. The host can use
+  `auto_size` to remember whether edits should update that size. Optional
+  `args` substitute numbered placeholders such as %1 using the title generator.
+  Weight (1–1000), italic, underline and caption `appearance` share the
+  caption layout engine. Stroke and glow use em units. The optional
+  `outline_enabled` and `glow_enabled` switches preserve the stored radii.
 - Text accepts spacing, leading and the existing captions animation model
   in animator. Duration uses milliseconds. Units are Grapheme, Word or Line.
   Motions are Still, Fade, Slide, Reveal and Highlight. Range is [first,last).

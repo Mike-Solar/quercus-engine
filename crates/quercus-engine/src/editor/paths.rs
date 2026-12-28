@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 struct Mapping {
+	#[serde(alias = "Source")]
 	source: String,
+	#[serde(alias = "Target")]
 	target: String,
 }
 

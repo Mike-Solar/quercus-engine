@@ -252,8 +252,16 @@ fn story(layer: &Chunk) -> Option<String> {
 			.replace('\r', "\n"),
 	)
 }
+fn path_hint(pin: &Chunk) -> Option<String> {
+	let bytes = pin.child(b"Als2")?.get(b"alas")?;
+	let data = serde_json::from_str::<Value>(&string(bytes)).ok()?;
+	Some(data["fullpath"].as_str()?.to_owned())
+}
 fn asset(item: &Chunk, id: u32) -> Option<Value> {
 	let pin = item.child(b"Pin ")?;
+	if path_hint(pin).is_some_and(|path| path.to_ascii_lowercase().ends_with(".wav")) {
+		return Some(json!({"audio":{"name":format!("asset-{id}")}}));
+	}
 	let p = pin.get(b"sspc")?;
 	let size = [short(p, 32)?, short(p, 36)?];
 	if size.contains(&0) {
@@ -289,7 +297,8 @@ impl Import<'_> {
 		let item = *self.items.get(&id)?;
 		let c = item.get(b"cdta")?;
 		let size = [short(c, 140)?, short(c, 142)?];
-		let mut layers = Vec::new();
+		let mut layers: Vec<Value> = Vec::new();
+		let mut mattes = Vec::new();
 		let seen: HashSet<_> = item
 			.children
 			.iter()
@@ -402,8 +411,11 @@ impl Import<'_> {
 			let mut result = json!({"id":lid,"name":label,"source":source,"start":stamp(start)?,"end":stamp(end)?,
  "enabled":d[39]&1!=0,"source_in":stamp(source_in)?,"blend":blend,"curves":tracks});
 			styles::apply(layer, &mut result, src, &mut notes);
-			if d[38] & 6 != 0 {
-				notes.push("Adjustment or 3D layer simplified to 2D".into())
+			if d[38] & 2 != 0 {
+				result["source"] = json!("adjustment");
+			}
+			if d[38] & 4 != 0 {
+				notes.push("3D layer simplified to 2D".into())
 			}
 			let parent = word(d, 132)?;
 			if parent != 0 && seen.contains(&parent) {
@@ -412,27 +424,31 @@ impl Import<'_> {
 				notes.push("Missing parent omitted".into())
 			}
 			if d[107] != 0 {
-				let matte = word(d, 160).unwrap_or_default();
-				if let Some(prev) = layers.last_mut() {
-					let prev: &mut Value = prev;
-					if (matte == 0 || prev["id"] == matte) && d[107] <= 4 {
-						result["matte"] = json!(
-							["", "alpha", "inverted_alpha", "luma", "inverted_luma"]
-								[d[107] as usize]
-						);
-						prev["enabled"] = json!(true);
-					} else {
-						notes.push("Non-adjacent or unknown matte omitted".into())
-					}
-				} else {
-					notes.push("Missing matte".into())
-				}
+				mattes.push((layers.len(), lid, word(d, 160).unwrap_or_default(), d[107]));
 			}
-
 			for note in notes {
 				self.warnings.push(format!("{id}/{lid}: {note}"))
 			}
 			layers.push(result);
+		}
+		// AEP stores topmost first. After reversal an adjacent AE matte
+		// follows its target, while the compositor consumes a preceding matte.
+		for (index, lid, matte, mode) in mattes {
+			if mode <= 4
+				&& layers[index]["id"] == lid
+				&& layers
+					.get(index + 1)
+					.is_some_and(|next| matte == 0 || next["id"] == matte)
+			{
+				layers[index]["matte"] =
+					json!(["", "alpha", "inverted_alpha", "luma", "inverted_luma"][mode as usize]);
+				layers[index + 1]["enabled"] = json!(true);
+				layers.swap(index, index + 1);
+			} else {
+				self.warnings.push(format!(
+					"{id}/{lid}: Missing, non-adjacent or unknown matte omitted"
+				));
+			}
 		}
 		stack.pop();
 		Some(json!({"size":size,"duration":[word(c,44)?,word(c,48)?],"layers":layers}))
@@ -455,12 +471,20 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 		items: BTreeMap::new(),
 		budget: 250_000,
 		warnings: vec![concat!(
-			"2D import only. Expressions, audio, plugins and cameras omitted. ",
+			"2D import only. Expressions, embedded audio, plugins and cameras omitted. ",
 			"Shapes, masks, effects and text styling are approximate."
 		)
 		.into()],
 	};
 	tree.items(&mut import.items)?;
+	// Only actual layer sources count as dependencies. SLay entries are editor views.
+	let referenced: HashSet<_> = import
+		.items
+		.values()
+		.filter(|item| item.get(b"cdta").is_some())
+		.flat_map(|item| item.children.iter().filter(|l| l.tag == b"Layr"))
+		.filter_map(|l| word(l.get(b"ldta")?, 40))
+		.collect();
 	let mut compositions = vec![];
 	let mut assets = vec![];
 	for id in import.items.keys().copied().collect::<Vec<_>>() {
@@ -473,7 +497,7 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 				.map(|root| json!({"version":1,"root":root}));
 			if let Some(document) = doc.filter(|v| Project::load(v.to_string().as_bytes()).is_ok())
 			{
-				compositions.push(json!({"id":id,"name":name,"fps":fps,"document":document}));
+				compositions.push(json!({"id":id,"name":name,"fps":fps,"referenced":referenced.contains(&id),"document":document}));
 			} else {
 				import.warnings.push(format!(
 					"{id}: scene rejected (unsupported layout, limits or invalid values)"
@@ -483,16 +507,14 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 			if pin.get(b"opti").is_some_and(|o| o.starts_with(b"Soli")) {
 				continue;
 			}
-			let hint = pin
-				.child(b"Als2")
-				.and_then(|a| a.get(b"alas"))
-				.and_then(|b| serde_json::from_str::<Value>(&string(b)).ok())
-				.and_then(|v| v["fullpath"].as_str().map(str::to_owned));
+			let hint = path_hint(pin);
 			assets.push(
 				json!({"id":id,"name":name,"binding":format!("asset-{id}"),"path_hint":hint}),
 			);
 		}
 	}
+	let mut unique = HashSet::new();
+	import.warnings.retain(|note| unique.insert(note.clone()));
 	if compositions.is_empty() {
 		return None;
 	}
