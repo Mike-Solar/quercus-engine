@@ -99,6 +99,8 @@ pub(crate) enum QuercusEditOp {
 	SetAudioRouting,
 	/// Match linked audio to the current camera (a = host video clip).
 	AlignMulticamAudio,
+	/// a = footage, enabled = link (path required) or unlink (no files deleted).
+	LinkProxy,
 }
 
 impl QuercusEditOp {

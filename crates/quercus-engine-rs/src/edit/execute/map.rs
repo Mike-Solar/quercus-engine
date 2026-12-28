@@ -3,9 +3,9 @@
 use crate::node::NodeId;
 use crate::types::Rational;
 
-use super::super::EditCommand;
 use super::super::abi::*;
-use super::{CommandArgs, kind_code};
+use super::super::EditCommand;
+use super::{kind_code, CommandArgs};
 
 impl CommandArgs {
 	/// Builds the ABI request for `command` by filling the opcode plus the
@@ -521,6 +521,13 @@ impl CommandArgs {
 			}
 			EditCommand::DeleteProxy { footage } => {
 				self.simple(QuercusEditOp::DeleteProxy, footage)
+			}
+			EditCommand::LinkProxy { footage, path } => {
+				self.simple(QuercusEditOp::LinkProxy, footage);
+				self.params.enabled = path.is_some();
+				if let Some(path) = path {
+					self.path(path);
+				}
 			}
 			EditCommand::SetProxyEnabled { footage, enabled } => {
 				self.simple(QuercusEditOp::SetProxyEnabled, footage);

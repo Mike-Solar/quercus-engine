@@ -362,6 +362,14 @@ pub(super) fn command(op: QuercusEditOp, p: &QuercusEditParams) -> Result<EditCo
 			footage: p.a,
 			name: text(p.name, p.name_len),
 		},
+		QuercusEditOp::LinkProxy => EditCommand::LinkProxy {
+			footage: p.a,
+			path: if p.enabled {
+				Some(required_text(p.path, p.path_len, "proxy path")?)
+			} else {
+				None
+			},
+		},
 		QuercusEditOp::DeleteProxy => EditCommand::DeleteProxy { footage: p.a },
 		QuercusEditOp::SetProxyEnabled => EditCommand::SetProxyEnabled {
 			footage: p.a,

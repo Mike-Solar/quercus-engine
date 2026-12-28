@@ -106,6 +106,8 @@ pub enum QuercusEditOp {
 	SetAudioRouting,
 	/// Match linked audio to the current camera (a = host video clip).
 	AlignMulticamAudio,
+	/// a = footage, enabled = link (path required) or unlink (no files deleted).
+	LinkProxy,
 }
 
 impl QuercusEditOp {
@@ -113,7 +115,7 @@ impl QuercusEditOp {
 	/// [`QuercusEditOp`].
 	///
 	/// The numeric values follow the enum's declaration order: 0 = `AddTrack` through
-	/// 81 = `AlignMulticamAudio`, contiguous and append-only (the SDK mirror depends on the
+	/// 82 = `LinkProxy`, contiguous and append-only (the SDK mirror depends on the
 	/// numbering, so new operations must be appended, never inserted). Returns `None`
 	/// for any value outside that range; the FFI entry point turns that into an error
 	/// result instead of dispatching.
@@ -201,6 +203,7 @@ impl QuercusEditOp {
 			79 => Self::MoveEntry,
 			80 => Self::SetAudioRouting,
 			81 => Self::AlignMulticamAudio,
+			82 => Self::LinkProxy,
 			_ => return None,
 		})
 	}

@@ -654,6 +654,13 @@ pub enum EditCommand {
 		/// The `footage` field.
 		footage: NodeId,
 	},
+	/// Attach a user-owned video for preview or unlink without deleting it.
+	LinkProxy {
+		/// Source footage.
+		footage: NodeId,
+		/// Local filename, or None to detach.
+		path: Option<String>,
+	},
 	/// Changes the per-footage proxy playback switch without starting a worker.
 	SetProxyEnabled {
 		/// The `footage` field.

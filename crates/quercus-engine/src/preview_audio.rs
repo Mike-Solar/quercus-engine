@@ -199,6 +199,7 @@ fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> {
 	if use_proxy
 		&& footage.routing.is_none()
 		&& footage.proxy_enabled
+		&& footage.proxy_preset_version != FootageBehavior::EXTERNAL_PROXY
 		&& proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
 			== proxymanager::ProxyState::Ready
 		&& proxymanager::ProxyManager::proxy_filename_has_audio(&footage.proxy)

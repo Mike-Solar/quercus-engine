@@ -372,6 +372,10 @@ pub enum EditCommand {
 	DeleteProxy {
 		footage: u64,
 	},
+	LinkProxy {
+		footage: u64,
+		path: Option<String>,
+	},
 	SetProxyEnabled {
 		footage: u64,
 		enabled: bool,

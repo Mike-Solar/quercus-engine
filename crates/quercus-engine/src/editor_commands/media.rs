@@ -269,10 +269,12 @@ fn footage_behavior_mut(
 pub fn delete_proxy(project: &ProjectRef, footage: NodeId) -> Result<(), String> {
 	let proxy_path = {
 		let guard = lock(project);
-		footage_behavior(&guard.graph, footage)
-			.ok_or_else(|| "entry is not footage".to_string())?
-			.proxy
-			.clone()
+		let source = footage_behavior(&guard.graph, footage)
+			.ok_or_else(|| "entry is not footage".to_string())?;
+		if source.proxy_preset_version == FootageBehavior::EXTERNAL_PROXY {
+			return Err("external proxies can only be unlinked".into());
+		}
+		source.proxy.clone()
 	};
 	if proxy_path.is_empty() {
 		return Ok(());
@@ -293,6 +295,59 @@ pub fn delete_proxy(project: &ProjectRef, footage: NodeId) -> Result<(), String>
 	footage_behavior_mut(&mut guard.graph, footage)
 		.ok_or_else(|| "entry is not footage".to_string())?
 		.clear_proxy();
+	Ok(())
+}
+
+/// Attach an existing video for preview only. Never move or remove either file.
+pub fn link_proxy(project: &ProjectRef, footage: NodeId, path: Option<&str>) -> Result<(), String> {
+	let candidate = if let Some(path) = path {
+		if !std::path::Path::new(path).is_file() {
+			return Err("Proxy file not found".into());
+		}
+		let mut media = FootageBehavior::new(path);
+		media
+			.probe()
+			.map_err(|e| format!("Cannot read proxy: {e}"))?;
+		Some(media)
+	} else {
+		None
+	};
+	let mut guard = lock(project);
+	let source = footage_behavior_mut(&mut guard.graph, footage)
+		.ok_or_else(|| "entry is not footage".to_string())?;
+	let Some(media) = candidate else {
+		source.clear_proxy();
+		return Ok(());
+	};
+	if std::fs::canonicalize(&source.filename)
+		.ok()
+		.is_some_and(|p| Some(p) == std::fs::canonicalize(&media.filename).ok())
+	{
+		return Err("Proxy must differ from original".into());
+	}
+	let stream = media
+		.streams
+		.iter()
+		.find(|s| s.is_video)
+		.ok_or("Proxy has no video")?;
+	let a = source.video_params(0).ok_or("Original has no video")?;
+	let b = media.video_params(0).ok_or("Proxy has no video")?;
+	let fps = a.frame_rate.to_f64();
+	let duration = media.video_length().to_f64();
+	if fps <= 0.
+		|| duration <= 0.
+		|| (fps - b.frame_rate.to_f64()).abs() > 0.001
+		|| (source.video_length().to_f64() - duration).abs() > 1.01 / fps
+	{
+		return Err("Proxy frame rate or duration mismatch".into());
+	}
+	source.set_proxy(
+		&media.filename,
+		2,
+		stream.index,
+		FootageBehavior::EXTERNAL_PROXY,
+		true,
+	);
 	Ok(())
 }
 

@@ -96,6 +96,9 @@ pub struct FootageBehavior {
 }
 
 impl FootageBehavior {
+	/// Linked files are user-owned. The stored stream is the proxy's video stream.
+	pub const EXTERNAL_PROXY: i32 = -1;
+
 	/// Resolve the first video stream. A legacy proxy with no recorded
 	/// stream index can only stand in for that first stream.
 	pub fn video_media(&self, preview: bool) -> Option<(String, i32)> {
@@ -104,7 +107,8 @@ impl FootageBehavior {
 		// appeared after this project saved an in-progress state.
 		let proxy = preview
 			&& self.proxy_enabled
-			&& (self.proxy_video_stream_index == first.index
+			&& (self.proxy_preset_version == Self::EXTERNAL_PROXY
+				|| self.proxy_video_stream_index == first.index
 				|| self.proxy_video_stream_index == -1)
 			&& quercus_core::configstore::ConfigStore::instance().get_bool(
 				None,
@@ -113,7 +117,14 @@ impl FootageBehavior {
 			) != 0
 			&& std::path::Path::new(&self.proxy).is_file();
 		Some(if proxy {
-			(self.proxy.clone(), 0)
+			(
+				self.proxy.clone(),
+				if self.proxy_preset_version == Self::EXTERNAL_PROXY {
+					self.proxy_video_stream_index
+				} else {
+					0
+				},
+			)
 		} else {
 			(self.filename.clone(), first.index)
 		})

@@ -764,6 +764,12 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				ops::create_sequence_from_footage(project, id(footage)?, &name)
 			}))
 		}
+		EditCommand::LinkProxy { footage, path } => {
+			if session.proxy_tasks.contains_key(&footage) {
+				return Err("cannot change a proxy while it is generating".into());
+			}
+			empty(ops::link_proxy(project, id(footage)?, path.as_deref()))
+		}
 		EditCommand::DeleteProxy { footage } => {
 			if session.proxy_tasks.contains_key(&footage) {
 				return Err("cannot delete a proxy while it is generating".into());

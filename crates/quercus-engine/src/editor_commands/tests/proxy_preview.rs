@@ -17,19 +17,10 @@ fn viewer_uses_proxy_but_export_frame_uses_original() {
 	}
 	let source = import_footage(&project, &original).unwrap();
 	place_clip(&project, seq, source, 0, 8);
-	{
-		let mut g = lock(&project);
-		let f = g
-			.graph
-			.get_mut(source)
-			.unwrap()
-			.behavior
-			.as_any_mut()
-			.unwrap()
-			.downcast_mut::<quercus_node::footage::FootageBehavior>()
-			.unwrap();
-		f.set_proxy(proxy.to_str().unwrap(), 2, 0, 1, true);
-	}
+	assert!(link_proxy(&project, source, original.to_str()).is_err());
+	link_proxy(&project, source, proxy.to_str()).unwrap();
+	assert!(delete_proxy(&project, source).is_err());
+	assert!(proxy.exists());
 	let time = Rational::new(0, 1);
 	let preview = |id| {
 		let rgba = crate::render::render_frame_f32_data(project.clone(), id, time, 64, 64).unwrap();
@@ -48,6 +39,9 @@ fn viewer_uses_proxy_but_export_frame_uses_original() {
 	};
 	assert!(channel(0) > channel(8) + 0.1);
 	assert!(preview(seq));
+	link_proxy(&project, source, None).unwrap();
+	assert!(proxy.exists());
+	assert!(!preview(source));
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_dir_all(dir);
 }

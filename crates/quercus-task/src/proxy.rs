@@ -249,7 +249,7 @@ impl ProxyTask {
 	/// Windows/Linux NVENC → QSV → AMF (VAAPI is not attempted — it would need a
 	/// hwupload frame-upload chain). A candidate is accepted only when the
 	/// `-encoders` text lists it *and* [`ProxyTask::encoder_usable`] can encode
-	/// one 64x64 frame with it, because a full ffmpeg build advertises encoders
+	/// one 320x180 frame with it, because a full ffmpeg build advertises encoders
 	/// the machine may not support. Returns [`HwEncoder::Software`] when ffmpeg
 	/// cannot be spawned, lists nothing, or every candidate fails. Prefer the
 	/// cached [`ProxyTask::probe_hw_encoder`] in production.
@@ -301,7 +301,8 @@ impl ProxyTask {
 			"-f",
 			"lavfi",
 			"-i",
-			"color=size=64x64:rate=1:duration=1",
+			// NVENC can reject 64x64 even when normal proxy sizes work.
+			"color=size=320x180:rate=30:duration=1",
 			"-frames:v",
 			"1",
 			"-c:v",
@@ -544,17 +545,8 @@ impl TaskBehavior for ProxyTask {
 
 		// 硬件加速（能用硬编就一定用；探测不到回退 libx264）+ 线程
 		// 预算（后台任务不把机器打满）。
-		let encoder = Self::probe_encoder(&ffmpeg_path, Some(&task.cancel_atom));
+		let mut encoder = Self::probe_encoder(&ffmpeg_path, Some(&task.cancel_atom));
 		let threads = Self::transcode_thread_budget(Self::proxy_max_concurrent());
-		let args = Self::build_transcode_arguments(
-			&self.source_filename,
-			self.stream_index,
-			&self.params,
-			&working_filename,
-			encoder,
-			threads,
-		);
-
 		// Probe the source duration for progress scaling (0 when unknown).
 		self.duration_seconds =
 			probe_source_duration_seconds(&ffmpeg_path, &self.source_filename, &task.cancel_atom);
@@ -562,68 +554,92 @@ impl TaskBehavior for ProxyTask {
 			return Err(Error::Cancelled);
 		}
 
-		// Unix 上降优先级跑（nice 10：代理是后台任务，不能和前台
-		// 抢系统）；Windows 没有 nice，线程预算已限制占用。
-		#[cfg(unix)]
-		let mut command = {
-			let mut c = Command::new("nice");
-			c.arg("-n").arg("10").arg(&ffmpeg_path);
-			c
-		};
-		#[cfg(not(unix))]
-		let mut command = Command::new(&ffmpeg_path);
-		command
-			.args(&args)
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped());
-		// A GUI Quercus spawning a console child would flash a console window.
-		miscutils::hide_console_window(&mut command);
-		let mut child = match process::spawn(&mut command) {
-			Ok(child) => child,
-			Err(_) => {
-				task.error = Some(("Failed to start ffmpeg for proxy generation").to_string());
-				return Err(Error::Failed("Failed to start ffmpeg".to_string()));
+		// A successful probe cannot guarantee support for every source or
+		// output size. Retry once without hardware decode or encode.
+		loop {
+			if task.is_cancelled() {
+				return Err(Error::Cancelled);
 			}
-		};
+			let args = Self::build_transcode_arguments(
+				&self.source_filename,
+				self.stream_index,
+				&self.params,
+				&working_filename,
+				encoder,
+				threads,
+			);
 
-		// Drain stderr in a thread so a chatty ffmpeg cannot block us; keep
-		// the tail so the failure message says *why* the transcode failed
-		// (ffmpeg explains it there, and users see it in the task error).
-		let stderr = child.stderr.take();
-		let stderr_tail = sync::Arc::new(sync::Mutex::new(Vec::<String>::new()));
-		if let Some(stderr) = stderr {
-			let tail = stderr_tail.clone();
-			thread::spawn(move || {
-				for line in BufReader::new(stderr).lines().map_while(|line| line.ok()) {
-					let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
-					if tail.len() == 8 {
-						tail.remove(0);
-					}
-					tail.push(line);
-				}
-			});
-		}
-
-		let exit_status = process::transcode(&mut child, task, self.duration_seconds);
-		if task.is_cancelled() {
-			let _ = fs::remove_file(&working_filename);
-			task.error = Some("Proxy generation was cancelled".to_string());
-			return Err(Error::Cancelled);
-		}
-		if !matches!(exit_status, Ok(status) if status.success()) {
-			let _ = fs::remove_file(&working_filename);
-			let detail = stderr_tail
-				.lock()
-				.map(|tail| tail.join("; "))
-				.unwrap_or_default();
-			let message = if detail.is_empty() {
-				"ffmpeg failed to generate proxy".to_string()
-			} else {
-				format!("ffmpeg failed to generate proxy: {detail}")
+			// Unix 上降优先级跑（nice 10：代理是后台任务，不能和前台
+			// 抢系统）；Windows 没有 nice，线程预算已限制占用。
+			#[cfg(unix)]
+			let mut command = {
+				let mut c = Command::new("nice");
+				c.arg("-n").arg("10").arg(&ffmpeg_path);
+				c
 			};
-			eprintln!("{message}");
-			task.error = Some((&message).to_string());
-			return Err(Error::Failed(message));
+			#[cfg(not(unix))]
+			let mut command = Command::new(&ffmpeg_path);
+			command
+				.args(&args)
+				.stdout(Stdio::piped())
+				.stderr(Stdio::piped());
+			// A GUI Quercus spawning a console child would flash a console window.
+			miscutils::hide_console_window(&mut command);
+			let mut child = match process::spawn(&mut command) {
+				Ok(child) => child,
+				Err(_) => {
+					task.error = Some(("Failed to start ffmpeg for proxy generation").to_string());
+					return Err(Error::Failed("Failed to start ffmpeg".to_string()));
+				}
+			};
+
+			// Drain stderr in a thread so a chatty ffmpeg cannot block us; keep
+			// the tail so the failure message says *why* the transcode failed
+			// (ffmpeg explains it there, and users see it in the task error).
+			let stderr = child.stderr.take();
+			let stderr_tail = sync::Arc::new(sync::Mutex::new(Vec::<String>::new()));
+			if let Some(stderr) = stderr {
+				let tail = stderr_tail.clone();
+				thread::spawn(move || {
+					for line in BufReader::new(stderr).lines().map_while(|line| line.ok()) {
+						let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+						if tail.len() == 8 {
+							tail.remove(0);
+						}
+						tail.push(line);
+					}
+				});
+			}
+
+			let exit_status = process::transcode(&mut child, task, self.duration_seconds);
+			if task.is_cancelled() {
+				let _ = fs::remove_file(&working_filename);
+				task.error = Some("Proxy generation was cancelled".to_string());
+				return Err(Error::Cancelled);
+			}
+			if !matches!(exit_status, Ok(status) if status.success()) {
+				let _ = fs::remove_file(&working_filename);
+				if encoder != HwEncoder::Software {
+					eprintln!(
+						"Proxy hardware transcode failed ({encoder:?}), retrying with libx264"
+					);
+					encoder = HwEncoder::Software;
+					continue;
+				}
+				let detail = stderr_tail
+					.lock()
+					.map(|tail| tail.join("; "))
+					.unwrap_or_default();
+				let message = if detail.is_empty() {
+					"ffmpeg failed to generate proxy".to_string()
+				} else {
+					format!("ffmpeg failed to generate proxy: {detail}")
+				};
+				eprintln!("{message}");
+				task.error = Some((&message).to_string());
+				return Err(Error::Failed(message));
+			}
+			break;
 		}
 
 		if !path::Path::new(&working_filename).exists() {
