@@ -682,17 +682,22 @@ fn world_matrices(samples: &[Sample<'_, Content>]) -> Result<HashMap<u64, Matrix
 impl Project {
 	/// Evaluated local properties in root paint order, before parenting.
 	pub fn properties(&self, time: Time) -> Result<Vec<u8>, &'static str> {
-		let samples = self
-			.root
-			.sample(seconds(time)?)
-			.map_err(|_| "invalid animation")?;
+		let time = seconds(time)?;
+		let samples = self.root.sample(time).map_err(|_| "invalid animation")?;
 		let values: Vec<_> = samples
 			.iter()
-			.map(|s| {
+			.enumerate().map(|(i,s)| {
 				let [x, y, ax, ay, sx, sy, rotation] = s.local_transform;
-				serde_json::json!({"x":x,"y":y,"anchor_x":ax,"anchor_y":ay,"scale_x":sx,"scale_y":sy,
+				let mut values = serde_json::json!({"x":x,"y":y,"anchor_x":ax,"anchor_y":ay,"scale_x":sx,"scale_y":sy,
             "rotation":rotation,"opacity":s.opacity,"source_time":s.source_time.to_f64(),
-            "exposure":s.exposure,"saturation":s.saturation,"blur":s.blur})
+            "exposure":s.exposure,"saturation":s.saturation,"blur":s.blur});
+				let local = time - self.root.layers[i].start;
+				for (index, fx) in s.source.effects.iter().enumerate() {
+					for (name, value) in fx.animated_values(local) {
+						values[format!("fx:{index}:{name}")] = serde_json::json!(value);
+					}
+				}
+				values
 			})
 			.collect();
 		serde_json::to_vec(&values).map_err(|_| "invalid samples")

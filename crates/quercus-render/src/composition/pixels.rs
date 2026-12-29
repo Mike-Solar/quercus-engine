@@ -596,3 +596,20 @@ fn disconnected_branch_skips_media_until_a_consumer_is_visible() {
 	assert_eq!(plan(0)["frames"], json!([]));
 	assert_eq!(plan(1)["frames"][0]["name"], "clip");
 }
+
+#[test]
+fn effect_lanes_use_layer_time_and_survive_reload() {
+	let keys = json!([{"time":[0,1],"value":0},{"time":[2,1],"value":1}]);
+	let mut layers = json!([{"id":1,"start":[1,1],"source":{"solid":{"size":[2,1],"rgba":[0,0,0,255]}},
+		"effects":[{"type_id":"org.olivevideoeditor.Olive.ramp","params":{"stop0_pos_in":0.3},
+			"vectors":{"point0_in":[0,0],"color0_in":[1,0,0,1]},
+			"curves":{"point0_in[0]":keys,"color0_in[2]":keys,"stop0_pos_in":keys}}]}]);
+	let doc = project(layers.clone()).unwrap();
+	let loaded = Project::load(doc.save()).unwrap();
+	let props: Value = serde_json::from_slice(&loaded.properties([2,1]).unwrap()).unwrap();
+	for lane in ["point0_in[0]","color0_in[2]","stop0_pos_in"] {
+		assert_eq!(props[0][format!("fx:0:{lane}")],0.5);
+	}
+	layers[0]["effects"][0]["curves"]["point0_in[2]"] = keys;
+	assert!(project(layers).is_err());
+}

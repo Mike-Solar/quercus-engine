@@ -1,6 +1,6 @@
 use super::*;
 use crate::{eval, ticket::MontageEffect};
-use quercus_core::{texture::Texture, PixelFormat};
+use quercus_core::{PixelFormat, texture::Texture};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,10 +23,30 @@ pub(super) struct Effect {
 	#[serde(skip)]
 	tracks: BTreeMap<String, KeyframeTrack>,
 }
+// Vector lanes share the scalar track representation. A literal scalar ID
+// always wins (including plug-in parameters with brackets in their names).
+fn component(name: &str) -> Option<(&str, usize)> {
+	let (key, axis) = name.strip_suffix(']')?.rsplit_once('[')?;
+	Some((key, axis.parse().ok()?))
+}
+
 impl Effect {
+	pub(super) fn animated_values(&self, time: Rational) -> impl Iterator<Item = (&str, f64)> {
+		self.tracks
+			.iter()
+			.filter_map(move |(name, track)| match track.value_at(time) {
+				Some(NodeValue::Float(v)) if v.is_finite() => Some((name.as_str(), v)),
+				_ => None,
+			})
+	}
+
 	pub fn validate(&mut self, earlier: &HashSet<u64>) -> Result<(), &'static str> {
 		for (name, keys) in std::mem::take(&mut self.curves) {
-			if !self.params.contains_key(&name) {
+			if !self.params.contains_key(&name)
+				&& component(&name)
+					.and_then(|(key, i)| self.vectors.get(key)?.get(i))
+					.is_none()
+			{
 				return Err("effect key requires a numeric parameter");
 			}
 			compile_keys(self.tracks.entry(name).or_default(), keys)?;
@@ -57,6 +77,7 @@ impl Effect {
 			return Ok(None);
 		}
 		let mut params = self.params.clone();
+		let mut vectors = self.vectors.clone();
 		for (name, track) in &self.tracks {
 			if track.is_empty() {
 				continue;
@@ -67,14 +88,22 @@ impl Effect {
 			else {
 				return Err("invalid effect curve".into());
 			};
-			params.insert(name.clone(), v);
+			if let Some(scalar) = params.get_mut(name) {
+				*scalar = v;
+			} else {
+				let (key, i) = component(name).ok_or("invalid vector track")?;
+				*vectors
+					.get_mut(key)
+					.and_then(|a| a.get_mut(i))
+					.ok_or("invalid vector component")? = v;
+			}
 		}
 		Ok(Some(Self {
 			params,
 			type_id: self.type_id.clone(),
 			enabled: self.enabled,
 			param_types: self.param_types.clone(),
-			vectors: self.vectors.clone(),
+			vectors,
 			input: self.input.clone(),
 			sources: self.sources.clone(),
 			curves: BTreeMap::new(),
@@ -97,7 +126,7 @@ impl Effect {
 					value("radius", 0.).clamp(0., 128.) as usize,
 					value("stops", 0.).clamp(-16., 16.),
 					value("factor", 1.).clamp(0., 8.),
-				))
+				));
 			}
 			"invert" => {
 				return Ok((0..bytes(size)?)
@@ -106,7 +135,7 @@ impl Effect {
 						let [r, g, b, a] = image.get(i);
 						[255 - r, 255 - g, 255 - b, a]
 					})
-					.collect())
+					.collect());
 			}
 			_ => {}
 		}
@@ -189,11 +218,7 @@ fn upload(
 						a
 					} else {
 						let v = rgba[i] as f32 / 255.;
-						if premult {
-							a * v
-						} else {
-							v
-						}
+						if premult { a * v } else { v }
 					}
 					.to_le_bytes(),
 				)
