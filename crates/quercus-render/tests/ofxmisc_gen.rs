@@ -312,12 +312,13 @@ fn ramp_radial_distance_and_fade() {
 	row.insert("color1_in".into(), NodeValue::Color([0., 0., 1., 1.]));
 	row.insert("ramp_mode_in".into(), NodeValue::Combo(1));
 	let frame = eval_node_row(RAMP, row.clone(), Some((64, 32)));
-	assert_pixel(pixel_at(&frame, 30, 17), [0.375, 0., 0.375, 0.75], "two-color midpoint");
+	assert_pixel(pixel_at(&frame, 30, 17), [0.263671875, 0., 0.580078125, 0.84375], "two-color midpoint");
 	assert_pixel(pixel_at(&frame, 40, 13), [0., 0., 1., 1.], "outside radius");
 	row.insert("ramp_mode_in".into(), NodeValue::Combo(2));
 	let fade = eval_node_row(RAMP, row, Some((64, 32)));
 	assert_pixel(pixel_at(&fade, 27, 13), [0.5, 0., 0., 0.5], "center");
-	assert_pixel(pixel_at(&fade, 27, 8), [0.25, 0., 0., 0.25], "vertical");
-	assert_pixel(pixel_at(&fade, 32, 13), [0.25, 0., 0., 0.25], "horizontal");
+	assert_pixel(pixel_at(&fade, 27, 8), [0.15625, 0., 0., 0.15625], "vertical");
+	assert_pixel(pixel_at(&fade, 32, 13), [0.15625, 0., 0., 0.15625], "horizontal");
+	assert_pixel(pixel_at(&fade, 36, 13), [0.00185, 0., 0., 0.00185], "soft rim");
 	assert_pixel(pixel_at(&fade, 38, 13), [0.; 4], "outside fade");
 }

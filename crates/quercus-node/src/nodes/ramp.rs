@@ -83,19 +83,27 @@ void main(void) {
     float norm2 = dot(d, d);
 
     float t = 0.0;
+    float weight = 1.0;
     if (norm2 > 0.0) {
         if (ramp_mode_in == 1 || ramp_mode_in == 2) {
-            t = min(length(px - point0_in) / sqrt(norm2), 1.0);
+            // A linear light ramp cut off at the radius leaves a visible ring
+            // after display encoding. Taper with zero slope at both ends and
+            // zero curvature at the rim. Keep the small tail in full precision.
+            float r = min(length(px - point0_in) / sqrt(norm2), 1.0);
+            float u = 1.0 - r;
+            weight = u * u * u * (1.0 + 3.0 * r);
         } else {
             t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);
         }
     } else if (ramp_mode_in == 2) {
-        t = 1.0;
+        weight = 0.0;
     }
 
     vec4 color = mix(color0_in, color1_in, t);
-    if (ramp_mode_in == 2) {
-        color = vec4(color0_in.rgb, color0_in.a * (1.0 - t));
+    if (ramp_mode_in == 1) {
+        color = mix(color1_in, color0_in, weight);
+    } else if (ramp_mode_in == 2) {
+        color = vec4(color0_in.rgb, color0_in.a * weight);
     }
     frag_color = vec4(color.rgb * color.a, color.a);
 }
