@@ -311,6 +311,7 @@ fn ramp_radial_distance_and_fade() {
 	row.insert("color0_in".into(), NodeValue::Color([1., 0., 0., 0.5]));
 	row.insert("color1_in".into(), NodeValue::Color([0., 0., 1., 1.]));
 	row.insert("ramp_mode_in".into(), NodeValue::Combo(1));
+	row.insert("ramp_curve_in".into(), NodeValue::Combo(2));
 	let frame = eval_node_row(RAMP, row.clone(), Some((64, 32)));
 	assert_pixel(pixel_at(&frame, 30, 17), [0.263671875, 0., 0.580078125, 0.84375], "two-color midpoint");
 	assert_pixel(pixel_at(&frame, 40, 13), [0., 0., 1., 1.], "outside radius");
@@ -333,6 +334,7 @@ fn ramp_unsorted_stops_interpolate_at_physical_positions() {
 	row.insert("stop0_color_in".into(), NodeValue::Color([0., 1., 0., 1.]));
 	row.insert("stop7_pos_in".into(), NodeValue::Float(0.25));
 	row.insert("stop7_color_in".into(), NodeValue::Color([1., 0., 0., 1.]));
+	row.insert("ramp_curve_in".into(), NodeValue::Combo(1));
 	for mode in 0..=2 {
 		row.insert("ramp_mode_in".into(), NodeValue::Combo(mode));
 		let frame = eval_node_row(RAMP, row.clone(), Some((64, 32)));
@@ -344,4 +346,34 @@ fn ramp_unsorted_stops_interpolate_at_physical_positions() {
 			assert_pixel(pixel_at(&frame, 37, 16), [0., 0.5, 0., 0.5], "fade");
 		}
 	}
+}
+
+#[test]
+fn radial_stop_preserves_color_and_soft_rim() {
+    if !gpu() { return; }
+    let mut row = NodeValueRow::new();
+    row.insert("point0_in".into(), NodeValue::Vec2([-31.5, 0.5]));
+    row.insert("point1_in".into(), NodeValue::Vec2([18.5, 0.5]));
+    row.insert("ramp_mode_in".into(), NodeValue::Combo(1));
+    row.insert("color0_in".into(), NodeValue::Color([1.,1.,0.,1.]));
+    row.insert("color1_in".into(), NodeValue::Color([0.,0.,0.,1.]));
+    row.insert("stop2_pos_in".into(), NodeValue::Float(0.4));
+    row.insert("stop2_color_in".into(), NodeValue::Color([0.29,0.29,0.08,1.]));
+    let frame = eval_node_row(RAMP,row,Some((64,32)));
+    assert_pixel(pixel_at(&frame,20,16),[0.29,0.29,0.08,1.],"exact stop");
+    assert!(pixel_at(&frame,49,16)[0] < 0.0001);
+    for x in 1..=50 {
+        assert!(pixel_at(&frame,x,16)[0] <= pixel_at(&frame,x-1,16)[0]);
+    }
+}
+
+#[test]
+fn radial_perceptual_midpoint() {
+    if !gpu() { return; }
+    let mut row = NodeValueRow::new();
+    row.insert("point0_in".into(), NodeValue::Vec2([-15.5, 0.5]));
+    row.insert("point1_in".into(), NodeValue::Vec2([8.5, 0.5]));
+    row.insert("ramp_mode_in".into(), NodeValue::Combo(1));
+    let frame = eval_node_row(RAMP,row,Some((64,32)));
+    assert_pixel(pixel_at(&frame,28,16),[0.214041,0.214041,0.214041,1.],"sRGB half gray");
 }

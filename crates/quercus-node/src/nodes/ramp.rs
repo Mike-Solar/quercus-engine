@@ -73,6 +73,7 @@ pub struct RampNode;
 /// [`super::transformdistortnode`], with y running downward.
 const SHADER_FRAG: &str = r#"uniform vec2 resolution_in;
 uniform int ramp_mode_in;
+uniform int ramp_curve_in;
 uniform vec2 point0_in;
 uniform vec2 point1_in;
 uniform vec4 color0_in;
@@ -81,6 +82,34 @@ uniform vec4 color1_in;
 // STOP_UNIFORMS
 in vec2 ove_texcoord;
 out vec4 frag_color;
+
+// Component-wise harmonic mean keeps a common tangent on either side
+// of a stop. Sign changes and flat intervals must have zero tangents.
+vec4 rampSlope(vec4 a, vec4 b) {
+    vec4 magnitude = (2.0 * abs(a) * abs(b)) / max(abs(a) + abs(b), vec4(1e-20));
+    return 0.5 * (sign(a) + sign(b)) * magnitude;
+}
+
+// Interpolate display-referred SDR colors like GIMP's FG to BG (RGB).
+// Only the ramp interpolation changes space. Alpha remains linear and
+// the resulting shader output returns to scene-linear ACEScg.
+vec3 rampEncode(vec3 c) {
+    vec3 v = mat3(1.705051,-0.130257,-0.024003,
+                 -0.621792,1.140805,-0.128969,
+                 -0.083259,-0.010548,1.152972) * c;
+    if (min(min(c.r,c.g),c.b) >= 0.0 && max(max(c.r,c.g),c.b) <= 1.0) {
+        v = clamp(v, 0.0, 1.0);
+    }
+    vec3 a = abs(v);
+    return sign(v) * mix(1.055*pow(a,vec3(1.0/2.4))-0.055,12.92*a,lessThanEqual(a,vec3(0.0031308)));
+}
+vec3 rampDecode(vec3 v) {
+    vec3 a = abs(v);
+    vec3 c = sign(v) * mix(pow((a+0.055)/1.055,vec3(2.4)),a/12.92,lessThanEqual(a,vec3(0.04045)));
+    return mat3(0.6130974,0.0701937,0.0206156,
+                0.3395231,0.9163539,0.1095698,
+                0.0473795,0.0134524,0.8698146) * c;
+}
 
 void main(void) {
     vec2 px = ove_texcoord * resolution_in - resolution_in * 0.5;
@@ -118,11 +147,45 @@ void main(void) {
     vec4 leftColor = color0_in;
     vec4 rightColor = color1_in;
     // STOP_INTERVALS
-    if (lo > 0.0 || hi < 1.0) {
+    bool radial = ramp_mode_in == 1 || ramp_mode_in == 2;
+    bool perceptual = ramp_curve_in == 3 ||
+        (ramp_curve_in == 0 && ramp_mode_in == 1 && lo == 0.0 && hi == 1.0);
+    bool curved = !perceptual && (ramp_curve_in == 2 || (ramp_curve_in == 0 && radial));
+    if (lo > 0.0 || hi < 1.0 || !curved || !radial) {
         if (ramp_mode_in == 2 && hi == 1.0) {
             rightColor = vec4(leftColor.rgb, 0.0);
         }
-        color = mix(leftColor, rightColor, (t - lo) / (hi - lo));
+        float span = hi - lo;
+        float x = (t - lo) / span;
+        color = mix(leftColor, rightColor, x);
+        if (perceptual) {
+            color.rgb = rampDecode(mix(rampEncode(leftColor.rgb),rampEncode(rightColor.rgb),x));
+        }
+        if (curved) {
+            float beforePos = 0.0;
+            float afterPos = 1.0;
+            vec4 beforeColor = color0_in;
+            vec4 afterColor = color1_in;
+            // STOP_NEIGHBORS
+            if (ramp_mode_in == 2 && afterPos == 1.0) {
+                afterColor = vec4(rightColor.rgb, 0.0);
+            }
+            vec4 delta = rightColor - leftColor;
+            vec4 m0 = vec4(0.0);
+            vec4 m1 = vec4(0.0);
+            if (lo > 0.0) {
+                m0 = rampSlope((leftColor - beforeColor) * (span / (lo - beforePos)), delta);
+            }
+            if (hi < 1.0) {
+                m1 = rampSlope(delta, (afterColor - rightColor) * (span / (afterPos - hi)));
+            }
+            float u = 1.0 - x;
+            color = leftColor + x*x*(3.0 - 2.0*x)*delta + x*u*(u*m0 - x*m1);
+            if (radial && hi == 1.0) {
+                // Zero slope and curvature at the rim, even after adding stops.
+                color = rightColor + u*u*u*(x*m0 - (1.0 + 3.0*x)*delta);
+            }
+        }
     }
     frag_color = vec4(color.rgb * color.a, color.a);
 }
@@ -133,9 +196,22 @@ impl RampNode {
 	fn shader_frag() -> String {
 		let mut uniforms = String::new();
 		let mut intervals = String::new();
+		let mut neighbors = String::new();
 		for i in 0..STOP_COUNT {
 			uniforms.push_str(&format!(
 				"uniform float stop{i}_pos_in;\nuniform vec4 stop{i}_color_in;\n"
+			));
+			neighbors.push_str(&format!(
+				r#"
+            if (stop{i}_pos_in > beforePos && stop{i}_pos_in < lo) {{
+                beforePos = stop{i}_pos_in;
+                beforeColor = stop{i}_color_in;
+            }}
+            if (stop{i}_pos_in < afterPos && stop{i}_pos_in > hi) {{
+                afterPos = stop{i}_pos_in;
+                afterColor = stop{i}_color_in;
+            }}
+"#
 			));
 			intervals.push_str(&format!(
 				r#"
@@ -154,6 +230,7 @@ impl RampNode {
 		SHADER_FRAG
 			.replace("// STOP_UNIFORMS", &uniforms)
 			.replace("// STOP_INTERVALS", &intervals)
+			.replace("// STOP_NEIGHBORS", &neighbors)
 	}
 }
 
@@ -185,6 +262,7 @@ impl NodeBehavior for RampNode {
 		match id {
 			BASE_INPUT => "Base",
 			MODE_INPUT => "Gradient type",
+			"ramp_curve_in" => "Interpolation",
 			POINT0_INPUT => "Point 0",
 			POINT1_INPUT => "Point 1",
 			COLOR0_INPUT => "Color 0",
@@ -194,7 +272,9 @@ impl NodeBehavior for RampNode {
 	}
 
 	fn input_combo_strings(&self, id: &str) -> Vec<&'static str> {
-		if id == MODE_INPUT {
+		if id == "ramp_curve_in" {
+			vec!["Auto", "Linear", "Smooth", "Perceptual RGB"]
+		} else if id == MODE_INPUT {
 			vec!["Linear", "Radial", "Radial fade"]
 		} else {
 			Vec::new()
@@ -225,6 +305,7 @@ impl NodeBehavior for RampNode {
 			COLOR0_INPUT,
 			COLOR1_INPUT,
 			MODE_INPUT,
+			"ramp_curve_in",
 		] {
 			if !params.contains_key(id) {
 				params.insert(id.to_string(), core.value_at_time(id, -1, time));
@@ -334,6 +415,11 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 		));
 	}
 
+	core.add_input(input::Input::new(
+		"ramp_curve_in",
+		crate::value::ValueType::Combo,
+		crate::value::NodeValue::Combo(0),
+	));
 	core.flags |= crate::node::flags::VIDEO_EFFECT;
 	core.effect_input = BASE_INPUT.to_string();
 
