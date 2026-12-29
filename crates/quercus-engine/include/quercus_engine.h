@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 843 functions. */
+/* 63 POD structs, 16 enums, 846 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1225,6 +1225,7 @@ void* quercus_editor_open_project_from_library(const uint8_t* uuid, size_t uuid_
 void* quercus_editor_open_project_from_library_uri(const uint8_t* library_uri, size_t library_uri_len, const uint8_t* uuid, size_t uuid_len, int32_t* error);
 bool quercus_editor_params_at(const void* params, int32_t index, ParamRaw* out);
 int32_t quercus_editor_params_count(const void* params);
+void* quercus_editor_params_defaults(const uint8_t* id, size_t len);
 int32_t quercus_editor_params_input_at(const void* params, int32_t index, uint8_t* buf, size_t len);
 bool quercus_editor_params_keyframe_at(const void* params, int32_t param, int32_t element, int32_t index, KeyframeRaw* out);
 int32_t quercus_editor_params_keyframe_count(const void* params, int32_t param, int32_t element);
@@ -1236,7 +1237,6 @@ int32_t quercus_editor_params_property_text_at(const void* params, int32_t param
 void quercus_editor_params_release(const void* params);
 int64_t quercus_editor_params_revision(const void* params);
 void* quercus_editor_params_snapshot(void* session, uint64_t node);
-void* quercus_editor_params_defaults(const uint8_t* id, size_t len);
 int32_t quercus_editor_params_track_element_at(const void* params, int32_t param, int32_t index);
 bool quercus_editor_params_value_at(const void* params, int32_t param, int32_t element, ValueRaw* out);
 int32_t quercus_editor_params_value_element_at(const void* params, int32_t param, int32_t index);
@@ -1537,6 +1537,8 @@ bool quercus_project_set_working_color_space(const void* project, const uint8_t*
 int32_t quercus_project_setting(const void* project, const uint8_t* key, size_t key_len, uint8_t* buf, size_t buf_len);
 bool quercus_project_unset_setting(const void* project, const uint8_t* key, size_t key_len);
 int32_t quercus_project_uuid(const void* project, uint8_t* buf, size_t buf_len);
+size_t quercus_render_adapter_name(uint8_t* buf, size_t len);
+uint64_t quercus_render_decoded_frames(uint32_t kind);
 bool quercus_render_disk_cache_clear(void);
 int64_t quercus_render_disk_cache_max_bytes(void);
 int32_t quercus_render_disk_cache_path(uint8_t* buf, size_t buf_len);

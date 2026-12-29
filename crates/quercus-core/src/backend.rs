@@ -3353,6 +3353,12 @@ impl GpuContext {
 		slot.ctx.clone()
 	}
 
+	/// Inspect the shared adapter without initializing a GPU.
+	pub fn shared_adapter_name() -> Option<String> {
+		let ctx = lock(shared_slot()).ctx.clone()?;
+		ctx.adapter_name()
+	}
+
 	/// Permanently retire the process GPU after all clients have stopped.
 	/// Release the slot before waiting so completion callbacks can query it.
 	pub fn shutdown_shared() -> bool {

@@ -61,6 +61,8 @@ unsafe extern "C" {
 		input_id: *const u8,
 		input_id_len: usize,
 	) -> *mut c_void;
+	#[allow(dead_code)]
+	pub(crate) fn quercus_editor_params_defaults(id: *const u8, len: usize) -> *mut c_void;
 	pub(crate) fn quercus_editor_params_snapshot(session: *mut c_void, node: u64) -> *mut c_void;
 	pub(crate) fn quercus_editor_params_release(params: *const c_void);
 	pub(crate) fn quercus_editor_params_revision(params: *const c_void) -> i64;

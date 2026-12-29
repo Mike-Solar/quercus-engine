@@ -90,6 +90,8 @@ unsafe extern "C" {
 	fn quercus_render_manager_resync_graph_snapshot(project: *const c_void, revision: u64) -> bool;
 	fn quercus_render_release_cached_decoders();
 	fn quercus_render_manager_clear_graph_snapshot();
+	fn quercus_render_decoded_frames(kind: u32) -> u64;
+	fn quercus_render_adapter_name(buf: *mut u8, len: usize) -> usize;
 	fn quercus_render_gpu_shutdown() -> bool;
 	fn quercus_render_gpu_init(backend_kind: i32) -> bool;
 	fn quercus_render_gpu_install(
@@ -746,4 +748,23 @@ pub fn manager_init_ofx_worker(worker: &path::Path) -> bool {
 		return false;
 	};
 	unsafe { quercus_render_manager_init_ofx_worker(path.as_ptr(), path.len()) }
+}
+
+/// Read the process-wide FFmpeg video counter for a decode kind.
+pub fn decoded_frames(kind: u32) -> u64 {
+	// SAFETY: scalar inputs only.
+	unsafe { quercus_render_decoded_frames(kind) }
+}
+
+/// Current shared render adapter without creating a GPU context.
+pub fn adapter_name() -> Option<String> {
+	// SAFETY: null queries size, then pass exactly the allocated capacity.
+	unsafe {
+		let len = quercus_render_adapter_name(std::ptr::null_mut(), 0);
+		let mut buf = vec![0; len];
+		if len == 0 || quercus_render_adapter_name(buf.as_mut_ptr(), len) != len {
+			return None;
+		}
+		String::from_utf8(buf).ok()
+	}
 }

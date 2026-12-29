@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `580d8ed433c8656e3ac407426bf10ba3ddf9be1fe67ac8a250ae3b5035622e90` |
-| Header lines | 1722 |
-| Functions | 843 |
+| Header SHA-256 | `3942b90b251b70ca811db237abd53f5cbfc554775ab0bb277ee411110fb66652` |
+| Header lines | 1726 |
+| Functions | 846 |
 | Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 130 |
+| [`editor`](#module-editor) | 131 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 11 |
@@ -56,7 +56,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 40 |
+| [`render`](#module-render) | 42 |
 | [`storage`](#module-storage) | 40 |
 | [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -67,7 +67,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`composition`](#module-composition) | 13 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **843** |
+| **Total** | **846** |
 
 ## Enums (16)
 
@@ -340,6 +340,7 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_MOVEENTRY 79U
 #define QUERCUS_EDITOP_SETAUDIOROUTING 80U
 #define QUERCUS_EDITOP_ALIGNMULTICAMAUDIO 81U
+#define QUERCUS_EDITOP_LINKPROXY 82U
 ```
 
 ### `RetrieveAudioStatus`
@@ -2035,7 +2036,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (130 functions)
+## Module: `editor` (131 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2320,6 +2321,10 @@ bool quercus_editor_params_at(const void* params, int32_t index, ParamRaw* out);
 ### `quercus_editor_params_count` — Reads an owned snapshot out of a C-side parameter handle.
 ```c
 int32_t quercus_editor_params_count(const void* params);
+```
+### `quercus_editor_params_defaults` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void* quercus_editor_params_defaults(const uint8_t* id, size_t len);
 ```
 ### `quercus_editor_params_input_at` — Reads an owned snapshot out of a C-side parameter handle.
 ```c
@@ -4423,8 +4428,16 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (40 functions)
+## Module: `render` (42 functions)
 
+### `quercus_render_adapter_name` — Current shared render adapter without creating a GPU context.
+```c
+size_t quercus_render_adapter_name(uint8_t* buf, size_t len);
+```
+### `quercus_render_decoded_frames` — Read the process-wide FFmpeg video counter for a decode kind.
+```c
+uint64_t quercus_render_decoded_frames(uint32_t kind);
+```
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
 bool quercus_render_disk_cache_clear(void);
@@ -5021,6 +5034,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 759 | 843 |
-| Functions (neutral fallback) | 84 | 843 |
+| Functions (Rust SDK summary) | 761 | 846 |
+| Functions (neutral fallback) | 85 | 846 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

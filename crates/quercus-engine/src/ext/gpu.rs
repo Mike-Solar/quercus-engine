@@ -323,3 +323,30 @@ mod tests {
 		assert!(adopted.create_texture(2, 2).is_ok());
 	}
 }
+
+/// Process-wide FFmpeg video frame count. Kind 0 software, 1 NVDEC,
+/// 2 VAAPI, 3 VideoToolbox, 4 D3D11VA, 5 other hardware. Unknown returns zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_render_decoded_frames(kind: u32) -> u64 {
+	quercus_codec::ffmpeg::decoded_frames(kind)
+}
+
+/// Shared render adapter UTF-8 byte length, zero if unavailable. Writes
+/// without terminator only if the full name fits.
+///
+/// # Safety
+/// A non-null buf must be writable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_adapter_name(buf: *mut u8, len: usize) -> usize {
+	panic::catch_unwind(|| {
+		let Some(name) = GpuContext::shared_adapter_name() else {
+			return 0;
+		};
+		if !buf.is_null() && len >= name.len() {
+			// SAFETY: caller provides writable storage, name is freshly owned.
+			unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len()) };
+		}
+		name.len()
+	})
+	.unwrap_or(0)
+}

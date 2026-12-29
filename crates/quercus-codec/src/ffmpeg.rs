@@ -1345,6 +1345,18 @@ impl DecoderState {
 			DecoderInner::Video(d) => {
 				let mut scratch = ffmpeg::frame::Video::empty();
 				d.receive_frame(&mut scratch).map(|_| {
+					let kind = if crate::hwdecode::is_hw_format(scratch.format().into()) {
+						match self.hw_device.map(crate::hwdecode::device_type_name) {
+							Some("cuda/nvdec") => 1,
+							Some("vaapi") => 2,
+							Some("videotoolbox") => 3,
+							Some("d3d11va") => 4,
+							_ => 5,
+						}
+					} else {
+						0
+					};
+					DECODE_COUNTS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					Pull::Frame(DecodedFrame::Video(mem::replace(
 						&mut scratch,
 						ffmpeg::frame::Video::empty(),
@@ -4665,4 +4677,14 @@ fn standalone_image_excludes_sequences_and_timed_video() {
 	assert!(!standalone_image("webp_pipe", 2, 1));
 	assert!(!standalone_image("mjpeg", 0, 0));
 	assert!(!standalone_image("mov,mp4,m4a,3gp,3g2,mj2", 1, 1));
+}
+
+use std::sync::atomic::AtomicU64;
+static DECODE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Process-wide successful video receives, classified before device transfer.
+pub fn decoded_frames(kind: u32) -> u64 {
+	DECODE_COUNTS
+		.get(kind as usize)
+		.map_or(0, |v| v.load(std::sync::atomic::Ordering::Relaxed))
 }
