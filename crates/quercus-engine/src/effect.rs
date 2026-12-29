@@ -618,9 +618,11 @@ pub(crate) fn insert_impl(
 			upstream,
 			quercus_ofx_plugin::host::current_project_metadata().frame_rate,
 		);
-		let Some((mut core, behavior)) = quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
-			Factory::global().create_any(type_id)
-		}) else {
+		let Some((mut core, behavior)) =
+			quercus_ofx_plugin::host::with_clip_metadata(metadata, || {
+				Factory::global().create_any(type_id)
+			})
+		else {
 			if Factory::global().find_dynamic(type_id).is_some() {
 				return Err(format!(
 					"Plugin {type_id} refused creation. Check its instance limit or configuration."
@@ -640,7 +642,20 @@ pub(crate) fn insert_impl(
 				.and_then(|sequence| sequence.video_params.first())
 				.map(|v| v.width)
 				.unwrap_or_default();
-			if width > 0 {
+			if chain_vec.iter().any(|&id| {
+				g.graph
+					.get(id)
+					.is_some_and(|e| e.behavior.type_id() == type_id)
+			}) {
+				core.set_standard_value("ramp_mode_in", -1, NodeValue::Combo(2));
+				core.set_standard_value("point0_in", -1, NodeValue::Vec2([0., 0.]));
+				core.set_standard_value(
+					"point1_in",
+					-1,
+					NodeValue::Vec2([f64::from(width.max(4)) / 4., 0.]),
+				);
+				core.set_standard_value("color0_in", -1, NodeValue::Color([1., 1., 1., 1.]));
+			} else if width > 0 {
 				let half = f64::from(width) / 2.;
 				core.set_standard_value("point0_in", -1, NodeValue::Vec2([-half, 0.]));
 				core.set_standard_value("point1_in", -1, NodeValue::Vec2([half, 0.]));

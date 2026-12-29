@@ -298,3 +298,26 @@ fn ramp_holds_colors_and_premultiplies_across_the_frame() {
 		}
 	}
 }
+
+#[test]
+fn ramp_radial_distance_and_fade() {
+	if !gpu() {
+		eprintln!("no adapter; skipping");
+		return;
+	}
+	let mut row = NodeValueRow::new();
+	row.insert("point0_in".into(), NodeValue::Vec2([-4.5, -2.5]));
+	row.insert("point1_in".into(), NodeValue::Vec2([5.5, -2.5]));
+	row.insert("color0_in".into(), NodeValue::Color([1., 0., 0., 0.5]));
+	row.insert("color1_in".into(), NodeValue::Color([0., 0., 1., 1.]));
+	row.insert("ramp_mode_in".into(), NodeValue::Combo(1));
+	let frame = eval_node_row(RAMP, row.clone(), Some((64, 32)));
+	assert_pixel(pixel_at(&frame, 30, 17), [0.375, 0., 0.375, 0.75], "two-color midpoint");
+	assert_pixel(pixel_at(&frame, 40, 13), [0., 0., 1., 1.], "outside radius");
+	row.insert("ramp_mode_in".into(), NodeValue::Combo(2));
+	let fade = eval_node_row(RAMP, row, Some((64, 32)));
+	assert_pixel(pixel_at(&fade, 27, 13), [0.5, 0., 0., 0.5], "center");
+	assert_pixel(pixel_at(&fade, 27, 8), [0.25, 0., 0., 0.25], "vertical");
+	assert_pixel(pixel_at(&fade, 32, 13), [0.25, 0., 0., 0.25], "horizontal");
+	assert_pixel(pixel_at(&fade, 38, 13), [0.; 4], "outside fade");
+}

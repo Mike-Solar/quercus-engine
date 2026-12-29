@@ -14,16 +14,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Linear ramp generator: clean-room reimplementation of the OpenFX-Misc
+//! Linear and radial ramp generator: clean-room reimplementation of the OpenFX-Misc
 //! `Ramp` plugin's parameter semantics (upstream github.com/cgvirus/
 //! OpenFX-Misc, GPL2; read for behavior only, no upstream code copied).
 //!
-//! Deviations from the upstream plugin: it additionally offers a ramp
-//! `type` combo and an `interactive` gizmo switch, neither of which is
-//! reproduced here. The upstream parameter descriptors live in
-//! `ofxsRamp.h`, which is not part of the reference copy, so the default
-//! points below are this node's own choice (a horizontal black-to-white
-//! ramp across a 200px-wide frame).
+//! Mode zero preserves the original linear interpolation for saved projects.
 
 use super::generatorwithmerge;
 use crate::factory::NodeMeta;
@@ -55,7 +50,10 @@ pub const COLOR0_INPUT: &str = "color0_in";
 /// `[1.0, 1.0, 1.0, 1.0]` (white); properties: `view = color`.
 pub const COLOR1_INPUT: &str = "color1_in";
 
-/// Linear ramp generator node.
+/// 0 = linear, 1 = two-color radial, 2 = radial fade to transparent.
+pub const MODE_INPUT: &str = "ramp_mode_in";
+
+/// Ramp generator node.
 pub struct RampNode;
 
 /// Fragment shader for the `"ramp"` shader id.
@@ -70,6 +68,7 @@ pub struct RampNode;
 /// i.e. the center-origin pixel coordinates used by
 /// [`super::transformdistortnode`], with y running downward.
 const SHADER_FRAG: &str = r#"uniform vec2 resolution_in;
+uniform int ramp_mode_in;
 uniform vec2 point0_in;
 uniform vec2 point1_in;
 uniform vec4 color0_in;
@@ -85,10 +84,19 @@ void main(void) {
 
     float t = 0.0;
     if (norm2 > 0.0) {
-        t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);
+        if (ramp_mode_in == 1 || ramp_mode_in == 2) {
+            t = min(length(px - point0_in) / sqrt(norm2), 1.0);
+        } else {
+            t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);
+        }
+    } else if (ramp_mode_in == 2) {
+        t = 1.0;
     }
 
     vec4 color = mix(color0_in, color1_in, t);
+    if (ramp_mode_in == 2) {
+        color = vec4(color0_in.rgb, color0_in.a * (1.0 - t));
+    }
     frag_color = vec4(color.rgb * color.a, color.a);
 }
 "#;
@@ -118,7 +126,7 @@ impl NodeBehavior for RampNode {
 
 	/// Description.
 	fn description(&self) -> &str {
-		"Generate a linear color ramp between two points."
+		"Generate a linear or radial color ramp between two points."
 	}
 
 	/// Localized input names: the merge base's `base_in` -> "Base" plus
@@ -127,11 +135,20 @@ impl NodeBehavior for RampNode {
 	fn input_name<'a>(&self, id: &'a str) -> &'a str {
 		match id {
 			BASE_INPUT => "Base",
+			MODE_INPUT => "Gradient type",
 			POINT0_INPUT => "Point 0",
 			POINT1_INPUT => "Point 1",
 			COLOR0_INPUT => "Color 0",
 			COLOR1_INPUT => "Color 1",
 			_ => id,
+		}
+	}
+
+	fn input_combo_strings(&self, id: &str) -> Vec<&'static str> {
+		if id == MODE_INPUT {
+			vec!["Linear", "Radial", "Radial fade"]
+		} else {
+			Vec::new()
 		}
 	}
 
@@ -153,7 +170,13 @@ impl NodeBehavior for RampNode {
 		// The inputs are part of the row in the traverser flow (the bare
 		// key is always inserted for an unconnected input); fall back to
 		// the node's own values for direct `value()` calls.
-		for id in [POINT0_INPUT, POINT1_INPUT, COLOR0_INPUT, COLOR1_INPUT] {
+		for id in [
+			POINT0_INPUT,
+			POINT1_INPUT,
+			COLOR0_INPUT,
+			COLOR1_INPUT,
+			MODE_INPUT,
+		] {
 			if !params.contains_key(id) {
 				params.insert(id.to_string(), core.value_at_time(id, -1, time));
 			}
@@ -233,6 +256,12 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 		core.add_input(color);
 	}
 
+	core.add_input(input::Input::new(
+		MODE_INPUT,
+		crate::value::ValueType::Combo,
+		crate::value::NodeValue::Combo(0),
+	));
+
 	core.flags |= crate::node::flags::VIDEO_EFFECT;
 	core.effect_input = BASE_INPUT.to_string();
 
@@ -293,12 +322,13 @@ mod tests {
 			core.get_input(COLOR1_INPUT).unwrap().default,
 			NodeValue::Color([1.0, 1.0, 1.0, 1.0])
 		);
-		assert!(core
-			.get_input(COLOR1_INPUT)
-			.unwrap()
-			.properties
-			.iter()
-			.any(|(k, v)| k == "view" && *v == NodeValue::Text("color".into())));
+		assert!(
+			core.get_input(COLOR1_INPUT)
+				.unwrap()
+				.properties
+				.iter()
+				.any(|(k, v)| k == "view" && *v == NodeValue::Text("color".into()))
+		);
 		assert_eq!(core.effect_input, BASE_INPUT);
 		assert_ne!(core.flags & crate::node::flags::VIDEO_EFFECT, 0);
 	}
@@ -421,10 +451,11 @@ mod tests {
 		assert!(code.contains("uniform vec2 resolution_in;"));
 		assert!(code.contains("t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);"));
 		assert!(!code.contains("switch"));
-		assert!(n
-			.shader_code("mrg")
-			.unwrap()
-			.contains("base_col *= 1.0 - blend_col.a;"));
+		assert!(
+			n.shader_code("mrg")
+				.unwrap()
+				.contains("base_col *= 1.0 - blend_col.a;")
+		);
 		assert!(n.shader_code("other").is_none());
 	}
 
