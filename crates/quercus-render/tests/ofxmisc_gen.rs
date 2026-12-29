@@ -322,3 +322,26 @@ fn ramp_radial_distance_and_fade() {
 	assert_pixel(pixel_at(&fade, 36, 13), [0.00185, 0., 0., 0.00185], "soft rim");
 	assert_pixel(pixel_at(&fade, 38, 13), [0.; 4], "outside fade");
 }
+
+#[test]
+fn ramp_unsorted_stops_interpolate_at_physical_positions() {
+	if !gpu() { return; }
+	let mut row = NodeValueRow::new();
+	row.insert("point0_in".into(), NodeValue::Vec2([-15.5, 0.5]));
+	row.insert("point1_in".into(), NodeValue::Vec2([8.5, 0.5]));
+	row.insert("stop0_pos_in".into(), NodeValue::Float(0.75));
+	row.insert("stop0_color_in".into(), NodeValue::Color([0., 1., 0., 1.]));
+	row.insert("stop7_pos_in".into(), NodeValue::Float(0.25));
+	row.insert("stop7_color_in".into(), NodeValue::Color([1., 0., 0., 1.]));
+	for mode in 0..=2 {
+		row.insert("ramp_mode_in".into(), NodeValue::Combo(mode));
+		let frame = eval_node_row(RAMP, row.clone(), Some((64, 32)));
+		assert_pixel(pixel_at(&frame, 19, 16), [0.5, 0., 0., 1.], "before red");
+		assert_pixel(pixel_at(&frame, 22, 16), [1., 0., 0., 1.], "red");
+		assert_pixel(pixel_at(&frame, 28, 16), [0.5, 0.5, 0., 1.], "midpoint");
+		assert_pixel(pixel_at(&frame, 34, 16), [0., 1., 0., 1.], "green");
+		if mode == 2 {
+			assert_pixel(pixel_at(&frame, 37, 16), [0., 0.5, 0., 0.5], "fade");
+		}
+	}
+}

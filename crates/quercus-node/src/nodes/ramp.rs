@@ -53,6 +53,10 @@ pub const COLOR1_INPUT: &str = "color1_in";
 /// 0 = linear, 1 = two-color radial, 2 = radial fade to transparent.
 pub const MODE_INPUT: &str = "ramp_mode_in";
 
+// Stable input ids let existing project and keyframe storage handle each stop.
+// Positions outside (0, 1) are inactive. Slots need not be sorted.
+const STOP_COUNT: usize = 8;
+
 /// Ramp generator node.
 pub struct RampNode;
 
@@ -74,6 +78,7 @@ uniform vec2 point1_in;
 uniform vec4 color0_in;
 uniform vec4 color1_in;
 
+// STOP_UNIFORMS
 in vec2 ove_texcoord;
 out vec4 frag_color;
 
@@ -90,12 +95,14 @@ void main(void) {
             // after display encoding. Taper with zero slope at both ends and
             // zero curvature at the rim. Keep the small tail in full precision.
             float r = min(length(px - point0_in) / sqrt(norm2), 1.0);
+            t = r;
             float u = 1.0 - r;
             weight = u * u * u * (1.0 + 3.0 * r);
         } else {
             t = clamp(dot(px - point0_in, d) / norm2, 0.0, 1.0);
         }
     } else if (ramp_mode_in == 2) {
+        t = 1.0;
         weight = 0.0;
     }
 
@@ -105,14 +112,48 @@ void main(void) {
     } else if (ramp_mode_in == 2) {
         color = vec4(color0_in.rgb, color0_in.a * weight);
     }
+    // Find the stops bracketing this pixel, independent of slot order.
+    float lo = 0.0;
+    float hi = 1.0;
+    vec4 leftColor = color0_in;
+    vec4 rightColor = color1_in;
+    // STOP_INTERVALS
+    if (lo > 0.0 || hi < 1.0) {
+        if (ramp_mode_in == 2 && hi == 1.0) {
+            rightColor = vec4(leftColor.rgb, 0.0);
+        }
+        color = mix(leftColor, rightColor, (t - lo) / (hi - lo));
+    }
     frag_color = vec4(color.rgb * color.a, color.a);
 }
 "#;
 
 impl RampNode {
 	/// Fragment shader for the `"ramp"` request.
-	fn shader_frag() -> &'static str {
+	fn shader_frag() -> String {
+		let mut uniforms = String::new();
+		let mut intervals = String::new();
+		for i in 0..STOP_COUNT {
+			uniforms.push_str(&format!(
+				"uniform float stop{i}_pos_in;\nuniform vec4 stop{i}_color_in;\n"
+			));
+			intervals.push_str(&format!(
+				r#"
+    if (stop{i}_pos_in > 0.0 && stop{i}_pos_in < 1.0) {{
+        if (stop{i}_pos_in <= t && stop{i}_pos_in > lo) {{
+            lo = stop{i}_pos_in;
+            leftColor = stop{i}_color_in;
+        }} else if (stop{i}_pos_in > t && stop{i}_pos_in < hi) {{
+            hi = stop{i}_pos_in;
+            rightColor = stop{i}_color_in;
+        }}
+    }}
+"#
+			));
+		}
 		SHADER_FRAG
+			.replace("// STOP_UNIFORMS", &uniforms)
+			.replace("// STOP_INTERVALS", &intervals)
 	}
 }
 
@@ -190,6 +231,16 @@ impl NodeBehavior for RampNode {
 			}
 		}
 
+		for input in core
+			.inputs
+			.iter()
+			.filter(|input| input.id.starts_with("stop"))
+		{
+			params
+				.entry(input.id.clone())
+				.or_insert_with(|| core.value_at_time(&input.id, -1, time));
+		}
+
 		let job = handle::make_owned(Job::ShaderJob(ShaderJobPayload {
 			node_id: id::NodeId::INVALID,
 			time,
@@ -210,7 +261,7 @@ impl NodeBehavior for RampNode {
 	/// anything else is unsupported.
 	fn shader_code(&self, request: &str) -> Option<String> {
 		match request {
-			"ramp" => Some(Self::shader_frag().to_string()),
+			"ramp" => Some(Self::shader_frag()),
 			"mrg" => Some(generatorwithmerge::merge_shader_frag().to_string()),
 			_ => None,
 		}
@@ -269,6 +320,19 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 		crate::value::ValueType::Combo,
 		crate::value::NodeValue::Combo(0),
 	));
+
+	for i in 0..STOP_COUNT {
+		core.add_input(input::Input::new(
+			&format!("stop{i}_pos_in"),
+			crate::value::ValueType::Float,
+			crate::value::NodeValue::Float(-1.0),
+		));
+		core.add_input(input::Input::new(
+			&format!("stop{i}_color_in"),
+			crate::value::ValueType::Color,
+			crate::value::NodeValue::Color([1.0; 4]),
+		));
+	}
 
 	core.flags |= crate::node::flags::VIDEO_EFFECT;
 	core.effect_input = BASE_INPUT.to_string();
