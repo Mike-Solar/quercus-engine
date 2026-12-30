@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `3942b90b251b70ca811db237abd53f5cbfc554775ab0bb277ee411110fb66652` |
-| Header lines | 1726 |
-| Functions | 846 |
+| Header SHA-256 | `0abc91d9be906961b835ed9592528a534bc09de031708ff945b67e79f65392de` |
+| Header lines | 1727 |
+| Functions | 847 |
 | Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -57,7 +57,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 42 |
-| [`storage`](#module-storage) | 40 |
+| [`storage`](#module-storage) | 41 |
 | [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -67,7 +67,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`composition`](#module-composition) | 13 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **846** |
+| **Total** | **847** |
 
 ## Enums (16)
 
@@ -4599,7 +4599,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (40 functions)
+## Module: `storage` (41 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4632,6 +4632,10 @@ void quercus_storage_flush(void);
 ### `quercus_storage_is_sqlite_library` — Validates an existing SQLite library read-only before constructing its client. Rejects files with unrelated schemas and ambiguous paths.
 ```c
 bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
+```
+### `quercus_storage_library_backup` — Copy a local SQLite library with its committed WAL pages to a new or empty private file.
+```c
+int32_t quercus_storage_library_backup(const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len, uint8_t (* progress)(void*, int32_t), void* user_data);
 ```
 ### `quercus_storage_library_clip_count` — Lists the project rows of the library at `uri`.
 ```c
@@ -5034,6 +5038,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 761 | 846 |
-| Functions (neutral fallback) | 85 | 846 |
+| Functions (Rust SDK summary) | 762 | 847 |
+| Functions (neutral fallback) | 85 | 847 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
