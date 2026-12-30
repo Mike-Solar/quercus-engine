@@ -33,7 +33,7 @@ jobs:
             arch: x64
           - name: macOS
             platform: macos
-            runner: warp-macos-26-arm64-6x
+            runner: macos-26
             arch: arm64
           - name: Windows
             platform: windows
