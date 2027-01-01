@@ -3000,6 +3000,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "ocio-rs",
+ "quercus-gpu",
  "quick-xml",
  "thiserror 2.0.21",
  "toml 0.8.23",

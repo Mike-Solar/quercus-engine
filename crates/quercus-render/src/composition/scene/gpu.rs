@@ -1,8 +1,8 @@
 //! Compute compositor on the engine's shared device.
 use super::super::playback::Target;
-use super::{Blend, Matrix, Matte, raster::Image};
-use quercus_core::backend::GpuContext;
+use super::{raster::Image, Blend, Matrix, Matte};
 use quercus_core::backend::compute::{Buffer, Compute};
+use quercus_core::backend::GpuContext;
 use std::sync::Arc;
 pub(in crate::composition) struct Gpu {
 	ctx: Arc<GpuContext>,
@@ -13,11 +13,7 @@ pub(in crate::composition) struct Gpu {
 impl Gpu {
 	pub(in crate::composition) fn new() -> Option<Self> {
 		let ctx = GpuContext::shared()?;
-		let compute = Compute::new(
-			ctx.clone(),
-			include_str!("composite.wgsl"),
-			include_str!("bridge.wgsl"),
-		)?;
+		let compute = Compute::new(ctx.clone())?;
 		Some(Self {
 			ctx,
 			compute,
@@ -183,7 +179,7 @@ impl Gpu {
 	}
 }
 
-use quercus_core::{PixelFormat, texture::Texture};
+use quercus_core::{texture::Texture, PixelFormat};
 impl Gpu {
 	pub(super) fn unpack(&self, buf: &Buffer, size: [u32; 2]) -> Result<Texture, &'static str> {
 		self.compute.unpack(buf, size)

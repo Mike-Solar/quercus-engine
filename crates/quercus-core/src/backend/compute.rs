@@ -7,8 +7,6 @@ use wgpu::{util::DeviceExt, BufferUsages as Usage};
 pub struct Buffer(wgpu::Buffer);
 #[derive(Clone)]
 pub(super) struct Kernels {
-	composite_source: &'static str,
-	bridge_source: &'static str,
 	pipeline: wgpu::ComputePipeline,
 	pack: wgpu::ComputePipeline,
 	unpack: wgpu::ComputePipeline,
@@ -26,11 +24,9 @@ impl Compute {
 	pub fn max_workgroups(&self) -> u32 {
 		self.device.limits().max_compute_workgroups_per_dimension
 	}
-	pub fn new(
-		ctx: Arc<GpuContext>,
-		composite: &'static str,
-		bridge: &'static str,
-	) -> Option<Self> {
+	pub fn new(ctx: Arc<GpuContext>) -> Option<Self> {
+		let composite = include_str!("../../../quercus-gpu/shaders/composite.wgsl");
+		let bridge = include_str!("../../../quercus-gpu/shaders/bridge.wgsl");
 		if ctx.device_lost() || !ctx.is_gpu() || ctx.is_software_adapter() {
 			return None;
 		}
@@ -52,24 +48,29 @@ impl Compute {
 		);
 		let kernels = {
 			let mut cache = ctx.composition_kernels.lock().ok()?;
-			if let Some(hit) = cache
-				.as_ref()
-				.filter(|k| k.composite_source == composite && k.bridge_source == bridge)
-			{
+			if let Some(hit) = cache.as_ref() {
 				hit.clone()
 			} else {
-				let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-					label: Some("composite"),
-					source: wgpu::ShaderSource::Wgsl(composite.into()),
-				});
-				let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-					label: Some("Quercus composition"),
-					layout: None,
-					module: &shader,
-					entry_point: Some("main"),
-					compilation_options: Default::default(),
-					cache: None,
-				});
+				let pipeline = if ctx.kind() == super::BackendKind::Vulkan
+					&& device
+						.features()
+						.contains(wgpu::Features::PASSTHROUGH_SHADERS)
+				{
+					vulkan_composite(&device)
+				} else {
+					let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+						label: Some("composite"),
+						source: wgpu::ShaderSource::Wgsl(composite.into()),
+					});
+					device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+						label: Some("Quercus composition"),
+						layout: None,
+						module: &shader,
+						entry_point: Some("main"),
+						compilation_options: Default::default(),
+						cache: None,
+					})
+				};
 				let bridge_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 					label: Some("bridge"),
 					source: wgpu::ShaderSource::Wgsl(bridge.into()),
@@ -85,8 +86,6 @@ impl Compute {
 					})
 				};
 				let kernels = Kernels {
-					composite_source: composite,
-					bridge_source: bridge,
 					pipeline,
 					pack: compile("pack"),
 					unpack: compile("unpack"),
@@ -223,4 +222,57 @@ impl Compute {
 		self.convert(buf, id, false)?;
 		Ok(out)
 	}
+}
+
+// Only this immutable, build-validated kernel bypasses the WGSL frontend.
+// Texture bridges retain wgpu's texture format and layout validation.
+fn vulkan_composite(device: &wgpu::Device) -> wgpu::ComputePipeline {
+	use wgpu::*;
+	let entries = [0, 1, 2, 3].map(|binding| BindGroupLayoutEntry {
+		binding,
+		visibility: ShaderStages::COMPUTE,
+		ty: BindingType::Buffer {
+			ty: if binding == 3 {
+				BufferBindingType::Uniform
+			} else {
+				BufferBindingType::Storage {
+					read_only: binding != 1,
+				}
+			},
+			has_dynamic_offset: false,
+			min_binding_size: BufferSize::new(if binding == 3 { 128 } else { 16 }),
+		},
+		count: None,
+	});
+	let group = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+		label: Some("Composition buffers"),
+		entries: &entries,
+	});
+	let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+		label: None,
+		bind_group_layouts: &[Some(&group)],
+		immediate_size: 0,
+	});
+	let binary = include_bytes!(concat!(env!("OUT_DIR"), "/main.spv"));
+	let words: Vec<u32> = binary
+		.chunks_exact(4)
+		.map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+		.collect();
+	// SAFETY: compiled from the fixed composite.wgsl at build time with storage
+	// bounds checks. The descriptor ABI above matches Params and the three arrays.
+	let module = unsafe {
+		device.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+			label: Some("Composition SPIR-V"),
+			spirv: Some(words.into()),
+			..Default::default()
+		})
+	};
+	device.create_compute_pipeline(&ComputePipelineDescriptor {
+		label: Some("Composition Vulkan"),
+		layout: Some(&layout),
+		module: &module,
+		entry_point: Some("main"),
+		compilation_options: Default::default(),
+		cache: None,
+	})
 }

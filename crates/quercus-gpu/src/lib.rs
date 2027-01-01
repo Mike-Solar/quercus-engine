@@ -73,10 +73,15 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 	let entry_point = Some((Compute, name.into()));
 	let (entry, code) = match target {
 		Target::Vulkan => {
+			use naga::proc::BoundsCheckPolicy::ReadZeroSkipWrite;
+			let mut opts = spv::Options::default();
+			opts.bounds_check_policies.buffer = ReadZeroSkipWrite;
+			opts.bounds_check_policies.index = ReadZeroSkipWrite;
+			opts.bounds_check_policies.image_load = ReadZeroSkipWrite;
 			let words = spv::write_vec(
 				&module,
 				&info,
-				&Default::default(),
+				&opts,
 				Some(&spv::PipelineOptions {
 					shader_stage: Compute,
 					entry_point: name.into(),
@@ -138,8 +143,8 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 #[cfg(test)]
 mod tests {
 	use super::*;
-	const BRIDGE: &str = include_str!("../../quercus-render/src/composition/scene/bridge.wgsl");
-	const MAIN: &str = include_str!("../../quercus-render/src/composition/scene/composite.wgsl");
+	const BRIDGE: &str = include_str!("../shaders/bridge.wgsl");
+	const MAIN: &str = include_str!("../shaders/composite.wgsl");
 	#[test]
 	fn production_shaders() {
 		for (source, entry, slots) in [

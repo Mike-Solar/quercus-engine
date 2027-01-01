@@ -962,6 +962,9 @@ impl GpuContext {
 			// failure (logged once by the shaderfx runner).
 			let filterable = adapter.features().contains(Features::FLOAT32_FILTERABLE);
 			let mut required_features = Features::empty();
+			if info.backend == wgpu::Backend::Vulkan && std::env::var_os("QUERCUS_WGSL_ONLY").is_none() {
+				required_features |= adapter.features() & Features::PASSTHROUGH_SHADERS;
+			}
 			if filterable {
 				required_features |= Features::FLOAT32_FILTERABLE;
 			}
