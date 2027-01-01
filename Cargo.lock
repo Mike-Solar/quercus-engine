@@ -3044,6 +3044,13 @@ name = "quercus-ffmpeg-link"
 version = "0.8.0-beta-rc1"
 
 [[package]]
+name = "quercus-gpu"
+version = "0.8.0-beta-rc1"
+dependencies = [
+ "naga",
+]
+
+[[package]]
 name = "quercus-node"
 version = "0.8.0-beta-rc1"
 dependencies = [

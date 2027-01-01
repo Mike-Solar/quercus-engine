@@ -1,0 +1,8 @@
+[package]
+name = "quercus-gpu"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+naga = { version = "=29.0.4", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
