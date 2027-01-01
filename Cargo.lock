@@ -3099,7 +3099,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny-skia",
  "uuid",
- "wgpu",
 ]
 
 [[package]]

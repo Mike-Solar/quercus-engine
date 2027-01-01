@@ -15,7 +15,7 @@ fn compose(p: Matrix, m: Matrix) -> Matrix {
 }
 
 pub(super) enum Image<'a> {
-	Device(wgpu::Buffer),
+	Device(quercus_core::backend::compute::Buffer),
 	Solid([u8; 4]),
 	Pixels(&'a [u8]),
 	Nested(Vec<u8>),
@@ -211,7 +211,8 @@ impl Pass<'_> {
 				}
 			}
 		}
-		let mut inputs: BTreeMap<u64, (wgpu::Buffer, [u32; 2])> = BTreeMap::new();
+		let mut inputs: BTreeMap<u64, (quercus_core::backend::compute::Buffer, [u32; 2])> =
+			BTreeMap::new();
 		let mut last_use = BTreeMap::new();
 		// Walk backwards from visible outputs. Planning and rendering must
 		// skip the same disconnected sources, including packed frame inputs.

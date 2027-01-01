@@ -97,6 +97,7 @@ use crate::error::{Error, Result};
 use crate::frame::VideoParamsPod;
 use crate::texture::{Frame, PlanarDescriptor, PlanarFormat, PlaneStorage, Subsampling, Texture};
 
+pub mod compute;
 pub mod external;
 
 #[cfg(target_os = "linux")]

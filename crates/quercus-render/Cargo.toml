@@ -17,10 +17,6 @@ quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
 quercus-codec = { version = "=0.8.0-beta-rc1", path = "../quercus-codec" }
 quercus-node = { version = "=0.8.0-beta-rc1", path = "../quercus-node" }
 quercus-captions = { version = "=0.8.0-beta-rc1", path = "../quercus-captions" }
-# wgpu: portable GPU backend (Metal/Vulkan/GL/DX12 in one safe API) — the
-# direct replacement for the C++ libquercusgl2/libquercusvulkan backend plugins.
-# Version 29 matches gpui_wgpu's device (M2 zero-copy present).
-wgpu = "29"
 # naga: GLSL → WGSL translation for the node shaders (the embedded GLSL
 # stays the single source of truth, matching the C++ Vulkan backend's
 # mechanical-conversion approach). Pinned to wgpu 29's naga generation;
