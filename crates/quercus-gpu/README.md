@@ -10,18 +10,20 @@ validate all three entry points and compare active resource types and workgroup
 sizes against the host ABI. It writes SPIR-V, MSL, HLSL and exported entry names
 under Cargo's OUT_DIR. Metal uses slot 4 for runtime buffer sizes.
 
-On Vulkan devices advertising PASSTHROUGH_SHADERS the main kernel uses the
-embedded SPIR-V. Texture bridges use the WGSL frontend. Metal and D3D12
-can select embedded MSL and HLSL on engine-created devices. Both use wgpu
-pipeline creation and submission. The separate Vulkan accelerator records
-native commands into the shared queue and retains resources through completion.
+Supported devices try native composition by default. Vulkan uses ash with
+embedded SPIR-V, Metal uses objc2-metal with MSL, and D3D12 uses windows-rs
+with HLSL compiled by app-local DXC. All share the host queue and retain
+resources through completion. The texture bridge and fallback compute path
+use wgpu. Engine-created Vulkan devices can be created by ash and imported
+into the host. Externally supplied devices retain their original ownership.
 
 See the [architecture review](../../docs/zh/composition-architecture.md).
 
 ## Diagnostics
 
-* Set QUERCUS_NATIVE_VULKAN=1 to enable the ash accelerator on Vulkan.
-* Set QUERCUS_NATIVE_SHADERS=1 for generated MSL or HLSL on capable devices.
+* Set QUERCUS_NATIVE_VULKAN=0, QUERCUS_NATIVE_METAL=0 or QUERCUS_NATIVE_DX12=0
+  to disable the corresponding native accelerator.
+* Set QUERCUS_NATIVE_SHADERS=1 for generated MSL or HLSL on capable fallback devices.
 * Set OAK_DEBUG_HW=1 to log shader selection and pipeline cache hits.
 * Set QUERCUS_WGSL_ONLY=1 before engine device creation to compare the
   standard WGSL path. Adopted devices retain their host feature set.
