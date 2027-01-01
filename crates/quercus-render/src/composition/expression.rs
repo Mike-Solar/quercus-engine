@@ -29,12 +29,15 @@ pub(crate) enum Expr {
 }
 /// A compiled composition shares immutable expression programs across samples.
 /// No parsing, code generation or global cache lock on the frame path.
-pub(super) struct Program {
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct Program {
 	tree: Expr,
 	#[cfg(all(
 		target_os = "linux",
 		any(target_arch = "x86_64", target_arch = "aarch64")
 	))]
+	#[serde(skip)]
 	native: Option<native::Prepared>,
 }
 impl std::fmt::Debug for Program {
@@ -42,16 +45,60 @@ impl std::fmt::Debug for Program {
 		self.tree.fmt(f)
 	}
 }
+impl<'de> serde::Deserialize<'de> for Program {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		let tree = Expr::deserialize(d)?;
+		fn selector_supported(e: &Expr) -> bool {
+			match e {
+				Expr::Add(v) | Expr::Mul(v) | Expr::Div(v) => v.iter().all(selector_supported),
+				Expr::Sin(v) | Expr::Cos(v) => selector_supported(v),
+				Expr::Seeded(..)
+				| Expr::ValueAtTime(_)
+				| Expr::LoopOut(_)
+				| Expr::Loop(_)
+				| Expr::Property(..) => false,
+				_ => true,
+			}
+		}
+		if !selector_supported(&tree) {
+			return Err(serde::de::Error::custom("invalid text selector expression"));
+		}
+		Ok(Self::new(tree))
+	}
+}
 impl Program {
 	pub(super) fn prepare(tree: Expr) -> std::sync::Arc<Self> {
-		std::sync::Arc::new(Self {
+		std::sync::Arc::new(Self::new(tree))
+	}
+	fn new(tree: Expr) -> Self {
+		Self {
 			#[cfg(all(
 				target_os = "linux",
 				any(target_arch = "x86_64", target_arch = "aarch64")
 			))]
 			native: native::Prepared::new(&tree),
 			tree,
-		})
+		}
+	}
+	pub(crate) fn selector(
+		&self,
+		time: f64,
+		index: usize,
+		total: usize,
+		amount: f64,
+	) -> Option<f64> {
+		#[cfg(all(
+			target_os = "linux",
+			any(target_arch = "x86_64", target_arch = "aarch64")
+		))]
+		if let Some(kernel) = &self.native {
+			if let Some(v) = kernel.sample(time, amount * 100., |node, _, _, _| {
+				node.selector(time, index, total, amount)
+			}) {
+				return Some(v);
+			}
+		}
+		self.tree.selector(time, index, total, amount)
 	}
 	fn eval<S>(
 		&self,
@@ -73,7 +120,29 @@ impl Program {
 				None if base.is_empty() => Some(default),
 				_ => None,
 			};
-			if let Some(v) = value.and_then(|v| kernel.sample(local.to_f64(), v)) {
+			if let Some(v) = value.and_then(|v| {
+				kernel.sample(local.to_f64(), v, |node, delta, fixed, arg| {
+					if matches!(node, Expr::ValueAtTime(_)) {
+						if !arg.is_finite() || arg.abs() > 1e8 {
+							return None;
+						}
+						return match base.value_at(Rational::from_double(arg)) {
+							Some(NodeValue::Float(n)) => Some(n),
+							None if base.is_empty() => Some(default),
+							_ => None,
+						};
+					}
+					node.eval(
+						scene,
+						time,
+						local,
+						base,
+						default,
+						seed.wrapping_add(delta),
+						fixed.unwrap_or(timeless),
+					)
+				})
+			}) {
 				return Some(v);
 			}
 		}

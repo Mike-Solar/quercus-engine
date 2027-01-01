@@ -1,5 +1,5 @@
 //! ORC sees only generated straight-line numeric instructions. No user strings,
-//! imports, pointer operations, indirect calls or project-supplied objects.
+//! imports or project-supplied objects. The host supplies one fixed sampling ABI.
 mod cache;
 use super::Expr;
 use libloading::Library;
@@ -10,9 +10,19 @@ use std::{
 	sync::{Mutex, OnceLock},
 };
 type Ptr = *mut c_void;
-type Kernel = unsafe extern "C" fn(f64, f64) -> f64;
-fn ir(expr: &Expr) -> Option<String> {
-	fn emit(e: &Expr, out: &mut String, n: &mut u32) -> Option<String> {
+type Read = unsafe extern "C" fn(Ptr, u32, f64) -> f64;
+type Kernel = unsafe extern "C" fn(f64, f64, Ptr, Read) -> f64;
+#[derive(Default)]
+struct Inputs(Vec<(Expr, u64, Option<bool>)>);
+fn ir(expr: &Expr, inputs: &mut Inputs) -> Option<String> {
+	fn emit(
+		e: &Expr,
+		out: &mut String,
+		n: &mut u32,
+		inputs: &mut Inputs,
+		seed: u64,
+		fixed: Option<bool>,
+	) -> Option<String> {
 		*n += 1;
 		if *n > 96 {
 			return None;
@@ -23,8 +33,8 @@ fn ir(expr: &Expr) -> Option<String> {
 			Expr::Constant(v) if v.is_finite() => Some(format!("0x{:016X}", v.to_bits())),
 			Expr::Add(pair) | Expr::Mul(pair) | Expr::Div(pair) => {
 				let id = *n;
-				let a = emit(&pair[0], out, n)?;
-				let b = emit(&pair[1], out, n)?;
+				let a = emit(&pair[0], out, n, inputs, seed, fixed)?;
+				let b = emit(&pair[1], out, n, inputs, seed, fixed)?;
 				if matches!(e, Expr::Div(_)) {
 					// The interpreter rejects nonfinite quotients even when used as a
 					// denominator. Propagate NaN so the root falls back to exact error handling.
@@ -39,11 +49,42 @@ fn ir(expr: &Expr) -> Option<String> {
 				}
 				Some(format!("%v{id}"))
 			}
-			_ => None,
+			Expr::Seeded(v, t, inner) => emit(
+				inner,
+				out,
+				n,
+				inputs,
+				seed.wrapping_add(v.to_bits().rotate_left(17)),
+				Some(*t),
+			),
+			Expr::Constant(_) => None,
+			_ => {
+				let id = *n;
+				let (op, arg) = match e {
+					Expr::Sin(inner) | Expr::Cos(inner) | Expr::ValueAtTime(inner) => {
+						let v = emit(inner, out, n, inputs, seed, fixed)?;
+						let placeholder = Box::new(Expr::Time);
+						let node = match e {
+							Expr::Sin(_) => Expr::Sin(placeholder),
+							Expr::Cos(_) => Expr::Cos(placeholder),
+							_ => Expr::ValueAtTime(placeholder),
+						};
+						(node, v)
+					}
+					_ => (e.clone(), "0.0".to_owned()),
+				};
+				let slot = inputs.0.len();
+				inputs.0.push((op, seed, fixed));
+				out.push_str(&format!(
+					"  %v{id} = call double %read(ptr %ctx, i32 {slot}, double {arg})\n"
+				));
+				Some(format!("%v{id}"))
+			}
 		}
 	}
-	let mut out = String::from("define double @sample(double %time, double %value) {\n");
-	let v = emit(expr, &mut out, &mut 0)?;
+	let mut out =
+		String::from("define double @sample(double %time, double %value, ptr %ctx, ptr %read) {\n");
+	let v = emit(expr, &mut out, &mut 0, inputs, 0, None)?;
 	out.push_str(&format!("  ret double {v}\n}}\n"));
 	Some(out)
 }
@@ -175,23 +216,21 @@ fn compile(body: &str) -> Option<Code> {
 		Some(code)
 	}
 }
-extern "C" fn identity(_: f64, v: f64) -> f64 {
+extern "C" fn identity(_: f64, v: f64, _: Ptr, _: Read) -> f64 {
 	v
 }
 use std::sync::{Arc, Weak};
 type Slot = OnceLock<Option<Code>>;
 type Cache = HashMap<String, Weak<Slot>>;
-pub(super) struct Prepared(Arc<Slot>);
+pub(super) struct Prepared(Arc<Slot>, Inputs);
 impl Prepared {
 	pub fn new(expr: &Expr) -> Option<Self> {
-		if !matches!(expr, Expr::Add(_) | Expr::Mul(_) | Expr::Div(_)) {
-			return None;
-		}
-		let key = ir(expr)?;
+		let mut inputs = Inputs::default();
+		let key = ir(expr, &mut inputs)?;
 		static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 		let mut entries = CACHE.get_or_init(Default::default).lock().ok()?;
 		if let Some(slot) = entries.get(&key).and_then(Weak::upgrade) {
-			return Some(Self(slot));
+			return Some(Self(slot, inputs));
 		}
 		entries.retain(|_, slot| slot.strong_count() > 0);
 		if entries.len() >= 64 {
@@ -218,12 +257,37 @@ impl Prepared {
 		let slot = Arc::new(Slot::new());
 		worker.try_send((key.clone(), Arc::downgrade(&slot))).ok()?;
 		entries.insert(key, Arc::downgrade(&slot));
-		Some(Self(slot))
+		Some(Self(slot, inputs))
 	}
-	pub fn sample(&self, time: f64, value: f64) -> Option<f64> {
+	pub fn sample<F: Fn(&Expr, u64, Option<bool>, f64) -> Option<f64>>(
+		&self,
+		time: f64,
+		value: f64,
+		lookup: F,
+	) -> Option<f64> {
+		struct Context<'a, F>(&'a Inputs, F);
+		unsafe extern "C" fn read<F: Fn(&Expr, u64, Option<bool>, f64) -> Option<f64>>(
+			ptr: Ptr,
+			index: u32,
+			arg: f64,
+		) -> f64 {
+			// SAFETY: sample passes this stack frame synchronously. Never unwind through machine code.
+			let context = unsafe { &*ptr.cast::<Context<F>>() };
+			std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+				let (node, seed, fixed) = context.0 .0.get(index as usize)?;
+				match node {
+					Expr::Sin(_) => Some(arg.sin()),
+					Expr::Cos(_) => Some(arg.cos()),
+					_ => (context.1)(node, *seed, *fixed, arg),
+				}
+			}))
+			.ok()
+			.flatten()
+			.unwrap_or(f64::NAN)
+		}
 		let code = self.0.get()?.as_ref()?;
-		// SAFETY: only @sample can be published. Its owner lives for this call.
-		let v = unsafe { (code.call)(time, value) };
+		let mut ctx = Context(&self.1, lookup);
+		let v = unsafe { (code.call)(time, value, std::ptr::from_mut(&mut ctx).cast(), read::<F>) };
 		v.is_finite().then_some(v)
 	}
 }
@@ -233,15 +297,21 @@ fn scalar_native() {
 		Expr::Value,
 		Expr::Mul(Box::new([Expr::Time, Expr::Constant(-2.5)])),
 	]));
-	let Some(code) = compile(&ir(&expr).unwrap()) else {
+	let Some(code) = compile(&ir(&expr, &mut Inputs::default()).unwrap()) else {
 		assert!(std::env::var_os("QUERCUS_REQUIRE_LLVM").is_none());
 		return;
 	};
+	unsafe extern "C" fn unused(_: Ptr, _: u32, _: f64) -> f64 {
+		f64::NAN
+	}
 	for i in -120..120 {
 		let t = i as f64 / 30.;
-		assert_eq!(unsafe { (code.call)(t, 11.) }, 11. + t * (-2.5));
+		assert_eq!(
+			unsafe { (code.call)(t, 11., null_mut(), unused) },
+			11. + t * (-2.5)
+		);
 	}
-	assert!(ir(&Expr::Wiggle(1., 2.)).is_none());
+	assert!(ir(&Expr::Wiggle(1., 2.), &mut Inputs::default()).is_some());
 }
 
 #[test]
@@ -259,7 +329,46 @@ fn prepared_division() {
 	}
 	if a.0.get().is_some_and(Option::is_some) || std::env::var_os("QUERCUS_REQUIRE_LLVM").is_some()
 	{
-		assert_eq!(a.sample(2., 4.), Some(2.));
-		assert_eq!(b.sample(0., 4.), None);
+		assert_eq!(a.sample(2., 4., |_, _, _, _| None), Some(2.));
+		assert_eq!(b.sample(0., 4., |_, _, _, _| None), None);
+	}
+}
+
+#[test]
+fn shared_machine_code_keeps_sampler_state_local() {
+	let prepare = |seed, amp| {
+		let e = Expr::Seeded(
+			seed,
+			true,
+			Box::new(Expr::Add(Box::new([
+				Expr::Wiggle(3., amp),
+				Expr::Sin(Box::new(Expr::ValueAtTime(Box::new(Expr::Time)))),
+			]))),
+		);
+		Prepared::new(&e).unwrap()
+	};
+	let a = prepare(1., 10.);
+	let b = prepare(2., 25.);
+	assert!(Arc::ptr_eq(&a.0, &b.0));
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+	while a.0.get().is_none() && std::time::Instant::now() < deadline {
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	if a.0.get().is_none_or(Option::is_none) {
+		assert!(std::env::var_os("QUERCUS_REQUIRE_LLVM").is_none());
+		return;
+	}
+	for (k, seed, amp) in [(&a, 1f64, 10.), (&b, 2f64, 25.)] {
+		let out = k.sample(0.25, 0., |e, delta, fixed, t| {
+			if delta != seed.to_bits().rotate_left(17) || fixed != Some(true) {
+				return None;
+			}
+			match e {
+				Expr::Wiggle(_, a) => Some(*a),
+				Expr::ValueAtTime(_) => Some(t),
+				_ => None,
+			}
+		});
+		assert_eq!(out, Some(amp + 0.25f64.sin()));
 	}
 }

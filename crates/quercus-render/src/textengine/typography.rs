@@ -168,7 +168,7 @@ fn rect(out: &mut [[u8; 4]], w: usize, b: [f64; 4], r: f64, color: [u8; 4]) {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selector {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub expression: Option<crate::composition::expression::Expr>,
+	pub expression: Option<crate::composition::expression::Program>,
 	#[serde(default)]
 	pub rotate_x: f64,
 	#[serde(default)]
