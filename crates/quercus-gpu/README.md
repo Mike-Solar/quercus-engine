@@ -8,16 +8,20 @@ devices adopted from the host. Storage stays straight RGBA F32 in ACEScg.
 Edit the WGSL files under `shaders/`. The core build script uses this crate to
 validate all three entry points and compare active resource types and workgroup
 sizes against the host ABI. It writes SPIR-V, MSL, HLSL and exported entry names
-under Cargo's OUT_DIR. Metal uses slot 30 for runtime buffer sizes.
+under Cargo's OUT_DIR. Metal uses slot 4 for runtime buffer sizes.
 
 On Vulkan devices advertising PASSTHROUGH_SHADERS the main kernel uses the
-embedded SPIR-V. Only this build-time binary is accepted by the unsafe module
-constructor. The bridge shaders and other adapters use wgpu's WGSL frontend.
-MSL and HLSL are translation outputs for backend development. Native Metal and
-D3D12 pipeline creation is still handled by wgpu.
+embedded SPIR-V. Texture bridges use the WGSL frontend. Metal and D3D12
+can select embedded MSL and HLSL on engine-created devices. Both use wgpu
+pipeline creation and submission. The separate Vulkan accelerator records
+native commands into the shared queue and retains resources through completion.
+
+See the [architecture review](../../docs/zh/composition-architecture.md).
 
 ## Diagnostics
 
+* Set QUERCUS_NATIVE_VULKAN=1 to enable the ash accelerator on Vulkan.
+* Set QUERCUS_NATIVE_SHADERS=1 for generated MSL or HLSL on capable devices.
 * Set OAK_DEBUG_HW=1 to log shader selection and pipeline cache hits.
 * Set QUERCUS_WGSL_ONLY=1 before engine device creation to compare the
   standard WGSL path. Adopted devices retain their host feature set.
