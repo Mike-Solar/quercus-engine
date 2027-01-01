@@ -1,5 +1,6 @@
 //! ORC sees only generated straight-line numeric instructions. No user strings,
 //! imports, pointer operations, indirect calls or project-supplied objects.
+mod cache;
 use super::Expr;
 use libloading::Library;
 use std::{
@@ -43,6 +44,7 @@ fn ir(expr: &Expr) -> Option<String> {
 
 // Each entry owns the executable memory that backs its function pointer.
 struct Code {
+	_cache: Option<Box<cache::Cache>>,
 	jit: Ptr,
 	call: Kernel,
 	dispose: unsafe extern "C" fn(Ptr) -> Ptr,
@@ -96,6 +98,27 @@ fn compile(body: &str) -> Option<Code> {
 		let dylib = api!(LLVMOrcLLJITGetMainJITDylib,(Ptr)->Ptr);
 		let add = api!(LLVMOrcLLJITAddLLVMIRModule,(Ptr,Ptr,Ptr)->Ptr);
 		let lookup = api!(LLVMOrcLLJITLookup,(Ptr,*mut u64,*const c_char)->Ptr);
+		let feature_string = api!(LLVMGetHostCPUFeatures,()->*mut c_char);
+		let dispose_string = api!(LLVMDisposeMessage,(*mut c_char)->());
+		let start = api!(LLVMGetBufferStart,(Ptr)->*const c_char);
+		let size = api!(LLVMGetBufferSize,(Ptr)->usize);
+		let layer = api!(LLVMOrcLLJITGetObjTransformLayer,(Ptr)->Ptr);
+		type Callback = unsafe extern "C" fn(Ptr, *mut Ptr) -> Ptr;
+		let transform = api!(LLVMOrcObjectTransformLayerSetTransform,(Ptr,Callback,Ptr)->());
+		let load = api!(LLVMOrcLLJITAddObjectFile,(Ptr,Ptr,Ptr)->Ptr);
+		let features = feature_string();
+		let cache = if features.is_null() {
+			None
+		} else {
+			let c = cache::Cache::new(
+				body,
+				std::ffi::CStr::from_ptr(features).to_bytes(),
+				start,
+				size,
+			);
+			dispose_string(features);
+			c
+		};
 		let check = |e: Ptr| {
 			if e.is_null() {
 				Some(())
@@ -107,22 +130,34 @@ fn compile(body: &str) -> Option<Code> {
 		let mut jit = null_mut();
 		check(create(&mut jit, null_mut()))?;
 		let mut code = Code {
+			_cache: cache,
 			jit,
 			call: identity,
 			dispose,
 			consume,
 		};
-		let raw = context();
-		let ts = get(raw);
-		let mut m = null_mut();
-		let mem = buffer(body.as_ptr().cast(), body.len(), c"oak".as_ptr());
-		if parse(raw, mem, &mut m, null_mut()) != 0 {
+		if let Some(bytes) = code._cache.as_deref().and_then(cache::Cache::read) {
+			let obj = buffer(bytes.as_ptr().cast(), bytes.len(), c"oak".as_ptr());
+			check(load(jit, dylib(jit), obj))?;
+			if std::env::var_os("OAK_DEBUG_HW").is_some() {
+				eprintln!("[expressions] loaded ORC object");
+			}
+		} else {
+			if let Some(c) = code._cache.as_deref_mut() {
+				transform(layer(jit), cache::capture, std::ptr::from_mut(c).cast());
+			}
+			let raw = context();
+			let ts = get(raw);
+			let mut m = null_mut();
+			let mem = buffer(body.as_ptr().cast(), body.len(), c"oak".as_ptr());
+			if parse(raw, mem, &mut m, null_mut()) != 0 {
+				release(ts);
+				return None;
+			}
+			let shared = module(m, ts);
 			release(ts);
-			return None;
+			check(add(jit, dylib(jit), shared))?;
 		}
-		let shared = module(m, ts);
-		release(ts);
-		check(add(jit, dylib(jit), shared))?;
 		let mut addr = 0;
 		check(lookup(jit, &mut addr, c"sample".as_ptr()))?;
 		if addr == 0 {
