@@ -192,6 +192,7 @@ fn expression(source: &str, unit: f64) -> Option<Value> {
 		}) {
 		return None;
 	}
+	use boa_ast::expression::access::{PropertyAccess, PropertyAccessField};
 	use boa_ast::{
 		Expression as E, Statement, StatementListItem, expression::literal::LiteralKind,
 		scope::Scope,
@@ -208,12 +209,36 @@ fn expression(source: &str, unit: f64) -> Option<Value> {
 	let Statement::Expression(root) = stmt.as_ref() else {
 		return None;
 	};
+	fn math(e: &E, pool: &Interner, name: &str) -> bool {
+		let E::PropertyAccess(PropertyAccess::Simple(p)) = e else {
+			return false;
+		};
+		matches!(p.target(),E::Identifier(id) if pool.get("Math")==Some(id.sym()))
+			&& matches!(p.field(),PropertyAccessField::Const(id) if pool.get(name)==Some(id.sym()))
+	}
 	fn scalar(e: &E, pool: &Interner, unit: f64, depth: u8) -> Option<Value> {
 		if depth >= 16 {
 			return None;
 		}
 		let child = |n: &E| scalar(n, pool, unit, depth + 1);
 		Some(match e {
+			E::PropertyAccess(_) if math(e, pool, "PI") => json!({"constant":std::f64::consts::PI}),
+			E::Call(c) if math(c.function(), pool, "sin") || math(c.function(), pool, "cos") => {
+				let [arg] = c.args() else { return None };
+				if math(c.function(), pool, "sin") {
+					json!({"sin":child(arg)?})
+				} else {
+					json!({"cos":child(arg)?})
+				}
+			}
+			E::Call(_) => {
+				let sample = sampling_call(e, pool, unit)?;
+				if unit == 1. {
+					sample
+				} else {
+					json!({"div":[sample,{"constant":unit}]})
+				}
+			}
 			E::Parenthesized(p) => child(p.expression())?,
 			E::Literal(l) => {
 				let v = match l.kind() {
@@ -252,73 +277,85 @@ fn expression(source: &str, unit: f64) -> Option<Value> {
 			_ => return None,
 		})
 	}
-	if !matches!(root, E::Call(_)) {
-		let tree = scalar(root, &pool, unit, 0)?;
-		return Some(if unit == 1. {
-			tree
-		} else {
-			json!({"mul":[tree,{"constant":unit}]})
-		});
+	if let Some(sample) = sampling_call(root, &pool, unit) {
+		return Some(sample);
 	}
-	let E::Call(call) = root else { return None };
-	let E::Identifier(name) = call.function() else {
-		return None;
-	};
-	fn number(arg: &E) -> Option<f64> {
-		let (sign, literal) = match arg {
-			E::Unary(u) if u.op().to_string() == "-" => (-1., u.target()),
-			E::Unary(u) if u.op().to_string() == "+" => (1., u.target()),
-			_ => (1., arg),
+	let tree = scalar(root, &pool, unit, 0)?;
+	return Some(if unit == 1. {
+		tree
+	} else {
+		json!({"mul":[tree,{"constant":unit}]})
+	});
+	fn sampling_call(root: &E, pool: &Interner, unit: f64) -> Option<Value> {
+		let E::Call(call) = root else { return None };
+		let E::Identifier(name) = call.function() else {
+			return None;
 		};
-		let E::Literal(l) = literal else { return None };
-		let v = sign
-			* match l.kind() {
-				LiteralKind::Int(i) => *i as f64,
-				LiteralKind::Num(n) => *n,
-				_ => return None,
+		fn number(arg: &E) -> Option<f64> {
+			let (sign, literal) = match arg {
+				E::Unary(u) if u.op().to_string() == "-" => (-1., u.target()),
+				E::Unary(u) if u.op().to_string() == "+" => (1., u.target()),
+				_ => (1., arg),
 			};
-		(v.is_finite() && v.abs() <= 1e6).then_some(v)
-	}
-	match call.args() {
-		[f, a] if pool.get("wiggle") == Some(name.sym()) => {
-			let f = number(f)?;
-			if f < 0. {
-				return None;
+			let E::Literal(l) = literal else { return None };
+			let v = sign
+				* match l.kind() {
+					LiteralKind::Int(i) => *i as f64,
+					LiteralKind::Num(n) => *n,
+					_ => return None,
+				};
+			(v.is_finite() && v.abs() <= 1e6).then_some(v)
+		}
+		match call.args() {
+			args if pool.get("random") == Some(name.sym()) => {
+				let (l, h) = match args {
+					[] => (0., 1.),
+					[max] => (0., number(max)?),
+					[min, max] => (number(min)?, number(max)?),
+					_ => return None,
+				};
+				Some(json!({"random":[l*unit,h*unit]}))
 			}
-			Some(json!({"wiggle":[f,number(a)?*unit]}))
-		}
-		args if pool.get("loopOut") == Some(name.sym()) => {
-			let mode = match args {
-				[] => "cycle",
-				[E::Literal(l)] => {
-					let LiteralKind::String(sym) = l.kind() else {
-						return None;
-					};
-					["cycle", "offset", "pingpong"]
-						.into_iter()
-						.find(|v| pool.get(*v) == Some(*sym))?
+			[f, a] if pool.get("wiggle") == Some(name.sym()) => {
+				let f = number(f)?;
+				if f < 0. {
+					return None;
 				}
-				_ => return None,
-			};
-			Some(json!({"loop_out":mode}))
-		}
-		[t] if pool.get("valueAtTime") == Some(name.sym()) => {
-			let delta = match t {
-				E::Identifier(i) if pool.get("time") == Some(i.sym()) => 0.,
-				E::Binary(b) if matches!(b.lhs(),E::Identifier(i) if pool.get("time")==Some(i.sym())) =>
-				{
-					let v = number(b.rhs())?;
-					match b.op().to_string().as_str() {
-						"+" => v,
-						"-" => -v,
-						_ => return None,
+				Some(json!({"wiggle":[f,number(a)?*unit]}))
+			}
+			args if pool.get("loopOut") == Some(name.sym()) => {
+				let mode = match args {
+					[] => "cycle",
+					[E::Literal(l)] => {
+						let LiteralKind::String(sym) = l.kind() else {
+							return None;
+						};
+						["cycle", "offset", "pingpong"]
+							.into_iter()
+							.find(|v| pool.get(*v) == Some(*sym))?
 					}
-				}
-				_ => return None,
-			};
-			Some(json!({"value_at_time":{"add":["time",{"constant":delta}]}}))
+					_ => return None,
+				};
+				Some(json!({"loop_out":mode}))
+			}
+			[t] if pool.get("valueAtTime") == Some(name.sym()) => {
+				let delta = match t {
+					E::Identifier(i) if pool.get("time") == Some(i.sym()) => 0.,
+					E::Binary(b) if matches!(b.lhs(),E::Identifier(i) if pool.get("time")==Some(i.sym())) =>
+					{
+						let v = number(b.rhs())?;
+						match b.op().to_string().as_str() {
+							"+" => v,
+							"-" => -v,
+							_ => return None,
+						}
+					}
+					_ => return None,
+				};
+				Some(json!({"value_at_time":{"add":["time",{"constant":delta}]}}))
+			}
+			_ => None,
 		}
-		_ => None,
 	}
 }
 #[cfg(test)]
@@ -342,12 +379,19 @@ fn expressions_are_data_only() {
 		expression("value + (time * 2);", 1.),
 		Some(json!({"add":["value",{"mul":["time",{"constant":2.}]}]}))
 	);
+	assert!(expression("wiggle(2, 5) + Math.sin(time * Math.PI) * 10", 0.01).is_some());
+	assert_eq!(
+		expression("random(-10,20)", 0.01),
+		Some(json!({"random":[-0.1,0.2]}))
+	);
 	for bad in [
 		"value = 2",
 		"time;value",
 		"this.value",
 		"time ** 2",
 		"value + other()",
+		"Math.constructor(time)",
+		"other.sin(time)",
 		&"-".repeat(500),
 	] {
 		assert!(expression(bad, 1.).is_none(), "{bad}");
