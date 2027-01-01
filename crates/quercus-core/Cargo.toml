@@ -38,6 +38,7 @@ image = { version = "0.25", default-features = false, features = ["tiff"] }
 # for the DMA-BUF fds handed to `VkImportMemoryFdInfoKHR`.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+sha2 = "0.10"
 
 # The raw Vulkan import path is shared by Linux (DMA-BUF) and Windows
 # (D3D11 shared handle).

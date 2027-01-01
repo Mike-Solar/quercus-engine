@@ -1,4 +1,6 @@
 //! Device-local composition resources. Bindings never escape this backend.
+#[cfg(target_os = "linux")]
+mod cache;
 use super::GpuContext;
 use crate::{texture::Texture, PixelFormat};
 use std::sync::Arc;
@@ -52,6 +54,12 @@ impl Compute {
 				super::backend_diagnostic(format_args!("composition pipeline cache hit"));
 				hit.clone()
 			} else {
+				#[cfg(target_os = "linux")]
+				let driver = cache::DriverCache::open(&ctx);
+				#[cfg(target_os = "linux")]
+				let pipeline_cache = driver.as_ref().map(|c| &c.pipeline);
+				#[cfg(not(target_os = "linux"))]
+				let pipeline_cache = None;
 				let pipeline = if ctx.kind() == super::BackendKind::Vulkan
 					&& device
 						.features()
@@ -60,7 +68,7 @@ impl Compute {
 					super::backend_diagnostic(format_args!(
 						"composition pipeline: embedded SPIR-V"
 					));
-					vulkan_composite(&device)
+					vulkan_composite(&device, pipeline_cache)
 				} else {
 					super::backend_diagnostic(format_args!("composition pipeline: WGSL"));
 					let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -73,7 +81,7 @@ impl Compute {
 						module: &shader,
 						entry_point: Some("main"),
 						compilation_options: Default::default(),
-						cache: None,
+						cache: pipeline_cache,
 					})
 				};
 				let bridge_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -87,7 +95,7 @@ impl Compute {
 						module: &bridge_module,
 						entry_point: Some(entry),
 						compilation_options: Default::default(),
-						cache: None,
+						cache: pipeline_cache,
 					})
 				};
 				let kernels = Kernels {
@@ -95,6 +103,10 @@ impl Compute {
 					pack: compile("pack"),
 					unpack: compile("unpack"),
 				};
+				#[cfg(target_os = "linux")]
+				if let Some(driver) = driver {
+					driver.save();
+				}
 				*cache = Some(kernels.clone());
 				kernels
 			}
@@ -231,7 +243,10 @@ impl Compute {
 
 // Only this immutable, build-validated kernel bypasses the WGSL frontend.
 // Texture bridges retain wgpu's texture format and layout validation.
-fn vulkan_composite(device: &wgpu::Device) -> wgpu::ComputePipeline {
+fn vulkan_composite(
+	device: &wgpu::Device,
+	pipeline_cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::ComputePipeline {
 	use wgpu::*;
 	let entries = [0, 1, 2, 3].map(|binding| BindGroupLayoutEntry {
 		binding,
@@ -278,6 +293,6 @@ fn vulkan_composite(device: &wgpu::Device) -> wgpu::ComputePipeline {
 		module: &module,
 		entry_point: Some("main"),
 		compilation_options: Default::default(),
-		cache: None,
+		cache: pipeline_cache,
 	})
 }
