@@ -98,6 +98,7 @@ use crate::frame::VideoParamsPod;
 use crate::texture::{Frame, PlanarDescriptor, PlanarFormat, PlaneStorage, Subsampling, Texture};
 
 pub mod compute;
+mod device;
 pub mod external;
 
 #[cfg(target_os = "linux")]
@@ -1013,24 +1014,14 @@ impl GpuContext {
 			{
 				required_features |= Features::VULKAN_EXTERNAL_MEMORY_WIN32;
 			}
-			let (device, queue) =
-				match pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-					label: Some("quercusrender"),
-					required_features,
-					required_limits: Limits::default(),
-					experimental_features: ExperimentalFeatures::disabled(),
-					memory_hints: MemoryHints::default(),
-					trace: Trace::Off,
-				})) {
-					Ok(dq) => dq,
-					Err(error) => {
-						backend_diagnostic(format_args!(
-							"request_device({} / {:?}) failed: {error}",
-							info.name, info.backend
-						));
-						continue;
-					}
-				};
+			let Some((device, queue)) = device::open(&adapter,&wgpu::DeviceDescriptor {
+				label: Some("quercusrender"),
+				required_features,
+				required_limits: Limits::default(),
+				experimental_features: ExperimentalFeatures::disabled(),
+				memory_hints: MemoryHints::default(),
+				trace: Trace::Off,
+			}) else {continue;};
 			let kind = BackendKind::from_wgpu_backend(info.backend);
 			if kind == BackendKind::Cpu {
 				backend_diagnostic(format_args!(
