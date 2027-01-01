@@ -1,28 +1,22 @@
 //! Compute compositor on the engine's shared device.
 use super::super::playback::Target;
 use super::{raster::Image, Blend, Matrix, Matte};
-use quercus_core::backend::compute::{Buffer, Compute};
-use quercus_core::backend::GpuContext;
-use std::sync::Arc;
+use quercus_core::backend::compute::{self, Buffer, CompositionDevice};
 pub(in crate::composition) struct Gpu {
-	ctx: Arc<GpuContext>,
-	compute: Compute,
+	compute: Box<dyn CompositionDevice>,
 	#[cfg(test)]
 	pub(in crate::composition) reads: std::sync::atomic::AtomicUsize,
 }
 impl Gpu {
 	pub(in crate::composition) fn new() -> Option<Self> {
-		let ctx = GpuContext::shared()?;
-		let compute = Compute::new(ctx.clone())?;
 		Some(Self {
-			ctx,
-			compute,
+			compute: compute::shared()?,
 			#[cfg(test)]
 			reads: Default::default(),
 		})
 	}
 	pub(in crate::composition) fn name(&self) -> String {
-		self.ctx.adapter_name().unwrap_or_else(|| "host GPU".into())
+		self.compute.name()
 	}
 	// Apply layer-space color and path coverage with the same compositing
 	// pass used for a track matte. Only the coverage map crosses the bus.
@@ -195,7 +189,7 @@ impl Gpu {
 			Texture::Planar(_) => Err("unresolved planar source"),
 			Texture::Gpu { token, .. } => {
 				let buf = self.canvas(channels)?;
-				self.compute.convert(&buf, *token, true)?;
+				self.compute.pack(&buf, *token)?;
 				Ok(buf)
 			}
 			Texture::Cpu(f) => {
@@ -257,15 +251,8 @@ impl Gpu {
 		self.reads
 			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let frame = self
-			.ctx
-			.pack_output_cpu(
-				*token,
-				w as i32,
-				h as i32,
-				if float { 16 } else { 8 },
-				&params,
-			)
-			.map_err(|_| "composition output transform failed")?;
+			.compute
+			.output(*token, size, if float { 16 } else { 8 }, &params)?;
 		let row = w as usize * if float { 16 } else { 4 };
 		let stride = frame.linesize_bytes();
 		if stride < row || frame.data.len() / stride < h as usize {

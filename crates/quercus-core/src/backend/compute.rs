@@ -31,6 +31,7 @@ fn accelerator(device: &Arc<wgpu::Device>) -> Option<Arc<dyn Accelerator>> {
 	let _ = device;
 	None
 }
+/// Opaque device-local allocation, cloned by reference.
 #[derive(Clone)]
 pub struct Buffer(wgpu::Buffer, Option<Arc<dyn std::any::Any + Send + Sync>>);
 impl std::fmt::Debug for Buffer {
@@ -50,7 +51,47 @@ pub(super) struct Kernels {
 	pack: wgpu::ComputePipeline,
 	unpack: wgpu::ComputePipeline,
 }
-pub struct Compute {
+/// The scene renderer depends only on this device contract and opaque
+/// buffers. The allocator, native shader targets and queue remain private.
+pub trait CompositionDevice: Send + Sync {
+	/// Display name used by playback diagnostics.
+	fn name(&self) -> String;
+	/// Maximum number of workgroups along either axis.
+	fn max_workgroups(&self) -> u32;
+	/// Validate channel count and return storage bytes.
+	fn check_size(&self, channels: usize) -> Result<u64, &'static str>;
+	/// Allocate a cleared, scene-linear canvas.
+	fn canvas(&self, channels: usize) -> Result<Buffer, &'static str>;
+	/// Upload packed scene-linear RGBA floats.
+	fn upload(&self, contents: &[u8]) -> Buffer;
+	/// Composite a single paint operation in queue order.
+	fn dispatch(
+		&self,
+		src: &Buffer,
+		dst: &Buffer,
+		previous: Option<&Buffer>,
+		bytes: &[u8],
+		canvas: [u32; 2],
+	);
+	/// Import from the engine texture registry on this device.
+	fn pack(&self, buf: &Buffer, token: u64) -> Result<(), &'static str>;
+	/// Export to a device texture for the next effect.
+	fn unpack(&self, buf: &Buffer, size: [u32; 2]) -> Result<Texture, &'static str>;
+	/// Apply the engine display transform at an explicit CPU output boundary.
+	fn output(
+		&self,
+		token: u64,
+		size: [u32; 2],
+		depth: u8,
+		params: &super::PackParams,
+	) -> Result<super::Frame, &'static str>;
+}
+/// Use the same device as video decoding and display.
+pub fn shared() -> Option<Box<dyn CompositionDevice>> {
+	Some(Box::new(Compute::new(GpuContext::shared()?)?))
+}
+
+struct Compute {
 	ctx: Arc<GpuContext>,
 	device: Arc<wgpu::Device>,
 	queue: Arc<wgpu::Queue>,
@@ -63,10 +104,7 @@ pub struct Compute {
 	unpack: wgpu::ComputePipeline,
 }
 impl Compute {
-	pub fn max_workgroups(&self) -> u32 {
-		self.device.limits().max_compute_workgroups_per_dimension
-	}
-	pub fn new(ctx: Arc<GpuContext>) -> Option<Self> {
+	fn new(ctx: Arc<GpuContext>) -> Option<Self> {
 		let composite = include_str!("../../../quercus-gpu/shaders/composite.wgsl");
 		let bridge = include_str!("../../../quercus-gpu/shaders/bridge.wgsl");
 		if ctx.device_lost() || !ctx.is_gpu() || ctx.is_software_adapter() {
@@ -180,8 +218,61 @@ impl Compute {
 			dummy,
 		})
 	}
+	fn convert(&self, buf: &Buffer, token: u64, pack: bool) -> Result<(), &'static str> {
+		let tex = self
+			.ctx
+			.texture_handle(token)
+			.ok_or("missing GPU texture")?;
+		let view = tex.create_view(&Default::default());
+		let pipeline = if pack { &self.pack } else { &self.unpack };
+		let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: None,
+			layout: &pipeline.get_bind_group_layout(0),
+			entries: &[
+				wgpu::BindGroupEntry {
+					binding: 0,
+					resource: buf.0.as_entire_binding(),
+				},
+				wgpu::BindGroupEntry {
+					binding: if pack { 1 } else { 2 },
+					resource: wgpu::BindingResource::TextureView(&view),
+				},
+			],
+		});
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		{
+			let mut pass = encoder.begin_compute_pass(&Default::default());
+			pass.set_pipeline(pipeline);
+			pass.set_bind_group(0, &group, &[]);
+			pass.dispatch_workgroups(tex.width().div_ceil(8), tex.height().div_ceil(8), 1);
+		}
+		self.queue.submit([encoder.finish()]);
+		Ok(())
+	}
+}
+impl CompositionDevice for Compute {
+	fn name(&self) -> String {
+		self.ctx.adapter_name().unwrap_or_else(|| "host GPU".into())
+	}
+	fn pack(&self, buf: &Buffer, token: u64) -> Result<(), &'static str> {
+		self.convert(buf, token, true)
+	}
+	fn output(
+		&self,
+		token: u64,
+		[w, h]: [u32; 2],
+		depth: u8,
+		params: &super::PackParams,
+	) -> Result<super::Frame, &'static str> {
+		self.ctx
+			.pack_output_cpu(token, w as i32, h as i32, depth, params)
+			.map_err(|_| "composition output transform failed")
+	}
+	fn max_workgroups(&self) -> u32 {
+		self.device.limits().max_compute_workgroups_per_dimension
+	}
 	// The public RGBA8 byte count is also the number of float channels.
-	pub fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
+	fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
 		let size = self.check_size(channels)?;
 
 		if let Some(b) = self
@@ -200,7 +291,7 @@ impl Compute {
 			},
 		)))
 	}
-	pub fn check_size(&self, channels: usize) -> Result<u64, &'static str> {
+	fn check_size(&self, channels: usize) -> Result<u64, &'static str> {
 		let bytes = (channels as u64)
 			.checked_mul(4)
 			.ok_or("canvas size overflow")?;
@@ -211,7 +302,7 @@ impl Compute {
 		Ok(bytes)
 	}
 
-	pub fn upload(&self, contents: &[u8]) -> Buffer {
+	fn upload(&self, contents: &[u8]) -> Buffer {
 		if let Some(b) = self
 			.native
 			.as_ref()
@@ -228,7 +319,7 @@ impl Compute {
 				}),
 		)
 	}
-	pub fn dispatch(
+	fn dispatch(
 		&self,
 		src: &Buffer,
 		dst: &Buffer,
@@ -292,38 +383,7 @@ impl Compute {
 		}
 		self.queue.submit([encoder.finish()]);
 	}
-	pub fn convert(&self, buf: &Buffer, token: u64, pack: bool) -> Result<(), &'static str> {
-		let tex = self
-			.ctx
-			.texture_handle(token)
-			.ok_or("missing GPU texture")?;
-		let view = tex.create_view(&Default::default());
-		let pipeline = if pack { &self.pack } else { &self.unpack };
-		let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: None,
-			layout: &pipeline.get_bind_group_layout(0),
-			entries: &[
-				wgpu::BindGroupEntry {
-					binding: 0,
-					resource: buf.0.as_entire_binding(),
-				},
-				wgpu::BindGroupEntry {
-					binding: if pack { 1 } else { 2 },
-					resource: wgpu::BindingResource::TextureView(&view),
-				},
-			],
-		});
-		let mut encoder = self.device.create_command_encoder(&Default::default());
-		{
-			let mut pass = encoder.begin_compute_pass(&Default::default());
-			pass.set_pipeline(pipeline);
-			pass.set_bind_group(0, &group, &[]);
-			pass.dispatch_workgroups(tex.width().div_ceil(8), tex.height().div_ceil(8), 1);
-		}
-		self.queue.submit([encoder.finish()]);
-		Ok(())
-	}
-	pub fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {
+	fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {
 		use wgpu::TextureUsages as U;
 		if w.max(h) > self.device.limits().max_texture_dimension_2d {
 			return Err("GPU texture too large");
