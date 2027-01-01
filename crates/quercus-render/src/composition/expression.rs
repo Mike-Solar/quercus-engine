@@ -1,3 +1,8 @@
+#[cfg(all(
+	target_os = "linux",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native;
 use super::*;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +119,17 @@ impl Expr {
 			None if track.is_empty() => Some(d),
 			_ => None,
 		};
+		#[cfg(all(
+			target_os = "linux",
+			any(target_arch = "x86_64", target_arch = "aarch64")
+		))]
+		if matches!(self, Self::Add(_) | Self::Mul(_)) {
+			if let Some(v) =
+				raw(base, local, default).and_then(|v| native::evaluate(self, local.to_f64(), v))
+			{
+				return Some(v);
+			}
+		}
 		Some(match self {
 			Self::TextIndex | Self::TextTotal | Self::SelectorValue => return None,
 			Self::Time => local.to_f64(),
