@@ -168,8 +168,7 @@ impl Gpu {
 			uploaded = self.upload_encoded(pixels, false);
 			&uploaded
 		};
-		self.compute.dispatch(src, dst, previous, &bytes, canvas);
-		Ok(())
+		self.compute.dispatch(src, dst, previous, &bytes, canvas)
 	}
 }
 

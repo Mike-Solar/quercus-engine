@@ -6,7 +6,7 @@ use wgpu::{Adapter, Device, DeviceDescriptor, Queue};
 pub(super) fn open(adapter: &Adapter, desc: &DeviceDescriptor<'_>) -> Option<(Device, Queue)> {
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	if adapter.get_info().backend == wgpu::Backend::Vulkan
-		&& std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some()
+		&& native_enabled("QUERCUS_NATIVE_VULKAN")
 		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
 	{
 		if let Some(pair) = vulkan(adapter, desc) {
@@ -79,4 +79,8 @@ fn vulkan(adapter: &Adapter, desc: &DeviceDescriptor<'_>) -> Option<(Device, Que
 		drop(hal);
 		adapter.create_device_from_hal::<Vulkan>(shared, desc).ok()
 	}
+}
+
+pub(super) fn native_enabled(key: &str) -> bool {
+	std::env::var_os(key).is_none_or(|v| v != "0")
 }

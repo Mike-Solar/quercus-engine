@@ -45,23 +45,21 @@ trait Accelerator: Send + Sync {
 	) -> Option<()>;
 }
 fn accelerator(device: &Arc<wgpu::Device>) -> Option<Arc<dyn Accelerator>> {
+	if std::env::var_os("QUERCUS_WGSL_ONLY").is_some() {
+		return None;
+	}
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
-	if std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some()
-		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
-	{
-		return vulkan::Native::new(device.clone())
-			.map(|kernel| Arc::new(kernel) as Arc<dyn Accelerator>);
+	if super::device::native_enabled("QUERCUS_NATIVE_VULKAN") {
+		if let Some(kernel) = vulkan::Native::new(device.clone()) {
+			return Some(Arc::new(kernel));
+		}
 	}
 	#[cfg(target_os = "macos")]
-	if std::env::var_os("QUERCUS_NATIVE_METAL").is_some()
-		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
-	{
+	if super::device::native_enabled("QUERCUS_NATIVE_METAL") {
 		return Some(Arc::new(metal::Kernel::new(device.clone())?));
 	}
 	#[cfg(windows)]
-	if std::env::var_os("QUERCUS_NATIVE_DX12").is_some()
-		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
-	{
+	if super::device::native_enabled("QUERCUS_NATIVE_DX12") {
 		return Some(Arc::new(dx12::Kernel::new(device.clone())?));
 	}
 	let _ = device;
@@ -108,7 +106,7 @@ pub trait CompositionDevice: Send + Sync {
 		previous: Option<&Buffer>,
 		bytes: &[u8],
 		canvas: [u32; 2],
-	);
+	) -> Result<(), &'static str>;
 	/// Import from the engine texture registry on this device.
 	fn pack(&self, buf: &Buffer, token: u64) -> Result<(), &'static str>;
 	/// Export to a device texture for the next effect.
@@ -362,7 +360,13 @@ impl CompositionDevice for Compute {
 		previous: Option<&Buffer>,
 		bytes: &[u8],
 		canvas: [u32; 2],
-	) {
+	) -> Result<(), &'static str> {
+		let buffers = [src, dst, previous.unwrap_or(&self.dummy)];
+		validate_dispatch(bytes, canvas, buffers.map(|b| b.0.size()))?;
+		if canvas.iter().any(|n| n.div_ceil(8) > self.max_workgroups()) {
+			return Err("composition dispatch exceeds device limits");
+		}
+
 		if let Some(n) = &self.native {
 			if n.dispatch(
 				&self.queue,
@@ -373,7 +377,7 @@ impl CompositionDevice for Compute {
 			.is_some()
 			{
 				super::backend_diagnostic(format_args!("native composition dispatch"));
-				return;
+				return Ok(());
 			}
 		}
 		let upload = |contents: &[u8], usage| {
@@ -418,6 +422,7 @@ impl CompositionDevice for Compute {
 			pass.dispatch_workgroups(canvas[0].div_ceil(8), canvas[1].div_ceil(8), 1);
 		}
 		self.queue.submit([encoder.finish()]);
+		Ok(())
 	}
 	fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {
 		use wgpu::TextureUsages as U;
@@ -517,4 +522,53 @@ fn embedded(
 		compilation_options: Default::default(),
 		cache: pipeline_cache,
 	})
+}
+
+// Native root descriptors have no implicit lengths. Check the common WGSL
+// uniform ABI before any backend records a command, including passthrough.
+fn validate_dispatch(
+	params: &[u8],
+	canvas: [u32; 2],
+	lengths: [u64; 3],
+) -> Result<(), &'static str> {
+	if params.len() != 128 {
+		return Err("invalid composition uniform block");
+	}
+	let word = |i: usize| u32::from_le_bytes(params[4 * i..4 * i + 4].try_into().unwrap());
+	if [word(0), word(1)] != canvas || canvas.contains(&0) || word(2) == 0 || word(3) == 0 {
+		return Err("invalid composition extent");
+	}
+	let pixels = |x: u32, y: u32| u64::from(x) * u64::from(y);
+	let dst = pixels(canvas[0], canvas[1]);
+	let src = if word(12) & 1 != 0 {
+		1
+	} else {
+		pixels(word(2), word(3))
+	};
+	let matte = if word(14) == 0 { 1 } else { dst };
+	if [src, dst, matte]
+		.into_iter()
+		.zip(lengths)
+		.any(|(n, len)| n > len / 16)
+	{
+		return Err("short composition storage");
+	}
+	Ok(())
+}
+#[test]
+fn native_descriptor_limits() {
+	let mut p = [0u8; 128];
+	p[0] = 2;
+	p[4] = 3;
+	p[8] = 4;
+	p[12] = 5;
+	assert!(validate_dispatch(&p, [2, 3], [320, 96, 16]).is_ok());
+	assert!(validate_dispatch(&p, [2, 3], [319, 96, 16]).is_err());
+	assert!(validate_dispatch(&p, [2, 3], [320, 95, 16]).is_err());
+	p[48] = 1;
+	assert!(validate_dispatch(&p, [2, 3], [16, 96, 16]).is_ok());
+	p[56] = 1;
+	assert!(validate_dispatch(&p, [2, 3], [16, 96, 16]).is_err());
+	assert!(validate_dispatch(&p, [2, 3], [16, 96, 96]).is_ok());
+	assert!(validate_dispatch(&p, [3, 2], [16, 96, 96]).is_err());
 }
