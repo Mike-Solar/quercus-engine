@@ -642,9 +642,9 @@ pub(crate) fn render_video(
 		return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
 	}
 	if let Some(id) = track {
-		let temporal =
-			montage::temporal_angle(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);
-		if temporal {
+		let needs_graph =
+			montage::track_requires_graph(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);
+		if needs_graph {
 			let frame = eval::with_render_intent(true, playback.is_some(), || {
 				eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
 			})
