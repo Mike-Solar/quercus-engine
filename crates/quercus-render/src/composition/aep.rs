@@ -181,6 +181,85 @@ fn expression(source: &str, unit: f64) -> Option<Value> {
 	if source.len() > 4096 {
 		return None;
 	}
+	// Reject nesting bombs before invoking the recursive ECMAScript parser.
+	if source
+		.bytes()
+		.filter(|b| !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace())
+		.count()
+		> 64
+		|| !source.bytes().all(|b| {
+			b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"._()+-*/,;\"'".contains(&b)
+		}) {
+		return None;
+	}
+	use boa_ast::{
+		Expression as E, Statement, StatementListItem, expression::literal::LiteralKind,
+		scope::Scope,
+	};
+	use boa_interner::Interner;
+	use boa_parser::{Parser, Source};
+	let mut pool = Interner::default();
+	let script = Parser::new(Source::from_bytes(source))
+		.parse_script(&Scope::new_global(), &mut pool)
+		.ok()?;
+	let [StatementListItem::Statement(stmt)] = script.statements().statements() else {
+		return None;
+	};
+	let Statement::Expression(root) = stmt.as_ref() else {
+		return None;
+	};
+	fn scalar(e: &E, pool: &Interner, unit: f64, depth: u8) -> Option<Value> {
+		if depth >= 16 {
+			return None;
+		}
+		let child = |n: &E| scalar(n, pool, unit, depth + 1);
+		Some(match e {
+			E::Parenthesized(p) => child(p.expression())?,
+			E::Literal(l) => {
+				let v = match l.kind() {
+					LiteralKind::Int(i) => *i as f64,
+					LiteralKind::Num(n) => *n,
+					_ => return None,
+				};
+				if !v.is_finite() || v.abs() > 1e6 {
+					return None;
+				}
+				json!({"constant":v})
+			}
+			E::Identifier(i) if pool.get("time") == Some(i.sym()) => json!("time"),
+			E::Identifier(i) if pool.get("value") == Some(i.sym()) => {
+				if unit == 1. {
+					json!("value")
+				} else {
+					json!({"div":["value",{"constant":unit}]})
+				}
+			}
+			E::Unary(u) => match u.op().to_string().as_str() {
+				"-" => json!({"mul":[{"constant":-1.},child(u.target())?]}),
+				"+" => child(u.target())?,
+				_ => return None,
+			},
+			E::Binary(b) => {
+				let (a, b2) = (child(b.lhs())?, child(b.rhs())?);
+				match b.op().to_string().as_str() {
+					"+" => json!({"add":[a,b2]}),
+					"-" => json!({"add":[a,{"mul":[{"constant":-1.},b2]}]}),
+					"*" => json!({"mul":[a,b2]}),
+					"/" => json!({"div":[a,b2]}),
+					_ => return None,
+				}
+			}
+			_ => return None,
+		})
+	}
+	if !matches!(root, E::Call(_)) {
+		let tree = scalar(root, &pool, unit, 0)?;
+		return Some(if unit == 1. {
+			tree
+		} else {
+			json!({"mul":[tree,{"constant":unit}]})
+		});
+	}
 	let expr = source.trim().trim_end_matches(';').trim();
 	let (name, params) = expr.strip_suffix(')')?.split_once('(')?;
 	let params = params.trim();
@@ -239,6 +318,20 @@ fn expressions_are_data_only() {
 	);
 	assert!(expression("wiggle(1,2); other()", 1.).is_none());
 	assert!(expression("wiggle(NaN,8)", 1.).is_none());
+	assert_eq!(
+		expression("value + (time * 2);", 1.),
+		Some(json!({"add":["value",{"mul":["time",{"constant":2.}]}]}))
+	);
+	for bad in [
+		"value = 2",
+		"time;value",
+		"this.value",
+		"time ** 2",
+		"value + other()",
+		&"-".repeat(500),
+	] {
+		assert!(expression(bad, 1.).is_none(), "{bad}");
+	}
 }
 fn curves(
 	expressions: &mut Value,
@@ -282,7 +375,7 @@ fn curves(
 			.filter(|c| c.tag == b"Utf8")
 			.filter_map(|c| std::str::from_utf8(c.data).ok())
 			.map(|v| v.trim_end_matches(char::from(0)).trim())
-			.find(|v| v.contains('('))
+			.find(|v| v.contains('(') || v.contains("time") || v.contains("value"))
 		{
 			let unit = if matches!(name, "ADBE Scale" | "ADBE Opacity") {
 				0.01

@@ -9,6 +9,10 @@ license = "GPL-3.0-or-later"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+boa_parser = "0.22"
+boa_interner = "0.22"
+boa_ast = "0.22"
+libloading = "0.9"
 base64 = "0.22.1"
 quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
 # Direct Rust calls (single-lib unification): the decode bridge calls
