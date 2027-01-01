@@ -67,3 +67,7 @@ objc2-io-surface = "0.3"
 
 [build-dependencies]
 quercus-gpu = { path = "../quercus-gpu" }
+
+[target.'cfg(windows)'.dependencies]
+windows = {version="0.62", features=["Win32_Graphics_Direct3D12","Win32_Graphics_Direct3D_Dxc","Win32_Graphics_Direct3D","Win32_Graphics_Dxgi_Common"]}
+libloading = "0.9"

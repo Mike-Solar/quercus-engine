@@ -3163,6 +3163,7 @@ dependencies = [
  "half",
  "image 0.25.10",
  "libc",
+ "libloading 0.9.1",
  "log 0.4.35",
  "objc2",
  "objc2-foundation",
@@ -3176,6 +3177,7 @@ dependencies = [
  "toml 0.8.23",
  "wgpu",
  "wgpu-types",
+ "windows",
 ]
 
 [[package]]

@@ -1,6 +1,8 @@
 //! Device-local composition resources. Bindings never escape this backend.
 #[cfg(target_os = "linux")]
 mod cache;
+#[cfg(windows)]
+mod dx12;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -55,6 +57,12 @@ fn accelerator(device: &Arc<wgpu::Device>) -> Option<Arc<dyn Accelerator>> {
 		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
 	{
 		return Some(Arc::new(metal::Kernel::new(device.clone())?));
+	}
+	#[cfg(windows)]
+	if std::env::var_os("QUERCUS_NATIVE_DX12").is_some()
+		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
+	{
+		return Some(Arc::new(dx12::Kernel::new(device.clone())?));
 	}
 	let _ = device;
 	None
