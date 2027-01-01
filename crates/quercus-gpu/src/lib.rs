@@ -1,4 +1,4 @@
-//! Portable WGSL compute compiler. Group zero and slot 30 (Metal sizes)
+//! Portable WGSL compute compiler. Group zero and slot 4 (Metal sizes)
 //! are reserved by the composition ABI. No device or driver is needed.
 use naga::{
 	back::{hlsl, msl, spv},
@@ -44,7 +44,7 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 		.ok_or("missing compute entry")?;
 	let mut bindings = Vec::new();
 	let mut metal = msl::EntryPointResources {
-		sizes_buffer: Some(30),
+		sizes_buffer: Some(4),
 		..Default::default()
 	};
 	let mut dx = hlsl::Options {
@@ -109,8 +109,8 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 			};
 			bindings.push((b.binding, kind));
 		}
-		if b.group != 0 || b.binding >= 30 {
-			return Err("expected group 0, bindings 0..29".into());
+		if b.group != 0 || b.binding >= 4 {
+			return Err("expected group 0, bindings 0..3".into());
 		}
 		let slot = b.binding as u8;
 		let mut map = msl::BindTarget::default();
@@ -123,15 +123,25 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 		}
 		map.mutable = matches!(var.space,naga::AddressSpace::Storage{access} if access.contains(naga::StorageAccess::STORE));
 		metal.resources.insert(b, map);
+	}
+	bindings.sort_unstable();
+	// The D3D12 layout packs SRV, UAV and CBV register spaces independently.
+	let mut next = [0u32; 3];
+	for &(binding, kind) in &bindings {
+		let class = match kind {
+			Resource::Read | Resource::Sampled2D => 0,
+			Resource::ReadWrite | Resource::WriteRgba32 => 1,
+			Resource::Uniform(_) => 2,
+		};
 		dx.binding_map.insert(
-			b,
+			naga::ResourceBinding { group: 0, binding },
 			hlsl::BindTarget {
-				register: b.binding,
+				register: next[class],
 				..Default::default()
 			},
 		);
+		next[class] += 1;
 	}
-	bindings.sort_unstable();
 	let entry_point = Some((Compute, name.into()));
 	let (entry, code) = match target {
 		Target::Vulkan => {

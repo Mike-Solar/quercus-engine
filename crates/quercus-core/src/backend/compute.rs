@@ -30,6 +30,7 @@ fn portable(buffer: wgpu::Buffer) -> Buffer {
 pub(super) struct Kernels {
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	native: Option<Arc<vulkan::Native>>,
+	sizes_binding: bool,
 	pipeline: wgpu::ComputePipeline,
 	pack: wgpu::ComputePipeline,
 	unpack: wgpu::ComputePipeline,
@@ -40,6 +41,7 @@ pub struct Compute {
 	queue: Arc<wgpu::Queue>,
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	native: Option<Arc<vulkan::Native>>,
+	sizes_binding: bool,
 	pipeline: wgpu::ComputePipeline,
 	dummy: Buffer,
 	pack: wgpu::ComputePipeline,
@@ -83,15 +85,24 @@ impl Compute {
 				let pipeline_cache = driver.as_ref().map(|c| &c.pipeline);
 				#[cfg(not(target_os = "linux"))]
 				let pipeline_cache = None;
-				let pipeline = if ctx.kind() == super::BackendKind::Vulkan
-					&& device
-						.features()
-						.contains(wgpu::Features::PASSTHROUGH_SHADERS)
-				{
+				let target = ctx
+					._adapter
+					.as_ref()
+					.map(|a| a.get_info().backend)
+					.filter(|b| {
+						matches!(
+							b,
+							wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
+						) && device
+							.features()
+							.contains(wgpu::Features::PASSTHROUGH_SHADERS)
+					});
+				let sizes_binding = target == Some(wgpu::Backend::Metal);
+				let pipeline = if let Some(target) = target {
 					super::backend_diagnostic(format_args!(
-						"composition pipeline: embedded SPIR-V"
+						"composition pipeline: embedded {target:?}"
 					));
-					vulkan_composite(&device, pipeline_cache)
+					embedded(&device, pipeline_cache, target)
 				} else {
 					super::backend_diagnostic(format_args!("composition pipeline: WGSL"));
 					let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -122,6 +133,7 @@ impl Compute {
 					})
 				};
 				let kernels = Kernels {
+					sizes_binding,
 					#[cfg(any(target_os = "linux", target_os = "windows"))]
 					native: if std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some() {
 						vulkan::Native::new(device.clone())
@@ -149,6 +161,7 @@ impl Compute {
 		Some(Self {
 			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			native: kernels.native,
+			sizes_binding: kernels.sizes_binding,
 			pack: kernels.pack,
 			unpack: kernels.unpack,
 			pipeline: kernels.pipeline,
@@ -236,7 +249,7 @@ impl Compute {
 				})
 		};
 		let params = upload(bytes, Usage::UNIFORM);
-		let entries: Vec<_> = [&src.0, &dst.0, &previous.unwrap_or(&self.dummy).0, &params]
+		let mut entries: Vec<_> = [&src.0, &dst.0, &previous.unwrap_or(&self.dummy).0, &params]
 			.into_iter()
 			.enumerate()
 			.map(|(i, b)| wgpu::BindGroupEntry {
@@ -244,6 +257,18 @@ impl Compute {
 				resource: b.as_entire_binding(),
 			})
 			.collect();
+		let sizes;
+		if self.sizes_binding {
+			let lengths: Vec<u8> = [src, dst, previous.unwrap_or(&self.dummy)]
+				.into_iter()
+				.flat_map(|b| (b.0.size() as u32).to_le_bytes())
+				.collect();
+			sizes = upload(&lengths, Usage::UNIFORM);
+			entries.push(wgpu::BindGroupEntry {
+				binding: 4,
+				resource: sizes.as_entire_binding(),
+			});
+		}
 		let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: None,
 			layout: &self.pipeline.get_bind_group_layout(0),
@@ -312,27 +337,34 @@ impl Compute {
 
 // Only this immutable, build-validated kernel bypasses the WGSL frontend.
 // Texture bridges retain wgpu's texture format and layout validation.
-fn vulkan_composite(
+fn embedded(
 	device: &wgpu::Device,
 	pipeline_cache: Option<&wgpu::PipelineCache>,
+	target: wgpu::Backend,
 ) -> wgpu::ComputePipeline {
 	use wgpu::*;
-	let entries = [0, 1, 2, 3].map(|binding| BindGroupLayoutEntry {
-		binding,
-		visibility: ShaderStages::COMPUTE,
-		ty: BindingType::Buffer {
-			ty: if binding == 3 {
-				BufferBindingType::Uniform
-			} else {
-				BufferBindingType::Storage {
-					read_only: binding != 1,
-				}
+	let entries: Vec<_> = (0..if target == Backend::Metal { 5 } else { 4 })
+		.map(|binding| BindGroupLayoutEntry {
+			binding,
+			visibility: ShaderStages::COMPUTE,
+			ty: BindingType::Buffer {
+				ty: if binding >= 3 {
+					BufferBindingType::Uniform
+				} else {
+					BufferBindingType::Storage {
+						read_only: binding != 1,
+					}
+				},
+				has_dynamic_offset: false,
+				min_binding_size: BufferSize::new(match binding {
+					3 => 128,
+					4 => 12,
+					_ => 16,
+				}),
 			},
-			has_dynamic_offset: false,
-			min_binding_size: BufferSize::new(if binding == 3 { 128 } else { 16 }),
-		},
-		count: None,
-	});
+			count: None,
+		})
+		.collect();
 	let group = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
 		label: Some("Composition buffers"),
 		entries: &entries,
@@ -342,25 +374,41 @@ fn vulkan_composite(
 		bind_group_layouts: &[Some(&group)],
 		immediate_size: 0,
 	});
-	let binary = include_bytes!(concat!(env!("OUT_DIR"), "/main.spv"));
-	let words: Vec<u32> = binary
-		.chunks_exact(4)
-		.map(|v| u32::from_le_bytes(v.try_into().unwrap()))
-		.collect();
-	// SAFETY: compiled from the fixed composite.wgsl at build time with storage
-	// bounds checks. The descriptor ABI above matches Params and the three arrays.
-	let module = unsafe {
-		device.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
-			label: Some("Composition SPIR-V"),
-			spirv: Some(words.into()),
-			..Default::default()
-		})
+	let mut desc = ShaderModuleDescriptorPassthrough {
+		label: Some("Composition"),
+		num_workgroups: (8, 8, 1),
+		..Default::default()
 	};
+	let entry = match target {
+		Backend::Vulkan => {
+			let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/main.spv"));
+			desc.spirv = Some(
+				bytes
+					.chunks_exact(4)
+					.map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+					.collect::<Vec<_>>()
+					.into(),
+			);
+			"main"
+		}
+		Backend::Metal => {
+			desc.msl = Some(include_str!(concat!(env!("OUT_DIR"), "/main.metal")).into());
+			include_str!(concat!(env!("OUT_DIR"), "/main.metal.entry"))
+		}
+		Backend::Dx12 => {
+			desc.hlsl = Some(include_str!(concat!(env!("OUT_DIR"), "/main.hlsl")).into());
+			include_str!(concat!(env!("OUT_DIR"), "/main.hlsl.entry"))
+		}
+		_ => unreachable!(),
+	};
+	// SAFETY: only immutable modules generated from the build-checked WGSL
+	// ABI reach this call. Never select a target from unverified host hints.
+	let module = unsafe { device.create_shader_module_passthrough(desc) };
 	device.create_compute_pipeline(&ComputePipelineDescriptor {
-		label: Some("Composition Vulkan"),
+		label: Some("Embedded composition"),
 		layout: Some(&layout),
 		module: &module,
-		entry_point: Some("main"),
+		entry_point: Some(entry),
 		compilation_options: Default::default(),
 		cache: pipeline_cache,
 	})

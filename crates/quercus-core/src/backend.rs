@@ -125,6 +125,8 @@ pub enum BackendKind {
 	Gl,
 	/// CPU fallback (no adapter found; dummy textures + CPU blits).
 	Cpu,
+	/// Explicit Direct3D 12 preference. Existing C ABI values remain unchanged.
+	Dx12,
 }
 
 impl BackendKind {
@@ -140,6 +142,7 @@ impl BackendKind {
 			"" | "auto" => BackendKind::Auto,
 			"metal" => BackendKind::Metal,
 			"vulkan" => BackendKind::Vulkan,
+			"dx12" | "d3d12" => BackendKind::Dx12,
 			"opengl" | "gl" => BackendKind::Gl,
 			// C++ "dummy" backend and the multiprocess pool: no GPU path in
 			// this pass — the CPU fallback is the honest equivalent.
@@ -154,6 +157,7 @@ impl BackendKind {
 			BackendKind::Auto => "auto",
 			BackendKind::Metal => "metal",
 			BackendKind::Vulkan => "vulkan",
+			BackendKind::Dx12 => "dx12",
 			BackendKind::Gl => "opengl",
 			BackendKind::Cpu => "cpu",
 		}
@@ -184,6 +188,7 @@ impl BackendKind {
 			BackendKind::Gl => {
 				vec![Backends::GL, Backends::METAL, Backends::VULKAN]
 			}
+			BackendKind::Dx12 => vec![Backends::DX12, Backends::VULKAN, Backends::GL],
 			BackendKind::Cpu => Vec::new(),
 		}
 	}
@@ -191,12 +196,13 @@ impl BackendKind {
 	/// Map a concrete [`wgpu::Backend`] id to the [`BackendKind`] this build
 	/// reports for it.
 	///
-	/// Anything other than Metal, Vulkan or GL (e.g. DX12 or a browser backend)
+	/// Anything other than Metal, Vulkan, DX12 or GL (e.g. a browser backend)
 	/// maps to [`BackendKind::Cpu`], because those adapters are never created
 	/// here.
 	fn from_wgpu_backend(b: wgpu::Backend) -> BackendKind {
 		match b {
 			Backend::Metal => BackendKind::Metal,
+			Backend::Dx12 => BackendKind::Dx12,
 			Backend::Vulkan => BackendKind::Vulkan,
 			Backend::Gl => BackendKind::Gl,
 			_ => BackendKind::Cpu,
@@ -966,7 +972,11 @@ impl GpuContext {
 			if info.backend == wgpu::Backend::Vulkan {
 				required_features |= adapter.features() & Features::PIPELINE_CACHE;
 			}
-			if info.backend == wgpu::Backend::Vulkan && std::env::var_os("QUERCUS_WGSL_ONLY").is_none() {
+			if (info.backend == wgpu::Backend::Vulkan
+				|| matches!(info.backend, wgpu::Backend::Metal | wgpu::Backend::Dx12)
+					&& std::env::var_os("QUERCUS_NATIVE_SHADERS").is_some())
+				&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
+			{
 				required_features |= adapter.features() & Features::PASSTHROUGH_SHADERS;
 			}
 			if filterable {
