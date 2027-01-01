@@ -1,10 +1,18 @@
 //! Device-local composition resources. Bindings never escape this backend.
 use super::GpuContext;
-use crate::{PixelFormat, texture::Texture};
+use crate::{texture::Texture, PixelFormat};
 use std::sync::Arc;
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
+use wgpu::{util::DeviceExt, BufferUsages as Usage};
 #[derive(Clone, Debug)]
 pub struct Buffer(wgpu::Buffer);
+#[derive(Clone)]
+pub(super) struct Kernels {
+	composite_source: &'static str,
+	bridge_source: &'static str,
+	pipeline: wgpu::ComputePipeline,
+	pack: wgpu::ComputePipeline,
+	unpack: wgpu::ComputePipeline,
+}
 pub struct Compute {
 	ctx: Arc<GpuContext>,
 	device: Arc<wgpu::Device>,
@@ -18,7 +26,11 @@ impl Compute {
 	pub fn max_workgroups(&self) -> u32 {
 		self.device.limits().max_compute_workgroups_per_dimension
 	}
-	pub fn new(ctx: Arc<GpuContext>, composite: &str, bridge: &str) -> Option<Self> {
+	pub fn new(
+		ctx: Arc<GpuContext>,
+		composite: &'static str,
+		bridge: &'static str,
+	) -> Option<Self> {
 		if ctx.device_lost() || !ctx.is_gpu() || ctx.is_software_adapter() {
 			return None;
 		}
@@ -31,18 +43,6 @@ impl Compute {
 		{
 			return None;
 		}
-		let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("composite"),
-			source: wgpu::ShaderSource::Wgsl(composite.into()),
-		});
-		let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-			label: Some("Quercus composition"),
-			layout: None,
-			module: &shader,
-			entry_point: Some("main"),
-			compilation_options: Default::default(),
-			cache: None,
-		});
 		let dummy = Buffer(
 			device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 				label: None,
@@ -50,27 +50,58 @@ impl Compute {
 				usage: Usage::STORAGE,
 			}),
 		);
-		let bridge = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("bridge"),
-			source: wgpu::ShaderSource::Wgsl(bridge.into()),
-		});
-		let compile = |entry| {
-			device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-				label: Some("Composition texture conversion"),
-				layout: None,
-				module: &bridge,
-				entry_point: Some(entry),
-				compilation_options: Default::default(),
-				cache: None,
-			})
+		let kernels = {
+			let mut cache = ctx.composition_kernels.lock().ok()?;
+			if let Some(hit) = cache
+				.as_ref()
+				.filter(|k| k.composite_source == composite && k.bridge_source == bridge)
+			{
+				hit.clone()
+			} else {
+				let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+					label: Some("composite"),
+					source: wgpu::ShaderSource::Wgsl(composite.into()),
+				});
+				let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+					label: Some("Quercus composition"),
+					layout: None,
+					module: &shader,
+					entry_point: Some("main"),
+					compilation_options: Default::default(),
+					cache: None,
+				});
+				let bridge_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+					label: Some("bridge"),
+					source: wgpu::ShaderSource::Wgsl(bridge.into()),
+				});
+				let compile = |entry| {
+					device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+						label: Some("Composition texture conversion"),
+						layout: None,
+						module: &bridge_module,
+						entry_point: Some(entry),
+						compilation_options: Default::default(),
+						cache: None,
+					})
+				};
+				let kernels = Kernels {
+					composite_source: composite,
+					bridge_source: bridge,
+					pipeline,
+					pack: compile("pack"),
+					unpack: compile("unpack"),
+				};
+				*cache = Some(kernels.clone());
+				kernels
+			}
 		};
 		Some(Self {
-			pack: compile("pack"),
-			unpack: compile("unpack"),
+			pack: kernels.pack,
+			unpack: kernels.unpack,
+			pipeline: kernels.pipeline,
 			ctx,
 			device,
 			queue,
-			pipeline,
 			dummy,
 		})
 	}

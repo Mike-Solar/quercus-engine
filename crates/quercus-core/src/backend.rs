@@ -360,6 +360,7 @@ pub trait GpuContextLike: Send + Sync {
 /// the whole present path is zero-copy. `_instance`/`_adapter` are then
 /// `None` (the adopter owns them).
 pub struct GpuContext {
+	composition_kernels: Mutex<Option<compute::Kernels>>,
 	// One bounded staging slot per device. Never cache a pending or failed map.
 	preview_readback: Mutex<Option<wgpu::Buffer>>,
 	// Reuse only after the queue has finished reading and remapped the buffer.
@@ -1028,6 +1029,7 @@ impl GpuContext {
 			let device_lost = Arc::new(AtomicBool::new(false));
 			install_device_lost_logging(&device, device_lost.clone());
 			return Some(Arc::new(Self {
+			composition_kernels: Mutex::new(None),
 				_instance: Some(instance),
 				_adapter: Some(adapter),
 				device,
@@ -1075,6 +1077,7 @@ impl GpuContext {
 		// live, validated device).
 		let filterable = device.features().contains(Features::FLOAT32_FILTERABLE);
 		Arc::new(Self {
+		composition_kernels: Mutex::new(None),
 			_instance: None,
 			_adapter: None,
 			device: (*device).clone(),
