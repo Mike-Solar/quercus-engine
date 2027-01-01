@@ -50,7 +50,7 @@ use super::*;
 // The first compatible type can be system RAM even on a discrete GPU.
 // Keep graph images local or let create_texture_format use wgpu's allocator.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn local_types(
+pub(super) fn local_types(
 	props: &ash::vk::PhysicalDeviceMemoryProperties,
 	mask: u32,
 ) -> impl Iterator<Item = u32> + '_ {

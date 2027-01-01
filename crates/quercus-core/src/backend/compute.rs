@@ -1,14 +1,35 @@
 //! Device-local composition resources. Bindings never escape this backend.
 #[cfg(target_os = "linux")]
 mod cache;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod vulkan;
 use super::GpuContext;
 use crate::{texture::Texture, PixelFormat};
 use std::sync::Arc;
 use wgpu::{util::DeviceExt, BufferUsages as Usage};
-#[derive(Clone, Debug)]
-pub struct Buffer(wgpu::Buffer);
+#[derive(Clone)]
+pub struct Buffer(
+	wgpu::Buffer,
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	Option<(Arc<vulkan::Native>, ash::vk::Buffer)>,
+);
+impl std::fmt::Debug for Buffer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+fn portable(buffer: wgpu::Buffer) -> Buffer {
+	Buffer(
+		buffer,
+		#[cfg(any(target_os = "linux", target_os = "windows"))]
+		None,
+	)
+}
+
 #[derive(Clone)]
 pub(super) struct Kernels {
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	native: Option<Arc<vulkan::Native>>,
 	pipeline: wgpu::ComputePipeline,
 	pack: wgpu::ComputePipeline,
 	unpack: wgpu::ComputePipeline,
@@ -17,6 +38,8 @@ pub struct Compute {
 	ctx: Arc<GpuContext>,
 	device: Arc<wgpu::Device>,
 	queue: Arc<wgpu::Queue>,
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	native: Option<Arc<vulkan::Native>>,
 	pipeline: wgpu::ComputePipeline,
 	dummy: Buffer,
 	pack: wgpu::ComputePipeline,
@@ -41,7 +64,7 @@ impl Compute {
 		{
 			return None;
 		}
-		let dummy = Buffer(
+		let dummy = portable(
 			device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 				label: None,
 				contents: &[0; 16],
@@ -99,6 +122,12 @@ impl Compute {
 					})
 				};
 				let kernels = Kernels {
+					#[cfg(any(target_os = "linux", target_os = "windows"))]
+					native: if std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some() {
+						vulkan::Native::new(device.clone())
+					} else {
+						None
+					},
 					pipeline,
 					pack: compile("pack"),
 					unpack: compile("unpack"),
@@ -111,7 +140,15 @@ impl Compute {
 				kernels
 			}
 		};
+		#[cfg(any(target_os = "linux", target_os = "windows"))]
+		let dummy = kernels
+			.native
+			.as_ref()
+			.and_then(|n| n.buffer(&queue, 16, Some(&[0; 16]), false))
+			.unwrap_or(dummy);
 		Some(Self {
+			#[cfg(any(target_os = "linux", target_os = "windows"))]
+			native: kernels.native,
 			pack: kernels.pack,
 			unpack: kernels.unpack,
 			pipeline: kernels.pipeline,
@@ -124,12 +161,22 @@ impl Compute {
 	// The public RGBA8 byte count is also the number of float channels.
 	pub fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
 		let size = self.check_size(channels)?;
-		Ok(Buffer(self.device.create_buffer(&wgpu::BufferDescriptor {
-			label: Some("composition ACEScg canvas"),
-			size,
-			usage: Usage::STORAGE | Usage::COPY_SRC,
-			mapped_at_creation: false,
-		})))
+		#[cfg(any(target_os = "linux", target_os = "windows"))]
+		if let Some(b) = self
+			.native
+			.as_ref()
+			.and_then(|n| n.buffer(&self.queue, size, None, false))
+		{
+			return Ok(b);
+		}
+		Ok(portable(self.device.create_buffer(
+			&wgpu::BufferDescriptor {
+				label: Some("composition ACEScg canvas"),
+				size,
+				usage: Usage::STORAGE | Usage::COPY_SRC,
+				mapped_at_creation: false,
+			},
+		)))
 	}
 	pub fn check_size(&self, channels: usize) -> Result<u64, &'static str> {
 		let bytes = channels as u64 * 4;
@@ -141,7 +188,15 @@ impl Compute {
 	}
 
 	pub fn upload(&self, contents: &[u8]) -> Buffer {
-		Buffer(
+		#[cfg(any(target_os = "linux", target_os = "windows"))]
+		if let Some(b) = self
+			.native
+			.as_ref()
+			.and_then(|n| n.buffer(&self.queue, contents.len() as u64, Some(contents), false))
+		{
+			return b;
+		}
+		portable(
 			self.device
 				.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 					label: Some("composition source"),
@@ -158,6 +213,20 @@ impl Compute {
 		bytes: &[u8],
 		canvas: [u32; 2],
 	) {
+		#[cfg(any(target_os = "linux", target_os = "windows"))]
+		if let Some(n) = &self.native {
+			if n.dispatch(
+				self,
+				[src, dst, previous.unwrap_or(&self.dummy)],
+				bytes,
+				canvas,
+			)
+			.is_some()
+			{
+				super::backend_diagnostic(format_args!("native Vulkan dispatch"));
+				return;
+			}
+		}
 		let upload = |contents: &[u8], usage| {
 			self.device
 				.create_buffer_init(&wgpu::util::BufferInitDescriptor {
