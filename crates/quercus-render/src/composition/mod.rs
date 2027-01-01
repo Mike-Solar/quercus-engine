@@ -18,7 +18,7 @@
 //! host, so sampling requires neither a decoder nor a graphics device.
 
 mod disk;
-mod expression;
+pub(crate) mod expression;
 mod playback;
 mod scene;
 pub(crate) mod timeline;

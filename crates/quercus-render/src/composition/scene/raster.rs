@@ -189,6 +189,28 @@ impl Pass<'_> {
 		let mut matte = Vec::new();
 		let samples = scene.sample(time).map_err(|_| "invalid animation")?;
 		let world = world_matrices(&samples)?;
+		let mut camera = None;
+		let mut light = None;
+		for (i, s) in samples
+			.iter()
+			.enumerate()
+			.filter(|(_, s)| s.visible && matches!(s.source.kind, Kind::Null))
+		{
+			let m = world[&s.id];
+			let pos = [m[0][2] as f32, m[1][2] as f32];
+			for e in s.source.effects.iter().filter(|e| e.enabled) {
+				if let Some((is_camera, params)) = e
+					.controller(time - scene.layers[i].start)
+					.map_err(|_| "invalid controller")?
+				{
+					if is_camera {
+						camera = Some((pos, params));
+					} else {
+						light = Some((pos, params));
+					}
+				}
+			}
+		}
 		let mut inputs: BTreeMap<u64, (wgpu::Buffer, [u32; 2])> = BTreeMap::new();
 		let mut last_use = BTreeMap::new();
 		// Walk backwards from visible outputs. Planning and rendering must
@@ -248,9 +270,46 @@ impl Pass<'_> {
 			if !needed[i] {
 				continue;
 			}
+			let mut plane = [0f32; 16];
+			for e in content.effects.iter().filter(|e| e.enabled) {
+				if let Some(mut p) = e
+					.plane(time - scene.layers[i].start, scene.size)
+					.map_err(|_| "invalid plane")?
+				{
+					if plane[0] != 0. {
+						return Err("only one perspective plane per layer");
+					}
+					let center = [p[1] * 0.5, p[2] * 0.5];
+					if let Some((pos, [focal, z])) = camera {
+						p[7] = focal;
+						p[6] -= z;
+						p[8] += pos[0] - center[0];
+						p[9] += pos[1] - center[1];
+					}
+					p[3] = p[10];
+					p[10] = p[11];
+					p[11] = -1e6;
+					p[14] = center[0];
+					p[15] = center[1];
+					if let Some((pos, [power, z])) = light {
+						p[3] += power;
+						p[11] = z;
+						p[14] = pos[0];
+						p[15] = pos[1];
+					}
+					plane = p;
+				}
+			}
+			let projection = |m: Matrix| {
+				let mut p = plane;
+				p[12] = m[0][2] as f32;
+				p[13] = m[1][2] as f32;
+				p
+			};
 			if render
 				&& self.gpu.is_none()
-				&& (content.shutter.is_some()
+				&& (plane[0] != 0.
+					|| content.shutter.is_some()
 					|| content.blend as u32 > 3
 					|| matches!(content.kind, Kind::Adjustment))
 			{
@@ -519,7 +578,7 @@ impl Pass<'_> {
 							m = compose(sub.matrix, m);
 							id = l.source.parent;
 						}
-						gpu.draw(
+						gpu.draw_fx(
 							&accum,
 							None,
 							canvas_size,
@@ -531,6 +590,7 @@ impl Pass<'_> {
 							512,
 							clock,
 							None,
+							projection(m),
 						)?;
 					}
 					gpu.draw(
@@ -548,7 +608,7 @@ impl Pass<'_> {
 					)?;
 				} else {
 					let adjustment = matches!(content.kind, Kind::Adjustment);
-					gpu.draw(
+					gpu.draw_fx(
 						dst,
 						old_matte.as_ref(),
 						canvas_size,
@@ -560,6 +620,7 @@ impl Pass<'_> {
 						mode | if adjustment && port.is_none() { 256 } else { 0 },
 						clock,
 						content.matte,
+						projection(world[&sample.id]),
 					)?;
 				}
 				if let (Some(id), Some(buf)) = (port, isolated) {

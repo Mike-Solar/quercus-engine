@@ -175,7 +175,7 @@ for the encoder and does not consume the preview cache.
 - Expressions replace a scalar curve at sample time. For example
   `"expressions":{"x":{"add":[{"property":[2,"x"]},{"mul":[{"constant":10},{"sin":"time"}]}]},"opacity":{"loop":2}}`.
   Time is local seconds. Trigonometry uses radians. Available operations
-  are add, mul, sin, cos, constant, time, value, loop and property. Loop
+  include add, mul, div, sin, cos, constant, time, value, loop, property, wiggle, loop_out, value_at_time, random and seeded. Loop
   wraps the underlying curve at the supplied period. Property reads another
   raw curve in its own local time, excluding source_time. Links never
   recurse into other expressions. There is no script interpreter.
@@ -347,3 +347,24 @@ time. It does not duplicate sound. Set `node_only` to omit the layer from
 direct output while keeping its consumers and adjacent track matte working.
 Optional `graph_position` stores editor coordinates [x,y] in graph space.
 The composition itself can store the final output card position in `graph_output_position` as [x,y], even with no layers.
+
+### Motion and typography controls
+
+- Layer effects use the existing animation lanes. Additional GPU IDs under
+  `org.olivevideoeditor.Olive.` are `tint`, `posterize`, `vignette`, `particles`
+  and `perspective`. A perspective plane is applied at the layer transform
+  stage, once per layer. Its pivot is the transformed source origin. The
+  last visible null carrying a `camera` or `light` controller supplies the
+  respective scene controls. Paint order and 2D parenting remain unchanged.
+- The camera looks along positive Z. Its position is the null's world XY.
+  Focal length and depth use full-resolution pixels. A point light uses
+  world XY, depth and intensity. The particle field samples local seconds
+  directly, so random access requires no history buffers.
+- Text sources can stack up to 16 `selectors`. Each has unit, first, last,
+  reverse, smooth, delay, stagger, duration, x, y, rotation, scale, opacity,
+  tint and RGBA color. Times are milliseconds. Optional fields are rotate_x,
+  rotate_y, depth, blur, path (eight cubic coordinates) and expression.
+  The selector expression returns a percentage. In addition to arithmetic
+  and noise it accepts text_index (one-based), text_total and selector_value.
+  Scale and opacity stack multiplicatively. A selector path uses source
+  pixels and is independent of the animation envelope.

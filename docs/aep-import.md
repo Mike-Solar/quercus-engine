@@ -41,12 +41,12 @@ dotnet run --no-build --project examples/dotnet/Composition.csproj -- import-aep
 | Composition | Folders scanned recursively, dimensions, duration, rate and paint order |
 | Layers | Solids, media references, precompositions, nulls, visibility, parents, positive stretch and trims |
 | Transform | Position including separated dimensions, anchor, scale, Z rotation and opacity |
-| Animation | Scalar and spatial keys, hold and linear modes, approximate Bézier timing. Roving, tangent paths and expressions are not reproduced |
+| Animation | Scalar and spatial keys, hold and linear modes, approximate Bézier timing. Direct UTF-8 transform formulas matching literal wiggle, loopOut and relative valueAtTime calls can be converted. Roving, tangent paths and general scripts are omitted |
 | Compositing | Normal, add, multiply, screen and adjacent alpha/luma mattes, including inverted modes |
 | Text | UTF-16 story, first recognized font size and simple fill, approximate font and placement |
 | Shapes | Experimental static groups, contours, rounded rectangles, ellipses, stars and polygons with fill or stroke. Rotation, scale, group position and anchor are approximated. No parity claim for operators, fractional points, rounded stars or animated styles |
 | Masks | First closed Bézier shape, inversion and uniform feather. Initial Add, Subtract and Intersect are supported |
-| Effects | RGB invert, static exposure and box approximations of Gaussian Blur 2 and Fast Blur with explicit values. Unknown plugins are omitted with warnings |
+| Effects | RGB invert, exposure, Tint, Ramp, Drop Shadow and box approximations of Gaussian Blur 2 and Fast Blur. Recognized numeric, color and point lanes can carry keys with approximate timing. Colors, shadow shape and gradients may differ. Unknown plugins are omitted with warnings |
 | Audio | External WAV layers can be bound as audio. Embedded sound and AE audio effects are omitted |
 | Other features | Plugins, cameras, 3D, adjustment effects and reverse stretch are not faithfully reproduced. Unsupported layers may be null placeholders |
 

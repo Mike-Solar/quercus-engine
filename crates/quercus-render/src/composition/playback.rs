@@ -533,6 +533,19 @@ mod tests {
 	use super::*;
 	#[test]
 	fn decode_scrub_cancel_and_reopen_export() {
+		// Decode-pattern tests switch the process-wide working space to legacy sRGB.
+		use quercus_core::{color, colormath::WorkingColorSpace};
+		let _guard = crate::eval::working_space_test_lock()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		struct Restore(WorkingColorSpace);
+		impl Drop for Restore {
+			fn drop(&mut self) {
+				color::set_pipeline_color_settings(self.0, color::pipeline_output_spec());
+			}
+		}
+		let _restore = Restore(color::pipeline_working_space());
+		color::set_pipeline_color_settings(WorkingColorSpace::AcesCg, color::pipeline_output_spec());
 		let json=br#"{"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[{"id":1,"source_in":[1,1],"audio":{"pan":-1},"source":{"audio":{"name":"tone"}}},{"id":2,"source":{"media":{"size":[128,72],"name":"clip"}}}]}}"#;
 		let project = Arc::new(Project::load(json).unwrap());
 		let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

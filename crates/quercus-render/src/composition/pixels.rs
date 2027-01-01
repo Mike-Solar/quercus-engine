@@ -1,5 +1,5 @@
 use super::Project;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn project(layers: Value) -> Result<Project, &'static str> {
 	let doc = json!({"version":1,"root":{"size":[2,1],"duration":[4,1],"layers":layers}});
@@ -202,7 +202,7 @@ fn linear_reference(blend: &str, matte: &str) -> Vec<u8> {
 }
 #[test]
 fn gpu_linear_light_and_output_boundaries() {
-	use super::{playback::Media, scene::gpu::Gpu, Playback, Rational};
+	use super::{Playback, Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("linear composition");
 		return;
@@ -260,7 +260,7 @@ fn gpu_linear_light_and_output_boundaries() {
 }
 #[test]
 fn gpu_composition_matches_linear_reference() {
-	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition");
 		return;
@@ -315,7 +315,7 @@ fn linked_and_looped() {
 
 #[test]
 fn nested_native_stack_stays_on_device() {
-	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("composition node stack");
 		return;
@@ -360,6 +360,11 @@ fn nested_native_stack_stays_on_device() {
 		"ramp",
 		"noise",
 		"checkerboard",
+		"particles",
+		"tint",
+		"posterize",
+		"vignette",
+		"perspective",
 	] {
 		effects.truncate(2);
 		if !name.is_empty() {
@@ -436,7 +441,7 @@ fn compound_paths_fill_stroke_and_animate() {
 
 #[test]
 fn motion_stack_and_routed_layers() {
-	use super::{playback::Media, scene::gpu::Gpu, Rational};
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
 	let Some(gpu) = Gpu::new() else {
 		quercus_core::backend::skip_or_fail_gpu("motion graphics");
 		return;
@@ -448,6 +453,19 @@ fn motion_stack_and_routed_layers() {
 			.unwrap()
 	};
 	let white = solid(1, [255; 4]);
+	let mut plane = white.clone();
+	plane["effects"] = json!([{"type_id":"org.olivevideoeditor.Olive.perspective"}]);
+	let camera = json!({"id":2,"source":"null","effects":[{"type_id":"org.olivevideoeditor.Olive.camera"}],"curves":{"y":[{"time":[0,1],"value":0.5}]}});
+	assert_eq!(render(json!([plane])), render(json!([white])));
+	assert_eq!(
+		render(json!([plane, camera])),
+		[0, 0, 0, 0, 255, 255, 255, 255]
+	);
+	plane["effects"][0]["params"] = json!({"ambient":0});
+	let light =
+		json!({"id":3,"source":"null","effects":[{"type_id":"org.olivevideoeditor.Olive.light"}]});
+	assert!(render(json!([plane, light]))[0] > 245);
+	assert_eq!(render(json!([plane]))[0], 0);
 	let mut upper = solid(2, [0, 0, 0, 255]);
 	for mode in [
 		"normal",
@@ -542,6 +560,33 @@ fn typography_and_shape_operators() {
 		p.render([0, 1], &[]).unwrap(),
 		p.render([1, 1], &[]).unwrap()
 	);
+	let selector = json!({"unit":"Grapheme","first":0,"last":4,"reverse":false,"smooth":true,"duration":500,"delay":0,"stagger":60,"x":0,"y":5,"rotation":15,"scale":85,"opacity":0,"tint":50,"color":[255,0,0,255]});
+	let animated = scene(
+		json!({"text":{"size":[96,64],"text":"Test","points":18,"rgba":[255,255,255,255],"selectors":[selector,selector]}}),
+	);
+	assert!(
+		animated
+			.render([0, 1], &[])
+			.unwrap()
+			.iter()
+			.all(|v| *v == 0)
+	);
+	let mid = animated.render([1, 4], &[]).unwrap();
+	assert!(mid.iter().any(|v| *v != 0));
+	assert_ne!(mid, animated.render([1, 1], &[]).unwrap());
+	let mut shaped = selector.clone();
+	shaped["path"] = json!([2, 32, 32, 8, 64, 56, 94, 32]);
+	shaped["rotate_x"] = json!(25);
+	shaped["rotate_y"] = json!(30);
+	shaped["depth"] = json!(15);
+	shaped["blur"] = json!(4);
+	shaped["expression"] = json!({"mul":["selector_value",{"constant":0.5}]});
+	let path = scene(
+		json!({"text":{"size":[96,64],"text":"Test","points":18,"rgba":[255,255,255,255],"selectors":[shaped]}}),
+	);
+	let f = path.render([0, 1], &[]).unwrap();
+	assert!(f.iter().any(|v| *v != 0));
+	assert_ne!(f, path.render([1, 1], &[]).unwrap());
 	let contour = |x| json!({"keys":[{"time":[0,1],"vertices":[[x,5,0,0,0,0],[x+30,5,0,0,0,0],[x+30,35,0,0,0,0],[x,35,0,0,0,0]]}]});
 	for kind in [
 		"union",
@@ -573,16 +618,16 @@ fn branch_ports_are_unique_and_topological() {
 	source["graph_output"] = json!(101);
 	source["node_only"] = json!(true);
 	let mut branch = json!({"id":2,"source":{"branch":{"layer":101}},"graph_position":[42.0,10.0]});
-	let doc = project(json!([source,branch])).unwrap();
+	let doc = project(json!([source, branch])).unwrap();
 	assert_eq!(Project::load(doc.save()).unwrap().save(), doc.save());
-	assert!(project(json!([branch,source])).is_err());
+	assert!(project(json!([branch, source])).is_err());
 	branch["graph_output"] = json!(101);
-	assert!(project(json!([source,branch])).is_err());
+	assert!(project(json!([source, branch])).is_err());
 	branch["graph_output"] = json!(1);
-	assert!(project(json!([source,branch])).is_err());
+	assert!(project(json!([source, branch])).is_err());
 	branch["graph_output"] = json!(102);
 	branch["source"]["branch"]["layer"] = json!(0);
-	assert!(project(json!([source,branch])).is_ok());
+	assert!(project(json!([source, branch])).is_ok());
 }
 
 #[test]
@@ -591,7 +636,8 @@ fn disconnected_branch_skips_media_until_a_consumer_is_visible() {
 		{"id":1,"node_only":true,"graph_output":10,"source":{"media":{"name":"clip","size":[1,1]}}},
 		{"id":2,"node_only":true,"graph_output":20,"source":{"branch":{"layer":10}}},
 		{"id":3,"start":[1,1],"source":{"branch":{"layer":20}}}
-	])).unwrap();
+	]))
+	.unwrap();
 	let plan = |t| serde_json::from_slice::<Value>(&doc.plan([t, 1]).unwrap()).unwrap();
 	assert_eq!(plan(0)["frames"], json!([]));
 	assert_eq!(plan(1)["frames"][0]["name"], "clip");
@@ -606,10 +652,56 @@ fn effect_lanes_use_layer_time_and_survive_reload() {
 			"curves":{"point0_in[0]":keys,"color0_in[2]":keys,"stop0_pos_in":keys}}]}]);
 	let doc = project(layers.clone()).unwrap();
 	let loaded = Project::load(doc.save()).unwrap();
-	let props: Value = serde_json::from_slice(&loaded.properties([2,1]).unwrap()).unwrap();
-	for lane in ["point0_in[0]","color0_in[2]","stop0_pos_in"] {
-		assert_eq!(props[0][format!("fx:0:{lane}")],0.5);
+	let props: Value = serde_json::from_slice(&loaded.properties([2, 1]).unwrap()).unwrap();
+	for lane in ["point0_in[0]", "color0_in[2]", "stop0_pos_in"] {
+		assert_eq!(props[0][format!("fx:0:{lane}")], 0.5);
 	}
 	layers[0]["effects"][0]["curves"]["point0_in[2]"] = keys;
 	assert!(project(layers).is_err());
+}
+
+#[test]
+fn expression_loops_and_sampling() {
+	for (expr, expected) in [
+		(json!({"loop_out":"cycle"}), 32),
+		(json!({"loop_out":"pingpong"}), 96),
+		(json!({"loop_out":"offset"}), 159),
+		(json!({"value_at_time":{"constant":0.5}}), 64),
+		(json!({"wiggle":[3,0]}), 128),
+	] {
+		let p=project(json!([{"id":1,"source":{"solid":{"size":[1,1],"rgba":[255,0,0,255]}},"curves":{"opacity":[{"time":[0,1],"value":0},{"time":[1,1],"value":0.5}]},"expressions":{"opacity":expr}}])).unwrap();
+		assert_eq!(p.render([5, 4], &[]).unwrap()[3], expected);
+	}
+}
+
+#[test]
+fn seeded_random_and_selector_math() {
+	let p=project(json!([{"id":1,"source":{"solid":{"size":[1,1],"rgba":[255,255,255,255]}},"expressions":{"opacity":{"seeded":[42,true,{"random":[0.1,0.9]}]}}}])).unwrap();
+	let first = p.render([0, 1], &[]).unwrap();
+	assert_eq!(first, p.render([3, 1], &[]).unwrap());
+	assert!((25..=230).contains(&first[3]));
+	let e: super::expression::Expr = serde_json::from_value(
+		json!({"mul":["selector_value",{"div":["text_index","text_total"]}]}),
+	)
+	.unwrap();
+	assert_eq!(e.selector(0., 1, 4, 0.8), Some(40.));
+}
+
+#[test]
+fn particle_field_is_seekable() {
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("particle field");
+		return;
+	};
+	let doc = json!({"version":1,"root":{"size":[128,128],"duration":[3,1],"layers":[{"id":1,"source":{"solid":{"size":[128,128],"rgba":[0,0,0,255]}},"effects":[{"type_id":"org.olivevideoeditor.Olive.particles","params":{"spacing":16,"radius":4}}]}]}});
+	let p = Project::load(&serde_json::to_vec(&doc).unwrap()).unwrap();
+	let render = |t| {
+		p.render_media(Rational::new(t, 1), &mut Media::default(), Some(&gpu), 1)
+			.unwrap()
+	};
+	let a = render(0);
+	assert!(a.chunks_exact(4).any(|v| v[3] > 0));
+	assert_ne!(a, render(1));
+	assert_eq!(a, render(0));
 }

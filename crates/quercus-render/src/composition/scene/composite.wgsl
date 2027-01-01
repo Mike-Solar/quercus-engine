@@ -4,6 +4,10 @@ struct Params {
     x: vec4<f32>,
     y: vec4<f32>,
     flags: vec4<u32>,
+    fx: vec4f,
+    args: vec4f,
+    extra: vec4f,
+    tint: vec4f,
 }
 @group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> canvas: array<vec4<f32>>;
@@ -82,10 +86,76 @@ fn blend(mode:u32,d:vec3f,s:vec3f)->vec3f{
         default:{return s;}
     }
 }
+// Evaluate a repeatable field in native pixels so scrubbing and preview scaling agree.
+fn field(pos:vec2f, base:vec4f)->vec4f {
+    let spacing=max(2.0,p.args.x);
+    let radius=clamp(p.args.y,0.1,spacing*0.48);
+    let t=p.fx.w;
+    let shifted=(pos-p.args.zw*t-vec2f(0.0,0.5*p.extra.z*t*t))/spacing;
+    let cell=floor(shifted);
+    var glow=0.0;
+    for(var y=-1;y<=1;y++){
+        for(var x=-1;x<=1;x++){
+            let key=cell+vec2f(f32(x),f32(y));
+            var h=fract(vec3f(key.xyx+p.extra.y)*vec3f(0.1031,0.1030,0.0973));
+            h+=dot(h,h.yxz+33.33);
+            let rnd=fract((h.xxy+h.yxx)*h.zyx);
+            let age=fract(t/max(0.01,p.extra.x)+rnd.z);
+            let dist=length(shifted-key-rnd.xy)*spacing;
+            glow+=4.0*age*(1.0-age)*(1.0-smoothstep(0.0,radius,dist));
+        }
+    }
+    let a=clamp(glow*p.tint.a,0.0,1.0);
+    let under=base.a*(1.0-a)*clamp(p.extra.w*0.01,0.0,1.0);
+    return vec4f((base.rgb*under+p.tint.rgb*a)/max(1e-8,under+a),under+a);
+}
+fn motion(uv:vec2f)->vec4f{
+    let native=p.fx.yz;
+    let q=uv/vec2f(p.dims.zw);
+    let base=sample_rgba(uv);
+    switch u32(p.fx.x) {
+        case 1u: {
+            let tone=mix(p.extra,p.tint,clamp(lum(base.rgb),0.0,1.0));
+            return vec4f(mix(base.rgb,tone.rgb,clamp(p.args.x*0.01,0.0,1.0)),base.a);
+        }
+        case 2u: {
+            let n=clamp(round(p.args.x),2.0,65536.0)-1.0;
+            return vec4f(round(base.rgb*n)/n,base.a);
+        }
+        case 3u: {
+            let gain=1.0-smoothstep(clamp(p.args.y*0.01,0.0,1.39),1.414214,length(2.0*q-1.0))*p.args.x*0.01;
+            return vec4f(base.rgb*max(0.0,gain),base.a);
+        }
+        case 5u: {return field(q*native,base);}
+        default: {return base;}
+    }
+}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy>=p.dims.xy) {return;}
-    let xy=vec3<f32>(vec2<f32>(id.xy)+0.5,1.0);
+    var xy=vec3<f32>(vec2<f32>(id.xy)+0.5,1.0);
+    var illumination=1.0;
+    if p.fx.x==4.0 {
+        // Intersect a pinhole-camera ray in full-resolution scene coordinates.
+        let dims=vec2f(p.dims.xy);
+        let center=p.fx.yz*0.5;
+        let a=p.args.xy;
+        let right=vec3f(cos(a.y),0.0,-sin(a.y));
+        let down=vec3f(sin(a.y)*sin(a.x),cos(a.x),cos(a.y)*sin(a.x));
+        let normal=cross(right,down);
+        let ray=vec3f(xy.xy/dims*p.fx.yz-center,p.args.w);
+        let origin=vec3f(p.tint.xy,p.args.z);
+        let eye=vec3f(center+p.extra.xy,-p.args.w);
+        let denom=dot(ray,normal);
+        if abs(denom)<1e-6{return;}
+        let distance=dot(origin-eye,normal)/denom;
+        if distance<=0.0{return;}
+        let hit=eye+ray*distance;
+        let rel=hit-origin;
+        xy=vec3f((origin.xy+vec2f(dot(rel,right),dot(rel,down)))*dims/p.fx.yz,1.0);
+        let light=hit-vec3f(p.tint.zw,p.extra.w);
+        illumination=max(0.0,p.extra.z+p.fx.w*max(dot(normal,light)/max(length(light),1e-6),0.0))*0.01;
+    }
     let uv=vec2<f32>(dot(p.x.xyz,xy),dot(p.y.xyz,xy));
     let mode=p.flags.y&255u;
     let idx=id.y*p.dims.x+id.x;
@@ -102,7 +172,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (p.flags.z&1u)==0u {factor=1.0-factor;}
         coverage*=factor;
     }
-    let s=sample_rgba(uv);
+    var s=sample_rgba(uv);
+    if p.fx.x==4.0 {s=vec4f(s.rgb*illumination,s.a);} else if p.fx.x>0.0 {s=motion(uv);}
     var a=s.a*coverage;
     let d=canvas[idx];
     if p.flags.y==512u {

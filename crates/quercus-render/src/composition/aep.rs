@@ -2,7 +2,7 @@
 //! touches the supplied bytes. Asset paths are hints, never instructions.
 mod styles;
 use super::Project;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 struct Chunk<'a> {
@@ -116,7 +116,132 @@ fn stamp(t: f64) -> Option<[i32; 2]> {
 	}
 	None
 }
+fn animated(
+	prop: &Chunk,
+	list: &Chunk,
+	axes: &[&str],
+	offset: usize,
+	start: f64,
+	stretch: f64,
+	multiplier: impl Fn(usize) -> f64,
+	budget: &mut usize,
+	tracks: &mut Value,
+) -> Option<()> {
+	let header = list.get(b"lhd3")?;
+	let count = short(header, 10)? as usize;
+	let stride = short(header, 18)? as usize;
+	let scale = word(prop.get(b"tdb4")?, 12)?;
+	if scale == 0 || stride < offset + axes.len() * 8 {
+		return None;
+	}
+	*budget = budget.checked_sub(count * axes.len())?;
+	let records = list.get(b"ldat")?.get(..count * stride)?;
+	for (i, axis) in axes.iter().enumerate() {
+		let mut keys = Vec::new();
+		for (index, record) in records.chunks_exact(stride).enumerate() {
+			let t = (word(record, 0)? as i32 as f64 / scale as f64 - start) * stretch;
+			let mode = match record[5] {
+				3 => "hold",
+				2 => "bezier",
+				_ => "linear",
+			};
+			let mut key = json!({"time":stamp(t)?,"value":number(record,offset+8*i)?*multiplier(i),"mode":mode});
+			// Non-spatial keyframes store parallel speed and influence arrays.
+			if offset == 8 && (stride - 8) % 40 == 0 {
+				let components = (stride - 8) / 40;
+				if components <= i {
+					return None;
+				}
+				for (side, neighbor, field) in [
+					(1, index.checked_sub(1), "incoming"),
+					(3, Some(index + 1), "outgoing"),
+				] {
+					if let Some(next) = neighbor.filter(|n| *n < count) {
+						let delta = (word(records, next * stride)? as i32 as f64
+							- word(record, 0)? as i32 as f64)
+							/ scale as f64;
+						let speed = number(record, 8 + (components * side + i) * 8)?;
+						let influence =
+							number(record, 8 + (components * (side + 1) + i) * 8)?.clamp(0., 1.);
+						key[field] = json!([
+							delta * stretch * influence,
+							delta * speed * influence * multiplier(i)
+						]);
+					}
+				}
+			}
+			keys.push(key);
+		}
+		tracks[*axis] = Value::Array(keys);
+	}
+	Some(())
+}
+// Parse a single allowlisted expression; never execute imported scripts.
+fn expression(source: &str, unit: f64) -> Option<Value> {
+	if source.len() > 4096 {
+		return None;
+	}
+	let expr = source.trim().trim_end_matches(';').trim();
+	let (name, params) = expr.strip_suffix(')')?.split_once('(')?;
+	let params = params.trim();
+	let finite = |arg: &str| {
+		arg.trim()
+			.parse::<f64>()
+			.ok()
+			.filter(|x| x.is_finite() && x.abs() <= 1e6)
+	};
+	match name.trim() {
+		"wiggle" => {
+			let (freq, amp) = params.split_once(',')?;
+			let freq = finite(freq)?;
+			if freq < 0. {
+				return None;
+			}
+			Some(json!({"wiggle":[freq,finite(amp)?*unit]}))
+		}
+		"loopOut" => {
+			let mode = match params {
+				"" | "\"cycle\"" | "'cycle'" => "cycle",
+				"\"offset\"" | "'offset'" => "offset",
+				"\"pingpong\"" | "'pingpong'" => "pingpong",
+				_ => return None,
+			};
+			Some(json!({"loop_out":mode}))
+		}
+		"valueAtTime" => {
+			let suffix = params.strip_prefix("time")?.trim();
+			let delta = if suffix.is_empty() {
+				0.
+			} else if let Some(x) = suffix.strip_prefix('-') {
+				-finite(x)?
+			} else {
+				finite(suffix.strip_prefix('+')?)?
+			};
+			Some(json!({"value_at_time":{"add":["time",{"constant":delta}]}}))
+		}
+		_ => None,
+	}
+}
+#[cfg(test)]
+#[test]
+fn expressions_are_data_only() {
+	assert_eq!(
+		expression("wiggle( 5, 20 );", 0.01),
+		Some(json!({"wiggle":[5.,0.2]}))
+	);
+	assert_eq!(
+		expression("loopOut('pingpong')", 1.),
+		Some(json!({"loop_out":"pingpong"}))
+	);
+	assert_eq!(
+		expression("valueAtTime(time - .25)", 1.).unwrap()["value_at_time"]["add"][1]["constant"],
+		-0.25
+	);
+	assert!(expression("wiggle(1,2); other()", 1.).is_none());
+	assert!(expression("wiggle(NaN,8)", 1.).is_none());
+}
 fn curves(
+	expressions: &mut Value,
 	layer: &Chunk,
 	start: f64,
 	stretch: f64,
@@ -150,6 +275,29 @@ fn curves(
 		{
 			continue;
 		}
+		if let Some(src) = prop
+			.children
+			.iter()
+			.rev()
+			.filter(|c| c.tag == b"Utf8")
+			.filter_map(|c| std::str::from_utf8(c.data).ok())
+			.map(|v| v.trim_end_matches(char::from(0)).trim())
+			.find(|v| v.contains('('))
+		{
+			let unit = if matches!(name, "ADBE Scale" | "ADBE Opacity") {
+				0.01
+			} else {
+				1.
+			};
+			if let Some(expr) = expression(src, unit) {
+				for axis in axes {
+					expressions[*axis] = expr.clone();
+				}
+				notes.push(format!("{name}: converted expression with Oak sampling"));
+			} else {
+				notes.push(format!("{name}: unsupported expression omitted"));
+			}
+		}
 		let multiplier = |i: usize| {
 			if name == "ADBE Anchor Point" {
 				source_size[i]
@@ -162,52 +310,17 @@ fn curves(
 				tracks[*axis] = json!([{"time":[0,1],"value":number(data,i*8)?*multiplier(i)}]);
 			}
 		} else if let Some(list) = prop.child(b"list") {
-			let header = list.get(b"lhd3")?;
-			let count = short(header, 10)? as usize;
-			let stride = short(header, 18)? as usize;
-			let scale = word(prop.get(b"tdb4")?, 12)?;
-			if scale == 0 || stride < offset + axes.len() * 8 {
-				return None;
-			}
-			*budget = budget.checked_sub(count * axes.len())?;
-			let records = list.get(b"ldat")?.get(..count * stride)?;
-			for (i, axis) in axes.iter().enumerate() {
-				let mut keys = Vec::new();
-				for (index, record) in records.chunks_exact(stride).enumerate() {
-					let t = (word(record, 0)? as i32 as f64 / scale as f64 - start) * stretch;
-					let mode = match record[5] {
-						3 => "hold",
-						2 => "bezier",
-						_ => "linear",
-					};
-					let mut key = json!({"time":stamp(t)?,"value":number(record,offset+8*i)?*multiplier(i),"mode":mode});
-					// Non-spatial keyframes store parallel speed and influence arrays.
-					if offset == 8 && (stride - 8) % 40 == 0 {
-						let components = (stride - 8) / 40;
-						if components <= i {
-							return None;
-						}
-						for (side, neighbor, field) in [
-							(1, index.checked_sub(1), "incoming"),
-							(3, Some(index + 1), "outgoing"),
-						] {
-							if let Some(next) = neighbor.filter(|n| *n < count) {
-								let delta = (word(records, next * stride)? as i32 as f64
-									- word(record, 0)? as i32 as f64)
-									/ scale as f64;
-								let speed = number(record, 8 + (components * side + i) * 8)?;
-								let influence =
-									number(record, 8 + (components * (side + 1) + i) * 8)?
-										.clamp(0., 1.);
-								key[field] =
-									json!([delta * stretch * influence, delta * speed * influence]);
-							}
-						}
-					}
-					keys.push(key);
-				}
-				tracks[*axis] = Value::Array(keys);
-			}
+			animated(
+				prop,
+				list,
+				axes,
+				offset,
+				start,
+				stretch,
+				multiplier,
+				budget,
+				&mut tracks,
+			)?;
 			notes.push(format!(
 				"{name}: key times and values imported, spatial tangents and easing approximated"
 			));
@@ -385,7 +498,16 @@ impl Import<'_> {
 			let src = dimensions
 				.map(|a| [a[0].as_f64().unwrap_or(1.), a[1].as_f64().unwrap_or(1.)])
 				.unwrap_or([1.; 2]);
-			let mut tracks = curves(layer, source_in, stretch, src, &mut notes, &mut self.budget)?;
+			let mut expressions = json!({});
+			let mut tracks = curves(
+				&mut expressions,
+				layer,
+				source_in,
+				stretch,
+				src,
+				&mut notes,
+				&mut self.budget,
+			)?;
 			for (i, axis) in ["x", "y"].into_iter().enumerate() {
 				if tracks[axis].is_null() {
 					tracks[axis] = json!([{"time":[0,1],"value":f64::from(size[i])/2.}]);
@@ -410,7 +532,18 @@ impl Import<'_> {
 			};
 			let mut result = json!({"id":lid,"name":label,"source":source,"start":stamp(start)?,"end":stamp(end)?,
  "enabled":d[39]&1!=0,"source_in":stamp(source_in)?,"blend":blend,"curves":tracks});
-			styles::apply(layer, &mut result, src, &mut notes);
+			if expressions.as_object().is_some_and(|o| !o.is_empty()) {
+				result["expressions"] = expressions;
+			}
+			styles::apply(
+				layer,
+				&mut result,
+				src,
+				&mut notes,
+				source_in,
+				stretch,
+				&mut self.budget,
+			);
 			if d[38] & 2 != 0 {
 				result["source"] = json!("adjustment");
 			}
@@ -470,11 +603,13 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 	let mut import = Import {
 		items: BTreeMap::new(),
 		budget: 250_000,
-		warnings: vec![concat!(
-			"2D import only. Expressions, embedded audio, plugins and cameras omitted. ",
-			"Shapes, masks, effects and text styling are approximate."
-		)
-		.into()],
+		warnings: vec![
+			concat!(
+				"2D import only. Only simple expressions converted. Embedded audio, plugins and cameras omitted. ",
+				"Shapes, masks, effects and text styling are approximate."
+			)
+			.into(),
+		],
 	};
 	tree.items(&mut import.items)?;
 	// Only actual layer sources count as dependencies. SLay entries are editor views.
@@ -667,6 +802,10 @@ fn builtin_translation_is_allowlisted() {
 		vec![
 			chunk(b"tdmn", b"ADBE Gaussian Blur 2"),
 			group(b"sspc", vec![params]),
+			chunk(b"tdmn", b"ADBE Ramp"),
+			group(b"sspc", vec![]),
+			chunk(b"tdmn", b"ADBE Drop Shadow"),
+			group(b"sspc", vec![]),
 			chunk(b"tdmn", b"com.unknown.plugin"),
 			group(b"sspc", vec![]),
 		],
@@ -681,10 +820,23 @@ fn builtin_translation_is_allowlisted() {
 	let tree = chunks(&bytes, 0, &mut 50).unwrap();
 	let mut result = json!({});
 	let mut notes = vec![];
-	styles::apply(&tree[0], &mut result, [100.; 2], &mut notes);
+	styles::apply(
+		&tree[0],
+		&mut result,
+		[100.; 2],
+		&mut notes,
+		0.,
+		1.,
+		&mut 1000,
+	);
 	assert_eq!(
-		result["effects"],
+		json!([result["effects"][0]]),
 		json!([{"type_id":"blur","params":{"radius":4.0}}])
 	);
+	assert_eq!(
+		result["effects"][1]["vectors"]["point1_in"],
+		json!([0., 50.])
+	);
+	assert_eq!(result["effects"][2]["params"]["opacity_in"], 0.5);
 	assert!(notes.last().unwrap().contains("omitted"));
 }

@@ -1,9 +1,9 @@
 //! Compute compositor on the engine's shared device.
 use super::super::playback::Target;
-use super::{raster::Image, Blend, Matrix, Matte};
+use super::{Blend, Matrix, Matte, raster::Image};
 use quercus_core::backend::GpuContext;
 use std::sync::Arc;
-use wgpu::{util::DeviceExt, Buffer, BufferUsages as Usage};
+use wgpu::{Buffer, BufferUsages as Usage, util::DeviceExt};
 
 pub(in crate::composition) struct Gpu {
 	ctx: Arc<GpuContext>,
@@ -162,6 +162,26 @@ impl Gpu {
 		clock: f32,
 		matte: Option<Matte>,
 	) -> Result<(), &'static str> {
+		self.draw_fx(
+			dst, previous, canvas, size, image, matrix, opacity, color, blend, clock, matte,
+			[0.; 16],
+		)
+	}
+	pub(super) fn draw_fx(
+		&self,
+		dst: &Buffer,
+		previous: Option<&Buffer>,
+		canvas: [u32; 2],
+		size: [u32; 2],
+		image: &Image<'_>,
+		matrix: Matrix,
+		opacity: f64,
+		color: [f32; 2],
+		blend: u32,
+		clock: f32,
+		matte: Option<Matte>,
+		fx: [f32; 16],
+	) -> Result<(), &'static str> {
 		let [[a, b, c], [d, e, f]] = matrix;
 		let det = a * e - b * d;
 		if det == 0. {
@@ -209,6 +229,7 @@ impl Gpu {
 				matte,
 				color[1].to_bits(),
 			])
+			.chain(fx.map(f32::to_bits))
 			.flat_map(u32::to_le_bytes)
 			.collect();
 		let upload = |contents: &[u8], usage| {
@@ -253,7 +274,7 @@ impl Gpu {
 	}
 }
 
-use quercus_core::{texture::Texture, PixelFormat};
+use quercus_core::{PixelFormat, texture::Texture};
 impl Gpu {
 	fn convert(&self, buf: &Buffer, token: u64, pack: bool) -> Result<(), &'static str> {
 		let tex = self

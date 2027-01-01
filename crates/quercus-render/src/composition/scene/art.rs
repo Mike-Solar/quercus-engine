@@ -15,6 +15,8 @@ pub(super) struct Text {
 	pub font: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub animator: Option<quercus_captions::Animation>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub selectors: Vec<crate::textengine::typography::Selector>,
 	#[serde(default)]
 	pub spacing: f64,
 	#[serde(default = "leading")]
@@ -48,7 +50,8 @@ fn leading() -> f64 {
 }
 impl Text {
 	fn styled(&self) -> bool {
-		self.animator.is_some()
+		!self.selectors.is_empty()
+			|| self.animator.is_some()
 			|| self.spacing != 0.
 			|| self.leading != leading()
 			|| self.align != 0
@@ -167,10 +170,10 @@ impl Artwork {
 		gpu: Option<&gpu::Gpu>,
 	) -> Result<raster::Image<'static>, &'static str> {
 		if let Some(t) = self.text.as_ref().filter(|t| t.styled()) {
-			let animated = t
-				.animator
-				.as_ref()
-				.is_some_and(|a| a.motion != quercus_captions::Motion::Still);
+			let animated = !t.selectors.is_empty()
+				|| t.animator
+					.as_ref()
+					.is_some_and(|a| a.motion != quercus_captions::Motion::Still);
 			if let Some(pixels) = self.pixels.get().filter(|_| !animated) {
 				return Ok(raster::Image::Shared(pixels.clone()));
 			}
@@ -191,7 +194,7 @@ impl Artwork {
 					crate::textengine::typography::dimensions(&request, align, &cue, &style);
 				y += (h as f64 - 2. * inset - height).max(0.) * t.valign as f64 / 2.;
 			}
-			let data = crate::textengine::typography::raster(
+			let data = crate::textengine::typography::raster_stack(
 				&request,
 				w as f64,
 				align,
@@ -200,6 +203,7 @@ impl Artwork {
 				(time.to_f64() * 1000.).round() as i64,
 				(w as usize, h as usize),
 				(inset, y),
+				&t.selectors,
 			);
 			let data = data.into_flattened();
 			if animated {

@@ -89,11 +89,7 @@ pub(crate) fn fraction(c: &Cue, s: &Style, tick: i64) -> f64 {
 	} else {
 		((tick - c.start) as f64 / d as f64).clamp(0., 1.)
 	};
-	if a.smooth {
-		x * x * (3. - 2. * x)
-	} else {
-		x
-	}
+	if a.smooth { x * x * (3. - 2. * x) } else { x }
 }
 fn over(pixel: &mut [u8; 4], color: [u8; 4], coverage: u8) {
 	let a = coverage as u32 * color[3] as u32 / 255;
@@ -168,6 +164,100 @@ fn rect(out: &mut [[u8; 4]], w: usize, b: [f64; 4], r: f64, color: [u8; 4]) {
 		}
 	}
 }
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selector {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub expression: Option<crate::composition::expression::Expr>,
+	#[serde(default)]
+	pub rotate_x: f64,
+	#[serde(default)]
+	pub rotate_y: f64,
+	#[serde(default)]
+	pub depth: f64,
+	#[serde(default)]
+	pub blur: f64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub path: Option<[f64; 8]>,
+	pub unit: Unit,
+	pub first: usize,
+	pub last: usize,
+	pub reverse: bool,
+	pub delay: f64,
+	pub duration: f64,
+	pub stagger: f64,
+	pub x: f64,
+	pub y: f64,
+	pub scale: f64,
+	pub rotation: f64,
+	pub opacity: f64,
+	pub color: [u8; 4],
+	pub tint: f64,
+	pub smooth: bool,
+}
+// Place glyph centres by distance along a cubic rather than its raw parameter.
+struct Baseline {
+	samples: Vec<(f64, f64, f64)>,
+}
+impl Baseline {
+	fn new(p: [f64; 8]) -> Self {
+		let mut samples = vec![(0., p[0], p[1])];
+		for i in 1..=128 {
+			let t = i as f64 / 128.;
+			let u = 1. - t;
+			let f = |k: usize| {
+				u * u * u * p[k]
+					+ 3. * u * u * t * p[k + 2]
+					+ 3. * u * t * t * p[k + 4]
+					+ t * t * t * p[k + 6]
+			};
+			let (x, y) = (f(0), f(1));
+			let (s, a, b) = samples[i - 1];
+			samples.push((s + (x - a).hypot(y - b), x, y));
+		}
+		Self { samples }
+	}
+	fn at(&self, d: f64) -> (f64, f64, f64) {
+		let i = self
+			.samples
+			.partition_point(|v| v.0 <= d)
+			.clamp(1, self.samples.len() - 1);
+		let (s, x, y) = self.samples[i - 1];
+		let (end, a, b) = self.samples[i];
+		let angle = (b - y).atan2(a - x);
+		let delta = d.min(end) - s;
+		(
+			x + angle.cos() * delta,
+			y + angle.sin() * delta,
+			angle.to_degrees(),
+		)
+	}
+}
+impl Selector {
+	fn amount(&self, i: usize, count: usize, tick: i64) -> f64 {
+		let end = self.last.min(count);
+		if i < self.first || i >= end {
+			return 0.;
+		}
+		let n = if self.reverse {
+			end - 1 - i
+		} else {
+			i - self.first
+		};
+		let t = ((tick as f64 - self.delay - self.stagger * n as f64) / self.duration.max(1.))
+			.clamp(0., 1.);
+		let base = 1.
+			- if self.smooth {
+				t * t * (3. - 2. * t)
+			} else {
+				t
+			};
+		self.expression
+			.as_ref()
+			.and_then(|e| e.selector(tick as f64 / 1000., i, count, base))
+			.map_or(base, |v| (v * 0.01).clamp(0., 1.))
+	}
+}
 pub(crate) fn raster(
 	req: &TextLayoutRequest,
 	display_w: f64,
@@ -177,6 +267,19 @@ pub(crate) fn raster(
 	tick: i64,
 	(w, h): (usize, usize),
 	(dx, dy): (f64, f64),
+) -> Vec<[u8; 4]> {
+	raster_stack(req, display_w, align, c, s, tick, (w, h), (dx, dy), &[])
+}
+pub(crate) fn raster_stack(
+	req: &TextLayoutRequest,
+	display_w: f64,
+	align: Option<Align>,
+	c: &Cue,
+	s: &Style,
+	tick: i64,
+	(w, h): (usize, usize),
+	(dx, dy): (f64, f64),
+	selectors: &[Selector],
 ) -> Vec<[u8; 4]> {
 	let mut sys = lock_system();
 	let b = shape(&mut sys.font_system, req, align, c, s);
@@ -200,6 +303,10 @@ pub(crate) fn raster(
 	let mut offsets = vec![0];
 	offsets.extend(c.text.match_indices('\n').map(|(i, _)| i + 1));
 	let units = c.units(a.unit);
+	let ranges: Vec<_> = selectors
+		.iter()
+		.map(|a| (a, c.units(a.unit), a.path.map(Baseline::new)))
+		.collect();
 	let end = a.last.min(units.len());
 	let count = end.saturating_sub(a.first);
 	let explicit = a.unit == Unit::Word && !c.words.is_empty() && c.words.len() == units.len();
@@ -262,11 +369,7 @@ pub(crate) fn raster(
 				let local = if explicit {
 					let word = &c.words[a.first + n];
 					if word.end - word.start == 1 {
-						if tick - c.start >= word.start {
-							1.
-						} else {
-							0.
-						}
+						if tick - c.start >= word.start { 1. } else { 0. }
 					} else {
 						((tick - c.start - word.start) as f64
 							/ (word.end - word.start - 1).max(1) as f64)
@@ -283,6 +386,52 @@ pub(crate) fn raster(
 					_ => {}
 				}
 			}
+			let (mut rise, mut scale, mut angle) = (0., 1., 0.);
+			let (mut rx, mut ry, mut z, mut blur) = (0., 0., 0., 0.);
+			for (sel, range, path) in &ranges {
+				let Some(i) = range
+					.partition_point(|&(start, _)| start <= pos)
+					.checked_sub(1)
+				else {
+					continue;
+				};
+				let amount = sel.amount(i, range.len(), tick);
+				if i < sel.first || i >= sel.last {
+					continue;
+				}
+				if let Some(path) = path {
+					let centre = (g.x + 0.5 * g.w) as f64;
+					let (px, py, tangent) = path.at(centre);
+					shift += px - centre - dx;
+					rise += py - y + em * 0.35;
+					angle += tangent;
+				}
+				rx += amount * sel.rotate_x;
+				ry += amount * sel.rotate_y;
+				z += amount * sel.depth;
+				blur += amount * sel.blur;
+				shift += amount * sel.x;
+				rise += amount * sel.y;
+				scale *= 1. + amount * (sel.scale / 100. - 1.);
+				angle += amount * sel.rotation;
+				opacity *= 1. + amount * (sel.opacity / 100. - 1.);
+				let tint = amount * (sel.tint / 100.).clamp(0., 1.);
+				for (v, to) in color.iter_mut().zip(sel.color) {
+					*v = (*v as f64 * (1. - tint) + to as f64 * tint).round() as u8;
+				}
+			}
+			let (sx, cxrot) = rx.to_radians().sin_cos();
+			let (sy, cyrot) = ry.to_radians().sin_cos();
+			let focus = display_w.max(1.);
+			if z <= -focus || cxrot.abs() < 1e-5 || cyrot.abs() < 1e-5 {
+				continue;
+			}
+			scale *= focus / (focus + z);
+			let pad = blur.round().clamp(0., 64.) as usize;
+			if scale <= 0. || opacity <= 0. {
+				continue;
+			}
+			let y = y + rise;
 			let p = g.physical(((dx + shift) as f32, y as f32), 1.);
 			let mut paint = |x: i32, y: i32, alpha: u8| {
 				if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
@@ -292,9 +441,82 @@ pub(crate) fn raster(
 					over(&mut fill[at], color, alpha)
 				}
 			};
-			swash_cache.with_pixels(font_system, p.cache_key, WHITE, |x, y, col| {
-				paint(p.x + x, p.y + y, col.a())
-			});
+			if scale == 1. && angle == 0. && pad == 0 && rx == 0. && ry == 0. {
+				swash_cache.with_pixels(font_system, p.cache_key, WHITE, |x, y, col| {
+					paint(p.x + x, p.y + y, col.a())
+				});
+			} else {
+				// Inverse sample a glyph around its advance centre, preserving shaping.
+				let Some(img) = swash_cache.get_image(font_system, p.cache_key) else {
+					continue;
+				};
+				let b = img.placement;
+				let (gw, gh) = (b.width as usize, b.height as usize);
+				if gw == 0 || gh == 0 {
+					continue;
+				}
+				let stride = img.data.len() / (gw * gh);
+				if stride == 0 {
+					continue;
+				}
+				let (sin, cos) = angle.to_radians().sin_cos();
+				let (width, height) = (gw + pad * 4, gh + pad * 4);
+				let blurred = if pad > 0 {
+					if width.saturating_mul(height) > 16_777_216 {
+						continue;
+					}
+					let mut alpha = vec![0; width * height];
+					for j in 0..gh {
+						for i in 0..gw {
+							alpha[(j + 2 * pad) * width + i + 2 * pad] =
+								img.data[(j * gw + i + 1) * stride - 1];
+						}
+					}
+					Some(filter(&alpha, width, pad, false))
+				} else {
+					None
+				};
+				let (gw, gh) = (width, height);
+				let (cx, cy) = (dx + shift + (g.x + g.w * 0.5) as f64, y - em * 0.35);
+				let (left, top) = (
+					p.x as f64 + b.left as f64 - cx - 2. * pad as f64,
+					p.y as f64 - b.top as f64 - cy - 2. * pad as f64,
+				);
+				let r =
+					scale.min(8.) * ((left.abs() + gw as f64).hypot(top.abs() + gh as f64)) + 1.;
+				let sample = |x: isize, y: isize| {
+					if x < 0 || y < 0 || x as usize >= gw || y as usize >= gh {
+						0.
+					} else {
+						let at = y as usize * gw + x as usize;
+						blurred
+							.as_ref()
+							.map_or_else(|| img.data[(at + 1) * stride - 1], |data| data[at])
+							as f64
+					}
+				};
+				for py in (cy - r).max(0.) as i32..(cy + r).min(h as f64) as i32 {
+					for px in (cx - r).max(0.) as i32..(cx + r).min(w as f64) as i32 {
+						let (u, v) = (
+							(px as f64 + 0.5 - cx) / scale.min(8.),
+							(py as f64 + 0.5 - cy) / scale.min(8.),
+						);
+						let (x, y) = (
+							(u * cos + v * sin - sy * sx * (v * cos - u * sin) / cxrot) / cyrot
+								- left
+								- 0.5,
+							(v * cos - u * sin) / cxrot - top - 0.5,
+						);
+						if x < -1. || y < -1. || x >= gw as f64 || y >= gh as f64 {
+							continue;
+						}
+						let (i, j) = (x.floor() as isize, y.floor() as isize);
+						let (a, b) = (x - i as f64, y - j as f64);
+						let row = |k| sample(i, k) * (1. - a) + sample(i + 1, k) * a;
+						paint(px, py, (row(j) * (1. - b) + row(j + 1) * b).round() as u8);
+					}
+				}
+			}
 			if span.map_or(s.underline, |v| v.underline) {
 				let l = (dx + shift + g.x as f64).round() as i32;
 				for x in l..l.saturating_add(g.w.ceil() as i32) {

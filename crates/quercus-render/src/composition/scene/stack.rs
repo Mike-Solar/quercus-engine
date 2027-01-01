@@ -31,6 +31,101 @@ fn component(name: &str) -> Option<(&str, usize)> {
 }
 
 impl Effect {
+	fn motion_params(&self, native: [u32; 2], time: Rational) -> Option<[f32; 16]> {
+		let mut data = [0.; 16];
+		let get = |key: &str, default: f64| {
+			self.params
+				.get(key)
+				.copied()
+				.unwrap_or(default)
+				.clamp(-1e6, 1e6) as f32
+		};
+		let color = |key: &str, def: [f32; 4]| {
+			let Some(v) = self.vectors.get(key).filter(|v| v.len() == 4) else {
+				return def;
+			};
+			std::array::from_fn(|i| v[i].clamp(-1e4, 1e4) as f32)
+		};
+		data[1] = native[0] as f32;
+		data[2] = native[1] as f32;
+		data[3] = time.to_f64() as f32;
+		match self.type_id.strip_prefix("org.olivevideoeditor.Olive.")? {
+			"tint" => {
+				data[0] = 1.;
+				data[4] = get("amount", 100.);
+				data[8..12].copy_from_slice(&color("color0_in", [0., 0., 0., 1.]));
+				data[12..].copy_from_slice(&color("color1_in", [1.; 4]));
+			}
+			"posterize" => {
+				data[0] = 2.;
+				data[4] = get("levels", 6.);
+			}
+			"vignette" => {
+				data[0] = 3.;
+				data[4] = get("amount", 65.);
+				data[5] = get("radius", 45.);
+			}
+			"perspective" => {
+				data[0] = 4.;
+				data[4..12].copy_from_slice(&[
+					get("rotate_x", 0.).to_radians(),
+					get("rotate_y", 0.).to_radians(),
+					get("depth", 0.),
+					get("focal", 1200.).max(1.),
+					get("camera_x", 0.),
+					get("camera_y", 0.),
+					get("light", 0.),
+					get("ambient", 100.),
+				]);
+			}
+			"particles" => {
+				data[0] = 5.;
+				data[4..12].copy_from_slice(&[
+					get("spacing", 90.),
+					get("radius", 4.),
+					get("speed_x", 10.),
+					get("speed_y", 60.),
+					get("life", 4.),
+					get("seed", 1.),
+					get("gravity", 0.),
+					get("mix", 0.),
+				]);
+				data[12..].copy_from_slice(&color("color_in", [1.; 4]));
+			}
+			_ => return None,
+		}
+		Some(data)
+	}
+	pub(super) fn controller(&self, time: Rational) -> Result<Option<(bool, [f32; 2])>, String> {
+		let camera = match self.type_id.as_str() {
+			"org.olivevideoeditor.Olive.camera" => true,
+			"org.olivevideoeditor.Olive.light" => false,
+			_ => return Ok(None),
+		};
+		let sample = self.sampled(time)?;
+		let params = &sample.as_ref().unwrap_or(self).params;
+		let read =
+			|key: &str, d: f64| params.get(key).copied().unwrap_or(d).clamp(-1e6, 1e6) as f32;
+		Ok(Some((
+			camera,
+			if camera {
+				[read("focal", 1200.).max(1.), read("depth", 0.)]
+			} else {
+				[read("light", 100.), read("depth", -800.)]
+			},
+		)))
+	}
+	pub(super) fn plane(
+		&self,
+		time: Rational,
+		size: [u32; 2],
+	) -> Result<Option<[f32; 16]>, String> {
+		if self.type_id != "org.olivevideoeditor.Olive.perspective" {
+			return Ok(None);
+		}
+		let sampled = self.sampled(time)?;
+		Ok(sampled.as_ref().unwrap_or(self).motion_params(size, time))
+	}
 	pub(super) fn animated_values(&self, time: Rational) -> impl Iterator<Item = (&str, f64)> {
 		self.tracks
 			.iter()
@@ -362,9 +457,34 @@ pub(super) fn run<'a>(
 		return Err("Native shader effects require a supported graphics device".into());
 	}
 	for e in effects.iter().filter(|e| e.enabled) {
+		if e.type_id == "org.olivevideoeditor.Olive.perspective" {
+			continue;
+		}
 		let sampled = e.sampled(time)?;
 		let e = sampled.as_ref().unwrap_or(e);
 		if let Some(g) = gpu {
+			if let Some(fx) = e.motion_params(native, time) {
+				if let Some(t) = pending.take() {
+					image = finish(t, gpu, size)?;
+				}
+				let dst = g.canvas(bytes(size)?)?;
+				g.draw_fx(
+					&dst,
+					None,
+					size,
+					size,
+					&image,
+					[[1., 0., 0.], [0., 1., 0.]],
+					1.,
+					[1.; 2],
+					0,
+					0.,
+					None,
+					fx,
+				)?;
+				image = Image::Device(dst);
+				continue;
+			}
 			if matches!(
 				e.type_id.as_str(),
 				"exposure" | "blur" | "saturation" | "org.olivevideoeditor.Olive.transform"

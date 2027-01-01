@@ -336,7 +336,19 @@ impl Scene {
 									> 65536
 						})
 						|| !(0.1..=2048.).contains(&t.points)
-					{
+						|| t.selectors.len() > 16
+						|| t.selectors.iter().any(|s| {
+							!(0.0..=800.).contains(&s.scale)
+								|| !(0.0..=100.).contains(&s.opacity)
+								|| s.duration < 1.
+								|| !(0.0..=64.).contains(&s.blur)
+								|| s.depth.abs() > 1e6
+								|| s.rotate_x.abs() > 1e6
+								|| s.rotate_y.abs() > 1e6
+								|| s.path.is_some_and(|p| p.iter().any(|x| x.abs() > 1e6))
+								|| s.x.abs() > 1e6
+								|| s.y.abs() > 1e6
+						}) {
 						return Err("invalid text");
 					}
 					Kind::Art(art::Artwork::new(t.size, t.rgba, Some(t)))

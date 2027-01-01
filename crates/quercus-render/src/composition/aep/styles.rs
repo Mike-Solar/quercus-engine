@@ -283,7 +283,15 @@ fn vector(content: &Chunk, transform: [f64; 6]) -> Option<Value> {
 	}
 	Some(shape)
 }
-pub(super) fn apply(layer: &Chunk, result: &mut Value, size: [f64; 2], notes: &mut Vec<String>) {
+pub(super) fn apply(
+	layer: &Chunk,
+	result: &mut Value,
+	size: [f64; 2],
+	notes: &mut Vec<String>,
+	start: f64,
+	stretch: f64,
+	budget: &mut usize,
+) {
 	let Some(group) = layer.child(b"tdgp") else {
 		return;
 	};
@@ -321,19 +329,151 @@ pub(super) fn apply(layer: &Chunk, result: &mut Value, size: [f64; 2], notes: &m
 		{
 			let id = string(pair[0].data);
 			let value = |i| scalar(pair[1].child(b"tdgp")?, &format!("{id}-{i:04}"), 0);
+			// Effect colours are stored as A,R,G,B doubles in byte units.
+			let color = |slot, default: [f64; 4]| {
+				let read = |i| {
+					scalar(pair[1].child(b"tdgp")?, &format!("{id}-{slot:04}"), i)
+						.map(|v| (v / 255.).clamp(0., 1.))
+				};
+				let mut rgba = default;
+				for (c, i) in rgba.iter_mut().zip([1, 2, 3, 0]) {
+					*c = read(i).unwrap_or(*c);
+				}
+				rgba
+			};
+			let point = |slot, y| {
+				let coord = |i| {
+					pair[1]
+						.child(b"tdgp")
+						.and_then(|g| scalar(g, &format!("{id}-{slot:04}"), i))
+				};
+				[
+					(coord(0).unwrap_or(0.5) - 0.5) * size[0],
+					(coord(1).unwrap_or(y) - 0.5) * size[1],
+				]
+			};
+			let animated_slot = |slot| {
+				pair[1]
+					.child(b"tdgp")?
+					.named(&format!("{id}-{slot:04}"))?
+					.child(b"list")
+			};
 			let mapped = match id.as_str() {
+				"ADBE Tint" => Some(
+					json!({"type_id":"org.olivevideoeditor.Olive.tint","params":{"amount":value(3).unwrap_or(100.)},"vectors":{"color0_in":color(1,[0.,0.,0.,1.]),"color1_in":color(2,[1.;4])}}),
+				),
+				"ADBE Ramp" => Some(json!({"type_id":"org.olivevideoeditor.Olive.ramp",
+ "params":{"ramp_mode_in":if value(5)==Some(2.) {1}else{0}},
+ "vectors":{"point0_in":point(1,0.),"point1_in":point(3,1.),"color0_in":color(2,[0.,0.,0.,1.]),"color1_in":color(4,[1.;4])}})),
+				"ADBE Drop Shadow" if value(6).unwrap_or(0.) == 0. => {
+					Some(json!({"type_id":"org.olivevideoeditor.Olive.dropshadow",
+ "params":{"opacity_in":(value(2).unwrap_or(127.5)/255.).clamp(0.,1.),"angle_in":value(3).unwrap_or(135.),"distance_in":value(4).unwrap_or(5.),"radius_in":value(5).unwrap_or(0.)},
+ "vectors":{"color_in":color(1,[0.,0.,0.,1.])}}))
+				}
 				"ADBE Invert" => Some(json!({"type_id":"invert"})),
-				"ADBE Gaussian Blur 2" | "ADBE Fast Blur" => {
-					value(1).map(|v| json!({"type_id":"blur","params":{"radius":v.clamp(0.,128.)}}))
-				}
-				"ADBE Exposure2" => {
-					value(2).map(|v| json!({"type_id":"exposure","params":{"stops":v}}))
-				}
+				"ADBE Gaussian Blur 2" | "ADBE Fast Blur" => value(1)
+					.or_else(|| animated_slot(1).map(|_| 0.))
+					.map(|v| json!({"type_id":"blur","params":{"radius":v.clamp(0.,128.)}})),
+				"ADBE Exposure2" => value(2)
+					.or_else(|| animated_slot(2).map(|_| 0.))
+					.map(|v| json!({"type_id":"exposure","params":{"stops":v}})),
 				_ => None,
 			};
-			if let Some(effect) = mapped.filter(|_| out.len() < 64) {
+			if let Some(mut effect) = mapped.filter(|_| out.len() < 64) {
+				let mut lanes = json!({});
+				for slot in 1..=8 {
+					let Some(list) = animated_slot(slot) else {
+						continue;
+					};
+					let Some(prop) = pair[1]
+						.child(b"tdgp")
+						.and_then(|g| g.named(&format!("{id}-{slot:04}")))
+					else {
+						continue;
+					};
+					let (axes, offset, factor): (&[&str], usize, [f64; 4]) =
+						match (id.as_str(), slot) {
+							("ADBE Tint", 3) => (&["amount"], 8, [1.; 4]),
+							("ADBE Ramp", 1) => (
+								&["point0_in[0]", "point0_in[1]"],
+								56,
+								[size[0], size[1], 1., 1.],
+							),
+							("ADBE Ramp", 3) => (
+								&["point1_in[0]", "point1_in[1]"],
+								56,
+								[size[0], size[1], 1., 1.],
+							),
+							("ADBE Tint", 1) | ("ADBE Ramp", 2) => (
+								&[
+									"color0_in[3]",
+									"color0_in[0]",
+									"color0_in[1]",
+									"color0_in[2]",
+								],
+								8,
+								[1. / 255.; 4],
+							),
+							("ADBE Tint", 2) | ("ADBE Ramp", 4) => (
+								&[
+									"color1_in[3]",
+									"color1_in[0]",
+									"color1_in[1]",
+									"color1_in[2]",
+								],
+								8,
+								[1. / 255.; 4],
+							),
+							("ADBE Drop Shadow", 1) => (
+								&["color_in[3]", "color_in[0]", "color_in[1]", "color_in[2]"],
+								8,
+								[1. / 255.; 4],
+							),
+							("ADBE Drop Shadow", 2) => (&["opacity_in"], 8, [1. / 255.; 4]),
+							("ADBE Drop Shadow", 3) => (&["angle_in"], 8, [1.; 4]),
+							("ADBE Drop Shadow", 4) => (&["distance_in"], 8, [1.; 4]),
+							("ADBE Drop Shadow", 5) => (&["radius_in"], 8, [1.; 4]),
+							("ADBE Exposure2", 2) => (&["stops"], 8, [1.; 4]),
+							("ADBE Gaussian Blur 2" | "ADBE Fast Blur", 1) => {
+								(&["radius"], 8, [1.; 4])
+							}
+							_ => {
+								notes.push(format!("{id}: unsupported animated slot {slot}"));
+								continue;
+							}
+						};
+					let mut temp = json!({});
+					if animated(
+						prop,
+						list,
+						axes,
+						offset,
+						start,
+						stretch,
+						|i| factor[i],
+						budget,
+						&mut temp,
+					)
+					.is_none()
+					{
+						notes.push(format!("{id}: skipped invalid animation in slot {slot}"));
+						continue;
+					}
+					for (i, &axis) in axes.iter().enumerate() {
+						if offset == 56 {
+							for key in temp[axis].as_array_mut().into_iter().flatten() {
+								key["value"] =
+									json!(key["value"].as_f64().unwrap_or_default() - size[i] / 2.);
+							}
+						}
+						lanes[axis] = temp[axis].take();
+					}
+				}
+				if lanes.as_object().is_some_and(|o| !o.is_empty()) {
+					effect["curves"] = lanes;
+				}
 				out.push(effect);
-				notes.push(format!("Approximate static effect: {id}"))
+				notes.push(format!("Approximate effect: {id}"))
 			} else {
 				notes.push(format!("Effect omitted: {id}"))
 			}
