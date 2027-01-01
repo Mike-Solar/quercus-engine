@@ -53,6 +53,8 @@ struct Code {
 // SAFETY: materialization is complete before publication. Calls are pure and
 // the cache lock excludes teardown. The LLVM library lives for the process.
 unsafe impl Send for Code {}
+// The JIT is never mutated after publication and the function is reentrant.
+unsafe impl Sync for Code {}
 impl Drop for Code {
 	fn drop(&mut self) {
 		unsafe {
@@ -170,44 +172,53 @@ fn compile(body: &str) -> Option<Code> {
 extern "C" fn identity(_: f64, v: f64) -> f64 {
 	v
 }
-type Cache = HashMap<String, Option<Code>>;
-pub(super) fn evaluate(expr: &Expr, time: f64, value: f64) -> Option<f64> {
-	static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-	if !matches!(expr, Expr::Add(_) | Expr::Mul(_)) {
-		return None;
-	}
-	let key = ir(expr)?;
-	let cache = CACHE.get_or_init(Default::default);
-	let mut entries = cache.try_lock().ok()?;
-	if let Some(entry) = entries.get(&key) {
-		// SAFETY: exact signature of sample, owner retained throughout the call.
-		return entry.as_ref().map(|c| unsafe { (c.call)(time, value) });
-	}
-	if entries.len() >= 64 {
-		return None;
-	}
-	entries.insert(key.clone(), None);
-	drop(entries);
-	static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<String>>> = OnceLock::new();
-	let worker = WORKER
-		.get_or_init(|| {
-			let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
-			std::thread::Builder::new()
-				.name("quercus-orc".into())
-				.spawn(move || {
-					for key in rx {
-						let result = compile(&key);
-						if let Ok(mut map) = cache.lock() {
-							map.insert(key, result);
+use std::sync::{Arc, Weak};
+type Slot = OnceLock<Option<Code>>;
+type Cache = HashMap<String, Weak<Slot>>;
+pub(super) struct Prepared(Arc<Slot>);
+impl Prepared {
+	pub fn new(expr: &Expr) -> Option<Self> {
+		if !matches!(expr, Expr::Add(_) | Expr::Mul(_)) {
+			return None;
+		}
+		let key = ir(expr)?;
+		static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+		let mut entries = CACHE.get_or_init(Default::default).lock().ok()?;
+		if let Some(slot) = entries.get(&key).and_then(Weak::upgrade) {
+			return Some(Self(slot));
+		}
+		entries.retain(|_, slot| slot.strong_count() > 0);
+		if entries.len() >= 64 {
+			return None;
+		}
+		type Job = (String, Weak<Slot>);
+		static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<Job>>> = OnceLock::new();
+		let worker = WORKER
+			.get_or_init(|| {
+				let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(64);
+				std::thread::Builder::new()
+					.name("quercus-orc".into())
+					.spawn(move || {
+						for (key, slot) in rx {
+							if let Some(slot) = slot.upgrade() {
+								let _ = slot.set(compile(&key));
+							}
 						}
-					}
-				})
-				.ok()?;
-			Some(tx)
-		})
-		.as_ref()?;
-	let _ = worker.try_send(key);
-	None
+					})
+					.ok()?;
+				Some(tx)
+			})
+			.as_ref()?;
+		let slot = Arc::new(Slot::new());
+		worker.try_send((key.clone(), Arc::downgrade(&slot))).ok()?;
+		entries.insert(key, Arc::downgrade(&slot));
+		Some(Self(slot))
+	}
+	pub fn sample(&self, time: f64, value: f64) -> Option<f64> {
+		let code = self.0.get()?.as_ref()?;
+		// SAFETY: only @sample can be published. Its owner lives for this call.
+		Some(unsafe { (code.call)(time, value) })
+	}
 }
 #[test]
 fn scalar_native() {

@@ -307,7 +307,7 @@ impl Scene {
 					return Err("invalid expression");
 				}
 			}
-			t.expressions = item.expressions;
+			t.expressions = item.expressions.into_iter().map(|(name,expr)|(name,expression::Program::prepare(expr))).collect();
 			for (name, keys) in item.curves {
 				let (track, _) = t.property(&name).ok_or("unknown property")?;
 				compile_keys(track, keys)?;

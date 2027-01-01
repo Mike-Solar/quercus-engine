@@ -27,6 +27,60 @@ pub(crate) enum Expr {
 	Add(Box<[Expr; 2]>),
 	Mul(Box<[Expr; 2]>),
 }
+/// A compiled composition shares immutable expression programs across samples.
+/// No parsing, code generation or global cache lock on the frame path.
+pub(super) struct Program {
+	tree: Expr,
+	#[cfg(all(
+		target_os = "linux",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	native: Option<native::Prepared>,
+}
+impl std::fmt::Debug for Program {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.tree.fmt(f)
+	}
+}
+impl Program {
+	pub(super) fn prepare(tree: Expr) -> std::sync::Arc<Self> {
+		std::sync::Arc::new(Self {
+			#[cfg(all(
+				target_os = "linux",
+				any(target_arch = "x86_64", target_arch = "aarch64")
+			))]
+			native: native::Prepared::new(&tree),
+			tree,
+		})
+	}
+	fn eval<S>(
+		&self,
+		scene: &Composition<S>,
+		time: Rational,
+		local: Rational,
+		base: &KeyframeTrack,
+		default: f64,
+		seed: u64,
+		timeless: bool,
+	) -> Option<f64> {
+		#[cfg(all(
+			target_os = "linux",
+			any(target_arch = "x86_64", target_arch = "aarch64")
+		))]
+		if let Some(kernel) = &self.native {
+			let value = match base.value_at(local) {
+				Some(NodeValue::Float(v)) => Some(v),
+				None if base.is_empty() => Some(default),
+				_ => None,
+			};
+			if let Some(v) = value.and_then(|v| kernel.sample(local.to_f64(), v)) {
+				return Some(v);
+			}
+		}
+		self.tree
+			.eval(scene, time, local, base, default, seed, timeless)
+	}
+}
 impl Transform {
 	pub fn property(&mut self, name: &str) -> Option<(&mut KeyframeTrack, f64)> {
 		Some(match name {
@@ -119,17 +173,6 @@ impl Expr {
 			None if track.is_empty() => Some(d),
 			_ => None,
 		};
-		#[cfg(all(
-			target_os = "linux",
-			any(target_arch = "x86_64", target_arch = "aarch64")
-		))]
-		if matches!(self, Self::Add(_) | Self::Mul(_)) {
-			if let Some(v) =
-				raw(base, local, default).and_then(|v| native::evaluate(self, local.to_f64(), v))
-			{
-				return Some(v);
-			}
-		}
 		Some(match self {
 			Self::TextIndex | Self::TextTotal | Self::SelectorValue => return None,
 			Self::Time => local.to_f64(),

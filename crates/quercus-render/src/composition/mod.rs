@@ -51,7 +51,7 @@ fn affine([px, py, x, y, sx, sy, rotation]: [f64; 7]) -> [[f64; 3]; 2] {
 /// rotation in clockwise degrees (y down), scale and opacity in unit ratios.
 #[derive(Clone, Debug, Default)]
 struct Transform {
-	expressions: std::collections::BTreeMap<String, expression::Expr>,
+	expressions: std::collections::BTreeMap<String, std::sync::Arc<expression::Program>>,
 	pub anchor: [KeyframeTrack; 2],
 	pub position: [KeyframeTrack; 2],
 	pub scale: [KeyframeTrack; 2],
