@@ -1,8 +1,30 @@
 //! Device-local composition resources. Bindings never escape this backend.
 #[cfg(target_os = "linux")]
 mod cache;
+#[cfg(target_os = "macos")]
+mod metal;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn transition(device: &wgpu::Device, queue: &wgpu::Queue, buffers: [&Buffer; 3]) {
+	use wgpu_types::{BufferTransition, BufferUses as U};
+	let mut encoder = device.create_command_encoder(&Default::default());
+	encoder.transition_resources(
+		buffers
+			.into_iter()
+			.zip([
+				U::STORAGE_READ_ONLY,
+				U::STORAGE_READ_WRITE,
+				U::STORAGE_READ_ONLY,
+			])
+			.map(|(b, state)| BufferTransition {
+				buffer: &b.0,
+				state,
+			}),
+		std::iter::empty(),
+	);
+	queue.submit([encoder.finish()]);
+}
 use super::GpuContext;
 use crate::{texture::Texture, PixelFormat};
 use std::sync::Arc;
@@ -27,6 +49,12 @@ fn accelerator(device: &Arc<wgpu::Device>) -> Option<Arc<dyn Accelerator>> {
 	{
 		return vulkan::Native::new(device.clone())
 			.map(|kernel| Arc::new(kernel) as Arc<dyn Accelerator>);
+	}
+	#[cfg(target_os = "macos")]
+	if std::env::var_os("QUERCUS_NATIVE_METAL").is_some()
+		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
+	{
+		return Some(Arc::new(metal::Kernel::new(device.clone())?));
 	}
 	let _ = device;
 	None
