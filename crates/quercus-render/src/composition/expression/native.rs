@@ -1,5 +1,6 @@
 //! ORC sees only generated straight-line numeric instructions. No user strings,
 //! imports or project-supplied objects. The host supplies one fixed sampling ABI.
+#[cfg(target_os = "linux")]
 mod cache;
 use super::Expr;
 use libloading::Library;
@@ -91,6 +92,7 @@ fn ir(expr: &Expr, inputs: &mut Inputs) -> Option<String> {
 
 // Each entry owns the executable memory that backs its function pointer.
 struct Code {
+	#[cfg(target_os = "linux")]
 	_cache: Option<Box<cache::Cache>>,
 	jit: Ptr,
 	call: Kernel,
@@ -119,7 +121,26 @@ fn compile(body: &str) -> Option<Code> {
 	unsafe {
 		let lib = LLVM
 			.get_or_init(|| {
+				#[cfg(target_os = "linux")]
 				let l = Library::new("/usr/lib/libLLVM-23.so").ok()?;
+				#[cfg(target_os = "macos")]
+				let l = Library::new(
+					std::env::current_exe()
+						.ok()?
+						.parent()?
+						.join("../Frameworks/libLLVM-23.dylib"),
+				)
+				.or_else(|_| {
+					Library::new(if cfg!(target_arch = "aarch64") {
+						"/opt/homebrew/opt/llvm@23/lib/libLLVM.dylib"
+					} else {
+						"/usr/local/opt/llvm@23/lib/libLLVM.dylib"
+					})
+				})
+				.ok()?;
+				#[cfg(windows)]
+				let l = Library::new(std::env::current_exe().ok()?.parent()?.join("LLVM-C.dll"))
+					.ok()?;
 				for suffix in ["TargetInfo", "Target", "TargetMC", "AsmPrinter"] {
 					let name = format!(
 						"LLVMInitialize{}{suffix}",
@@ -147,26 +168,30 @@ fn compile(body: &str) -> Option<Code> {
 		let dylib = api!(LLVMOrcLLJITGetMainJITDylib,(Ptr)->Ptr);
 		let add = api!(LLVMOrcLLJITAddLLVMIRModule,(Ptr,Ptr,Ptr)->Ptr);
 		let lookup = api!(LLVMOrcLLJITLookup,(Ptr,*mut u64,*const c_char)->Ptr);
-		let feature_string = api!(LLVMGetHostCPUFeatures,()->*mut c_char);
-		let dispose_string = api!(LLVMDisposeMessage,(*mut c_char)->());
-		let start = api!(LLVMGetBufferStart,(Ptr)->*const c_char);
-		let size = api!(LLVMGetBufferSize,(Ptr)->usize);
-		let layer = api!(LLVMOrcLLJITGetObjTransformLayer,(Ptr)->Ptr);
-		type Callback = unsafe extern "C" fn(Ptr, *mut Ptr) -> Ptr;
-		let transform = api!(LLVMOrcObjectTransformLayerSetTransform,(Ptr,Callback,Ptr)->());
-		let load = api!(LLVMOrcLLJITAddObjectFile,(Ptr,Ptr,Ptr)->Ptr);
-		let features = feature_string();
-		let cache = if features.is_null() {
-			None
-		} else {
-			let c = cache::Cache::new(
-				body,
-				std::ffi::CStr::from_ptr(features).to_bytes(),
-				start,
-				size,
-			);
-			dispose_string(features);
-			c
+		#[cfg(target_os = "linux")]
+		let (cache, layer, transform, load) = {
+			let feature_string = api!(LLVMGetHostCPUFeatures,()->*mut c_char);
+			let dispose_string = api!(LLVMDisposeMessage,(*mut c_char)->());
+			let start = api!(LLVMGetBufferStart,(Ptr)->*const c_char);
+			let size = api!(LLVMGetBufferSize,(Ptr)->usize);
+			let layer = api!(LLVMOrcLLJITGetObjTransformLayer,(Ptr)->Ptr);
+			type Callback = unsafe extern "C" fn(Ptr, *mut Ptr) -> Ptr;
+			let transform = api!(LLVMOrcObjectTransformLayerSetTransform,(Ptr,Callback,Ptr)->());
+			let load = api!(LLVMOrcLLJITAddObjectFile,(Ptr,Ptr,Ptr)->Ptr);
+			let features = feature_string();
+			let cache = if features.is_null() {
+				None
+			} else {
+				let c = cache::Cache::new(
+					body,
+					std::ffi::CStr::from_ptr(features).to_bytes(),
+					start,
+					size,
+				);
+				dispose_string(features);
+				c
+			};
+			(cache, layer, transform, load)
 		};
 		let check = |e: Ptr| {
 			if e.is_null() {
@@ -179,22 +204,30 @@ fn compile(body: &str) -> Option<Code> {
 		let mut jit = null_mut();
 		check(create(&mut jit, null_mut()))?;
 		let mut code = Code {
+			#[cfg(target_os = "linux")]
 			_cache: cache,
 			jit,
 			call: identity,
 			dispose,
 			consume,
 		};
-		if let Some(bytes) = code._cache.as_deref().and_then(cache::Cache::read) {
+		#[cfg(not(target_os = "linux"))]
+		let loaded = false;
+		#[cfg(target_os = "linux")]
+		let loaded = if let Some(bytes) = code._cache.as_deref().and_then(cache::Cache::read) {
 			let obj = buffer(bytes.as_ptr().cast(), bytes.len(), c"oak".as_ptr());
 			check(load(jit, dylib(jit), obj))?;
 			if std::env::var_os("OAK_DEBUG_HW").is_some() {
 				eprintln!("[expressions] loaded ORC object");
 			}
+			true
 		} else {
 			if let Some(c) = code._cache.as_deref_mut() {
 				transform(layer(jit), cache::capture, std::ptr::from_mut(c).cast());
 			}
+			false
+		};
+		if !loaded {
 			let raw = context();
 			let ts = get(raw);
 			let mut m = null_mut();

@@ -1,5 +1,5 @@
 #[cfg(all(
-	target_os = "linux",
+	any(target_os = "linux", target_os = "macos", target_os = "windows"),
 	any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod native;
@@ -34,7 +34,7 @@ pub(crate) enum Expr {
 pub(crate) struct Program {
 	tree: Expr,
 	#[cfg(all(
-		target_os = "linux",
+		any(target_os = "linux", target_os = "macos", target_os = "windows"),
 		any(target_arch = "x86_64", target_arch = "aarch64")
 	))]
 	#[serde(skip)]
@@ -73,7 +73,7 @@ impl Program {
 	fn new(tree: Expr) -> Self {
 		Self {
 			#[cfg(all(
-				target_os = "linux",
+				any(target_os = "linux", target_os = "macos", target_os = "windows"),
 				any(target_arch = "x86_64", target_arch = "aarch64")
 			))]
 			native: native::Prepared::new(&tree),
@@ -88,7 +88,7 @@ impl Program {
 		amount: f64,
 	) -> Option<f64> {
 		#[cfg(all(
-			target_os = "linux",
+			any(target_os = "linux", target_os = "macos", target_os = "windows"),
 			any(target_arch = "x86_64", target_arch = "aarch64")
 		))]
 		if let Some(kernel) = &self.native {
@@ -111,7 +111,7 @@ impl Program {
 		timeless: bool,
 	) -> Option<f64> {
 		#[cfg(all(
-			target_os = "linux",
+			any(target_os = "linux", target_os = "macos", target_os = "windows"),
 			any(target_arch = "x86_64", target_arch = "aarch64")
 		))]
 		if let Some(kernel) = &self.native {
