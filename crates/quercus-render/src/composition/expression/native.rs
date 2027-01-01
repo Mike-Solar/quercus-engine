@@ -21,16 +21,22 @@ fn ir(expr: &Expr) -> Option<String> {
 			Expr::Value => Some("%value".into()),
 			Expr::Time => Some("%time".into()),
 			Expr::Constant(v) if v.is_finite() => Some(format!("0x{:016X}", v.to_bits())),
-			Expr::Add(pair) | Expr::Mul(pair) => {
+			Expr::Add(pair) | Expr::Mul(pair) | Expr::Div(pair) => {
 				let id = *n;
 				let a = emit(&pair[0], out, n)?;
 				let b = emit(&pair[1], out, n)?;
-				let op = if matches!(e, Expr::Add(_)) {
-					"fadd"
+				if matches!(e, Expr::Div(_)) {
+					// The interpreter rejects nonfinite quotients even when used as a
+					// denominator. Propagate NaN so the root falls back to exact error handling.
+					out.push_str(&format!("  %q{id} = fdiv double {a}, {b}\n  %check{id} = fsub double %q{id}, %q{id}\n  %ok{id} = fcmp ord double %check{id}, 0.0\n  %v{id} = select i1 %ok{id}, double %q{id}, double 0x7FF8000000000000\n"));
 				} else {
-					"fmul"
-				};
-				out.push_str(&format!("  %v{id} = {op} double {a}, {b}\n"));
+					let op = if matches!(e, Expr::Add(_)) {
+						"fadd"
+					} else {
+						"fmul"
+					};
+					out.push_str(&format!("  %v{id} = {op} double {a}, {b}\n"));
+				}
 				Some(format!("%v{id}"))
 			}
 			_ => None,
@@ -178,7 +184,7 @@ type Cache = HashMap<String, Weak<Slot>>;
 pub(super) struct Prepared(Arc<Slot>);
 impl Prepared {
 	pub fn new(expr: &Expr) -> Option<Self> {
-		if !matches!(expr, Expr::Add(_) | Expr::Mul(_)) {
+		if !matches!(expr, Expr::Add(_) | Expr::Mul(_) | Expr::Div(_)) {
 			return None;
 		}
 		let key = ir(expr)?;
@@ -217,7 +223,8 @@ impl Prepared {
 	pub fn sample(&self, time: f64, value: f64) -> Option<f64> {
 		let code = self.0.get()?.as_ref()?;
 		// SAFETY: only @sample can be published. Its owner lives for this call.
-		Some(unsafe { (code.call)(time, value) })
+		let v = unsafe { (code.call)(time, value) };
+		v.is_finite().then_some(v)
 	}
 }
 #[test]
@@ -235,4 +242,24 @@ fn scalar_native() {
 		assert_eq!(unsafe { (code.call)(t, 11.) }, 11. + t * (-2.5));
 	}
 	assert!(ir(&Expr::Wiggle(1., 2.)).is_none());
+}
+
+#[test]
+fn prepared_division() {
+	let e = Expr::Div(Box::new([
+		Expr::Value,
+		Expr::Div(Box::new([Expr::Value, Expr::Time])),
+	]));
+	let a = Prepared::new(&e).unwrap();
+	let b = Prepared::new(&e).unwrap();
+	assert!(Arc::ptr_eq(&a.0, &b.0));
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+	while a.0.get().is_none() && std::time::Instant::now() < deadline {
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	if a.0.get().is_some_and(Option::is_some) || std::env::var_os("QUERCUS_REQUIRE_LLVM").is_some()
+	{
+		assert_eq!(a.sample(2., 4.), Some(2.));
+		assert_eq!(b.sample(0., 4.), None);
+	}
 }

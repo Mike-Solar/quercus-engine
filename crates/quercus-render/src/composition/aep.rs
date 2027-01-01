@@ -178,7 +178,7 @@ fn animated(
 }
 // Parse a single allowlisted expression; never execute imported scripts.
 fn expression(source: &str, unit: f64) -> Option<Value> {
-	if source.len() > 4096 {
+	if source.len() > 4096 || source.split_whitespace().take(97).count() > 96 {
 		return None;
 	}
 	// Reject nesting bombs before invoking the recursive ECMAScript parser.
@@ -260,41 +260,61 @@ fn expression(source: &str, unit: f64) -> Option<Value> {
 			json!({"mul":[tree,{"constant":unit}]})
 		});
 	}
-	let expr = source.trim().trim_end_matches(';').trim();
-	let (name, params) = expr.strip_suffix(')')?.split_once('(')?;
-	let params = params.trim();
-	let finite = |arg: &str| {
-		arg.trim()
-			.parse::<f64>()
-			.ok()
-			.filter(|x| x.is_finite() && x.abs() <= 1e6)
+	let E::Call(call) = root else { return None };
+	let E::Identifier(name) = call.function() else {
+		return None;
 	};
-	match name.trim() {
-		"wiggle" => {
-			let (freq, amp) = params.split_once(',')?;
-			let freq = finite(freq)?;
-			if freq < 0. {
+	fn number(arg: &E) -> Option<f64> {
+		let (sign, literal) = match arg {
+			E::Unary(u) if u.op().to_string() == "-" => (-1., u.target()),
+			E::Unary(u) if u.op().to_string() == "+" => (1., u.target()),
+			_ => (1., arg),
+		};
+		let E::Literal(l) = literal else { return None };
+		let v = sign
+			* match l.kind() {
+				LiteralKind::Int(i) => *i as f64,
+				LiteralKind::Num(n) => *n,
+				_ => return None,
+			};
+		(v.is_finite() && v.abs() <= 1e6).then_some(v)
+	}
+	match call.args() {
+		[f, a] if pool.get("wiggle") == Some(name.sym()) => {
+			let f = number(f)?;
+			if f < 0. {
 				return None;
 			}
-			Some(json!({"wiggle":[freq,finite(amp)?*unit]}))
+			Some(json!({"wiggle":[f,number(a)?*unit]}))
 		}
-		"loopOut" => {
-			let mode = match params {
-				"" | "\"cycle\"" | "'cycle'" => "cycle",
-				"\"offset\"" | "'offset'" => "offset",
-				"\"pingpong\"" | "'pingpong'" => "pingpong",
+		args if pool.get("loopOut") == Some(name.sym()) => {
+			let mode = match args {
+				[] => "cycle",
+				[E::Literal(l)] => {
+					let LiteralKind::String(sym) = l.kind() else {
+						return None;
+					};
+					["cycle", "offset", "pingpong"]
+						.into_iter()
+						.find(|v| pool.get(*v) == Some(*sym))?
+				}
 				_ => return None,
 			};
 			Some(json!({"loop_out":mode}))
 		}
-		"valueAtTime" => {
-			let suffix = params.strip_prefix("time")?.trim();
-			let delta = if suffix.is_empty() {
-				0.
-			} else if let Some(x) = suffix.strip_prefix('-') {
-				-finite(x)?
-			} else {
-				finite(suffix.strip_prefix('+')?)?
+		[t] if pool.get("valueAtTime") == Some(name.sym()) => {
+			let delta = match t {
+				E::Identifier(i) if pool.get("time") == Some(i.sym()) => 0.,
+				E::Binary(b) if matches!(b.lhs(),E::Identifier(i) if pool.get("time")==Some(i.sym())) =>
+				{
+					let v = number(b.rhs())?;
+					match b.op().to_string().as_str() {
+						"+" => v,
+						"-" => -v,
+						_ => return None,
+					}
+				}
+				_ => return None,
 			};
 			Some(json!({"value_at_time":{"add":["time",{"constant":delta}]}}))
 		}
