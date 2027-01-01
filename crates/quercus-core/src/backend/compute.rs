@@ -7,29 +7,44 @@ use super::GpuContext;
 use crate::{texture::Texture, PixelFormat};
 use std::sync::Arc;
 use wgpu::{util::DeviceExt, BufferUsages as Usage};
-#[derive(Clone)]
-pub struct Buffer(
-	wgpu::Buffer,
+/// An accelerator can borrow the host queue and attach backend-specific
+/// metadata to shared buffers. Decline before submission to use the portable
+/// kernel. Ownership and texture exchange always stay on the same device.
+trait Accelerator: Send + Sync {
+	fn storage(&self, queue: &wgpu::Queue, size: u64, data: Option<&[u8]>) -> Option<Buffer>;
+	fn dispatch(
+		&self,
+		queue: &wgpu::Queue,
+		buffers: [&Buffer; 3],
+		params: &[u8],
+		canvas: [u32; 2],
+	) -> Option<()>;
+}
+fn accelerator(device: &Arc<wgpu::Device>) -> Option<Arc<dyn Accelerator>> {
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
-	Option<(Arc<vulkan::Native>, ash::vk::Buffer)>,
-);
+	if std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some()
+		&& std::env::var_os("QUERCUS_WGSL_ONLY").is_none()
+	{
+		return vulkan::Native::new(device.clone())
+			.map(|kernel| Arc::new(kernel) as Arc<dyn Accelerator>);
+	}
+	let _ = device;
+	None
+}
+#[derive(Clone)]
+pub struct Buffer(wgpu::Buffer, Option<Arc<dyn std::any::Any + Send + Sync>>);
 impl std::fmt::Debug for Buffer {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		self.0.fmt(f)
 	}
 }
 fn portable(buffer: wgpu::Buffer) -> Buffer {
-	Buffer(
-		buffer,
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		None,
-	)
+	Buffer(buffer, None)
 }
 
 #[derive(Clone)]
 pub(super) struct Kernels {
-	#[cfg(any(target_os = "linux", target_os = "windows"))]
-	native: Option<Arc<vulkan::Native>>,
+	native: Option<Arc<dyn Accelerator>>,
 	sizes_binding: bool,
 	pipeline: wgpu::ComputePipeline,
 	pack: wgpu::ComputePipeline,
@@ -39,8 +54,8 @@ pub struct Compute {
 	ctx: Arc<GpuContext>,
 	device: Arc<wgpu::Device>,
 	queue: Arc<wgpu::Queue>,
-	#[cfg(any(target_os = "linux", target_os = "windows"))]
-	native: Option<Arc<vulkan::Native>>,
+
+	native: Option<Arc<dyn Accelerator>>,
 	sizes_binding: bool,
 	pipeline: wgpu::ComputePipeline,
 	dummy: Buffer,
@@ -134,12 +149,7 @@ impl Compute {
 				};
 				let kernels = Kernels {
 					sizes_binding,
-					#[cfg(any(target_os = "linux", target_os = "windows"))]
-					native: if std::env::var_os("QUERCUS_NATIVE_VULKAN").is_some() {
-						vulkan::Native::new(device.clone())
-					} else {
-						None
-					},
+					native: accelerator(&device),
 					pipeline,
 					pack: compile("pack"),
 					unpack: compile("unpack"),
@@ -152,14 +162,13 @@ impl Compute {
 				kernels
 			}
 		};
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
+
 		let dummy = kernels
 			.native
 			.as_ref()
-			.and_then(|n| n.buffer(&queue, 16, Some(&[0; 16]), false))
+			.and_then(|n| n.storage(&queue, 16, Some(&[0; 16])))
 			.unwrap_or(dummy);
 		Some(Self {
-			#[cfg(any(target_os = "linux", target_os = "windows"))]
 			native: kernels.native,
 			sizes_binding: kernels.sizes_binding,
 			pack: kernels.pack,
@@ -174,11 +183,11 @@ impl Compute {
 	// The public RGBA8 byte count is also the number of float channels.
 	pub fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
 		let size = self.check_size(channels)?;
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
+
 		if let Some(b) = self
 			.native
 			.as_ref()
-			.and_then(|n| n.buffer(&self.queue, size, None, false))
+			.and_then(|n| n.storage(&self.queue, size, None))
 		{
 			return Ok(b);
 		}
@@ -192,7 +201,9 @@ impl Compute {
 		)))
 	}
 	pub fn check_size(&self, channels: usize) -> Result<u64, &'static str> {
-		let bytes = channels as u64 * 4;
+		let bytes = (channels as u64)
+			.checked_mul(4)
+			.ok_or("canvas size overflow")?;
 		let limits = self.device.limits();
 		if bytes > limits.max_storage_buffer_binding_size as u64 || bytes > limits.max_buffer_size {
 			return Err("composition exceeds float storage binding limit");
@@ -201,11 +212,10 @@ impl Compute {
 	}
 
 	pub fn upload(&self, contents: &[u8]) -> Buffer {
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
 		if let Some(b) = self
 			.native
 			.as_ref()
-			.and_then(|n| n.buffer(&self.queue, contents.len() as u64, Some(contents), false))
+			.and_then(|n| n.storage(&self.queue, contents.len() as u64, Some(contents)))
 		{
 			return b;
 		}
@@ -226,17 +236,16 @@ impl Compute {
 		bytes: &[u8],
 		canvas: [u32; 2],
 	) {
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
 		if let Some(n) = &self.native {
 			if n.dispatch(
-				self,
+				&self.queue,
 				[src, dst, previous.unwrap_or(&self.dummy)],
 				bytes,
 				canvas,
 			)
 			.is_some()
 			{
-				super::backend_diagnostic(format_args!("native Vulkan dispatch"));
+				super::backend_diagnostic(format_args!("native composition dispatch"));
 				return;
 			}
 		}

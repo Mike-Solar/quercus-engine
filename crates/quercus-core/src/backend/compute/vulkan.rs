@@ -1,6 +1,6 @@
 //! Vulkan implementation of the composition kernel. The host owns submission
 //! and tracks buffer hazards so texture bridges can consume these same allocations.
-use super::{Buffer, Compute, Usage};
+use super::{Accelerator, Buffer, Usage};
 use ash::{vk, Device};
 use std::sync::Arc;
 use wgpu::hal::api::Vulkan;
@@ -213,12 +213,17 @@ impl Native {
 				let hold = wrapped.clone();
 				queue.on_submitted_work_done(move || drop(hold));
 			}
-			Some(Buffer(wrapped, Some((self.clone(), buf))))
+			Some(Buffer(wrapped, Some(Arc::new((self.clone(), buf)))))
 		}
 	}
-	pub fn dispatch(
-		self: &Arc<Self>,
-		host: &Compute,
+}
+impl Accelerator for Arc<Native> {
+	fn storage(&self, queue: &wgpu::Queue, size: u64, data: Option<&[u8]>) -> Option<Buffer> {
+		self.buffer(queue, size, data, false)
+	}
+	fn dispatch(
+		&self,
+		queue: &wgpu::Queue,
 		buffers: [&Buffer; 3],
 		bytes: &[u8],
 		size: [u32; 2],
@@ -226,11 +231,11 @@ impl Native {
 		if bytes.len() != 128 {
 			return None;
 		}
-		let params = self.buffer(&host.queue, 128, Some(bytes), true)?;
+		let params = self.buffer(queue, 128, Some(bytes), true)?;
 		let refs = [buffers[0], buffers[1], buffers[2], &params];
 		let mut infos = [vk::DescriptorBufferInfo::default(); 4];
 		for (slot, b) in refs.iter().enumerate() {
-			let (owner, raw) = b.1.as_ref()?;
+			let (owner, raw) = b.1.as_ref()?.downcast_ref::<(Arc<Native>, vk::Buffer)>()?;
 			if !Arc::ptr_eq(owner, self) || b.0.size() < 16 {
 				return None;
 			}
@@ -310,9 +315,8 @@ impl Native {
 				Some(())
 			})?;
 			let held = refs.map(|b| b.0.clone());
-			host.queue.submit([transitions, enc.finish()]);
-			host.queue
-				.on_submitted_work_done(move || drop((pool, held)));
+			queue.submit([transitions, enc.finish()]);
+			queue.on_submitted_work_done(move || drop((pool, held)));
 			Some(())
 		}
 	}
