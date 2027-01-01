@@ -3,11 +3,16 @@
 use quercus_gpu::{compile, Target};
 use std::{env, fs, path::PathBuf};
 fn main() {
+	use quercus_gpu::Resource::*;
 	let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 	for (file, entry, slots) in [
-		("composite", "main", &[0, 1, 2, 3][..]),
-		("bridge", "pack", &[0, 1]),
-		("bridge", "unpack", &[0, 2]),
+		(
+			"composite",
+			"main",
+			&[(0, Read), (1, ReadWrite), (2, Read), (3, Uniform(128))][..],
+		),
+		("bridge", "pack", &[(0, ReadWrite), (1, Sampled2D)]),
+		("bridge", "unpack", &[(0, ReadWrite), (2, WriteRgba32)]),
 	] {
 		let path = format!("../quercus-gpu/shaders/{file}.wgsl");
 		println!("cargo:rerun-if-changed={path}");

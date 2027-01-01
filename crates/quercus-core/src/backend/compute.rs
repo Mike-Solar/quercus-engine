@@ -49,6 +49,7 @@ impl Compute {
 		let kernels = {
 			let mut cache = ctx.composition_kernels.lock().ok()?;
 			if let Some(hit) = cache.as_ref() {
+				super::backend_diagnostic(format_args!("composition pipeline cache hit"));
 				hit.clone()
 			} else {
 				let pipeline = if ctx.kind() == super::BackendKind::Vulkan
@@ -56,8 +57,12 @@ impl Compute {
 						.features()
 						.contains(wgpu::Features::PASSTHROUGH_SHADERS)
 				{
+					super::backend_diagnostic(format_args!(
+						"composition pipeline: embedded SPIR-V"
+					));
 					vulkan_composite(&device)
 				} else {
+					super::backend_diagnostic(format_args!("composition pipeline: WGSL"));
 					let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 						label: Some("composite"),
 						source: wgpu::ShaderSource::Wgsl(composite.into()),

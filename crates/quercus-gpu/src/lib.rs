@@ -12,11 +12,20 @@ pub enum Target {
 	Dx12,
 }
 
+/// Storage buffers carry tightly packed RGBA F32 pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Resource {
+	Read,
+	ReadWrite,
+	Uniform(u32),
+	Sampled2D,
+	WriteRgba32,
+}
 pub struct Artifact {
 	pub entry: String,
 	pub code: Vec<u8>,
 	pub workgroup: [u32; 3],
-	pub bindings: Vec<u32>,
+	pub bindings: Vec<(u32, Resource)>,
 }
 
 pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, String> {
@@ -45,7 +54,60 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 	for (handle, var) in module.global_variables.iter() {
 		let Some(b) = var.binding else { continue };
 		if !info.get_entry_point(index)[handle].is_empty() {
-			bindings.push(b.binding);
+			use naga::{
+				AddressSpace as A, ImageClass as I, ImageDimension as D, StorageAccess as S,
+				TypeInner as T,
+			};
+			let kind = match (var.space, &module.types[var.ty].inner) {
+				(
+					A::Storage { access },
+					T::Array {
+						base,
+						stride: 16,
+						size: naga::ArraySize::Dynamic,
+					},
+				) if matches!(
+					module.types[*base].inner,
+					T::Vector {
+						size: naga::VectorSize::Quad,
+						scalar: naga::Scalar::F32
+					}
+				) =>
+				{
+					if access.contains(S::STORE) {
+						Resource::ReadWrite
+					} else {
+						Resource::Read
+					}
+				}
+				(A::Uniform, T::Struct { span, .. }) => Resource::Uniform(*span),
+				(
+					A::Handle,
+					T::Image {
+						dim: D::D2,
+						arrayed: false,
+						class:
+							I::Sampled {
+								kind: naga::ScalarKind::Float,
+								multi: false,
+							},
+					},
+				) => Resource::Sampled2D,
+				(
+					A::Handle,
+					T::Image {
+						dim: D::D2,
+						arrayed: false,
+						class:
+							I::Storage {
+								format: naga::StorageFormat::Rgba32Float,
+								access,
+							},
+					},
+				) if *access == S::STORE => Resource::WriteRgba32,
+				_ => return Err(format!("unsupported composition resource at {}", b.binding)),
+			};
+			bindings.push((b.binding, kind));
 		}
 		if b.group != 0 || b.binding >= 30 {
 			return Err("expected group 0, bindings 0..29".into());
@@ -155,7 +217,7 @@ mod tests {
 			for target in [Target::Vulkan, Target::Metal, Target::Dx12] {
 				let a = compile(source, entry, target).unwrap();
 				assert_eq!(a.workgroup, [8, 8, 1]);
-				assert_eq!(a.bindings, slots);
+				assert_eq!(a.bindings.iter().map(|b| b.0).collect::<Vec<_>>(), slots);
 				match target {
 					Target::Vulkan => assert!(a.code.starts_with(&0x07230203u32.to_le_bytes())),
 					_ => assert!(String::from_utf8(a.code)
